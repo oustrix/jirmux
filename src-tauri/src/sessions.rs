@@ -1,0 +1,307 @@
+use serde::Serialize;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct SessionMeta {
+    pub id: String,
+    pub cwd: PathBuf,
+    pub title: Option<String>,
+    pub preview: Option<String>,
+    pub last_activity: Option<String>,
+    pub user_messages: u32,
+}
+
+const PREVIEW_MAX: usize = 200;
+
+/// `~/.claude/projects`
+pub fn projects_dir() -> PathBuf {
+    dirs::home_dir().unwrap_or_default().join(".claude").join("projects")
+}
+
+/// Returns the text of a "meaningful" user message, if the record is one.
+fn user_text(v: &serde_json::Value) -> Option<String> {
+    if v.get("type")?.as_str()? != "user" || v.get("isSidechain").and_then(|x| x.as_bool()) == Some(true) {
+        return None;
+    }
+    let content = v.get("message")?.get("content")?;
+    let text = match content {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(items) => {
+            if items.iter().any(|i| i.get("type").and_then(|t| t.as_str()) == Some("tool_result")) {
+                return None;
+            }
+            items
+                .iter()
+                .find(|i| i.get("type").and_then(|t| t.as_str()) == Some("text"))?
+                .get("text")?
+                .as_str()?
+                .to_string()
+        }
+        _ => return None,
+    };
+    if text.trim_start().starts_with('<') || text.trim().is_empty() {
+        return None;
+    }
+    Some(text)
+}
+
+pub fn parse_session_file(path: &Path) -> Option<SessionMeta> {
+    let reader = BufReader::new(File::open(path).ok()?);
+    let mut id: Option<String> = None;
+    let mut cwd: Option<PathBuf> = None;
+    let mut title = None;
+    let mut preview: Option<String> = None;
+    let mut last_activity: Option<String> = None;
+    let mut user_messages = 0u32;
+    // Lossy per-line decoding: invalid UTF-8 or I/O hiccups skip only that line.
+    for raw in reader.split(b'\n') {
+        let Ok(raw) = raw else { break };
+        let line = String::from_utf8_lossy(&raw);
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+        if id.is_none() {
+            id = v.get("sessionId").and_then(|x| x.as_str()).map(String::from);
+        }
+        if cwd.is_none() {
+            cwd = v.get("cwd").and_then(|x| x.as_str()).map(PathBuf::from);
+        }
+        if let Some(ts) = v.get("timestamp").and_then(|x| x.as_str()) {
+            if last_activity.as_deref().is_none_or(|l| ts > l) {
+                last_activity = Some(ts.to_string());
+            }
+        }
+        if v.get("type").and_then(|x| x.as_str()) == Some("ai-title") {
+            if let Some(t) = v.get("aiTitle").and_then(|x| x.as_str()) {
+                title = Some(t.to_string());
+            }
+        }
+        if let Some(text) = user_text(&v) {
+            user_messages += 1;
+            if preview.is_none() {
+                preview = Some(text.trim().chars().take(PREVIEW_MAX).collect());
+            }
+        }
+    }
+    let id = id.or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))?;
+    Some(SessionMeta { id, cwd: cwd?, title, preview, last_activity, user_messages })
+}
+
+/// `(KEY, repo)` when `cwd` is `worktrees_root/KEY/repo[/...]`; component-wise.
+pub fn link(cwd: &Path, worktrees_root: &Path) -> Option<(String, String)> {
+    let rel = cwd.strip_prefix(worktrees_root).ok()?;
+    let mut it = rel.components();
+    let (Component::Normal(key), Component::Normal(repo)) = (it.next()?, it.next()?) else {
+        return None;
+    };
+    Some((key.to_string_lossy().into_owned(), repo.to_string_lossy().into_owned()))
+}
+
+type CacheEntry = (SystemTime, u64, Option<SessionMeta>);
+
+#[derive(Default)]
+pub struct SessionIndex {
+    cache: HashMap<PathBuf, CacheEntry>,
+}
+
+impl SessionIndex {
+    /// Re-reads only files whose mtime/size changed; drops vanished files.
+    pub fn refresh(&mut self, projects_dir: &Path) {
+        let mut seen: Vec<PathBuf> = Vec::new();
+        if let Ok(dirs) = std::fs::read_dir(projects_dir) {
+            for d in dirs.flatten() {
+                let Ok(files) = std::fs::read_dir(d.path()) else { continue };
+                for f in files.flatten() {
+                    let p = f.path();
+                    if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                        continue;
+                    }
+                    let Ok(md) = f.metadata() else { continue };
+                    if !md.is_file() {
+                        continue;
+                    }
+                    let stamp = (md.modified().unwrap_or(SystemTime::UNIX_EPOCH), md.len());
+                    let fresh = matches!(self.cache.get(&p), Some((m, s, _)) if (*m, *s) == stamp);
+                    if !fresh {
+                        let meta = parse_session_file(&p);
+                        self.cache.insert(p.clone(), (stamp.0, stamp.1, meta));
+                    }
+                    seen.push(p);
+                }
+            }
+        }
+        self.cache.retain(|p, _| seen.contains(p));
+    }
+
+    pub fn for_task(&self, key: &str, worktrees_root: &Path) -> Vec<(String, Vec<SessionMeta>)> {
+        let mut groups: HashMap<String, Vec<SessionMeta>> = HashMap::new();
+        if let Ok(rd) = std::fs::read_dir(worktrees_root.join(key)) {
+            for e in rd.flatten() {
+                if e.path().is_dir() {
+                    groups.entry(e.file_name().to_string_lossy().into_owned()).or_default();
+                }
+            }
+        }
+        for (_, _, meta) in self.cache.values() {
+            let Some(m) = meta else { continue };
+            let Some((k, repo)) = link(&m.cwd, worktrees_root) else { continue };
+            if k == key && worktrees_root.join(key).join(&repo).is_dir() {
+                groups.entry(repo).or_default().push(m.clone());
+            }
+        }
+        // Newest first; sessions without activity sort last.
+        let newest_first = |a: &Option<String>, b: &Option<String>| b.cmp(a);
+        let mut out: Vec<_> = groups.into_iter().collect();
+        for (_, v) in out.iter_mut() {
+            v.sort_by(|a, b| newest_first(&a.last_activity, &b.last_activity).then_with(|| a.id.cmp(&b.id)));
+        }
+        let latest = |v: &Vec<SessionMeta>| v.first().and_then(|s| s.last_activity.clone());
+        out.sort_by(|a, b| newest_first(&latest(&a.1), &latest(&b.1)).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+
+    fn write(dir: &Path, name: &str, content: &str) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let p = dir.join(name);
+        fs::write(&p, content).unwrap();
+        p
+    }
+
+    const FIXTURE: &str = r#"{"type":"user","sessionId":"s1","cwd":"/w/K/r","timestamp":"2026-01-01T10:00:00.000Z","isSidechain":false,"message":{"content":"<command-name>/clear</command-name>"}}
+{"type":"ai-title","aiTitle":"Старое"}
+{"type":"user","sessionId":"s1","cwd":"/w/K/r","timestamp":"2026-01-01T10:01:00.000Z","message":{"content":"Почини удаление комментария"}}
+{"type":"user","sessionId":"s1","timestamp":"2026-01-01T10:02:00.000Z","message":{"content":[{"type":"tool_result","content":"x"}]}}
+{"type":"user","sessionId":"s1","timestamp":"2026-01-01T10:03:00.000Z","message":{"content":[{"type":"text","text":"ещё"}]}}
+{"type":"ai-title","aiTitle":"Удаление комментария"}
+"#;
+
+    #[test]
+    fn parses_title_preview_and_counts() {
+        let d = tempfile::tempdir().unwrap();
+        let p = write(d.path(), "s1.jsonl", FIXTURE);
+        let m = parse_session_file(&p).unwrap();
+        assert_eq!(m.id, "s1");
+        assert_eq!(m.cwd, PathBuf::from("/w/K/r"));
+        assert_eq!(m.title.as_deref(), Some("Удаление комментария"));
+        assert_eq!(m.preview.as_deref(), Some("Почини удаление комментария"));
+        assert_eq!(m.user_messages, 2);
+        assert_eq!(m.last_activity.as_deref(), Some("2026-01-01T10:03:00.000Z"));
+    }
+
+    #[test]
+    fn tolerates_truncated_and_garbage_lines() {
+        let d = tempfile::tempdir().unwrap();
+        let content = format!("not json\n{FIXTURE}{{\"type\":\"user\",\"mess");
+        let p = write(d.path(), "s1.jsonl", &content);
+        let m = parse_session_file(&p).unwrap();
+        assert_eq!(m.title.as_deref(), Some("Удаление комментария"));
+        assert_eq!(m.user_messages, 2);
+        assert_eq!(m.last_activity.as_deref(), Some("2026-01-01T10:03:00.000Z"));
+    }
+
+    #[test]
+    fn no_cwd_returns_none() {
+        let d = tempfile::tempdir().unwrap();
+        let p = write(d.path(), "s.jsonl", "{\"type\":\"ai-title\",\"aiTitle\":\"x\"}\n");
+        assert!(parse_session_file(&p).is_none());
+    }
+
+    #[test]
+    fn link_basic() {
+        let root = Path::new("/r");
+        assert_eq!(
+            link(Path::new("/r/ALFAIAAS-6675/iaas-frontend-go-api"), root),
+            Some(("ALFAIAAS-6675".into(), "iaas-frontend-go-api".into()))
+        );
+    }
+
+    #[test]
+    fn link_includes_subdirectories() {
+        let root = Path::new("/r");
+        assert_eq!(
+            link(Path::new("/r/ALFAIAAS-6675/iaas-frontend-go-api/internal/api"), root),
+            Some(("ALFAIAAS-6675".into(), "iaas-frontend-go-api".into()))
+        );
+    }
+
+    fn session_line(id: &str, cwd: &Path, ts: &str) -> String {
+        format!(
+            "{{\"type\":\"user\",\"sessionId\":\"{id}\",\"cwd\":{},\"timestamp\":\"{ts}\",\"message\":{{\"content\":\"hi\"}}}}\n",
+            serde_json::to_string(&cwd.to_string_lossy()).unwrap()
+        )
+    }
+
+    #[test]
+    fn link_is_component_wise() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("wt");
+        let other = root.join("ALFAIAAS-66750/x");
+        fs::create_dir_all(&other).unwrap();
+        let proj = d.path().join("proj");
+        let pd = proj.join("p1");
+        write(&pd, "a.jsonl", &session_line("a", &other, "2026-01-01T00:00:00Z"));
+        let mut idx = SessionIndex::default();
+        idx.refresh(&proj);
+        assert!(idx.for_task("ALFAIAAS-6675", &root).is_empty());
+        assert_eq!(link(&root.join("ALFAIAAS-6675"), &root), None);
+        assert_eq!(link(Path::new("/elsewhere"), &root), None);
+    }
+
+    #[test]
+    fn for_task_groups_and_hides_deleted_worktrees() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("wt");
+        let (r1, r2, empty) = (root.join("K-1/r1"), root.join("K-1/r2"), root.join("K-1/empty"));
+        let gone = root.join("K-1/gone");
+        for p in [&r1, &r2, &empty] {
+            fs::create_dir_all(p).unwrap();
+        }
+        let proj = d.path().join("proj");
+        let pd = proj.join("p1");
+        write(&pd, "a.jsonl", &session_line("a", &r1, "2026-01-01T00:00:00Z"));
+        write(&pd, "b.jsonl", &session_line("b", &r2, "2026-01-03T00:00:00Z"));
+        write(&pd, "c.jsonl", &session_line("c", &r2.join("sub"), "2026-01-02T00:00:00Z"));
+        write(&pd, "d.jsonl", &session_line("d", &gone, "2026-01-09T00:00:00Z"));
+        let mut idx = SessionIndex::default();
+        idx.refresh(&proj);
+        let g = idx.for_task("K-1", &root);
+        let names: Vec<&str> = g.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(names, vec!["r2", "r1", "empty"]);
+        let ids: Vec<&str> = g[0].1.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "c"]);
+        assert!(g[2].1.is_empty());
+    }
+
+    #[test]
+    fn refresh_reparses_only_changed() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/w/K/r");
+        let proj = d.path().join("proj");
+        let pd = proj.join("p1");
+        let a = write(&pd, "a.jsonl", &session_line("a", cwd, "2026-01-01T00:00:00Z"));
+        let b = write(&pd, "b.jsonl", &session_line("b", cwd, "2026-01-01T00:00:00Z"));
+        let mut idx = SessionIndex::default();
+        idx.refresh(&proj);
+        let before_b = idx.cache.get(&b).unwrap().clone();
+        let mut f = fs::OpenOptions::new().append(true).open(&a).unwrap();
+        f.write_all(session_line("a", cwd, "2026-02-02T00:00:00Z").as_bytes()).unwrap();
+        drop(f);
+        idx.refresh(&proj);
+        let ma = idx.cache.get(&a).unwrap().2.clone().unwrap();
+        assert_eq!(ma.user_messages, 2);
+        assert_eq!(ma.last_activity.as_deref(), Some("2026-02-02T00:00:00Z"));
+        assert_eq!(idx.cache.get(&b).unwrap(), &before_b);
+        fs::remove_file(&b).unwrap();
+        idx.refresh(&proj);
+        assert!(!idx.cache.contains_key(&b));
+    }
+}

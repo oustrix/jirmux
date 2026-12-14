@@ -1,0 +1,391 @@
+use serde::{Serialize, Serializer};
+use std::sync::Mutex;
+use std::time::Duration;
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Sprint {
+    pub id: i64,
+    pub name: String,
+    pub state: String,
+    pub start_date: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Issue {
+    pub key: String,
+    pub summary: String,
+    pub status: String,
+    pub status_category: String,
+    pub issue_type: String,
+    pub priority: Option<String>,
+    pub sprints: Vec<Sprint>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Board {
+    pub sprint: Option<Sprint>,
+    pub issues: Vec<Issue>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum JiraError {
+    #[error("Jira: не авторизован (401)")]
+    Unauthorized,
+    #[error("Jira: HTTP {0}")]
+    Http(u16),
+    #[error("Jira: сеть: {0}")]
+    Network(String),
+    #[error("Jira: разбор ответа: {0}")]
+    Parse(String),
+}
+
+impl Serialize for JiraError {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_string())
+    }
+}
+
+const JQL: &str = "assignee = currentUser() AND sprint in openSprints() ORDER BY Rank ASC";
+const SPRINT_SCHEMA: &str = "com.pyxis.greenhopper.jira:gh-sprint";
+
+fn opt_clean(s: &str) -> Option<String> {
+    let s = s.trim();
+    if s.is_empty() || s == "<null>" { None } else { Some(s.to_string()) }
+}
+
+fn parse_sprint_string(s: &str) -> Option<Sprint> {
+    let start = s.find('[')?;
+    let end = s.rfind(']')?;
+    if end <= start {
+        return None;
+    }
+    let body = &s[start + 1..end];
+    const KEYS: [&str; 9] = [
+        "id", "rapidViewId", "state", "name", "startDate", "endDate", "completeDate",
+        "activatedDate", "sequence",
+    ];
+    // Positions of known `key=` markers at the start or right after a comma.
+    let mut marks: Vec<(usize, &str)> = Vec::new();
+    for key in KEYS {
+        let pat = format!("{key}=");
+        let mut from = 0;
+        while let Some(i) = body[from..].find(&pat) {
+            let pos = from + i;
+            if pos == 0 || body.as_bytes()[pos - 1] == b',' {
+                marks.push((pos, key));
+            }
+            from = pos + pat.len();
+        }
+    }
+    // Any other `,word=` also terminates a value (goal, boardId, ...).
+    let bytes = body.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b',' {
+            let rest = &body[i + 1..];
+            if let Some(eq) = rest.find('=') {
+                let k = &rest[..eq];
+                if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric())
+                    && !marks.iter().any(|(p, _)| *p == i + 1)
+                {
+                    marks.push((i + 1, "?"));
+                }
+            }
+        }
+    }
+    marks.sort_by_key(|m| m.0);
+    let mut id = None;
+    let mut name = None;
+    let mut state = None;
+    let mut start_date = None;
+    for (n, (pos, key)) in marks.iter().enumerate() {
+        let vstart = pos + key_len(body, *pos);
+        let vend = marks.get(n + 1).map(|m| m.0 - 1).unwrap_or(body.len());
+        if vstart > vend {
+            continue;
+        }
+        let val = &body[vstart..vend];
+        match *key {
+            "id" => id = val.trim().parse::<i64>().ok(),
+            "name" => name = Some(val.to_string()),
+            "state" => state = Some(val.trim().to_uppercase()),
+            "startDate" => start_date = opt_clean(val),
+            _ => {}
+        }
+    }
+    Some(Sprint { id: id?, name: name.unwrap_or_default(), state: state.unwrap_or_default(), start_date })
+}
+
+fn key_len(body: &str, pos: usize) -> usize {
+    body[pos..].find('=').map(|i| i + 1).unwrap_or(0)
+}
+
+pub fn parse_sprint_value(v: &serde_json::Value) -> Vec<Sprint> {
+    let Some(arr) = v.as_array() else { return vec![] };
+    arr.iter()
+        .filter_map(|item| match item {
+            serde_json::Value::String(s) => parse_sprint_string(s),
+            serde_json::Value::Object(o) => Some(Sprint {
+                id: o.get("id")?.as_i64()?,
+                name: o.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                state: o.get("state").and_then(|x| x.as_str()).unwrap_or("").to_uppercase(),
+                start_date: o.get("startDate").and_then(|x| x.as_str()).and_then(opt_clean),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+fn parse_ts(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .or_else(|| chrono::DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f%z").ok())
+        .or_else(|| {
+            chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .ok()
+                .and_then(|d| d.and_hms_opt(0, 0, 0))
+                .map(|dt| dt.and_utc().fixed_offset())
+        })
+}
+
+pub fn select_board(issues: Vec<Issue>) -> Board {
+    let mut best: Option<Sprint> = None;
+    for sp in issues.iter().flat_map(|i| i.sprints.iter()).filter(|s| s.state == "ACTIVE") {
+        let better = match &best {
+            None => true,
+            Some(b) => {
+                let a = sp.start_date.as_deref().and_then(parse_ts);
+                let c = b.start_date.as_deref().and_then(parse_ts);
+                a > c
+            }
+        };
+        if better {
+            best = Some(sp.clone());
+        }
+    }
+    match best {
+        None => Board { sprint: None, issues },
+        Some(sp) => {
+            let issues = issues
+                .into_iter()
+                .filter(|i| i.sprints.iter().any(|s| s.id == sp.id))
+                .collect();
+            Board { sprint: Some(sp), issues }
+        }
+    }
+}
+
+pub struct JiraClient {
+    base: String,
+    token: String,
+    http: reqwest::Client,
+    sprint_field: Mutex<Option<String>>,
+}
+
+impl JiraClient {
+    pub fn new(base: String, token: String) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .expect("reqwest client");
+        Self {
+            base: base.trim_end_matches('/').to_string(),
+            token,
+            http,
+            sprint_field: Mutex::new(None),
+        }
+    }
+
+    async fn get_json(&self, url: &str, query: &[(&str, &str)]) -> Result<serde_json::Value, JiraError> {
+        let resp = self
+            .http
+            .get(url)
+            .query(query)
+            .bearer_auth(&self.token)
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(|e| JiraError::Network(e.to_string()))?;
+        let status = resp.status();
+        if status.as_u16() == 401 {
+            return Err(JiraError::Unauthorized);
+        }
+        if !status.is_success() {
+            return Err(JiraError::Http(status.as_u16()));
+        }
+        resp.json().await.map_err(|e| JiraError::Parse(e.to_string()))
+    }
+
+    pub async fn sprint_field_id(&self) -> Result<String, JiraError> {
+        if let Some(id) = self.sprint_field.lock().unwrap().clone() {
+            return Ok(id);
+        }
+        let v = self.get_json(&format!("{}/rest/api/2/field", self.base), &[]).await?;
+        let id = v
+            .as_array()
+            .ok_or_else(|| JiraError::Parse("field: ожидался массив".into()))?
+            .iter()
+            .find(|f| f["schema"]["custom"].as_str() == Some(SPRINT_SCHEMA))
+            .and_then(|f| f["id"].as_str())
+            .ok_or_else(|| JiraError::Parse("поле Sprint не найдено".into()))?
+            .to_string();
+        *self.sprint_field.lock().unwrap() = Some(id.clone());
+        Ok(id)
+    }
+
+    pub async fn fetch_board(&self) -> Result<Board, JiraError> {
+        let sf = self.sprint_field_id().await?;
+        let fields = format!("summary,status,issuetype,priority,{sf}");
+        let v = self
+            .get_json(
+                &format!("{}/rest/api/2/search", self.base),
+                &[("jql", JQL), ("fields", &fields), ("maxResults", "200")],
+            )
+            .await?;
+        let raw = v["issues"]
+            .as_array()
+            .ok_or_else(|| JiraError::Parse("search: нет issues".into()))?;
+        let mut issues = Vec::with_capacity(raw.len());
+        for it in raw {
+            let f = &it["fields"];
+            let s = |p: &serde_json::Value| p.as_str().unwrap_or("").to_string();
+            issues.push(Issue {
+                key: it["key"].as_str().ok_or_else(|| JiraError::Parse("нет key".into()))?.to_string(),
+                summary: s(&f["summary"]),
+                status: s(&f["status"]["name"]),
+                status_category: s(&f["status"]["statusCategory"]["key"]),
+                issue_type: s(&f["issuetype"]["name"]),
+                priority: f["priority"]["name"].as_str().map(String::from),
+                sprints: parse_sprint_value(&f[sf.as_str()]),
+            });
+        }
+        Ok(select_board(issues))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn parses_server_string_sprint() {
+        let v = json!(["com.atlassian.greenhopper.service.sprint.Sprint@1a[id=12,rapidViewId=3,state=ACTIVE,name=Sprint 42,startDate=2026-12-01T10:00:00.000+03:00,endDate=<null>,completeDate=<null>,sequence=12]"]);
+        assert_eq!(
+            parse_sprint_value(&v),
+            vec![Sprint { id: 12, name: "Sprint 42".into(), state: "ACTIVE".into(), start_date: Some("2026-12-01T10:00:00.000+03:00".into()) }]
+        );
+    }
+
+    #[test]
+    fn parses_name_with_commas() {
+        let v = json!(["x.Sprint@1[id=7,rapidViewId=3,state=ACTIVE,name=IaaS, sprint 7,startDate=<null>,endDate=<null>,goal=a, b]"]);
+        let s = parse_sprint_value(&v);
+        assert_eq!(s[0].name, "IaaS, sprint 7");
+        assert_eq!(s[0].start_date, None);
+    }
+
+    #[test]
+    fn parses_object_sprint() {
+        let v = json!([{"id":5,"name":"S5","state":"active","startDate":"2026-12-02T09:00:00.000Z"}]);
+        assert_eq!(
+            parse_sprint_value(&v),
+            vec![Sprint { id: 5, name: "S5".into(), state: "ACTIVE".into(), start_date: Some("2026-12-02T09:00:00.000Z".into()) }]
+        );
+    }
+
+    fn sp(id: i64, start: &str) -> Sprint {
+        Sprint { id, name: format!("S{id}"), state: "ACTIVE".into(), start_date: Some(start.into()) }
+    }
+    fn issue(key: &str, sprints: Vec<Sprint>) -> Issue {
+        Issue { key: key.into(), summary: "s".into(), status: "Open".into(), status_category: "new".into(), issue_type: "Task".into(), priority: None, sprints }
+    }
+
+    #[test]
+    fn select_latest_active_sprint() {
+        let s1 = sp(1, "2026-11-17T10:00:00.000+03:00");
+        let s2 = sp(2, "2026-12-01T10:00:00.000+03:00");
+        let b = select_board(vec![
+            issue("A", vec![s1.clone()]),
+            issue("B", vec![s2.clone()]),
+            issue("C", vec![s1, s2]),
+        ]);
+        assert_eq!(b.sprint.unwrap().id, 2);
+        let keys: Vec<_> = b.issues.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, ["B", "C"]);
+    }
+
+    #[test]
+    fn select_compares_across_offsets() {
+        // 10:00+03:00 == 07:00Z, which is earlier than 08:00Z although "10" > "08" lexically.
+        let a = sp(1, "2026-12-01T10:00:00.000+03:00");
+        let b = sp(2, "2026-12-01T08:00:00.000Z");
+        let r = select_board(vec![issue("A", vec![a]), issue("B", vec![b])]);
+        assert_eq!(r.sprint.unwrap().id, 2);
+    }
+
+    #[test]
+    fn select_no_sprints() {
+        let b = select_board(vec![issue("A", vec![])]);
+        assert!(b.sprint.is_none());
+        assert_eq!(b.issues.len(), 1);
+    }
+
+    async fn mock_field(server: &MockServer) {
+        Mock::given(method("GET")).and(path("/rest/api/2/field"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"id":"summary","schema":{"type":"string"}},
+                {"id":"customfield_10020","schema":{"custom":"com.pyxis.greenhopper.jira:gh-sprint"}}
+            ])))
+            .mount(server).await;
+    }
+
+    #[tokio::test]
+    async fn fetch_board_maps_fields() {
+        let server = MockServer::start().await;
+        mock_field(&server).await;
+        Mock::given(method("GET")).and(path("/rest/api/2/search"))
+            .and(header("Authorization", "Bearer t"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"issues":[{
+                "key":"ALFAIAAS-1",
+                "fields":{
+                    "summary":"Do it",
+                    "status":{"name":"In Progress","statusCategory":{"key":"indeterminate"}},
+                    "issuetype":{"name":"Story"},
+                    "priority":{"name":"High"},
+                    "customfield_10020":["x.Sprint@1[id=12,rapidViewId=3,state=ACTIVE,name=Sprint 42,startDate=2026-12-01T10:00:00.000+03:00,endDate=<null>]"]
+                }}]})))
+            .mount(&server).await;
+        let c = JiraClient::new(server.uri(), "t".into());
+        let b = c.fetch_board().await.unwrap();
+        assert_eq!(b.sprint.as_ref().unwrap().id, 12);
+        let i = &b.issues[0];
+        assert_eq!(i.key, "ALFAIAAS-1");
+        assert_eq!(i.summary, "Do it");
+        assert_eq!(i.status, "In Progress");
+        assert_eq!(i.status_category, "indeterminate");
+        assert_eq!(i.issue_type, "Story");
+        assert_eq!(i.priority.as_deref(), Some("High"));
+    }
+
+    #[tokio::test]
+    async fn fetch_board_401() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(401)).mount(&server).await;
+        let c = JiraClient::new(server.uri(), "t".into());
+        assert!(matches!(c.fetch_board().await, Err(JiraError::Unauthorized)));
+    }
+
+    #[tokio::test]
+    async fn fetch_board_callable_through_tokio_mutex() {
+        let server = MockServer::start().await;
+        mock_field(&server).await;
+        Mock::given(method("GET")).and(path("/rest/api/2/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"issues":[]})))
+            .mount(&server).await;
+        let m = tokio::sync::Mutex::new(Some(JiraClient::new(server.uri(), "t".into())));
+        let g = m.lock().await;
+        assert!(g.as_ref().unwrap().fetch_board().await.unwrap().sprint.is_none());
+    }
+}

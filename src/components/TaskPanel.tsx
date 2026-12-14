@@ -4,7 +4,9 @@ import {
   getTaskSessions,
   onSessionsChanged,
   openInJira,
+  PLAN_CHANGED,
   planWorktree,
+  refreshSessions,
   resumeSession,
   startSession,
   type Issue,
@@ -27,6 +29,7 @@ export default function TaskPanel({ issue, onClose }: Props) {
   const [groups, setGroups] = useState<RepoSessions[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [picking, setPicking] = useState(false);
   const [pending, setPending] = useState<{ repo: Repo; plan: WorktreePlan } | null>(null);
 
@@ -41,9 +44,11 @@ export default function TaskPanel({ issue, onClose }: Props) {
 
   const load = useCallback(() => {
     const id = ++reqId.current;
+    setLoading(true);
     getTaskSessions(key)
       .then((g) => alive.current && id === reqId.current && setGroups(g))
-      .catch((e) => alive.current && id === reqId.current && setError(String(e)));
+      .catch((e) => alive.current && id === reqId.current && setError(String(e)))
+      .finally(() => alive.current && id === reqId.current && setLoading(false));
   }, [key]);
 
   useEffect(() => {
@@ -51,7 +56,8 @@ export default function TaskPanel({ issue, onClose }: Props) {
     setError(null);
     setPicking(false);
     setPending(null);
-    load();
+    // Explicit rescan on open; the watcher keeps the index fresh afterwards.
+    refreshSessions().catch(() => {}).finally(load);
     let unlisten: (() => void) | undefined;
     let cancelled = false;
     onSessionsChanged(load)
@@ -95,9 +101,24 @@ export default function TaskPanel({ issue, onClose }: Props) {
 
   const confirm = (base: string | null) => {
     if (!pending) return;
-    const { repo } = pending;
+    const { repo, plan } = pending;
     return run(
-      () => createWorktreeAndStart(key, issue.summary, repo.path, base ?? undefined),
+      async () => {
+        try {
+          await createWorktreeAndStart(key, issue.summary, repo.path, base ?? undefined, plan.kind);
+        } catch (e) {
+          if (String(e).includes(PLAN_CHANGED)) {
+            // Plan changed under us: re-plan and re-show the dialog.
+            const fresh = await planWorktree(key, repo.path);
+            if (alive.current) setPending({ repo, plan: fresh });
+          } else if (alive.current) {
+            // The worktree may have been created before the launch failed.
+            setPending(null);
+            load();
+          }
+          throw e;
+        }
+      },
       () => {
         pushRecent(repo.path);
         setPending(null);
@@ -141,8 +162,8 @@ export default function TaskPanel({ issue, onClose }: Props) {
       )}
 
       <div className="panel-body">
-        {groups === null && !error && <div className="muted">Загрузка…</div>}
-        {groups === null && error && (
+        {groups === null && loading && <div className="muted">Загрузка…</div>}
+        {groups === null && !loading && (
           <button type="button" onClick={() => (setError(null), load())}>
             Повторить
           </button>

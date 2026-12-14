@@ -66,6 +66,8 @@ export const getBoard = () => invoke<Board>("get_board");
 export const getTaskSessions = (key: string) =>
   invoke<RepoSessions[]>("get_task_sessions", { key });
 
+export const refreshSessions = () => invoke<void>("refresh_sessions");
+
 export const listRepos = () => invoke<Repo[]>("list_repos");
 
 export const planWorktree = (key: string, repoPath: string) =>
@@ -75,14 +77,18 @@ export const createWorktreeAndStart = (
   key: string,
   summary: string,
   repoPath: string,
-  base?: string,
+  base: string | undefined,
+  expectedKind: WorktreePlan["kind"],
 ) =>
   invoke<string>("create_worktree_and_start", {
     key,
     summary,
     repoPath,
     base: base ?? null,
+    expectedKind,
   });
+
+export const PLAN_CHANGED = "План изменился, подтвердите ещё раз";
 
 export const startSession = (key: string, summary: string, repo: string) =>
   invoke<void>("start_session", { key, summary, repo });

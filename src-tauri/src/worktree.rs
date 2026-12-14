@@ -31,7 +31,16 @@ pub enum WorktreePlan {
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    // Finder-launched apps get a minimal PATH; hooks may need Homebrew tools.
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    dirs.extend(std::env::split_paths(&path));
+    let path = std::env::join_paths(dirs).unwrap_or(path);
     Command::new("git")
+        .env("PATH", path)
         .arg("-C")
         .arg(repo)
         .args(args)
@@ -69,6 +78,16 @@ pub fn list_repos(roots: &[PathBuf]) -> Vec<Repo> {
     repos
 }
 
+/// Variant name as the frontend sees it (`kind` tag).
+pub fn plan_kind(plan: &WorktreePlan) -> &'static str {
+    match plan {
+        WorktreePlan::Reuse { .. } => "Reuse",
+        WorktreePlan::AddExistingBranch { .. } => "AddExistingBranch",
+        WorktreePlan::AddNewBranch { .. } => "AddNewBranch",
+        WorktreePlan::Conflict { .. } => "Conflict",
+    }
+}
+
 /// (path, branch ref) of every entry in `git worktree list --porcelain`.
 fn worktree_entries(repo: &Path) -> Result<Vec<(PathBuf, Option<String>)>, String> {
     let o = git(repo, &["worktree", "list", "--porcelain"])?;
@@ -81,9 +100,10 @@ fn worktree_entries(repo: &Path) -> Result<Vec<(PathBuf, Option<String>)>, Strin
         if let Some(p) = line.strip_prefix("worktree ") {
             out.push((PathBuf::from(p), None));
         } else if let Some(b) = line.strip_prefix("branch ")
-            && let Some(last) = out.last_mut() {
-                last.1 = Some(b.to_string());
-            }
+            && let Some(last) = out.last_mut()
+        {
+            last.1 = Some(b.to_string());
+        }
     }
     Ok(out)
 }
@@ -93,23 +113,43 @@ fn canon(p: &Path) -> PathBuf {
 }
 
 fn local_branches(repo: &Path) -> Vec<String> {
-    git_stdout(repo, &["branch", "--format=%(refname:short)"])
-        .map(|s| s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+    git_stdout(repo, &["show-ref", "--heads"])
+        .map(|s| {
+            s.lines()
+                .filter_map(|l| l.split_whitespace().nth(1))
+                .filter_map(|r| r.strip_prefix("refs/heads/"))
+                .map(String::from)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
 fn branch_exists(repo: &Path, name: &str) -> bool {
-    git_ok(repo, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{name}")])
+    git_ok(
+        repo,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{name}"),
+        ],
+    )
 }
 
 fn pick_base(repo: &Path) -> Option<String> {
-    if let Some(head) = git_stdout(repo, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
+    if let Some(head) = git_stdout(
+        repo,
+        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+    ) {
         let local = head.strip_prefix("origin/").unwrap_or(&head);
         if branch_exists(repo, local) {
             return Some(local.to_string());
         }
     }
-    ["master", "main"].into_iter().find(|b| branch_exists(repo, b)).map(String::from)
+    ["master", "main"]
+        .into_iter()
+        .find(|b| branch_exists(repo, b))
+        .map(String::from)
 }
 
 pub fn plan(repo: &Repo, key: &str, worktrees_root: &Path) -> Result<WorktreePlan, String> {
@@ -119,7 +159,9 @@ pub fn plan(repo: &Repo, key: &str, worktrees_root: &Path) -> Result<WorktreePla
 
     if path.exists() {
         let cp = canon(&path);
-        let ok = entries.iter().any(|(p, b)| canon(p) == cp && b.as_deref() == Some(&branch_ref));
+        let ok = entries
+            .iter()
+            .any(|(p, b)| canon(p) == cp && b.as_deref() == Some(&branch_ref));
         return Ok(if ok {
             WorktreePlan::Reuse { path }
         } else {
@@ -132,14 +174,20 @@ pub fn plan(repo: &Repo, key: &str, worktrees_root: &Path) -> Result<WorktreePla
         });
     }
 
-    if let Some((p, _)) = entries.iter().find(|(_, b)| b.as_deref() == Some(&branch_ref)) {
+    if let Some((p, _)) = entries
+        .iter()
+        .find(|(_, b)| b.as_deref() == Some(&branch_ref))
+    {
         return Ok(WorktreePlan::Conflict {
             reason: format!("ветка {key} уже выгружена в {}", p.display()),
         });
     }
 
     if branch_exists(&repo.path, key) {
-        return Ok(WorktreePlan::AddExistingBranch { path, branch: key.to_string() });
+        return Ok(WorktreePlan::AddExistingBranch {
+            path,
+            branch: key.to_string(),
+        });
     }
 
     Ok(WorktreePlan::AddNewBranch {
@@ -172,10 +220,15 @@ pub fn create(
             let p = path.to_string_lossy();
             run_add(repo, path, &["worktree", "add", &p, branch])
         }
-        WorktreePlan::AddNewBranch { path, branch, base, .. } => {
+        WorktreePlan::AddNewBranch {
+            path, branch, base, ..
+        } => {
             let base = base_override
                 .or(base.as_deref())
                 .ok_or_else(|| "не выбрана базовая ветка".to_string())?;
+            if !local_branches(&repo.path).iter().any(|b| b == base) {
+                return Err(format!("базовая ветка {base} не найдена среди локальных"));
+            }
             let p = path.to_string_lossy();
             run_add(repo, path, &["worktree", "add", "-b", branch, &p, base])
         }
@@ -192,11 +245,22 @@ mod tests {
         let out = Command::new("git")
             .arg("-C")
             .arg(dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
             .args(args)
             .output()
             .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
@@ -205,7 +269,10 @@ mod tests {
         fs::create_dir_all(&path).unwrap();
         git(&path, &["init", "-b", branch]);
         git(&path, &["commit", "--allow-empty", "-m", "init"]);
-        Repo { name: name.into(), path }
+        Repo {
+            name: name.into(),
+            path,
+        }
     }
 
     #[test]
@@ -213,7 +280,16 @@ mod tests {
         let t = TempDir::new().unwrap();
         let a = init_repo(t.path(), "a", "master");
         fs::create_dir(t.path().join("b")).unwrap();
-        git(&a.path, &["worktree", "add", "-b", "wt", t.path().join("c").to_str().unwrap()]);
+        git(
+            &a.path,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "wt",
+                t.path().join("c").to_str().unwrap(),
+            ],
+        );
         let repos = list_repos(&[t.path().to_path_buf()]);
         let names: Vec<_> = repos.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, vec!["a"]);
@@ -236,7 +312,10 @@ mod tests {
         );
         let path = create(&repo, &p, None).unwrap();
         assert!(path.is_dir());
-        assert_eq!(git(&path, &["rev-parse", "--abbrev-ref", "HEAD"]), "ALFAIAAS-1");
+        assert_eq!(
+            git(&path, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "ALFAIAAS-1"
+        );
     }
 
     #[test]
@@ -244,8 +323,18 @@ mod tests {
         let t = TempDir::new().unwrap();
         let repo = init_repo(t.path(), "a", "master");
         git(&repo.path, &["branch", "develop"]);
-        git(&repo.path, &["update-ref", "refs/remotes/origin/develop", "develop"]);
-        git(&repo.path, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop"]);
+        git(
+            &repo.path,
+            &["update-ref", "refs/remotes/origin/develop", "develop"],
+        );
+        git(
+            &repo.path,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/develop",
+            ],
+        );
         match plan(&repo, "ALFAIAAS-1", &t.path().join("wt")).unwrap() {
             WorktreePlan::AddNewBranch { base, .. } => assert_eq!(base, Some("develop".into())),
             other => panic!("{other:?}"),
@@ -267,7 +356,10 @@ mod tests {
             }
         );
         let path = create(&repo, &p, None).unwrap();
-        assert_eq!(git(&path, &["rev-parse", "--abbrev-ref", "HEAD"]), "ALFAIAAS-1");
+        assert_eq!(
+            git(&path, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "ALFAIAAS-1"
+        );
     }
 
     #[test]
@@ -277,7 +369,10 @@ mod tests {
         let repo = init_repo(t.path(), "a", "master");
         let p = plan(&repo, "ALFAIAAS-1", &root).unwrap();
         let path = create(&repo, &p, None).unwrap();
-        assert_eq!(plan(&repo, "ALFAIAAS-1", &root).unwrap(), WorktreePlan::Reuse { path });
+        assert_eq!(
+            plan(&repo, "ALFAIAAS-1", &root).unwrap(),
+            WorktreePlan::Reuse { path }
+        );
     }
 
     #[test]
@@ -299,7 +394,16 @@ mod tests {
         let t = TempDir::new().unwrap();
         let repo = init_repo(t.path(), "a", "master");
         let other = t.path().join("elsewhere");
-        git(&repo.path, &["worktree", "add", "-b", "ALFAIAAS-1", other.to_str().unwrap()]);
+        git(
+            &repo.path,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "ALFAIAAS-1",
+                other.to_str().unwrap(),
+            ],
+        );
         match plan(&repo, "ALFAIAAS-1", &t.path().join("wt")).unwrap() {
             WorktreePlan::Conflict { reason } => {
                 let o = fs::canonicalize(&other).unwrap();
@@ -337,8 +441,13 @@ mod tests {
             }
         );
         assert!(create(&repo, &p, None).is_err());
+        assert!(create(&repo, &p, Some("--orphan")).is_err());
+        assert!(create(&repo, &p, Some("nope")).is_err());
         assert!(!root.join("ALFAIAAS-1/a").exists());
         let path = create(&repo, &p, Some("trunk")).unwrap();
-        assert_eq!(git(&path, &["rev-parse", "--abbrev-ref", "HEAD"]), "ALFAIAAS-1");
+        assert_eq!(
+            git(&path, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "ALFAIAAS-1"
+        );
     }
 }

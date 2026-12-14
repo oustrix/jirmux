@@ -33,7 +33,16 @@ export default function App() {
   if (!data) {
     return (
       <div className="placeholder">
-        {error ? <span className="err-text">{error}</span> : "Загрузка…"}
+        {error ? (
+          <>
+            <span className="err-text">{error}</span>
+            <button type="button" onClick={() => setShowSettings(true)}>
+              Настройки
+            </button>
+          </>
+        ) : (
+          "Загрузка…"
+        )}
       </div>
     );
   }

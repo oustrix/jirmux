@@ -5,13 +5,15 @@ use crate::sessions::{self, SessionIndex, SessionMeta};
 use crate::worktree::{self, Repo, WorktreePlan};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_opener::OpenerExt;
 
 pub struct AppState {
     pub config: Mutex<Config>,
-    pub jira: tokio::sync::Mutex<Option<JiraClient>>,
+    pub jira: tokio::sync::Mutex<Option<Arc<JiraClient>>>,
+    pub watching: AtomicBool,
     pub index: Mutex<SessionIndex>,
 }
 
@@ -20,6 +22,7 @@ impl AppState {
         AppState {
             config: Mutex::new(config::load_config(&config::config_path())),
             jira: tokio::sync::Mutex::new(None),
+            watching: AtomicBool::new(false),
             index: Mutex::new(SessionIndex::default()),
         }
     }
@@ -60,7 +63,11 @@ pub fn task_sessions(index: &SessionIndex, key: &str, worktrees_root: &Path) -> 
         .for_task(key, worktrees_root)
         .into_iter()
         .map(|(repo, sessions)| RepoSessions {
-            path: worktrees_root.join(key).join(&repo).to_string_lossy().into_owned(),
+            path: worktrees_root
+                .join(key)
+                .join(&repo)
+                .to_string_lossy()
+                .into_owned(),
             repo,
             sessions,
         })
@@ -70,13 +77,21 @@ pub fn task_sessions(index: &SessionIndex, key: &str, worktrees_root: &Path) -> 
 pub fn settings_dto(cfg: &Config, has_token: bool) -> SettingsDto {
     SettingsDto {
         jira_url: cfg.jira_url.clone(),
-        repo_roots: cfg.repo_roots.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
+        repo_roots: cfg
+            .repo_roots
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
         has_token,
     }
 }
 
 pub fn repos_for(cfg: &Config) -> Vec<Repo> {
-    let roots: Vec<PathBuf> = cfg.repo_roots.iter().map(|r| config::expand_tilde(r)).collect();
+    let roots: Vec<PathBuf> = cfg
+        .repo_roots
+        .iter()
+        .map(|r| config::expand_tilde(r))
+        .collect();
     worktree::list_repos(&roots)
 }
 
@@ -96,6 +111,17 @@ fn safe_component(s: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// The user confirmed a plan of kind `expected`; refuse if the fresh plan differs.
+pub fn check_plan_kind(expected: &str, plan: &WorktreePlan) -> Result<(), String> {
+    if worktree::plan_kind(plan) == expected {
+        Ok(())
+    } else {
+        Err(PLAN_CHANGED.to_string())
+    }
+}
+
+pub const PLAN_CHANGED: &str = "План изменился, подтвердите ещё раз";
 
 pub fn existing_worktree(root: &Path, key: &str, repo: &str) -> Result<PathBuf, String> {
     safe_component(key)?;
@@ -131,8 +157,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn refresh_index(state: &AppState) {
-    lock(&state.index).refresh(&sessions::projects_dir());
+pub fn refresh_index(state: &AppState) {
+    lock(&state.index).refresh(&sessions::projects_dir(), &config::worktrees_root());
 }
 
 // ---- Tauri commands ----
@@ -140,7 +166,13 @@ fn refresh_index(state: &AppState) {
 #[tauri::command]
 pub async fn get_settings(state: Shared<'_>) -> Result<SettingsDto, String> {
     let st = state.inner().clone();
-    blocking(move || Ok(settings_dto(&lock(&st.config), config::get_token().is_some()))).await
+    blocking(move || {
+        Ok(settings_dto(
+            &lock(&st.config),
+            config::get_token().is_some(),
+        ))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -171,27 +203,50 @@ pub async fn save_settings(
 #[tauri::command]
 pub async fn get_board(state: Shared<'_>) -> Result<Board, String> {
     let url = lock(&state.config).jira_url.trim().to_string();
-    let mut guard = state.jira.lock().await;
-    if guard.is_none() {
-        if url.is_empty() {
-            return Err("not_configured".into());
+    let client = {
+        let mut guard = state.jira.lock().await;
+        match guard.as_ref() {
+            Some(c) => c.clone(),
+            None => {
+                if url.is_empty() {
+                    return Err("not_configured".into());
+                }
+                let token = blocking(|| Ok(config::get_token())).await?;
+                let Some(token) = token.filter(|t| !t.is_empty()) else {
+                    return Err("not_configured".into());
+                };
+                let c = Arc::new(JiraClient::new(url, token));
+                *guard = Some(c.clone());
+                c
+            }
         }
-        let token = blocking(|| Ok(config::get_token())).await?;
-        let Some(token) = token.filter(|t| !t.is_empty()) else {
-            return Err("not_configured".into());
-        };
-        *guard = Some(JiraClient::new(url, token));
-    }
-    let client = guard.as_ref().expect("client just created");
+    }; // lock released before the network fetch
     client.fetch_board().await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn get_task_sessions(state: Shared<'_>, key: String) -> Result<Vec<RepoSessions>, String> {
+pub async fn get_task_sessions(
+    state: Shared<'_>,
+    key: String,
+) -> Result<Vec<RepoSessions>, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        Ok(task_sessions(
+            &lock(&st.index),
+            &key,
+            &config::worktrees_root(),
+        ))
+    })
+    .await
+}
+
+/// Explicit rescan (called when a task panel opens).
+#[tauri::command]
+pub async fn refresh_sessions(state: Shared<'_>) -> Result<(), String> {
     let st = state.inner().clone();
     blocking(move || {
         refresh_index(&st);
-        Ok(task_sessions(&lock(&st.index), &key, &config::worktrees_root()))
+        Ok(())
     })
     .await
 }
@@ -206,7 +261,11 @@ pub async fn list_repos(state: Shared<'_>) -> Result<Vec<Repo>, String> {
 pub async fn plan_worktree(key: String, repo_path: String) -> Result<WorktreePlan, String> {
     blocking(move || {
         safe_component(&key)?;
-        worktree::plan(&repo_from_path(&repo_path)?, &key, &config::worktrees_root())
+        worktree::plan(
+            &repo_from_path(&repo_path)?,
+            &key,
+            &config::worktrees_root(),
+        )
     })
     .await
 }
@@ -217,14 +276,20 @@ pub async fn create_worktree_and_start(
     summary: String,
     repo_path: String,
     base: Option<String>,
+    expected_kind: String,
 ) -> Result<String, String> {
     blocking(move || {
         safe_component(&key)?;
         let repo = repo_from_path(&repo_path)?;
         let plan = worktree::plan(&repo, &key, &config::worktrees_root())?;
+        check_plan_kind(&expected_kind, &plan)?;
         let path = worktree::create(&repo, &plan, base.as_deref())?;
         let id = uuid::Uuid::new_v4().to_string();
-        launch::launch(&launch::new_command(&path, &id, &launch::session_name(&key, &summary)))?;
+        launch::launch(&launch::new_command(
+            &path,
+            &id,
+            &launch::session_name(&key, &summary),
+        ))?;
         Ok(path.to_string_lossy().into_owned())
     })
     .await
@@ -235,7 +300,11 @@ pub async fn start_session(key: String, summary: String, repo: String) -> Result
     blocking(move || {
         let dir = existing_worktree(&config::worktrees_root(), &key, &repo)?;
         let id = uuid::Uuid::new_v4().to_string();
-        launch::launch(&launch::new_command(&dir, &id, &launch::session_name(&key, &summary)))
+        launch::launch(&launch::new_command(
+            &dir,
+            &id,
+            &launch::session_name(&key, &summary),
+        ))
     })
     .await
 }
@@ -254,7 +323,9 @@ pub async fn resume_session(state: Shared<'_>, session_id: String) -> Result<(),
 #[tauri::command]
 pub async fn open_in_jira(app: AppHandle, state: Shared<'_>, key: String) -> Result<(), String> {
     let url = jira_browse_url(&lock(&state.config).jira_url, &key)?;
-    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| e.to_string())
 }
 
 // ---- background indexing ----
@@ -267,14 +338,18 @@ pub fn start_watcher(app: AppHandle, state: Arc<AppState>) {
     use std::time::Duration;
 
     let dir = sessions::projects_dir();
-    if !dir.is_dir() {
+    if !dir.is_dir() || state.watching.swap(true, Ordering::SeqCst) {
         return;
     }
     let (tx, rx) = mpsc::channel();
-    let Ok(mut watcher) = notify::recommended_watcher(tx) else { return };
-    if watcher.watch(&dir, RecursiveMode::Recursive).is_err() {
+    let started = notify::recommended_watcher(tx).ok().and_then(|mut w| {
+        w.watch(&dir, RecursiveMode::Recursive).ok()?;
+        Some(w)
+    });
+    let Some(watcher) = started else {
+        state.watching.store(false, Ordering::SeqCst);
         return;
-    }
+    };
     std::thread::spawn(move || {
         let _watcher = watcher; // keep alive for the thread's lifetime
         while rx.recv().is_ok() {
@@ -285,17 +360,44 @@ pub fn start_watcher(app: AppHandle, state: Arc<AppState>) {
     });
 }
 
+/// Window focus: rescan sessions, notify the UI, and start the watcher if it
+/// could not start earlier (e.g. `~/.claude/projects` did not exist yet).
+pub fn on_focus(app: AppHandle, state: Arc<AppState>) {
+    std::thread::spawn(move || {
+        refresh_index(&state);
+        start_watcher(app.clone(), state);
+        let _ = app.emit("sessions-changed", ());
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
 
     #[test]
+    fn plan_kind_mismatch_is_rejected() {
+        let plan = WorktreePlan::Reuse {
+            path: PathBuf::from("/x"),
+        };
+        assert!(check_plan_kind("Reuse", &plan).is_ok());
+        assert_eq!(
+            check_plan_kind("AddNewBranch", &plan).unwrap_err(),
+            PLAN_CHANGED
+        );
+        let conflict = WorktreePlan::Conflict { reason: "r".into() };
+        assert!(check_plan_kind("Reuse", &conflict).is_err());
+    }
+
+    #[test]
     fn resume_uses_indexed_cwd() {
         let t = tempfile::tempdir().unwrap();
         let wt = t.path().join("worktrees/K-1/r");
         fs::create_dir_all(&wt).unwrap();
-        let proj = t.path().join("projects/p");
+        let proj = t
+            .path()
+            .join("projects")
+            .join(sessions::encode_project_name(&wt));
         fs::create_dir_all(&proj).unwrap();
         let line = format!(
             r#"{{"type":"user","sessionId":"id","cwd":"{}","timestamp":"2026-01-01T10:00:00.000Z","message":{{"content":"hi"}}}}"#,
@@ -303,10 +405,13 @@ mod tests {
         );
         fs::write(proj.join("id.jsonl"), line + "\n").unwrap();
         let mut idx = SessionIndex::default();
-        idx.refresh(&t.path().join("projects"));
+        idx.refresh(&t.path().join("projects"), &t.path().join("worktrees"));
         assert_eq!(resolve_resume(&idx, "id").unwrap(), wt);
         assert!(resolve_resume(&idx, "nope").is_err());
         fs::remove_dir_all(&wt).unwrap();
-        assert_eq!(resolve_resume(&idx, "id").unwrap_err(), "Папка сессии удалена");
+        assert_eq!(
+            resolve_resume(&idx, "id").unwrap_err(),
+            "Папка сессии удалена"
+        );
     }
 }

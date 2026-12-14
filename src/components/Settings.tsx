@@ -39,12 +39,21 @@ export default function Settings({ onSaved, onClose }: Props) {
     setRoots((r) => r.map((x, j) => (j === i ? v : x)));
 
   const save = async () => {
+    const url = jiraUrl.trim();
+    if (!/^https?:\/\/\S+/i.test(url)) {
+      setError("URL Jira должен начинаться с http:// или https://");
+      return;
+    }
+    if (!hasToken && token.trim() === "") {
+      setError("Укажите токен (PAT)");
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
       const t = token.trim();
       await saveSettings(
-        jiraUrl.trim(),
+        url,
         roots.map((r) => r.trim()).filter((r) => r !== ""),
         t === "" ? undefined : t,
       );

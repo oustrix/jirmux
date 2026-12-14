@@ -7,18 +7,27 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// Shell prefix: fail visibly (and wait for Enter) instead of closing the block.
+fn guard(cwd: &Path) -> String {
+    let dir = shell_quote(&cwd.to_string_lossy());
+    format!(
+        "command -v claude >/dev/null || {{ echo 'claude не найден в PATH'; read; exit 1; }}; \
+         cd {dir} || {{ echo 'Не удалось перейти в '{dir}; read; exit 1; }}; "
+    )
+}
+
 pub fn resume_command(cwd: &Path, session_id: &str) -> String {
     format!(
-        "cd {} && exec claude --resume {}",
-        shell_quote(&cwd.to_string_lossy()),
+        "{}exec claude --resume {}",
+        guard(cwd),
         shell_quote(session_id)
     )
 }
 
 pub fn new_command(cwd: &Path, session_id: &str, name: &str) -> String {
     format!(
-        "cd {} && exec claude --session-id {} -n {}",
-        shell_quote(&cwd.to_string_lossy()),
+        "{}exec claude --session-id {} -n {}",
+        guard(cwd),
         shell_quote(session_id),
         shell_quote(name)
     )
@@ -55,9 +64,8 @@ pub fn session_name(key: &str, summary: &str) -> String {
 /// Opens a new Rex tab running `shell_cmd` in a login zsh. Does not wait for
 /// the session to finish: `rex run` returns once the block is created.
 pub fn launch(shell_cmd: &str) -> Result<(), String> {
-    let rex = find_rex(&default_rex_candidates()).ok_or_else(|| {
-        "Не найден rex: установите Rex или добавьте его в PATH".to_string()
-    })?;
+    let rex = find_rex(&default_rex_candidates())
+        .ok_or_else(|| "Не найден rex: установите Rex или добавьте его в PATH".to_string())?;
     let output = Command::new(&rex)
         .args(["run", "--interactive", "--", "zsh", "-lc", shell_cmd])
         .output()
@@ -88,7 +96,7 @@ mod tests {
     fn resume_command_shape() {
         assert_eq!(
             resume_command(Path::new("/x y"), "abc"),
-            "cd '/x y' && exec claude --resume 'abc'"
+            "command -v claude >/dev/null || { echo 'claude не найден в PATH'; read; exit 1; }; cd '/x y' || { echo 'Не удалось перейти в ''/x y'; read; exit 1; }; exec claude --resume 'abc'"
         );
     }
 
@@ -96,7 +104,7 @@ mod tests {
     fn new_command_shape() {
         assert_eq!(
             new_command(Path::new("/w"), "u-1", "ALFAIAAS-1 Удаление"),
-            "cd '/w' && exec claude --session-id 'u-1' -n 'ALFAIAAS-1 Удаление'"
+            "command -v claude >/dev/null || { echo 'claude не найден в PATH'; read; exit 1; }; cd '/w' || { echo 'Не удалось перейти в ''/w'; read; exit 1; }; exec claude --session-id 'u-1' -n 'ALFAIAAS-1 Удаление'"
         );
     }
 

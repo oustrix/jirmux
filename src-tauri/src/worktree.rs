@@ -80,11 +80,10 @@ fn worktree_entries(repo: &Path) -> Result<Vec<(PathBuf, Option<String>)>, Strin
     for line in text.lines() {
         if let Some(p) = line.strip_prefix("worktree ") {
             out.push((PathBuf::from(p), None));
-        } else if let Some(b) = line.strip_prefix("branch ") {
-            if let Some(last) = out.last_mut() {
+        } else if let Some(b) = line.strip_prefix("branch ")
+            && let Some(last) = out.last_mut() {
                 last.1 = Some(b.to_string());
             }
-        }
     }
     Ok(out)
 }

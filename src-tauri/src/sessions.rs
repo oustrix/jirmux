@@ -71,16 +71,14 @@ pub fn parse_session_file(path: &Path) -> Option<SessionMeta> {
         if cwd.is_none() {
             cwd = v.get("cwd").and_then(|x| x.as_str()).map(PathBuf::from);
         }
-        if let Some(ts) = v.get("timestamp").and_then(|x| x.as_str()) {
-            if last_activity.as_deref().is_none_or(|l| ts > l) {
+        if let Some(ts) = v.get("timestamp").and_then(|x| x.as_str())
+            && last_activity.as_deref().is_none_or(|l| ts > l) {
                 last_activity = Some(ts.to_string());
             }
-        }
-        if v.get("type").and_then(|x| x.as_str()) == Some("ai-title") {
-            if let Some(t) = v.get("aiTitle").and_then(|x| x.as_str()) {
+        if v.get("type").and_then(|x| x.as_str()) == Some("ai-title")
+            && let Some(t) = v.get("aiTitle").and_then(|x| x.as_str()) {
                 title = Some(t.to_string());
             }
-        }
         if let Some(text) = user_text(&v) {
             user_messages += 1;
             if preview.is_none() {
@@ -136,6 +134,10 @@ impl SessionIndex {
             }
         }
         self.cache.retain(|p, _| seen.contains(p));
+    }
+
+    pub fn find_session(&self, id: &str) -> Option<&SessionMeta> {
+        self.cache.values().filter_map(|(_, _, m)| m.as_ref()).find(|m| m.id == id)
     }
 
     pub fn for_task(&self, key: &str, worktrees_root: &Path) -> Vec<(String, Vec<SessionMeta>)> {

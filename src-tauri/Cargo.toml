@@ -28,6 +28,9 @@ dirs = "5"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 thiserror = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+notify = "6"
+uuid = { version = "1.29.3", features = ["v4"] }
+tokio = { version = "1", features = ["sync"] }
 
 [dev-dependencies]
 tempfile = "3"

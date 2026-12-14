@@ -27,6 +27,9 @@ fn user_text(v: &serde_json::Value) -> Option<String> {
     if v.get("type")?.as_str()? != "user" || v.get("isSidechain").and_then(|x| x.as_bool()) == Some(true) {
         return None;
     }
+    if v.get("isMeta").and_then(|x| x.as_bool()) == Some(true) {
+        return None;
+    }
     let content = v.get("message")?.get("content")?;
     let text = match content {
         serde_json::Value::String(s) => s.clone(),
@@ -206,6 +209,19 @@ mod tests {
         assert_eq!(m.title.as_deref(), Some("Удаление комментария"));
         assert_eq!(m.user_messages, 2);
         assert_eq!(m.last_activity.as_deref(), Some("2026-01-01T10:03:00.000Z"));
+    }
+
+    #[test]
+    fn ignores_meta_user_records() {
+        let d = tempfile::tempdir().unwrap();
+        let content = concat!(
+            "{\"type\":\"user\",\"sessionId\":\"m\",\"cwd\":\"/w/K/r\",\"isMeta\":true,\"timestamp\":\"2026-01-01T00:00:00Z\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Base directory for this skill: /x\"}]}}\n",
+            "{\"type\":\"user\",\"sessionId\":\"m\",\"cwd\":\"/w/K/r\",\"timestamp\":\"2026-01-01T00:01:00Z\",\"message\":{\"content\":\"Настоящее\"}}\n",
+        );
+        let p = write(d.path(), "m.jsonl", content);
+        let m = parse_session_file(&p).unwrap();
+        assert_eq!(m.preview.as_deref(), Some("Настоящее"));
+        assert_eq!(m.user_messages, 1);
     }
 
     #[test]

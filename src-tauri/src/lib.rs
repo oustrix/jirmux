@@ -1,5 +1,6 @@
 pub mod config;
 pub mod jira;
+pub mod launch;
 pub mod sessions;
 pub mod worktree;
 

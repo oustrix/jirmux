@@ -1,6 +1,7 @@
 pub mod config;
 pub mod jira;
 pub mod sessions;
+pub mod worktree;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 #[tauri::command]

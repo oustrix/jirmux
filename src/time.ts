@@ -1,0 +1,15 @@
+export function relativeTime(iso: string | null, now: Date = new Date()): string {
+  if (!iso) return "";
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return "";
+  const sec = Math.max(0, Math.floor((now.getTime() - t) / 1000));
+  if (sec < 60) return "только что";
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min} мин назад`;
+  const h = Math.floor(min / 60);
+  if (h < 24) return `${h} ч назад`;
+  const d = Math.floor(h / 24);
+  if (d === 1) return "вчера";
+  if (d < 30) return `${d} дн назад`;
+  return new Date(t).toLocaleDateString("ru-RU");
+}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   createWorktreeAndStart,
   getTaskSessions,
@@ -30,10 +30,20 @@ export default function TaskPanel({ issue, onClose }: Props) {
   const [picking, setPicking] = useState(false);
   const [pending, setPending] = useState<{ repo: Repo; plan: WorktreePlan } | null>(null);
 
+  const alive = useRef(true);
+  const reqId = useRef(0);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
   const load = useCallback(() => {
+    const id = ++reqId.current;
     getTaskSessions(key)
-      .then(setGroups)
-      .catch((e) => setError(String(e)));
+      .then((g) => alive.current && id === reqId.current && setGroups(g))
+      .catch((e) => alive.current && id === reqId.current && setError(String(e)));
   }, [key]);
 
   useEffect(() => {
@@ -54,28 +64,33 @@ export default function TaskPanel({ issue, onClose }: Props) {
   }, [key, load]);
 
   useEffect(() => {
-    const h = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const h = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (pending) setPending(null);
+      else if (picking && groups && groups.length > 0) setPicking(false);
+      else onClose();
+    };
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
-  }, [onClose]);
+  }, [onClose, pending, picking, groups]);
 
   const run = async (fn: () => Promise<unknown>, after?: () => void) => {
     setError(null);
     setBusy(true);
     try {
       await fn();
-      after?.();
+      if (alive.current) after?.();
     } catch (e) {
-      setError(String(e));
+      if (alive.current) setError(String(e));
     } finally {
-      setBusy(false);
+      if (alive.current) setBusy(false);
     }
   };
 
   const pick = (repo: Repo) =>
     run(async () => {
       const plan = await planWorktree(key, repo.path);
-      setPending({ repo, plan });
+      if (alive.current) setPending({ repo, plan });
     });
 
   const confirm = (base: string | null) => {
@@ -127,6 +142,11 @@ export default function TaskPanel({ issue, onClose }: Props) {
 
       <div className="panel-body">
         {groups === null && !error && <div className="muted">Загрузка…</div>}
+        {groups === null && error && (
+          <button type="button" onClick={() => (setError(null), load())}>
+            Повторить
+          </button>
+        )}
 
         {groups?.map((g) => (
           <section className="repo-group" key={g.path}>

@@ -40,7 +40,7 @@ export default function App() {
       onRefresh={refresh}
       onOpenSettings={() => setShowSettings(true)}
     />
-    {selected && <TaskPanel issue={selected} onClose={closePanel} />}
+    {selected && <TaskPanel key={selected.key} issue={selected} onClose={closePanel} />}
     </>
   );
 }

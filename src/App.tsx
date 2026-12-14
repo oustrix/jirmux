@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { getBoard } from "./api";
 import { usePoll } from "./usePoll";
 import Board from "./components/Board";
+import TaskPanel from "./components/TaskPanel";
 import Settings from "./components/Settings";
 import "./styles.css";
 
@@ -9,6 +10,14 @@ export default function App() {
   const { data, error, lastOk, refresh } = usePoll(getBoard, 10_000);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+
+  const closePanel = useCallback(() => setSelectedKey(null), []);
+  const selected = data?.issues.find((i) => i.key === selectedKey) ?? null;
+
+  // Close the panel if the selected issue left the sprint.
+  useEffect(() => {
+    if (data && selectedKey && !selected) setSelectedKey(null);
+  }, [data, selectedKey, selected]);
 
   if (showSettings || (!data && error === "not_configured")) {
     return <Settings />;
@@ -21,6 +30,7 @@ export default function App() {
     );
   }
   return (
+    <>
     <Board
       board={data}
       error={error}
@@ -30,5 +40,7 @@ export default function App() {
       onRefresh={refresh}
       onOpenSettings={() => setShowSettings(true)}
     />
+    {selected && <TaskPanel issue={selected} onClose={closePanel} />}
+    </>
   );
 }

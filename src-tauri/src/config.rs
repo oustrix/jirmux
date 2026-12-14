@@ -1,0 +1,104 @@
+use serde::{Deserialize, Serialize};
+use std::io;
+use std::path::{Path, PathBuf};
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Config {
+    pub jira_url: String,
+    pub repo_roots: Vec<PathBuf>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            jira_url: String::new(),
+            repo_roots: vec![home_dir().join("go/alfa/iaas")],
+        }
+    }
+}
+
+fn home_dir() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+}
+
+pub fn load_config(path: &Path) -> Config {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| toml::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_config(path: &Path, cfg: &Config) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let s = toml::to_string_pretty(cfg).map_err(io::Error::other)?;
+    std::fs::write(path, s)
+}
+
+pub fn config_path() -> PathBuf {
+    home_dir().join("Library/Application Support/jirmux/config.toml")
+}
+
+pub fn worktrees_root() -> PathBuf {
+    home_dir().join(".jirmux/worktrees")
+}
+
+pub fn expand_tilde(p: &Path) -> PathBuf {
+    if p == Path::new("~") {
+        return home_dir();
+    }
+    match p.strip_prefix("~") {
+        Ok(rest) => home_dir().join(rest),
+        Err(_) => p.to_path_buf(),
+    }
+}
+
+const KEYRING_SERVICE: &str = "jirmux";
+const KEYRING_ACCOUNT: &str = "jira-token";
+
+pub fn get_token() -> Option<String> {
+    keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+        .ok()?
+        .get_password()
+        .ok()
+}
+
+pub fn set_token(t: &str) -> Result<(), String> {
+    keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+        .map_err(|e| e.to_string())?
+        .set_password(t)
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_missing_returns_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = load_config(&tmp.path().join("nope.toml"));
+        assert_eq!(cfg, Config::default());
+        assert!(cfg.repo_roots[0].ends_with("go/alfa/iaas"));
+    }
+
+    #[test]
+    fn save_then_load_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            jira_url: "https://jira.example".into(),
+            repo_roots: vec![tmp.path().to_path_buf()],
+        };
+        let path = tmp.path().join("a/b/config.toml");
+        save_config(&path, &cfg).unwrap();
+        assert_eq!(load_config(&path), cfg);
+    }
+
+    #[test]
+    fn expand_tilde_works() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(expand_tilde(Path::new("~/x")), home.join("x"));
+        assert_eq!(expand_tilde(Path::new("/abs")), PathBuf::from("/abs"));
+    }
+}

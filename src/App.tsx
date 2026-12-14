@@ -20,7 +20,15 @@ export default function App() {
   }, [data, selectedKey, selected]);
 
   if (showSettings || (!data && error === "not_configured")) {
-    return <Settings />;
+    return (
+      <Settings
+        onSaved={() => {
+          setShowSettings(false);
+          refresh();
+        }}
+        onClose={showSettings ? () => setShowSettings(false) : undefined}
+      />
+    );
   }
   if (!data) {
     return (

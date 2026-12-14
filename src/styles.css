@@ -80,3 +80,15 @@ button { font: inherit; color: inherit; }
 .confirm { display: flex; flex-direction: column; gap: 8px; }
 .confirm p { margin: 0; word-break: break-all; }
 .confirm .actions { display: flex; justify-content: flex-end; gap: 6px; }
+
+.settings { max-width: 560px; margin: 40px auto; display: flex; flex-direction: column; gap: 14px; }
+.settings label, .settings-roots { display: flex; flex-direction: column; gap: 4px; }
+.settings input { font: inherit; color: inherit; background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; }
+.settings button { background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 4px 12px; cursor: pointer; align-self: flex-start; }
+.settings button:not(:disabled):hover { border-color: var(--accent); }
+.settings button:disabled { opacity: .5; cursor: default; }
+.settings button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.settings-root { display: flex; gap: 6px; }
+.settings-root input { flex: 1; }
+.settings-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.settings-actions button { align-self: auto; }

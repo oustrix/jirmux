@@ -1,4 +1,5 @@
 use crate::config;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -17,18 +18,34 @@ fn guard(cwd: &Path) -> String {
     )
 }
 
-pub fn resume_command(cwd: &Path, session_id: &str) -> String {
+/// `export NAME='value'; ` for each env var. Names that are not valid shell
+/// identifiers (e.g. from a hand-edited config) are skipped, never inserted.
+fn exports(env: &BTreeMap<String, String>) -> String {
+    env.iter()
+        .filter(|(k, _)| config::valid_env_name(k))
+        .map(|(k, v)| format!("export {k}={}; ", shell_quote(v)))
+        .collect()
+}
+
+pub fn resume_command(cwd: &Path, session_id: &str, env: &BTreeMap<String, String>) -> String {
     format!(
-        "{}exec claude --resume {}",
+        "{}{}exec claude --resume {}",
         guard(cwd),
+        exports(env),
         shell_quote(session_id)
     )
 }
 
-pub fn new_command(cwd: &Path, session_id: &str, name: &str) -> String {
+pub fn new_command(
+    cwd: &Path,
+    session_id: &str,
+    name: &str,
+    env: &BTreeMap<String, String>,
+) -> String {
     format!(
-        "{}exec claude --session-id {} -n {}",
+        "{}{}exec claude --session-id {} -n {}",
         guard(cwd),
+        exports(env),
         shell_quote(session_id),
         shell_quote(name)
     )
@@ -93,7 +110,7 @@ mod tests {
     #[test]
     fn resume_command_shape() {
         assert_eq!(
-            resume_command(Path::new("/x y"), "abc"),
+            resume_command(Path::new("/x y"), "abc", &BTreeMap::new()),
             "command -v claude >/dev/null || { echo 'claude not found in PATH'; read; exit 1; }; cd '/x y' || { echo 'Cannot cd into ''/x y'; read; exit 1; }; exec claude --resume 'abc'"
         );
     }
@@ -101,9 +118,58 @@ mod tests {
     #[test]
     fn new_command_shape() {
         assert_eq!(
-            new_command(Path::new("/w"), "u-1", "ALFAIAAS-1 Удаление"),
+            new_command(
+                Path::new("/w"),
+                "u-1",
+                "ALFAIAAS-1 Удаление",
+                &BTreeMap::new()
+            ),
             "command -v claude >/dev/null || { echo 'claude not found in PATH'; read; exit 1; }; cd '/w' || { echo 'Cannot cd into ''/w'; read; exit 1; }; exec claude --session-id 'u-1' -n 'ALFAIAAS-1 Удаление'"
         );
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn new_command_exports_env() {
+        assert_eq!(
+            new_command(
+                Path::new("/w"),
+                "u-1",
+                "n",
+                &env(&[("A", "1"), ("B", "x y")])
+            ),
+            "command -v claude >/dev/null || { echo 'claude not found in PATH'; read; exit 1; }; cd '/w' || { echo 'Cannot cd into ''/w'; read; exit 1; }; export A='1'; export B='x y'; exec claude --session-id 'u-1' -n 'n'"
+        );
+    }
+
+    #[test]
+    fn env_values_are_quoted() {
+        let cmd = new_command(Path::new("/w"), "u", "n", &env(&[("V", "it's $HOME\n")]));
+        assert!(cmd.contains("export V='it'\\''s $HOME\n'; "), "{cmd}");
+    }
+
+    #[test]
+    fn invalid_env_names_are_skipped() {
+        let cmd = new_command(
+            Path::new("/w"),
+            "u",
+            "n",
+            &env(&[("A B", "1"), ("OK", "2"), ("X;rm", "3")]),
+        );
+        assert!(cmd.contains("export OK='2'; "));
+        assert!(!cmd.contains("A B") && !cmd.contains("X;rm"));
+    }
+
+    #[test]
+    fn resume_command_exports_env() {
+        let cmd = resume_command(Path::new("/w"), "abc", &env(&[("A", "1")]));
+        assert!(cmd.contains("export A='1'; exec claude --resume 'abc'"));
     }
 
     #[test]

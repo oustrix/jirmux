@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -10,6 +11,9 @@ pub struct Config {
     /// does not trust). Off unless the user turns it on in Settings.
     #[serde(default)]
     pub jira_insecure_tls: bool,
+    /// Environment variables exported into every `claude` launch.
+    #[serde(default)]
+    pub agent_env: BTreeMap<String, String>,
 }
 
 impl Default for Config {
@@ -18,8 +22,16 @@ impl Default for Config {
             jira_url: String::new(),
             repo_roots: vec![home_dir().join("go/alfa/iaas")],
             jira_insecure_tls: false,
+            agent_env: BTreeMap::new(),
         }
     }
+}
+
+/// `^[A-Za-z_][A-Za-z0-9_]*$`
+pub fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 pub fn home_dir() -> PathBuf {
@@ -113,6 +125,7 @@ mod tests {
             jira_url: "https://jira.example".into(),
             repo_roots: vec![tmp.path().to_path_buf()],
             jira_insecure_tls: false,
+            agent_env: BTreeMap::new(),
         };
         let path = tmp.path().join("a/b/config.toml");
         save_config(&path, &cfg).unwrap();
@@ -131,6 +144,28 @@ mod tests {
         let cfg = load_config(&path);
         assert_eq!(cfg.jira_url, "https://jira.example");
         assert!(!cfg.jira_insecure_tls);
+        assert!(cfg.agent_env.is_empty());
+    }
+
+    #[test]
+    fn agent_env_roundtrips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let mut cfg = Config::default();
+        cfg.agent_env
+            .insert("HTTP_PROXY".into(), "http://p:3128".into());
+        save_config(&path, &cfg).unwrap();
+        assert_eq!(load_config(&path), cfg);
+    }
+
+    #[test]
+    fn valid_env_name_rules() {
+        for ok in ["HTTP_PROXY", "_x", "a1"] {
+            assert!(valid_env_name(ok), "{ok}");
+        }
+        for bad in ["", "1X", "A B", "X;rm", "A-B"] {
+            assert!(!valid_env_name(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -141,6 +176,7 @@ mod tests {
             jira_url: "https://jira.example".into(),
             repo_roots: vec![],
             jira_insecure_tls: true,
+            agent_env: BTreeMap::new(),
         };
         save_config(&path, &cfg).unwrap();
         assert!(load_config(&path).jira_insecure_tls);

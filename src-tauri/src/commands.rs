@@ -358,6 +358,7 @@ pub async fn save_settings(
             jira_url: jira_url.trim().to_string(),
             repo_roots: repo_roots.into_iter().map(PathBuf::from).collect(),
             jira_insecure_tls,
+            agent_env: Default::default(),
         };
         persist_settings(
             &config::config_path(),
@@ -430,21 +431,25 @@ pub async fn plan_worktree(key: String, repo_path: String) -> Result<WorktreePla
 
 #[tauri::command]
 pub async fn create_worktree_and_start(
+    state: Shared<'_>,
     key: String,
     summary: String,
     repo_path: String,
     base: Option<String>,
     expected_plan: WorktreePlan,
 ) -> Result<String, CmdError> {
+    let st = state.inner().clone();
     blocking(move || {
         let repo = repo_from_path(&repo_path)?;
         let plan = checked_plan(&repo, &key, &config::worktrees_root(), &expected_plan)?;
         let path = worktree::create(&repo, &plan, base.as_deref())?;
         let id = uuid::Uuid::new_v4().to_string();
+        let env = lock(&st.config).agent_env.clone();
         launch::launch(&launch::new_command(
             &path,
             &id,
             &launch::session_name(&key, &summary),
+            &env,
         ))?;
         Ok(path.to_string_lossy().into_owned())
     })
@@ -452,14 +457,22 @@ pub async fn create_worktree_and_start(
 }
 
 #[tauri::command]
-pub async fn start_session(key: String, summary: String, repo: String) -> Result<(), CmdError> {
+pub async fn start_session(
+    state: Shared<'_>,
+    key: String,
+    summary: String,
+    repo: String,
+) -> Result<(), CmdError> {
+    let st = state.inner().clone();
     blocking(move || {
         let dir = existing_worktree(&config::worktrees_root(), &key, &repo)?;
         let id = uuid::Uuid::new_v4().to_string();
+        let env = lock(&st.config).agent_env.clone();
         Ok(launch::launch(&launch::new_command(
             &dir,
             &id,
             &launch::session_name(&key, &summary),
+            &env,
         ))?)
     })
     .await
@@ -475,7 +488,12 @@ pub async fn resume_session(
     blocking(move || {
         refresh_index(&app, &st);
         let cwd = resolve_resume(&lock(&st.index), &session_id)?;
-        Ok(launch::launch(&launch::resume_command(&cwd, &session_id))?)
+        let env = lock(&st.config).agent_env.clone();
+        Ok(launch::launch(&launch::resume_command(
+            &cwd,
+            &session_id,
+            &env,
+        ))?)
     })
     .await
 }
@@ -773,6 +791,7 @@ mod tests {
             jira_url: "https://jira.example".into(),
             repo_roots: vec![],
             jira_insecure_tls: false,
+            agent_env: Default::default(),
         };
         let err = persist_settings(&path, &cfg, Some(" t "), |_| Err("denied".into()));
         assert_eq!(err.unwrap_err(), "denied");

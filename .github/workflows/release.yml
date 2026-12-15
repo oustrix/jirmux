@@ -36,20 +36,31 @@ jobs:
             exit 1
           fi
       - run: npm ci
+      # Черновик создаём сами от уже запушенного тега, без target_commitish:
+      # tauri-action передаёт GITHUB_SHA (64-символьный SHA-256), и API отвечает
+      # "Resource not accessible by integration". Черновик держим до конца загрузки,
+      # чтобы releases/latest/download/latest.json не отдавал 404.
+      - name: Create draft release
+        id: draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          id="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
+            -f tag_name="${GITHUB_REF_NAME}" \
+            -f name="jirmux ${GITHUB_REF_NAME}" \
+            -F draft=true -F prerelease=false \
+            -q .id)"
+          echo "release id: ${id}"
+          echo "id=${id}" >> "$GITHUB_OUTPUT"
       - uses: tauri-apps/tauri-action@v0
-        id: tauri
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: jirmux ${{ github.ref_name }}
-          # черновик на время загрузки, чтобы releases/latest/download/latest.json не отдавал 404
-          releaseDraft: true
-          prerelease: false
+          releaseId: ${{ steps.draft.outputs.id }}
           args: --config '{"bundle":{"createUpdaterArtifacts":true}}'
       - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh api -X PATCH "repos/${{ github.repository }}/releases/${{ steps.tauri.outputs.releaseId }}" -F draft=false
+        run: gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${{ steps.draft.outputs.id }}" -F draft=false -f make_latest=true

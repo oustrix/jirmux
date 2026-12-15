@@ -2,6 +2,7 @@ import { useCallback, useState } from "react";
 import { getBoard, type Issue } from "./api";
 import { usePoll } from "./usePoll";
 import { useSessionSummaries } from "./useSessionSummaries";
+import { useUpdater } from "./useUpdater";
 import Board from "./components/Board";
 import TaskPanel from "./components/TaskPanel";
 import Settings from "./components/Settings";
@@ -11,6 +12,7 @@ export default function App() {
   const { data, error, lastOk, refresh } = usePoll(getBoard, 10_000);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const updater = useUpdater();
   const summaries = useSessionSummaries(data?.issues.map((i) => i.key) ?? []);
 
   const closePanel = useCallback(() => setSelectedKey(null), []);
@@ -21,6 +23,7 @@ export default function App() {
   if (showSettings || (!data && error?.code === "not_configured")) {
     return (
       <Settings
+        updater={updater}
         onSaved={() => {
           setShowSettings(false);
           refresh();
@@ -56,6 +59,7 @@ export default function App() {
         onSelect={selectIssue}
         onRefresh={refresh}
         onOpenSettings={() => setShowSettings(true)}
+        updater={updater}
       />
       {selected && (
         <TaskPanel key={selected.key} issue={selected} onClose={closePanel} />

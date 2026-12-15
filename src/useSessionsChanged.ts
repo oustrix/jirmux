@@ -12,7 +12,10 @@ export function useSessionsChanged(cb: () => void): void {
     let unlisten: (() => void) | undefined;
     let cancelled = false;
     onSessionsChanged(() => cbRef.current())
-      .then((u) => (cancelled ? u() : (unlisten = u)))
+      .then((u) => {
+        if (cancelled) u();
+        else unlisten = u;
+      })
       .catch(() => {});
     return () => {
       cancelled = true;

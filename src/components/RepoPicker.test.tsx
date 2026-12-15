@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, waitFor } from "@testing-library/react";
-import RepoPicker from "./RepoPicker";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { listRepos } from "../api";
+import RepoPicker from "./RepoPicker";
 
 vi.mock("../api", () => ({ listRepos: vi.fn() }));
 
@@ -11,14 +11,26 @@ afterEach(() => {
 });
 
 const renderPicker = (onError: (msg: string) => void) =>
-  render(<RepoPicker existing={[]} disabled={false} onPick={() => {}} onError={onError} />);
+  render(
+    <RepoPicker
+      existing={[]}
+      disabled={false}
+      onPick={() => {}}
+      onError={onError}
+    />,
+  );
 
 describe("RepoPicker", () => {
   it("reports an ApiError rejection by its message", async () => {
-    vi.mocked(listRepos).mockRejectedValue({ code: "error", message: "внутренняя ошибка: x" });
+    vi.mocked(listRepos).mockRejectedValue({
+      code: "error",
+      message: "internal error: x",
+    });
     const onError = vi.fn();
     renderPicker(onError);
-    await waitFor(() => expect(onError).toHaveBeenCalledWith("внутренняя ошибка: x"));
+    await waitFor(() =>
+      expect(onError).toHaveBeenCalledWith("internal error: x"),
+    );
   });
 
   it("reports an Error rejection by its message", async () => {

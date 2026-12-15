@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import UpdateButton from "./UpdateButton";
 
 afterEach(cleanup);
@@ -9,7 +9,7 @@ describe("UpdateButton", () => {
     const check = vi.fn();
     const updater = {
       version: "0.1.0",
-      state: { kind: "error", message: "сеть недоступна" },
+      state: { kind: "error", message: "network unreachable" },
       check,
       install: vi.fn(),
       restart: vi.fn(),
@@ -17,8 +17,8 @@ describe("UpdateButton", () => {
     const { container } = render(<UpdateButton updater={updater} />);
     const dot = container.querySelector(".dot.error");
     expect(dot).not.toBeNull();
-    expect(dot?.getAttribute("title")).toBe("сеть недоступна");
-    fireEvent.click(screen.getByRole("button", { name: "Повторить" }));
+    expect(dot?.getAttribute("title")).toBe("network unreachable");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(check).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,16 +1,20 @@
 use serde::{Serialize, Serializer};
 use std::sync::Mutex;
 use std::time::Duration;
+use ts_rs::TS;
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
 pub struct Sprint {
+    #[ts(type = "number")]
     pub id: i64,
     pub name: String,
     pub state: String,
     pub start_date: Option<String>,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
 pub struct Issue {
     pub key: String,
     pub summary: String,
@@ -21,7 +25,8 @@ pub struct Issue {
     pub sprints: Vec<Sprint>,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, TS)]
+#[ts(export)]
 pub struct Board {
     pub sprint: Option<Sprint>,
     pub issues: Vec<Issue>,
@@ -29,13 +34,13 @@ pub struct Board {
 
 #[derive(Debug, thiserror::Error)]
 pub enum JiraError {
-    #[error("Jira: не авторизован (401)")]
+    #[error("Jira: unauthorized (401)")]
     Unauthorized,
     #[error("Jira: HTTP {0}")]
     Http(u16),
-    #[error("Jira: сеть: {0}")]
+    #[error("Jira: network: {0}")]
     Network(String),
-    #[error("Jira: разбор ответа: {0}")]
+    #[error("Jira: parsing the response: {0}")]
     Parse(String),
 }
 
@@ -221,10 +226,27 @@ pub struct JiraClient {
     sprint_field: Mutex<Option<String>>,
 }
 
+/// The error and all its sources, joined with ": ". reqwest's own message is
+/// only "error sending request"; the reason (TLS, DNS, refused) is in sources.
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut parts: Vec<String> = vec![e.to_string()];
+    let mut cur = e.source();
+    while let Some(c) = cur {
+        let m = c.to_string();
+        if !parts.iter().any(|p| p == &m) {
+            parts.push(m);
+        }
+        cur = c.source();
+    }
+    parts.join(": ")
+}
+
 impl JiraClient {
-    pub fn new(base: String, token: String) -> Self {
+    /// `insecure_tls` turns off certificate verification for this client only.
+    pub fn new(base: String, token: String, insecure_tls: bool) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(8))
+            .danger_accept_invalid_certs(insecure_tls)
             .build()
             .expect("reqwest client");
         Self {
@@ -248,7 +270,7 @@ impl JiraClient {
             .header("Accept", "application/json")
             .send()
             .await
-            .map_err(|e| JiraError::Network(e.to_string()))?;
+            .map_err(|e| JiraError::Network(error_chain(&e)))?;
         let status = resp.status();
         if status.as_u16() == 401 {
             return Err(JiraError::Unauthorized);
@@ -270,11 +292,11 @@ impl JiraClient {
             .await?;
         let id = v
             .as_array()
-            .ok_or_else(|| JiraError::Parse("field: ожидался массив".into()))?
+            .ok_or_else(|| JiraError::Parse("field: expected an array".into()))?
             .iter()
             .find(|f| f["schema"]["custom"].as_str() == Some(SPRINT_SCHEMA))
             .and_then(|f| f["id"].as_str())
-            .ok_or_else(|| JiraError::Parse("поле Sprint не найдено".into()))?
+            .ok_or_else(|| JiraError::Parse("Sprint field not found".into()))?
             .to_string();
         *crate::config::lock(&self.sprint_field) = Some(id.clone());
         Ok(id)
@@ -291,7 +313,7 @@ impl JiraClient {
             .await?;
         let raw = v["issues"]
             .as_array()
-            .ok_or_else(|| JiraError::Parse("search: нет issues".into()))?;
+            .ok_or_else(|| JiraError::Parse("search: no issues".into()))?;
         let mut issues = Vec::with_capacity(raw.len());
         for it in raw {
             let f = &it["fields"];
@@ -299,7 +321,7 @@ impl JiraClient {
             issues.push(Issue {
                 key: it["key"]
                     .as_str()
-                    .ok_or_else(|| JiraError::Parse("нет key".into()))?
+                    .ok_or_else(|| JiraError::Parse("missing key".into()))?
                     .to_string(),
                 summary: s(&f["summary"]),
                 status: s(&f["status"]["name"]),
@@ -436,7 +458,7 @@ mod tests {
                     "customfield_10020":["x.Sprint@1[id=12,rapidViewId=3,state=ACTIVE,name=Sprint 42,startDate=2026-12-01T10:00:00.000+03:00,endDate=<null>]"]
                 }}]})))
             .mount(&server).await;
-        let c = JiraClient::new(server.uri(), "t".into());
+        let c = JiraClient::new(server.uri(), "t".into(), false);
         let b = c.fetch_board().await.unwrap();
         assert_eq!(b.sprint.as_ref().unwrap().id, 12);
         let i = &b.issues[0];
@@ -449,13 +471,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn network_error_shows_the_underlying_cause() {
+        // A real reqwest error: nothing listens on port 1. Proxy env vars are
+        // bypassed so the test does not depend on the machine's proxy setup.
+        // reqwest's own message is only "error sending request"; error_chain
+        // must append the cause.
+        let err = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get("http://127.0.0.1:1/")
+            .send()
+            .await
+            .unwrap_err();
+        let msg = error_chain(&err);
+        assert!(msg.starts_with("error sending request"), "{msg}");
+        assert!(msg.len() > err.to_string().len(), "{msg}");
+        assert!(msg.to_lowercase().contains("connect"), "{msg}");
+    }
+
+    #[test]
+    fn error_chain_joins_sources_and_skips_repeats() {
+        #[derive(Debug)]
+        struct E(&'static str, Option<Box<E>>);
+        impl std::fmt::Display for E {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for E {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.1.as_deref().map(|e| e as _)
+            }
+        }
+        let e = E(
+            "error sending request",
+            Some(Box::new(E(
+                "invalid peer certificate: UnknownIssuer",
+                Some(Box::new(E("invalid peer certificate: UnknownIssuer", None))),
+            ))),
+        );
+        assert_eq!(
+            error_chain(&e),
+            "error sending request: invalid peer certificate: UnknownIssuer"
+        );
+    }
+
+    #[tokio::test]
     async fn fetch_board_401() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(401))
             .mount(&server)
             .await;
-        let c = JiraClient::new(server.uri(), "t".into());
+        let c = JiraClient::new(server.uri(), "t".into(), false);
         assert!(matches!(
             c.fetch_board().await,
             Err(JiraError::Unauthorized)
@@ -471,7 +540,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"issues":[]})))
             .mount(&server)
             .await;
-        let m = tokio::sync::Mutex::new(Some(JiraClient::new(server.uri(), "t".into())));
+        let m = tokio::sync::Mutex::new(Some(JiraClient::new(server.uri(), "t".into(), false)));
         let g = m.lock().await;
         assert!(
             g.as_ref()

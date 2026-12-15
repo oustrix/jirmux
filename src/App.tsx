@@ -1,11 +1,12 @@
 import { useCallback, useState } from "react";
 import { getBoard, type Issue } from "./api";
+import Board from "./components/Board";
+import Settings from "./components/Settings";
+import TaskPanel from "./components/TaskPanel";
 import { usePoll } from "./usePoll";
 import { useSessionSummaries } from "./useSessionSummaries";
+import { useSettingsShortcut } from "./useSettingsShortcut";
 import { useUpdater } from "./useUpdater";
-import Board from "./components/Board";
-import TaskPanel from "./components/TaskPanel";
-import Settings from "./components/Settings";
 import "./styles.css";
 
 export default function App() {
@@ -14,6 +15,7 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const updater = useUpdater();
   const summaries = useSessionSummaries(data?.issues.map((i) => i.key) ?? []);
+  useSettingsShortcut(useCallback(() => setShowSettings(true), []));
 
   const closePanel = useCallback(() => setSelectedKey(null), []);
   const selectIssue = useCallback((i: Issue) => setSelectedKey(i.key), []);
@@ -39,11 +41,11 @@ export default function App() {
           <>
             <span className="err-text">{error.message}</span>
             <button type="button" onClick={() => setShowSettings(true)}>
-              Настройки
+              Settings
             </button>
           </>
         ) : (
-          "Загрузка…"
+          "Loading…"
         )}
       </div>
     );
@@ -57,8 +59,6 @@ export default function App() {
         lastOk={lastOk}
         selectedKey={selectedKey}
         onSelect={selectIssue}
-        onRefresh={refresh}
-        onOpenSettings={() => setShowSettings(true)}
         updater={updater}
       />
       {selected && (

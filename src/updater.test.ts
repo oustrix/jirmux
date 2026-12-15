@@ -34,8 +34,7 @@ describe("updater", () => {
       { event: "Progress", data: { chunkLength: 100 } },
       { event: "Finished" },
     ]);
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    await install(u as any, onProgress);
+    await install(u as unknown as Parameters<typeof install>[0], onProgress);
     const calls = onProgress.mock.calls.map((c) => c[0]);
     expect(calls).toContain(25);
     expect(calls).toContain(50);
@@ -49,8 +48,7 @@ describe("updater", () => {
       { event: "Progress", data: { chunkLength: 50 } },
       { event: "Finished" },
     ]);
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    await install(u as any, onProgress);
+    await install(u as unknown as Parameters<typeof install>[0], onProgress);
     expect(onProgress.mock.calls.every((c) => c[0] === null)).toBe(true);
   });
 });

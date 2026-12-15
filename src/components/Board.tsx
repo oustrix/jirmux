@@ -1,9 +1,9 @@
-import { toColumns } from "../board";
 import type { Board as BoardData, Issue, SessionSummary } from "../api";
+import { toColumns } from "../board";
 import { hhmmss } from "../time";
+import type { useUpdater } from "../useUpdater";
 import TaskCard from "./TaskCard";
 import UpdateButton from "./UpdateButton";
-import type { useUpdater } from "../useUpdater";
 
 interface Props {
   board: BoardData;
@@ -12,8 +12,6 @@ interface Props {
   lastOk: Date | null;
   selectedKey: string | null;
   onSelect: (issue: Issue) => void;
-  onRefresh: () => void;
-  onOpenSettings: () => void;
   updater: ReturnType<typeof useUpdater>;
 }
 
@@ -22,25 +20,13 @@ export default function Board(p: Props) {
   return (
     <div className="board-root">
       <header className="topbar">
-        <h1>{p.board.sprint?.name ?? "Нет активного спринта"}</h1>
+        <h1>{p.board.sprint?.name ?? "No active sprint"}</h1>
         <div className="topbar-right">
           {p.error && <span className="dot error" title={p.error} />}
           {p.lastOk && (
-            <span className="updated">обновлено {hhmmss(p.lastOk)}</span>
+            <span className="updated">updated {hhmmss(p.lastOk)}</span>
           )}
           <UpdateButton updater={p.updater} />
-          <button type="button" onClick={p.onRefresh}>
-            Обновить
-          </button>
-          <button
-            type="button"
-            className="icon"
-            title="Настройки"
-            aria-label="Настройки"
-            onClick={p.onOpenSettings}
-          >
-            ⚙
-          </button>
         </div>
       </header>
       <div className="columns">

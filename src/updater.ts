@@ -1,6 +1,6 @@
-import { check, type Update } from "@tauri-apps/plugin-updater";
-import { relaunch } from "@tauri-apps/plugin-process";
 import { getVersion } from "@tauri-apps/api/app";
+import { relaunch } from "@tauri-apps/plugin-process";
+import { check, type Update } from "@tauri-apps/plugin-updater";
 
 export type UpdateState =
   | { kind: "idle" }
@@ -32,7 +32,9 @@ export async function install(
       onProgress(total ? 0 : null);
     } else if (event.event === "Progress") {
       done += event.data.chunkLength;
-      onProgress(total ? Math.min(100, Math.round((done / total) * 100)) : null);
+      onProgress(
+        total ? Math.min(100, Math.round((done / total) * 100)) : null,
+      );
     } else {
       onProgress(total ? 100 : null);
     }

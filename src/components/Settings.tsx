@@ -1,8 +1,12 @@
 import { useEffect, useState } from "react";
-import { getSettings, saveSettings, type Settings as SettingsDto } from "../api";
+import {
+  getSettings,
+  type Settings as SettingsDto,
+  saveSettings,
+} from "../api";
 import { toApiError } from "../errors";
-import AboutBlock from "./AboutBlock";
 import type { useUpdater } from "../useUpdater";
+import AboutBlock from "./AboutBlock";
 
 interface Props {
   onSaved: () => void;
@@ -15,6 +19,7 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
   const [jiraUrl, setJiraUrl] = useState("");
   const [roots, setRoots] = useState<string[]>([]);
   const [token, setToken] = useState("");
+  const [insecureTls, setInsecureTls] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -25,12 +30,18 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
         if (!alive) return;
         setJiraUrl(s.jira_url);
         setRoots(s.repo_roots);
+        setInsecureTls(s.jira_insecure_tls);
         setInitial(s);
       })
       .catch((e) => {
         if (!alive) return;
         setError(toApiError(e).message);
-        setInitial({ jira_url: "", repo_roots: [], has_token: false });
+        setInitial({
+          jira_url: "",
+          repo_roots: [],
+          has_token: false,
+          jira_insecure_tls: false,
+        });
       });
     return () => {
       alive = false;
@@ -45,11 +56,11 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
   const save = async () => {
     const url = jiraUrl.trim();
     if (!/^https?:\/\/\S+/i.test(url)) {
-      setError("URL Jira должен начинаться с http:// или https://");
+      setError("Jira URL must start with http:// or https://");
       return;
     }
     if (!hasToken && token.trim() === "") {
-      setError("Укажите токен (PAT)");
+      setError("Enter a token (PAT)");
       return;
     }
     setSaving(true);
@@ -60,6 +71,7 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
         url,
         roots.map((r) => r.trim()).filter((r) => r !== ""),
         t === "" ? undefined : t,
+        insecureTls,
       );
       onSaved();
     } catch (e) {
@@ -69,13 +81,13 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
     }
   };
 
-  if (!initial) return <div className="placeholder">Загрузка…</div>;
+  if (!initial) return <div className="placeholder">Loading…</div>;
 
   return (
     <div className="settings">
-      <h2>Настройки</h2>
+      <h2>Settings</h2>
       <label>
-        URL Jira
+        Jira URL
         <input
           value={jiraUrl}
           placeholder="https://jira.example.com"
@@ -83,36 +95,62 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
         />
       </label>
       <label>
-        Токен (PAT)
+        Token (PAT)
         <input
           type="password"
           value={token}
-          placeholder={hasToken ? "сохранён в Keychain" : ""}
+          placeholder={hasToken ? "saved in Keychain" : ""}
           onChange={(e) => setToken(e.target.value)}
         />
       </label>
+      <label className="settings-check">
+        <input
+          type="checkbox"
+          checked={insecureTls}
+          onChange={(e) => setInsecureTls(e.target.checked)}
+        />
+        Skip Jira TLS certificate verification
+      </label>
+      {insecureTls && (
+        <div className="hint warn">
+          Insecure: the connection to Jira is not protected against
+          interception. Enable only if the certificate is signed by a corporate
+          authority that the system does not trust.
+        </div>
+      )}
       <div className="settings-roots">
-        <span>Корни репозиториев</span>
+        <span>Repository roots</span>
         {roots.map((r, i) => (
+          // biome-ignore lint/suspicious/noArrayIndexKey: rows are edited in place; a content key would remount the input on every keystroke
           <div className="settings-root" key={i}>
             <input value={r} onChange={(e) => setRoot(i, e.target.value)} />
-            <button onClick={() => setRoots((rs) => rs.filter((_, j) => j !== i))}>
-              Удалить
+            <button
+              type="button"
+              onClick={() => setRoots((rs) => rs.filter((_, j) => j !== i))}
+            >
+              Remove
             </button>
           </div>
         ))}
-        <button onClick={() => setRoots((rs) => [...rs, ""])}>Добавить</button>
+        <button type="button" onClick={() => setRoots((rs) => [...rs, ""])}>
+          Add
+        </button>
       </div>
       {error && <div className="err-text">{error}</div>}
       <AboutBlock updater={updater} />
       <div className="settings-actions">
         {onClose && (
-          <button onClick={onClose} disabled={saving}>
-            Отмена
+          <button type="button" onClick={onClose} disabled={saving}>
+            Cancel
           </button>
         )}
-        <button className="primary" onClick={save} disabled={saving}>
-          Сохранить
+        <button
+          type="button"
+          className="primary"
+          onClick={save}
+          disabled={saving}
+        >
+          Save
         </button>
       </div>
     </div>

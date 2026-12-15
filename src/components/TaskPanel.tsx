@@ -2,20 +2,20 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   createWorktreeAndStart,
   getTaskSessions,
+  type Issue,
   openInJira,
   planWorktree,
+  type Repo,
+  type RepoSessions,
   refreshSessions,
   resumeSession,
   startSession,
-  type Issue,
-  type Repo,
-  type RepoSessions,
   type WorktreePlan,
 } from "../api";
 import { toApiError } from "../errors";
-import { useSessionsChanged } from "../useSessionsChanged";
 import { pushRecent } from "../recentRepos";
 import { relativeTime } from "../time";
+import { useSessionsChanged } from "../useSessionsChanged";
 import ConfirmWorktree from "./ConfirmWorktree";
 import RepoPicker from "./RepoPicker";
 
@@ -31,7 +31,10 @@ export default function TaskPanel({ issue, onClose }: Props) {
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [picking, setPicking] = useState(false);
-  const [pending, setPending] = useState<{ repo: Repo; plan: WorktreePlan } | null>(null);
+  const [pending, setPending] = useState<{
+    repo: Repo;
+    plan: WorktreePlan;
+  } | null>(null);
 
   const alive = useRef(true);
   const reqId = useRef(0);
@@ -47,13 +50,22 @@ export default function TaskPanel({ issue, onClose }: Props) {
     setLoading(true);
     getTaskSessions(key)
       .then((g) => alive.current && id === reqId.current && setGroups(g))
-      .catch((e) => alive.current && id === reqId.current && setError(toApiError(e).message))
-      .finally(() => alive.current && id === reqId.current && setLoading(false));
+      .catch(
+        (e) =>
+          alive.current &&
+          id === reqId.current &&
+          setError(toApiError(e).message),
+      )
+      .finally(
+        () => alive.current && id === reqId.current && setLoading(false),
+      );
   }, [key]);
 
   useEffect(() => {
     // Explicit rescan on open; the watcher keeps the index fresh afterwards.
-    refreshSessions().catch(() => {}).finally(load);
+    refreshSessions()
+      .catch(() => {})
+      .finally(load);
   }, [load]);
   useSessionsChanged(load);
 
@@ -93,7 +105,13 @@ export default function TaskPanel({ issue, onClose }: Props) {
     return run(
       async () => {
         try {
-          await createWorktreeAndStart(key, issue.summary, repo.path, base ?? undefined, plan);
+          await createWorktreeAndStart(
+            key,
+            issue.summary,
+            repo.path,
+            base ?? undefined,
+            plan,
+          );
         } catch (e) {
           if (toApiError(e).code === "plan_changed") {
             // Plan changed under us: re-plan and re-show the dialog.
@@ -133,7 +151,12 @@ export default function TaskPanel({ issue, onClose }: Props) {
           >
             ↗ Jira
           </button>
-          <button type="button" className="icon" aria-label="Закрыть" onClick={onClose}>
+          <button
+            type="button"
+            className="icon"
+            aria-label="Close"
+            onClick={onClose}
+          >
             ✕
           </button>
         </div>
@@ -143,17 +166,27 @@ export default function TaskPanel({ issue, onClose }: Props) {
       {error && (
         <div className="panel-error" role="alert">
           <span>{error}</span>
-          <button type="button" aria-label="Скрыть" onClick={() => setError(null)}>
+          <button
+            type="button"
+            aria-label="Dismiss"
+            onClick={() => setError(null)}
+          >
             ✕
           </button>
         </div>
       )}
 
       <div className="panel-body">
-        {groups === null && loading && <div className="muted">Загрузка…</div>}
+        {groups === null && loading && <div className="muted">Loading…</div>}
         {groups === null && !loading && (
-          <button type="button" onClick={() => (setError(null), load())}>
-            Повторить
+          <button
+            type="button"
+            onClick={() => {
+              setError(null);
+              load();
+            }}
+          >
+            Retry
           </button>
         )}
 
@@ -164,17 +197,21 @@ export default function TaskPanel({ issue, onClose }: Props) {
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => run(() => startSession(key, issue.summary, g.repo), load)}
+                onClick={() =>
+                  run(() => startSession(key, issue.summary, g.repo), load)
+                }
               >
-                + Новая сессия здесь
+                + New session here
               </button>
             </div>
             {g.sessions.map((s) => (
               <div className="session-row" key={s.id}>
                 <div className="session-main">
-                  <div className="session-title">{s.title ?? s.preview ?? s.id}</div>
+                  <div className="session-title">
+                    {s.title ?? s.preview ?? s.id}
+                  </div>
                   <div className="session-meta">
-                    {[relativeTime(s.last_activity), `${s.user_messages} сообщ.`]
+                    {[relativeTime(s.last_activity), `${s.user_messages} msg`]
                       .filter(Boolean)
                       .join(" · ")}
                   </div>
@@ -184,7 +221,7 @@ export default function TaskPanel({ issue, onClose }: Props) {
                   disabled={busy}
                   onClick={() => run(() => resumeSession(s.id))}
                 >
-                  Продолжить
+                  Resume
                 </button>
               </div>
             ))}
@@ -196,7 +233,9 @@ export default function TaskPanel({ issue, onClose }: Props) {
             existing={existing}
             disabled={busy}
             onPick={pick}
-            onCancel={groups && groups.length > 0 ? () => setPicking(false) : undefined}
+            onCancel={
+              groups && groups.length > 0 ? () => setPicking(false) : undefined
+            }
             onError={setError}
           />
         )}
@@ -217,7 +256,7 @@ export default function TaskPanel({ issue, onClose }: Props) {
             disabled={busy}
             onClick={() => setPicking(true)}
           >
-            + Добавить репозиторий…
+            + Add repository…
           </button>
         )}
       </div>

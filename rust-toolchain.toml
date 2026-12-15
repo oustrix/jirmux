@@ -1,0 +1,5 @@
+# Одна версия Rust локально и в CI: новые правила clippy приходят только при осознанном обновлении
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

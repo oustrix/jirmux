@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { toApiError, type ApiError } from "./errors";
+import { type ApiError, toApiError } from "./errors";
 
 export function usePoll<T>(
   fn: () => Promise<T>,

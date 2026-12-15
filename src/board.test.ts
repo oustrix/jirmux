@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { toColumns } from "./board";
 import type { Issue } from "./api";
+import { toColumns } from "./board";
 
 const mk = (key: string, status: string, status_category: string): Issue => ({
   key,

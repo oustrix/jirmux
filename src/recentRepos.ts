@@ -22,7 +22,11 @@ export function pushRecent(path: string): void {
 }
 
 // `recent` holds repo paths (a repo name is matched too); `exclude` holds repo names.
-export function sortRepos(repos: Repo[], recent: string[], exclude: string[]): Repo[] {
+export function sortRepos(
+  repos: Repo[],
+  recent: string[],
+  exclude: string[],
+): Repo[] {
   const skip = new Set(exclude);
   const rank = (r: Repo) => {
     const i = recent.findIndex((p) => p === r.path || p === r.name);

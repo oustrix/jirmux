@@ -29,4 +29,5 @@
 - Sessions outside `~/.jirmux/worktrees` (including pre-app sessions) are intentionally not shown.
 - New branch is based on the local default branch without fetch.
 - Branch name is exactly the Jira key; no `feature/` prefix.
-- macOS only; UI copy is Russian.
+- macOS only; UI copy is English.
+- No manual refresh button: the board syncs only automatically (10 s poll, plus after saving settings). Settings open with Cmd+, (no gear button).

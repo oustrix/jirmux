@@ -2,6 +2,8 @@ import { toColumns } from "../board";
 import type { Board as BoardData, Issue, SessionSummary } from "../api";
 import { hhmmss } from "../time";
 import TaskCard from "./TaskCard";
+import UpdateButton from "./UpdateButton";
+import type { useUpdater } from "../useUpdater";
 
 interface Props {
   board: BoardData;
@@ -12,6 +14,7 @@ interface Props {
   onSelect: (issue: Issue) => void;
   onRefresh: () => void;
   onOpenSettings: () => void;
+  updater: ReturnType<typeof useUpdater>;
 }
 
 export default function Board(p: Props) {
@@ -25,6 +28,7 @@ export default function Board(p: Props) {
           {p.lastOk && (
             <span className="updated">обновлено {hhmmss(p.lastOk)}</span>
           )}
+          <UpdateButton updater={p.updater} />
           <button type="button" onClick={p.onRefresh}>
             Обновить
           </button>

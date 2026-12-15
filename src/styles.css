@@ -92,3 +92,8 @@ button { font: inherit; color: inherit; }
 .settings-root input { flex: 1; }
 .settings-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .settings-actions button { align-self: auto; }
+.version { color: var(--muted, #888); font-size: 12px; }
+.topbar-right button.update { background: var(--accent); border-color: var(--accent); color: #fff; }
+.about { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--border); padding-top: 12px; }
+.about-row { display: flex; align-items: center; gap: 10px; }
+.about-status { font-size: 12px; min-height: 18px; }

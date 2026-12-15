@@ -1,13 +1,16 @@
 import { useEffect, useState } from "react";
 import { getSettings, saveSettings, type Settings as SettingsDto } from "../api";
 import { toApiError } from "../errors";
+import AboutBlock from "./AboutBlock";
+import type { useUpdater } from "../useUpdater";
 
 interface Props {
   onSaved: () => void;
   onClose?: () => void;
+  updater: ReturnType<typeof useUpdater>;
 }
 
-export default function Settings({ onSaved, onClose }: Props) {
+export default function Settings({ onSaved, onClose, updater }: Props) {
   const [initial, setInitial] = useState<SettingsDto | null>(null);
   const [jiraUrl, setJiraUrl] = useState("");
   const [roots, setRoots] = useState<string[]>([]);
@@ -101,6 +104,7 @@ export default function Settings({ onSaved, onClose }: Props) {
         <button onClick={() => setRoots((rs) => [...rs, ""])}>Добавить</button>
       </div>
       {error && <div className="err-text">{error}</div>}
+      <AboutBlock updater={updater} />
       <div className="settings-actions">
         {onClose && (
           <button onClick={onClose} disabled={saving}>

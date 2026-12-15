@@ -27,11 +27,90 @@ impl Default for Config {
     }
 }
 
-/// `^[A-Za-z_][A-Za-z0-9_]*$`
+/// zsh parameters that `export NAME=value` cannot set: read-only, special
+/// arrays and hashes, and ID variables. The launch shell is zsh, and a failed
+/// assignment there aborts it before any error handler runs.
+const ZSH_RESERVED: &[&str] = &[
+    "ARGC",
+    "EGID",
+    "EPOCHREALTIME",
+    "EPOCHSECONDS",
+    "EUID",
+    "GID",
+    "HISTCMD",
+    "LINENO",
+    "PPID",
+    "TTYIDLE",
+    "UID",
+    "ZSH_EVAL_CONTEXT",
+    "ZSH_SUBSHELL",
+    "aliases",
+    "argv",
+    "builtins",
+    "cdpath",
+    "commands",
+    "dis_aliases",
+    "dis_builtins",
+    "dis_functions",
+    "dis_functions_source",
+    "dis_galiases",
+    "dis_patchars",
+    "dis_reswords",
+    "dis_saliases",
+    "epochtime",
+    "errnos",
+    "fignore",
+    "fpath",
+    "funcfiletrace",
+    "funcsourcetrace",
+    "funcstack",
+    "functions",
+    "functions_source",
+    "functrace",
+    "galiases",
+    "history",
+    "historywords",
+    "jobdirs",
+    "jobstates",
+    "jobtexts",
+    "keymaps",
+    "langinfo",
+    "mailpath",
+    "manpath",
+    "mapfile",
+    "module_path",
+    "modules",
+    "nameddirs",
+    "options",
+    "parameters",
+    "patchars",
+    "path",
+    "pipestatus",
+    "psvar",
+    "reswords",
+    "saliases",
+    "signals",
+    "status",
+    "sysparams",
+    "termcap",
+    "terminfo",
+    "userdirs",
+    "usergroups",
+    "widgets",
+    "zsh_eval_context",
+    "zsh_scheduled_events",
+];
+
+pub fn zsh_reserved(name: &str) -> bool {
+    ZSH_RESERVED.contains(&name)
+}
+
+/// `^[A-Za-z_][A-Za-z0-9_]*$` and not a zsh-reserved parameter.
 pub fn valid_env_name(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !zsh_reserved(name)
 }
 
 pub fn home_dir() -> PathBuf {
@@ -165,6 +244,25 @@ mod tests {
         }
         for bad in ["", "1X", "A B", "X;rm", "A-B"] {
             assert!(!valid_env_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn zsh_reserved_names_are_not_valid() {
+        for name in [
+            "status",
+            "path",
+            "argv",
+            "PPID",
+            "UID",
+            "pipestatus",
+            "options",
+        ] {
+            assert!(zsh_reserved(name), "{name}");
+            assert!(!valid_env_name(name), "{name}");
+        }
+        for name in ["PATH", "HOME", "Status", "HTTP_PROXY"] {
+            assert!(!zsh_reserved(name), "{name}");
         }
     }
 

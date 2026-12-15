@@ -18,18 +18,12 @@ fn guard(cwd: &Path) -> String {
     )
 }
 
-/// `export NAME='value' || { ...fail visibly...; }; ` for each env var (some
-/// valid names, like `status`, are read-only in zsh). Names that are not valid shell
-/// identifiers (e.g. from a hand-edited config) are skipped, never inserted.
+/// `export NAME='value'; ` for each env var. Invalid or zsh-reserved names
+/// (e.g. from a hand-edited config) are skipped, never inserted.
 fn exports(env: &BTreeMap<String, String>) -> String {
     env.iter()
         .filter(|(k, _)| config::valid_env_name(k))
-        .map(|(k, v)| {
-            format!(
-                "export {k}={} || {{ echo 'Cannot set {k}'; read; exit 1; }}; ",
-                shell_quote(v)
-            )
-        })
+        .map(|(k, v)| format!("export {k}={}; ", shell_quote(v)))
         .collect()
 }
 
@@ -150,14 +144,14 @@ mod tests {
                 "n",
                 &env(&[("A", "1"), ("B", "x y")])
             ),
-            "export A='1' || { echo 'Cannot set A'; read; exit 1; }; export B='x y' || { echo 'Cannot set B'; read; exit 1; }; command -v claude >/dev/null || { echo 'claude not found in PATH'; read; exit 1; }; cd '/w' || { echo 'Cannot cd into ''/w'; read; exit 1; }; exec claude --session-id 'u-1' -n 'n'"
+            "export A='1'; export B='x y'; command -v claude >/dev/null || { echo 'claude not found in PATH'; read; exit 1; }; cd '/w' || { echo 'Cannot cd into ''/w'; read; exit 1; }; exec claude --session-id 'u-1' -n 'n'"
         );
     }
 
     #[test]
     fn env_values_are_quoted() {
         let cmd = new_command(Path::new("/w"), "u", "n", &env(&[("V", "it's $HOME\n")]));
-        assert!(cmd.contains("export V='it'\\''s $HOME\n' || "), "{cmd}");
+        assert!(cmd.contains("export V='it'\\''s $HOME\n'; "), "{cmd}");
     }
 
     #[test]
@@ -166,18 +160,15 @@ mod tests {
             Path::new("/w"),
             "u",
             "n",
-            &env(&[("A B", "1"), ("OK", "2"), ("X;rm", "3")]),
+            &env(&[("A B", "1"), ("OK", "2"), ("X;rm", "3"), ("status", "4")]),
         );
-        assert!(cmd.contains("export OK='2' || { echo 'Cannot set OK'; read; exit 1; }; "));
-        assert!(!cmd.contains("A B") && !cmd.contains("X;rm"));
+        assert!(cmd.starts_with("export OK='2'; command -v claude"), "{cmd}");
     }
 
     #[test]
     fn resume_command_exports_env() {
         let cmd = resume_command(Path::new("/w"), "abc", &env(&[("A", "1")]));
-        assert!(cmd.starts_with(
-            "export A='1' || { echo 'Cannot set A'; read; exit 1; }; command -v claude"
-        ));
+        assert!(cmd.starts_with("export A='1'; command -v claude"));
         assert!(cmd.ends_with("exec claude --resume 'abc'"));
     }
 

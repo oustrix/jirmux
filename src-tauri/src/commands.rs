@@ -199,6 +199,9 @@ fn env_map(vars: Vec<EnvVar>) -> Result<BTreeMap<String, String>, String> {
         if name.is_empty() {
             continue;
         }
+        if config::zsh_reserved(name) {
+            return Err(format!("Reserved shell variable: {name}"));
+        }
         if !config::valid_env_name(name) {
             return Err(format!("Invalid environment variable name: {name}"));
         }
@@ -846,6 +849,14 @@ mod tests {
         assert_eq!(
             env_map(vec![ev("1X", "v")]).unwrap_err(),
             "Invalid environment variable name: 1X"
+        );
+    }
+
+    #[test]
+    fn rejects_zsh_reserved_env_names() {
+        assert_eq!(
+            env_map(vec![ev(" status ", "v")]).unwrap_err(),
+            "Reserved shell variable: status"
         );
     }
 

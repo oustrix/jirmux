@@ -56,23 +56,39 @@ fn user_text(v: &serde_json::Value) -> Option<&str> {
     Some(text)
 }
 
+/// Session id of a transcript: Claude Code names each file `<sessionId>.jsonl`,
+/// and that is what `claude --resume` resolves. Records may carry another id
+/// (a continued, forked or cleared session starts with its parent's records),
+/// so `record_id` is used only when the stem is not a UUID.
+fn session_id(path: &Path, record_id: Option<String>) -> Option<String> {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty());
+    match stem {
+        Some(s) if uuid::Uuid::try_parse(&s).is_ok() => Some(s),
+        stem => record_id.or(stem),
+    }
+}
+
 pub fn parse_session_file(path: &Path) -> Option<SessionMeta> {
     let reader = BufReader::new(File::open(path).ok()?);
-    let mut id: Option<String> = None;
+    let mut record_id: Option<String> = None;
     let mut cwd: Option<PathBuf> = None;
     let mut title = None;
     let mut preview: Option<String> = None;
     let mut last_activity: Option<String> = None;
     let mut user_messages = 0u32;
-    // Lossy per-line decoding: invalid UTF-8 or I/O hiccups skip only that line.
+    // Lossy per-line decoding: invalid UTF-8 or JSON skips only that line;
+    // an I/O error stops reading the file.
     for raw in reader.split(b'\n') {
         let Ok(raw) = raw else { break };
         let line = String::from_utf8_lossy(&raw);
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
-        if id.is_none() {
-            id = v
+        if record_id.is_none() {
+            record_id = v
                 .get("sessionId")
                 .and_then(|x| x.as_str())
                 .map(String::from);
@@ -97,9 +113,8 @@ pub fn parse_session_file(path: &Path) -> Option<SessionMeta> {
             }
         }
     }
-    let id = id.or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))?;
     Some(SessionMeta {
-        id,
+        id: session_id(path, record_id)?,
         cwd: cwd?,
         title,
         preview,
@@ -156,7 +171,8 @@ pub fn link(cwd: &Path, roots: &[PathBuf]) -> Option<(String, String)> {
     ))
 }
 
-type Stamp = (SystemTime, u64);
+/// (mtime, size) of a session file.
+pub type Stamp = (SystemTime, u64);
 type CacheEntry = (SystemTime, u64, Option<SessionMeta>);
 
 #[derive(Default)]
@@ -334,6 +350,79 @@ mod tests {
         let m = parse_session_file(&p).unwrap();
         assert_eq!(m.preview.as_deref(), Some("Настоящее"));
         assert_eq!(m.user_messages, 1);
+    }
+
+    const CHILD: &str = "3d5c7074-0000-4000-8000-000000000001";
+    const PARENT: &str = "fe673c13-0000-4000-8000-000000000002";
+
+    #[test]
+    fn id_is_uuid_file_stem_not_parent_record_id() {
+        let d = tempfile::tempdir().unwrap();
+        let content = format!(
+            "{{\"type\":\"derived-from\",\"sessionId\":\"{PARENT}\",\"via\":\"clear\"}}\n{}{}",
+            session_line(PARENT, Path::new("/w/K/r"), "2026-01-01T00:00:00Z"),
+            session_line(CHILD, Path::new("/w/K/r"), "2026-01-01T00:01:00Z"),
+        );
+        let p = write(d.path(), &format!("{CHILD}.jsonl"), &content);
+        assert_eq!(parse_session_file(&p).unwrap().id, CHILD);
+    }
+
+    #[test]
+    fn uuid_stem_without_record_id() {
+        let d = tempfile::tempdir().unwrap();
+        let p = write(
+            d.path(),
+            &format!("{CHILD}.jsonl"),
+            "{\"type\":\"user\",\"cwd\":\"/w/K/r\",\"message\":{\"content\":\"hi\"}}\n",
+        );
+        assert_eq!(parse_session_file(&p).unwrap().id, CHILD);
+    }
+
+    #[test]
+    fn non_uuid_stem_falls_back_to_record_id_then_stem() {
+        let d = tempfile::tempdir().unwrap();
+        let with_id = write(
+            d.path(),
+            "renamed.jsonl",
+            &session_line(PARENT, Path::new("/w/K/r"), "2026-01-01T00:00:00Z"),
+        );
+        assert_eq!(parse_session_file(&with_id).unwrap().id, PARENT);
+        let without = write(
+            d.path(),
+            "plain.jsonl",
+            "{\"type\":\"user\",\"cwd\":\"/w/K/r\",\"message\":{\"content\":\"hi\"}}\n",
+        );
+        assert_eq!(parse_session_file(&without).unwrap().id, "plain");
+    }
+
+    #[test]
+    fn derived_and_parent_sessions_are_found_separately() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/w/K/r");
+        let proj = d.path().join("proj");
+        let pd = proj.join(encode_project_name(cwd));
+        write(
+            &pd,
+            &format!("{PARENT}.jsonl"),
+            &session_line(PARENT, cwd, "2026-01-01T00:00:00Z"),
+        );
+        let child = write(
+            &pd,
+            &format!("{CHILD}.jsonl"),
+            &(session_line(PARENT, cwd, "2026-01-01T00:00:00Z")
+                + &session_line(CHILD, cwd, "2026-01-02T00:00:00Z")),
+        );
+        let mut idx = SessionIndex::default();
+        idx.refresh(&proj, &WorktreeRoot::new(PathBuf::from("/w")));
+        assert_eq!(idx.find_session(CHILD).unwrap().user_messages, 2);
+        assert_eq!(idx.find_session(PARENT).unwrap().user_messages, 1);
+        let ids: HashSet<&str> = idx
+            .cache
+            .values()
+            .filter_map(|(_, _, m)| m.as_ref().map(|m| m.id.as_str()))
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert!(idx.cache.contains_key(&child));
     }
 
     #[test]

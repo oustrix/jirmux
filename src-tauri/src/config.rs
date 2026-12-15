@@ -12,8 +12,32 @@ pub struct Config {
     #[serde(default)]
     pub jira_insecure_tls: bool,
     /// Environment variables exported into every `claude` launch.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "scalar_strings")]
     pub agent_env: BTreeMap<String, String>,
+}
+
+/// A hand-edited `[agent_env]` may hold unquoted numbers or booleans
+/// (`PORT = 8080`). Take any scalar as its text and skip arrays and tables, so
+/// one odd value does not fail the whole config and reset it to defaults.
+fn scalar_strings<'de, D>(d: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = BTreeMap::<String, toml::Value>::deserialize(d)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let s = match v {
+                toml::Value::String(s) => s,
+                toml::Value::Integer(i) => i.to_string(),
+                toml::Value::Float(f) => f.to_string(),
+                toml::Value::Boolean(b) => b.to_string(),
+                toml::Value::Datetime(dt) => dt.to_string(),
+                toml::Value::Array(_) | toml::Value::Table(_) => return None,
+            };
+            Some((k, s))
+        })
+        .collect())
 }
 
 impl Default for Config {
@@ -99,6 +123,17 @@ const ZSH_RESERVED: &[&str] = &[
     "widgets",
     "zsh_eval_context",
     "zsh_scheduled_events",
+    // Defined once a module is loaded (zsh/parameter, zsh/watch, zsh/curses,
+    // ZLE), which a user's .zprofile may do.
+    "dirstack",
+    "watch",
+    "zcurses_attrs",
+    "ZCURSES_COLOR_PAIRS",
+    "zcurses_colors",
+    "ZCURSES_COLORS",
+    "zcurses_keycodes",
+    "zcurses_windows",
+    "zle_bracketed_paste",
 ];
 
 pub fn zsh_reserved(name: &str) -> bool {
@@ -235,6 +270,44 @@ mod tests {
             .insert("HTTP_PROXY".into(), "http://p:3128".into());
         save_config(&path, &cfg).unwrap();
         assert_eq!(load_config(&path), cfg);
+    }
+
+    #[test]
+    fn agent_env_accepts_unquoted_scalars_and_keeps_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "jira_url = \"https://jira.example\"\nrepo_roots = [\"/r\"]\n\n\
+             [agent_env]\nPORT = 8080\nDEBUG = true\nRATIO = 1.5\nNAME = \"x\"\n\
+             LIST = [1]\nTABLE = { a = 1 }\n",
+        )
+        .unwrap();
+        let cfg = load_config(&path);
+        assert_eq!(cfg.jira_url, "https://jira.example");
+        assert_eq!(cfg.repo_roots, vec![PathBuf::from("/r")]);
+        assert_eq!(
+            cfg.agent_env,
+            BTreeMap::from([
+                ("DEBUG".into(), "true".into()),
+                ("NAME".into(), "x".into()),
+                ("PORT".into(), "8080".into()),
+                ("RATIO".into(), "1.5".into()),
+            ])
+        );
+    }
+
+    #[test]
+    fn module_provided_zsh_names_are_reserved() {
+        for name in [
+            "dirstack",
+            "watch",
+            "zcurses_attrs",
+            "ZCURSES_COLOR_PAIRS",
+            "zle_bracketed_paste",
+        ] {
+            assert!(zsh_reserved(name), "{name}");
+        }
     }
 
     #[test]

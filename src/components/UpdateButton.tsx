@@ -18,6 +18,14 @@ export default function UpdateButton({ updater }: { updater: Updater }) {
           Загрузка…{state.pct !== null ? ` ${state.pct}%` : ""}
         </button>
       )}
+      {state.kind === "error" && (
+        <>
+          <span className="dot error" title={state.message} />
+          <button type="button" onClick={updater.check}>
+            Повторить
+          </button>
+        </>
+      )}
       {state.kind === "ready" && (
         <button type="button" className="update" onClick={updater.restart}>
           Перезапустить

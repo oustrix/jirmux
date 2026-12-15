@@ -20,8 +20,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+      - name: Check tag matches app version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          conf="$(jq -r .version src-tauri/tauri.conf.json)"
+          if [ "$tag" != "$conf" ]; then
+            echo "tag $GITHUB_REF_NAME does not match tauri.conf.json version $conf" >&2
+            exit 1
+          fi
       - run: npm ci
       - uses: tauri-apps/tauri-action@v0
+        id: tauri
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -29,6 +38,11 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: jirmux ${{ github.ref_name }}
-          releaseDraft: false
+          # черновик на время загрузки, чтобы releases/latest/download/latest.json не отдавал 404
+          releaseDraft: true
           prerelease: false
           args: --config '{"bundle":{"createUpdaterArtifacts":true}}'
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api -X PATCH "repos/${{ github.repository }}/releases/${{ steps.tauri.outputs.releaseId }}" -F draft=false

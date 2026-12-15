@@ -5,7 +5,8 @@ type Updater = ReturnType<typeof useUpdater>;
 
 export default function AboutBlock({ updater }: { updater: Updater }) {
   const { version, state } = updater;
-  const busy = state.kind === "checking" || state.kind === "downloading";
+  const busy = state.kind === "checking" || state.kind === "downloading" ||
+    state.kind === "ready";
   return (
     <div className="about">
       <span>О приложении</span>

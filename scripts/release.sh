@@ -25,6 +25,28 @@ if git rev-parse -q --verify "refs/tags/v$ver" >/dev/null; then
   exit 1
 fi
 
+cur="$(sed -n 's/^  "version": *"\([0-9.]*\)".*/\1/p' src-tauri/tauri.conf.json | head -n1)"
+if [[ ! "$cur" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "cannot read current version from src-tauri/tauri.conf.json" >&2
+  exit 1
+fi
+IFS=. read -r c1 c2 c3 <<<"$cur"
+IFS=. read -r n1 n2 n3 <<<"$ver"
+if (( 10#$n1 < 10#$c1 || (10#$n1 == 10#$c1 && (10#$n2 < 10#$c2 || (10#$n2 == 10#$c2 && 10#$n3 <= 10#$c3))) )); then
+  echo "version $ver must be greater than current $cur" >&2
+  exit 1
+fi
+
+# при любой ошибке после первой правки возвращаем файлы; отключается после коммита
+files=(src-tauri/tauri.conf.json package.json package-lock.json src-tauri/Cargo.toml src-tauri/Cargo.lock)
+rollback() {
+  echo "ошибка: откатываю изменения файлов версии" >&2
+  rm -f src-tauri/tauri.conf.json.new src-tauri/Cargo.toml.new
+  git reset -q -- "${files[@]}" 2>/dev/null || true
+  git checkout -- "${files[@]}"
+}
+trap rollback ERR EXIT
+
 # tauri.conf.json
 awk -v v="$ver" '!done && /^  "version": *"/ { print "  \"version\": \"" v "\","; done = 1; next } { print }' \
   src-tauri/tauri.conf.json > src-tauri/tauri.conf.json.new
@@ -43,6 +65,7 @@ npm version "$ver" --no-git-tag-version >/dev/null
 
 git add src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock package.json package-lock.json
 git commit -m "release v$ver"
+trap - ERR EXIT
 git tag -a "v$ver" -m "v$ver"
 
 echo

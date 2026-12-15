@@ -355,13 +355,15 @@ button {
   flex-direction: column;
   gap: 4px;
 }
-.settings input {
+.settings input,
+.settings textarea {
   font: inherit;
   color: inherit;
   background: var(--card);
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 5px 8px;
+  resize: vertical;
 }
 .settings button {
   background: var(--card);

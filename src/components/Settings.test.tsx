@@ -37,6 +37,8 @@ const loaded = (insecure: boolean) =>
     has_token: true,
     jira_insecure_tls: insecure,
     agent_env: [{ name: "HTTP_PROXY", value: "http://p" }],
+    status_order: ["progress", "review"],
+    default_status_order: ["to do", "progress", "review"],
   });
 
 describe("Settings TLS checkbox", () => {
@@ -61,6 +63,7 @@ describe("Settings TLS checkbox", () => {
       undefined,
       true,
       [{ name: "HTTP_PROXY", value: "http://p" }],
+      ["progress", "review"],
     );
   });
 
@@ -79,6 +82,7 @@ describe("Settings TLS checkbox", () => {
         undefined,
         true,
         [{ name: "HTTP_PROXY", value: "http://p" }],
+        ["progress", "review"],
       ),
     );
   });
@@ -109,6 +113,7 @@ describe("Settings agent env", () => {
           { name: "HTTP_PROXY", value: "http://p" },
           { name: "NO_PROXY", value: "localhost" },
         ],
+        ["progress", "review"],
       ),
     );
   });
@@ -127,6 +132,7 @@ describe("Settings agent env", () => {
         undefined,
         false,
         [{ name: "HTTP_PROXY", value: "http://p" }],
+        ["progress", "review"],
       ),
     );
   });
@@ -154,5 +160,31 @@ describe("Settings agent env", () => {
       await screen.findByText("Duplicate environment variable: HTTP_PROXY"),
     ).toBeTruthy();
     expect(api.saveSettings).not.toHaveBeenCalled();
+  });
+});
+
+describe("Settings column order", () => {
+  it("edits the order one status per line and drops blank lines", async () => {
+    loaded(false);
+    render(<Settings onSaved={vi.fn()} updater={updater} />);
+    const area = (await screen.findByLabelText(
+      "Column order",
+    )) as HTMLTextAreaElement;
+    expect(area.value).toBe("progress\nreview");
+
+    fireEvent.change(area, { target: { value: " review \n\nprogress" } });
+    fireEvent.click(screen.getByText("Save"));
+    await waitFor(() => expect(api.saveSettings).toHaveBeenCalled());
+    expect(api.saveSettings.mock.calls[0][5]).toEqual(["review", "progress"]);
+  });
+
+  it("resets to the default order", async () => {
+    loaded(false);
+    render(<Settings onSaved={vi.fn()} updater={updater} />);
+    const area = (await screen.findByLabelText(
+      "Column order",
+    )) as HTMLTextAreaElement;
+    fireEvent.click(screen.getByText("Reset to default"));
+    expect(area.value).toBe("to do\nprogress\nreview");
   });
 });

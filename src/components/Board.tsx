@@ -16,7 +16,7 @@ interface Props {
 }
 
 export default function Board(p: Props) {
-  const columns = toColumns(p.board.issues);
+  const columns = toColumns(p.board.issues, p.board.status_order);
   return (
     <div className="board-root">
       <header className="topbar">

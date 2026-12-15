@@ -74,6 +74,7 @@ export const saveSettings = (
   token: string | undefined,
   jiraInsecureTls: boolean,
   agentEnv: EnvVar[],
+  statusOrder: string[],
 ) =>
   call<void>("save_settings", {
     jiraUrl,
@@ -81,6 +82,7 @@ export const saveSettings = (
     token: token ?? null,
     jiraInsecureTls,
     agentEnv,
+    statusOrder,
   });
 
 export const onSessionsChanged = (cb: () => void): Promise<UnlistenFn> =>

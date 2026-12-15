@@ -30,6 +30,9 @@ pub struct Issue {
 pub struct Board {
     pub sprint: Option<Sprint>,
     pub issues: Vec<Issue>,
+    /// Column order from the config (`Config::status_order`); filled in by
+    /// the `get_board` command, empty when it comes from Jira.
+    pub status_order: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -205,6 +208,7 @@ pub fn select_board(issues: Vec<Issue>) -> Board {
         None => Board {
             sprint: None,
             issues,
+            status_order: Vec::new(),
         },
         Some(sp) => {
             let issues = issues
@@ -214,6 +218,7 @@ pub fn select_board(issues: Vec<Issue>) -> Board {
             Board {
                 sprint: Some(sp),
                 issues,
+                status_order: Vec::new(),
             }
         }
     }

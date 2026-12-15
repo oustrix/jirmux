@@ -106,6 +106,9 @@ pub struct SettingsDto {
     pub has_token: bool,
     pub jira_insecure_tls: bool,
     pub agent_env: Vec<EnvVar>,
+    pub status_order: Vec<String>,
+    /// What "Reset to default" in Settings puts back.
+    pub default_status_order: Vec<String>,
 }
 
 #[derive(Serialize, Debug, TS)]
@@ -187,7 +190,17 @@ fn settings_dto(cfg: &Config, has_token: bool) -> SettingsDto {
                 value: value.clone(),
             })
             .collect(),
+        status_order: cfg.status_order.clone(),
+        default_status_order: config::default_status_order(),
     }
+}
+
+/// Settings rows to the stored order: trimmed, empty rows dropped.
+fn clean_status_order(rows: Vec<String>) -> Vec<String> {
+    rows.into_iter()
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .collect()
 }
 
 /// Settings rows to a validated map: names are trimmed (values are not),
@@ -390,6 +403,7 @@ pub async fn save_settings(
     token: Option<String>,
     jira_insecure_tls: bool,
     agent_env: Vec<EnvVar>,
+    status_order: Vec<String>,
 ) -> Result<(), CmdError> {
     let st = state.inner().clone();
     let saved = blocking(move || {
@@ -398,6 +412,7 @@ pub async fn save_settings(
             jira_url: jira_url.trim().to_string(),
             repo_roots: repo_roots.into_iter().map(PathBuf::from).collect(),
             jira_insecure_tls,
+            status_order: clean_status_order(status_order),
             agent_env,
         };
         persist_settings(
@@ -418,7 +433,9 @@ pub async fn save_settings(
 #[tauri::command]
 pub async fn get_board(state: Shared<'_>) -> Result<Board, CmdError> {
     let client = jira_client(&state).await?;
-    Ok(client.fetch_board().await.map_err(|e| e.to_string())?)
+    let mut board = client.fetch_board().await.map_err(|e| e.to_string())?;
+    board.status_order = lock(&state.config).status_order.clone();
+    Ok(board)
 }
 
 #[tauri::command]
@@ -859,6 +876,30 @@ mod tests {
     }
 
     #[test]
+    fn status_order_rows_are_trimmed_and_blanks_dropped() {
+        assert_eq!(
+            clean_status_order(vec![
+                " progress ".into(),
+                "".into(),
+                "  ".into(),
+                "Review".into()
+            ]),
+            vec!["progress".to_string(), "Review".to_string()]
+        );
+    }
+
+    #[test]
+    fn settings_dto_carries_status_order_and_its_default() {
+        let cfg = Config {
+            status_order: vec!["review".into()],
+            ..Default::default()
+        };
+        let dto = settings_dto(&cfg, false);
+        assert_eq!(dto.status_order, vec!["review".to_string()]);
+        assert_eq!(dto.default_status_order, config::default_status_order());
+    }
+
+    #[test]
     fn settings_dto_lists_env() {
         let cfg = Config {
             agent_env: BTreeMap::from([("B".into(), "2".into()), ("A".into(), "1".into())]),
@@ -878,6 +919,7 @@ mod tests {
             jira_url: "https://jira.example".into(),
             repo_roots: vec![],
             jira_insecure_tls: false,
+            status_order: vec![],
             agent_env: Default::default(),
         };
         let err = persist_settings(&path, &cfg, Some(" t "), |_| Err("denied".into()));

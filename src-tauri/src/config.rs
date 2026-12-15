@@ -11,9 +11,22 @@ pub struct Config {
     /// does not trust). Off unless the user turns it on in Settings.
     #[serde(default)]
     pub jira_insecure_tls: bool,
+    /// Board column order inside one Jira status category: each entry is a
+    /// case-insensitive status name or part of one, earlier entries go first.
+    #[serde(default = "default_status_order")]
+    pub status_order: Vec<String>,
     /// Environment variables exported into every `claude` launch.
     #[serde(default, deserialize_with = "scalar_strings")]
     pub agent_env: BTreeMap<String, String>,
+}
+
+/// In Progress before Review before Test, whatever the issues' rank.
+pub fn default_status_order() -> Vec<String> {
+    [
+        "backlog", "to do", "open", "progress", "review", "test", "done",
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 /// A hand-edited `[agent_env]` may hold unquoted numbers or booleans
@@ -47,6 +60,7 @@ impl Default for Config {
             repo_roots: vec![home_dir().join("go/alfa/iaas")],
             jira_insecure_tls: false,
             agent_env: BTreeMap::new(),
+            status_order: default_status_order(),
         }
     }
 }
@@ -239,6 +253,7 @@ mod tests {
             jira_url: "https://jira.example".into(),
             repo_roots: vec![tmp.path().to_path_buf()],
             jira_insecure_tls: false,
+            status_order: vec!["progress".into(), "review".into()],
             agent_env: BTreeMap::new(),
         };
         let path = tmp.path().join("a/b/config.toml");
@@ -259,6 +274,23 @@ mod tests {
         assert_eq!(cfg.jira_url, "https://jira.example");
         assert!(!cfg.jira_insecure_tls);
         assert!(cfg.agent_env.is_empty());
+        assert_eq!(cfg.status_order, default_status_order());
+    }
+
+    #[test]
+    fn status_order_is_written_and_an_empty_one_stays_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let mut cfg = Config::default();
+        cfg.agent_env.insert("A".into(), "1".into());
+        save_config(&path, &cfg).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("status_order"), "{text}");
+        assert_eq!(load_config(&path), cfg);
+
+        cfg.status_order.clear();
+        save_config(&path, &cfg).unwrap();
+        assert!(load_config(&path).status_order.is_empty());
     }
 
     #[test]
@@ -347,6 +379,7 @@ mod tests {
             jira_url: "https://jira.example".into(),
             repo_roots: vec![],
             jira_insecure_tls: true,
+            status_order: vec![],
             agent_env: BTreeMap::new(),
         };
         save_config(&path, &cfg).unwrap();

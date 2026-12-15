@@ -22,6 +22,7 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
   const [env, setEnv] = useState<EnvVar[]>([]);
   const [token, setToken] = useState("");
   const [insecureTls, setInsecureTls] = useState(false);
+  const [statusOrder, setStatusOrder] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -34,6 +35,7 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
         setRoots(s.repo_roots);
         setInsecureTls(s.jira_insecure_tls);
         setEnv(s.agent_env);
+        setStatusOrder(s.status_order.join("\n"));
         setInitial(s);
       })
       .catch((e) => {
@@ -45,6 +47,8 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
           has_token: false,
           jira_insecure_tls: false,
           agent_env: [],
+          status_order: [],
+          default_status_order: [],
         });
       });
     return () => {
@@ -94,6 +98,10 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
         t === "" ? undefined : t,
         insecureTls,
         cleanEnv,
+        statusOrder
+          .split("\n")
+          .map((l) => l.trim())
+          .filter((l) => l !== ""),
       );
       onSaved();
     } catch (e) {
@@ -192,6 +200,29 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
         <div className="hint">
           Applied to new and resumed agent sessions. Values are used literally
           ($VAR is not expanded) and stored in plain text.
+        </div>
+      </div>
+      <div className="settings-roots">
+        <label htmlFor="status-order">Column order</label>
+        <textarea
+          id="status-order"
+          rows={6}
+          value={statusOrder}
+          onChange={(e) => setStatusOrder(e.target.value)}
+        />
+        <button
+          type="button"
+          onClick={() =>
+            setStatusOrder(initial.default_status_order.join("\n"))
+          }
+        >
+          Reset to default
+        </button>
+        <div className="hint">
+          One status per line, case-insensitive; a line also matches statuses
+          that contain it (progress matches In Progress). Columns stay grouped
+          as To Do, In Progress and Done in Jira; inside a group listed statuses
+          come first, in this order.
         </div>
       </div>
       {error && <div className="err-text">{error}</div>}

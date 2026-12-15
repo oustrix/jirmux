@@ -2,4 +2,9 @@
 import type { Issue } from "./Issue";
 import type { Sprint } from "./Sprint";
 
-export type Board = { sprint: Sprint | null, issues: Array<Issue>, };
+export type Board = { sprint: Sprint | null, issues: Array<Issue>, 
+/**
+ * Column order from the config (`Config::status_order`); filled in by
+ * the `get_board` command, empty when it comes from Jira.
+ */
+status_order: Array<string>, };

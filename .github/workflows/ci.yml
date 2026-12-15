@@ -28,5 +28,5 @@ jobs:
         working-directory: src-tauri
         run: |
           cargo fmt --check
-          cargo clippy -- -D warnings
+          cargo clippy --all-targets -- -D warnings
           cargo test

@@ -15,7 +15,7 @@ pub fn run() {
             let handle = app.handle().clone();
             let st = state.clone();
             std::thread::spawn(move || {
-                commands::refresh_index(&st);
+                commands::refresh_index(&handle, &st);
                 commands::start_watcher(handle, st);
             });
             Ok(())

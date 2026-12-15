@@ -16,6 +16,10 @@ pub struct AppState {
     pub jira: tokio::sync::Mutex<Option<Arc<JiraClient>>>,
     pub watching: AtomicBool,
     pub index: Mutex<SessionIndex>,
+    /// Held across a whole scan + apply so refreshes never interleave and an
+    /// older scan can never be applied over a newer one. The index lock itself
+    /// is released during the disk I/O.
+    pub refresh: Mutex<()>,
     pub worktrees: WorktreeRoot,
 }
 
@@ -26,7 +30,20 @@ impl AppState {
             jira: tokio::sync::Mutex::new(None),
             watching: AtomicBool::new(false),
             index: Mutex::new(SessionIndex::default()),
+            refresh: Mutex::new(()),
             worktrees: WorktreeRoot::new(config::worktrees_root()),
+        }
+    }
+
+    #[cfg(test)]
+    fn for_tests(worktrees: PathBuf) -> Self {
+        AppState {
+            config: Mutex::new(Config::default()),
+            jira: tokio::sync::Mutex::new(None),
+            watching: AtomicBool::new(false),
+            index: Mutex::new(SessionIndex::default()),
+            refresh: Mutex::new(()),
+            worktrees: WorktreeRoot::new(worktrees),
         }
     }
 }
@@ -203,12 +220,81 @@ where
         .map_err(|e| CmdError::from(format!("внутренняя ошибка: {e}")))?
 }
 
-/// Rescans session files; disk I/O happens outside the index lock.
-/// Returns whether the index changed.
-pub fn refresh_index(state: &AppState) -> bool {
+/// Rescans session files and calls `notify` when the index changed.
+/// Refreshes are serialized by `state.refresh`; disk I/O happens outside the
+/// index lock. Returns whether the index changed.
+fn refresh_with(
+    state: &AppState,
+    scan: impl FnOnce(&HashMap<PathBuf, sessions::Stamp>) -> sessions::Scan,
+    notify: impl FnOnce(),
+) -> bool {
+    let _serial = lock(&state.refresh);
     let stamps = lock(&state.index).stamps();
-    let scan = sessions::scan(&sessions::projects_dir(), &state.worktrees, &stamps);
-    lock(&state.index).apply(scan)
+    let scan = scan(&stamps);
+    let changed = lock(&state.index).apply(scan);
+    if changed {
+        notify();
+    }
+    changed
+}
+
+/// The only production entry point for refreshing the index: every caller
+/// gets `sessions-changed` emitted when its refresh changed anything.
+pub fn refresh_index(app: &AppHandle, state: &AppState) -> bool {
+    refresh_with(
+        state,
+        |stamps| sessions::scan(&sessions::projects_dir(), &state.worktrees, stamps),
+        || {
+            let _ = app.emit("sessions-changed", ());
+        },
+    )
+}
+
+/// Re-plans and refuses (`plan_changed`) unless the result is exactly the
+/// plan the user confirmed.
+fn checked_plan(
+    repo: &Repo,
+    key: &str,
+    worktrees_root: &Path,
+    expected: &WorktreePlan,
+) -> Result<WorktreePlan, CmdError> {
+    safe_component(key)?;
+    let plan = worktree::plan(repo, key, worktrees_root)?;
+    if &plan != expected {
+        return Err(CmdError::plan_changed());
+    }
+    Ok(plan)
+}
+
+/// Persists settings: the fallible Keychain write goes first, so a failure
+/// leaves `config.toml` untouched.
+fn persist_settings(
+    config_path: &Path,
+    cfg: &Config,
+    token: Option<&str>,
+    set_token: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(t) = token.map(str::trim).filter(|t| !t.is_empty()) {
+        set_token(t)?;
+    }
+    config::save_config(config_path, cfg).map_err(|e| e.to_string())
+}
+
+/// Waits out a burst of watcher events: returns after `quiet` with no event,
+/// or `max` after the burst started, whichever comes first (or when the
+/// channel closes).
+fn wait_burst<T>(
+    rx: &std::sync::mpsc::Receiver<T>,
+    quiet: std::time::Duration,
+    max: std::time::Duration,
+) {
+    let deadline = std::time::Instant::now() + max;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || rx.recv_timeout(quiet.min(left)).is_err() {
+            return;
+        }
+    }
 }
 
 /// The shared Jira client, created on first use. The Keychain is read
@@ -253,21 +339,24 @@ pub async fn save_settings(
     token: Option<String>,
 ) -> Result<(), CmdError> {
     let st = state.inner().clone();
-    blocking(move || {
+    let saved = blocking(move || {
         let cfg = Config {
             jira_url: jira_url.trim().to_string(),
             repo_roots: repo_roots.into_iter().map(PathBuf::from).collect(),
         };
-        config::save_config(&config::config_path(), &cfg).map_err(|e| e.to_string())?;
-        if let Some(t) = token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-            config::set_token(t)?;
-        }
+        persist_settings(
+            &config::config_path(),
+            &cfg,
+            token.as_deref(),
+            config::set_token,
+        )?;
         *lock(&st.config) = cfg;
         Ok(())
     })
-    .await?;
+    .await;
+    // Even on a failed config write the token may already be new.
     *state.jira.lock().await = None;
-    Ok(())
+    saved
 }
 
 #[tauri::command]
@@ -296,10 +385,10 @@ pub async fn get_session_summaries(
 
 /// Explicit rescan (called when a task panel opens).
 #[tauri::command]
-pub async fn refresh_sessions(state: Shared<'_>) -> Result<(), CmdError> {
+pub async fn refresh_sessions(app: AppHandle, state: Shared<'_>) -> Result<(), CmdError> {
     let st = state.inner().clone();
     blocking(move || {
-        refresh_index(&st);
+        refresh_index(&app, &st);
         Ok(())
     })
     .await
@@ -333,12 +422,8 @@ pub async fn create_worktree_and_start(
     expected_plan: WorktreePlan,
 ) -> Result<String, CmdError> {
     blocking(move || {
-        safe_component(&key)?;
         let repo = repo_from_path(&repo_path)?;
-        let plan = worktree::plan(&repo, &key, &config::worktrees_root())?;
-        if plan != expected_plan {
-            return Err(CmdError::plan_changed());
-        }
+        let plan = checked_plan(&repo, &key, &config::worktrees_root(), &expected_plan)?;
         let path = worktree::create(&repo, &plan, base.as_deref())?;
         let id = uuid::Uuid::new_v4().to_string();
         launch::launch(&launch::new_command(
@@ -366,10 +451,14 @@ pub async fn start_session(key: String, summary: String, repo: String) -> Result
 }
 
 #[tauri::command]
-pub async fn resume_session(state: Shared<'_>, session_id: String) -> Result<(), CmdError> {
+pub async fn resume_session(
+    app: AppHandle,
+    state: Shared<'_>,
+    session_id: String,
+) -> Result<(), CmdError> {
     let st = state.inner().clone();
     blocking(move || {
-        refresh_index(&st);
+        refresh_index(&app, &st);
         let cwd = resolve_resume(&lock(&st.index), &session_id)?;
         Ok(launch::launch(&launch::resume_command(&cwd, &session_id))?)
     })
@@ -387,8 +476,9 @@ pub async fn open_in_jira(app: AppHandle, state: Shared<'_>, key: String) -> Res
 
 // ---- background indexing ----
 
-/// Watches `~/.claude/projects`; after a 500 ms quiet period refreshes the
-/// index and emits `sessions-changed`. Silently skipped if the dir is absent.
+/// Watches `~/.claude/projects`; after a 500 ms quiet period (at most 2 s
+/// after the first event of a burst) refreshes the index, which emits
+/// `sessions-changed`. Silently skipped if the dir is absent.
 pub fn start_watcher(app: AppHandle, state: Arc<AppState>) {
     use notify::{RecursiveMode, Watcher};
     use std::sync::mpsc;
@@ -410,10 +500,8 @@ pub fn start_watcher(app: AppHandle, state: Arc<AppState>) {
     std::thread::spawn(move || {
         let _watcher = watcher; // keep alive for the thread's lifetime
         while rx.recv().is_ok() {
-            while rx.recv_timeout(Duration::from_millis(500)).is_ok() {}
-            if refresh_index(&state) {
-                let _ = app.emit("sessions-changed", ());
-            }
+            wait_burst(&rx, Duration::from_millis(500), Duration::from_secs(2));
+            refresh_index(&app, &state);
         }
     });
 }
@@ -422,12 +510,9 @@ pub fn start_watcher(app: AppHandle, state: Arc<AppState>) {
 /// could not start earlier (e.g. `~/.claude/projects` did not exist yet).
 pub fn on_focus(app: AppHandle, state: Arc<AppState>) {
     std::thread::spawn(move || {
-        let changed = refresh_index(&state);
+        refresh_index(&app, &state);
         if !state.watching.load(Ordering::SeqCst) {
-            start_watcher(app.clone(), state);
-        }
-        if changed {
-            let _ = app.emit("sessions-changed", ());
+            start_watcher(app, state);
         }
     });
 }
@@ -491,5 +576,204 @@ mod tests {
             resolve_resume(&idx, "id").unwrap_err(),
             "Папка сессии удалена"
         );
+    }
+
+    fn session_file(projects: &Path, cwd: &Path, id: &str) -> PathBuf {
+        let proj = projects.join(sessions::encode_project_name(cwd));
+        fs::create_dir_all(&proj).unwrap();
+        let line = format!(
+            "{{\"type\":\"user\",\"sessionId\":\"{id}\",\"cwd\":{},\"timestamp\":\"2026-01-01T10:00:00.000Z\",\"message\":{{\"content\":\"hi\"}}}}\n",
+            serde_json::to_string(&cwd.to_string_lossy()).unwrap()
+        );
+        let p = proj.join(format!("{id}.jsonl"));
+        fs::write(&p, line).unwrap();
+        p
+    }
+
+    #[test]
+    fn refresh_notifies_only_on_change() {
+        let t = tempfile::tempdir().unwrap();
+        let wt = t.path().join("worktrees");
+        let projects = t.path().join("projects");
+        let st = AppState::for_tests(wt.clone());
+        let notified = std::cell::Cell::new(0);
+        let refresh = || {
+            refresh_with(
+                &st,
+                |stamps| sessions::scan(&projects, &st.worktrees, stamps),
+                || notified.set(notified.get() + 1),
+            )
+        };
+        assert!(!refresh());
+        assert_eq!(notified.get(), 0);
+        let f = session_file(&projects, &wt.join("K-1/r"), "a");
+        assert!(refresh());
+        assert_eq!(notified.get(), 1);
+        assert!(!refresh());
+        assert_eq!(notified.get(), 1);
+        fs::remove_file(f).unwrap();
+        assert!(refresh());
+        assert_eq!(notified.get(), 2);
+    }
+
+    #[test]
+    fn refreshes_are_serialized_across_scan_and_apply() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let t = tempfile::tempdir().unwrap();
+        let wt = t.path().join("worktrees");
+        let projects = t.path().join("projects");
+        session_file(&projects, &wt.join("K-1/r"), "a");
+        let st = Arc::new(AppState::for_tests(wt));
+        let (in_scan_tx, in_scan_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let a = {
+            let (st, projects) = (st.clone(), projects.clone());
+            std::thread::spawn(move || {
+                refresh_with(
+                    &st,
+                    |stamps| {
+                        let scan = sessions::scan(&projects, &st.worktrees, stamps);
+                        in_scan_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        scan
+                    },
+                    || {},
+                )
+            })
+        };
+        in_scan_rx.recv().unwrap();
+        // A is between scan and apply; B must not snapshot until A applied.
+        let b = {
+            let (st, projects) = (st.clone(), projects.clone());
+            std::thread::spawn(move || {
+                let mut seen = 0;
+                let changed = refresh_with(
+                    &st,
+                    |stamps| {
+                        seen = stamps.len();
+                        sessions::scan(&projects, &st.worktrees, stamps)
+                    },
+                    || {},
+                );
+                (seen, changed)
+            })
+        };
+        std::thread::sleep(Duration::from_millis(150));
+        release_tx.send(()).unwrap();
+        assert!(a.join().unwrap());
+        assert_eq!(b.join().unwrap(), (1, false));
+    }
+
+    #[test]
+    fn wait_burst_caps_a_continuous_burst() {
+        use std::time::{Duration, Instant};
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let sender = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let _ = tx.send(());
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            })
+        };
+        let start = Instant::now();
+        wait_burst(&rx, Duration::from_millis(200), Duration::from_millis(600));
+        let took = start.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        sender.join().unwrap();
+        assert!(took >= Duration::from_millis(600), "{took:?}");
+        assert!(took < Duration::from_millis(1500), "{took:?}");
+    }
+
+    #[test]
+    fn wait_burst_ends_after_quiet_period_or_on_close() {
+        use std::time::{Duration, Instant};
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let start = Instant::now();
+        wait_burst(&rx, Duration::from_millis(100), Duration::from_secs(10));
+        let took = start.elapsed();
+        assert!(took >= Duration::from_millis(100), "{took:?}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        drop(tx);
+        let start = Instant::now();
+        wait_burst(&rx, Duration::from_secs(5), Duration::from_secs(10));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn checked_plan_refuses_a_changed_plan() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("wt");
+        let repo = Repo {
+            name: "a".into(),
+            path: t.path().join("a"),
+        };
+        fs::create_dir_all(&repo.path).unwrap();
+        git(&repo.path, &["init", "-b", "master"]);
+        git(&repo.path, &["commit", "--allow-empty", "-m", "init"]);
+        let confirmed = worktree::plan(&repo, "K-1", &root).unwrap();
+        assert!(matches!(confirmed, WorktreePlan::AddNewBranch { .. }));
+        assert_eq!(
+            checked_plan(&repo, "K-1", &root, &confirmed).unwrap(),
+            confirmed
+        );
+        assert_eq!(
+            checked_plan(&repo, "..", &root, &confirmed)
+                .unwrap_err()
+                .code,
+            "error"
+        );
+        git(&repo.path, &["branch", "K-1"]);
+        assert!(matches!(
+            worktree::plan(&repo, "K-1", &root).unwrap(),
+            WorktreePlan::AddExistingBranch { .. }
+        ));
+        assert_eq!(
+            checked_plan(&repo, "K-1", &root, &confirmed).unwrap_err(),
+            CmdError::plan_changed()
+        );
+        assert!(!root.join("K-1").exists());
+    }
+
+    #[test]
+    fn persist_settings_writes_token_before_config() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("config.toml");
+        let cfg = Config {
+            jira_url: "https://jira.example".into(),
+            repo_roots: vec![],
+        };
+        let err = persist_settings(&path, &cfg, Some(" t "), |_| Err("denied".into()));
+        assert_eq!(err.unwrap_err(), "denied");
+        assert!(!path.exists());
+
+        let got = std::cell::RefCell::new(None);
+        persist_settings(&path, &cfg, Some(" t "), |t| {
+            assert!(!path.exists(), "config written before token");
+            *got.borrow_mut() = Some(t.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got.borrow().as_deref(), Some("t"));
+        assert_eq!(config::load_config(&path), cfg);
+
+        for token in [None, Some("  ")] {
+            persist_settings(&path, &cfg, token, |_| panic!("token must not be set")).unwrap();
+        }
     }
 }

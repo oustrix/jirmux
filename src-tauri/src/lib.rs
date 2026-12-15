@@ -36,6 +36,7 @@ pub fn run() {
             commands::save_settings,
             commands::get_board,
             commands::get_task_sessions,
+            commands::get_session_summaries,
             commands::refresh_sessions,
             commands::list_repos,
             commands::plan_worktree,

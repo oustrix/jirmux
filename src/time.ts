@@ -1,3 +1,7 @@
+const LOCALE = "ru-RU";
+
+export const hhmmss = (d: Date) => d.toLocaleTimeString(LOCALE, { hour12: false });
+
 export function relativeTime(iso: string | null, now: Date = new Date()): string {
   if (!iso) return "";
   const t = new Date(iso).getTime();
@@ -11,5 +15,5 @@ export function relativeTime(iso: string | null, now: Date = new Date()): string
   const d = Math.floor(h / 24);
   if (d === 1) return "вчера";
   if (d < 30) return `${d} дн назад`;
-  return new Date(t).toLocaleDateString("ru-RU");
+  return new Date(t).toLocaleDateString(LOCALE);
 }

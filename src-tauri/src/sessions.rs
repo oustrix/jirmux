@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
@@ -19,14 +19,11 @@ const PREVIEW_MAX: usize = 200;
 
 /// `~/.claude/projects`
 pub fn projects_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_default()
-        .join(".claude")
-        .join("projects")
+    crate::config::home_dir().join(".claude").join("projects")
 }
 
 /// Returns the text of a "meaningful" user message, if the record is one.
-fn user_text(v: &serde_json::Value) -> Option<String> {
+fn user_text(v: &serde_json::Value) -> Option<&str> {
     if v.get("type")?.as_str()? != "user"
         || v.get("isSidechain").and_then(|x| x.as_bool()) == Some(true)
     {
@@ -37,7 +34,7 @@ fn user_text(v: &serde_json::Value) -> Option<String> {
     }
     let content = v.get("message")?.get("content")?;
     let text = match content {
-        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::String(s) => s.as_str(),
         serde_json::Value::Array(items) => {
             if items
                 .iter()
@@ -50,7 +47,6 @@ fn user_text(v: &serde_json::Value) -> Option<String> {
                 .find(|i| i.get("type").and_then(|t| t.as_str()) == Some("text"))?
                 .get("text")?
                 .as_str()?
-                .to_string()
         }
         _ => return None,
     };
@@ -112,15 +108,30 @@ pub fn parse_session_file(path: &Path) -> Option<SessionMeta> {
     })
 }
 
-/// The worktrees root as given plus its canonical form (when different).
-pub fn root_forms(root: &Path) -> Vec<PathBuf> {
-    let mut v = vec![root.to_path_buf()];
-    if let Ok(c) = std::fs::canonicalize(root)
-        && c != root
-    {
-        v.push(c);
+/// The worktrees root with its derived forms, computed once: the root as
+/// given plus its canonical form (when different), and the encoded
+/// project-dir name prefix of each.
+pub struct WorktreeRoot {
+    pub path: PathBuf,
+    forms: Vec<PathBuf>,
+    prefixes: Vec<String>,
+}
+
+impl WorktreeRoot {
+    pub fn new(path: PathBuf) -> Self {
+        let mut forms = vec![path.clone()];
+        if let Ok(c) = std::fs::canonicalize(&path)
+            && c != path
+        {
+            forms.push(c);
+        }
+        let prefixes = forms.iter().map(|r| encode_project_name(r)).collect();
+        WorktreeRoot {
+            path,
+            forms,
+            prefixes,
+        }
     }
-    v
 }
 
 /// Claude Code's project-dir name for a cwd: every non-alphanumeric char
@@ -145,6 +156,7 @@ pub fn link(cwd: &Path, roots: &[PathBuf]) -> Option<(String, String)> {
     ))
 }
 
+type Stamp = (SystemTime, u64);
 type CacheEntry = (SystemTime, u64, Option<SessionMeta>);
 
 #[derive(Default)]
@@ -152,45 +164,76 @@ pub struct SessionIndex {
     cache: HashMap<PathBuf, CacheEntry>,
 }
 
-impl SessionIndex {
-    /// Re-reads only files whose mtime/size changed; drops vanished files.
-    /// Only project dirs whose name starts with the encoded worktrees root
-    /// are scanned (sessions elsewhere are never shown anyway).
-    pub fn refresh(&mut self, projects_dir: &Path, worktrees_root: &Path) {
-        let prefixes: Vec<String> = root_forms(worktrees_root)
-            .iter()
-            .map(|r| encode_project_name(r))
-            .collect();
-        let mut seen: Vec<PathBuf> = Vec::new();
-        if let Ok(dirs) = std::fs::read_dir(projects_dir) {
-            for d in dirs.flatten() {
-                let name = d.file_name().to_string_lossy().into_owned();
-                if !prefixes.iter().any(|p| name.starts_with(p.as_str())) {
-                    continue;
-                }
-                let Ok(files) = std::fs::read_dir(d.path()) else {
-                    continue;
-                };
-                for f in files.flatten() {
-                    let p = f.path();
-                    if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                        continue;
-                    }
-                    let Ok(md) = f.metadata() else { continue };
-                    if !md.is_file() {
-                        continue;
-                    }
-                    let stamp = (md.modified().unwrap_or(SystemTime::UNIX_EPOCH), md.len());
-                    let fresh = matches!(self.cache.get(&p), Some((m, s, _)) if (*m, *s) == stamp);
-                    if !fresh {
-                        let meta = parse_session_file(&p);
-                        self.cache.insert(p.clone(), (stamp.0, stamp.1, meta));
-                    }
-                    seen.push(p);
-                }
-            }
+/// Result of scanning the disk without holding the index: every live session
+/// file, plus the entries that had to be (re)parsed.
+pub struct Scan {
+    seen: HashSet<PathBuf>,
+    parsed: Vec<(PathBuf, CacheEntry)>,
+}
+
+/// Re-reads only files whose stamp (mtime/size) differs from `stamps`.
+/// Only project dirs whose name starts with the encoded worktrees root
+/// are scanned (sessions elsewhere are never shown anyway).
+pub fn scan(projects_dir: &Path, root: &WorktreeRoot, stamps: &HashMap<PathBuf, Stamp>) -> Scan {
+    let mut out = Scan {
+        seen: HashSet::new(),
+        parsed: Vec::new(),
+    };
+    let Ok(dirs) = std::fs::read_dir(projects_dir) else {
+        return out;
+    };
+    for d in dirs.flatten() {
+        let name = d.file_name().to_string_lossy().into_owned();
+        if !root.prefixes.iter().any(|p| name.starts_with(p.as_str())) {
+            continue;
         }
-        self.cache.retain(|p, _| seen.contains(p));
+        let Ok(files) = std::fs::read_dir(d.path()) else {
+            continue;
+        };
+        for f in files.flatten() {
+            let p = f.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Ok(md) = f.metadata() else { continue };
+            if !md.is_file() {
+                continue;
+            }
+            let stamp = (md.modified().unwrap_or(SystemTime::UNIX_EPOCH), md.len());
+            if stamps.get(&p) != Some(&stamp) {
+                let meta = parse_session_file(&p);
+                out.parsed.push((p.clone(), (stamp.0, stamp.1, meta)));
+            }
+            out.seen.insert(p);
+        }
+    }
+    out
+}
+
+impl SessionIndex {
+    /// Current (mtime, size) of every cached file; a cheap snapshot to take
+    /// under the lock before `scan`.
+    pub fn stamps(&self) -> HashMap<PathBuf, Stamp> {
+        self.cache
+            .iter()
+            .map(|(p, (m, s, _))| (p.clone(), (*m, *s)))
+            .collect()
+    }
+
+    /// Merges a scan; returns whether anything was inserted, re-parsed or removed.
+    pub fn apply(&mut self, scan: Scan) -> bool {
+        let mut changed = !scan.parsed.is_empty();
+        self.cache.extend(scan.parsed);
+        let before = self.cache.len();
+        self.cache.retain(|p, _| scan.seen.contains(p));
+        changed |= self.cache.len() != before;
+        changed
+    }
+
+    /// Scan + apply in one step (holds `&mut self` throughout).
+    pub fn refresh(&mut self, projects_dir: &Path, root: &WorktreeRoot) -> bool {
+        let scan = scan(projects_dir, root, &self.stamps());
+        self.apply(scan)
     }
 
     pub fn find_session(&self, id: &str) -> Option<&SessionMeta> {
@@ -200,9 +243,9 @@ impl SessionIndex {
             .find(|m| m.id == id)
     }
 
-    pub fn for_task(&self, key: &str, worktrees_root: &Path) -> Vec<(String, Vec<SessionMeta>)> {
+    pub fn for_task(&self, key: &str, root: &WorktreeRoot) -> Vec<(String, Vec<SessionMeta>)> {
+        let worktrees_root = &root.path;
         let mut groups: HashMap<String, Vec<SessionMeta>> = HashMap::new();
-        let roots = root_forms(worktrees_root);
         if let Ok(rd) = std::fs::read_dir(worktrees_root.join(key)) {
             for e in rd.flatten() {
                 if e.path().is_dir() {
@@ -214,7 +257,7 @@ impl SessionIndex {
         }
         for (_, _, meta) in self.cache.values() {
             let Some(m) = meta else { continue };
-            let Some((k, repo)) = link(&m.cwd, &roots) else {
+            let Some((k, repo)) = link(&m.cwd, &root.forms) else {
                 continue;
             };
             if k == key && worktrees_root.join(key).join(&repo).is_dir() {
@@ -346,8 +389,11 @@ mod tests {
             &session_line("a", &other, "2026-01-01T00:00:00Z"),
         );
         let mut idx = SessionIndex::default();
-        idx.refresh(&proj, &root);
-        assert!(idx.for_task("ALFAIAAS-6675", &root).is_empty());
+        idx.refresh(&proj, &WorktreeRoot::new(root.clone()));
+        assert!(
+            idx.for_task("ALFAIAAS-6675", &WorktreeRoot::new(root.clone()))
+                .is_empty()
+        );
         let roots = [root.clone()];
         assert_eq!(link(&root.join("ALFAIAAS-6675"), &roots), None);
         assert_eq!(link(Path::new("/elsewhere"), &roots), None);
@@ -389,8 +435,8 @@ mod tests {
             &session_line("d", &gone, "2026-01-09T00:00:00Z"),
         );
         let mut idx = SessionIndex::default();
-        idx.refresh(&proj, &root);
-        let g = idx.for_task("K-1", &root);
+        idx.refresh(&proj, &WorktreeRoot::new(root.clone()));
+        let g = idx.for_task("K-1", &WorktreeRoot::new(root.clone()));
         let names: Vec<&str> = g.iter().map(|(r, _)| r.as_str()).collect();
         assert_eq!(names, vec!["r2", "r1", "empty"]);
         let ids: Vec<&str> = g[0].1.iter().map(|s| s.id.as_str()).collect();
@@ -402,7 +448,7 @@ mod tests {
     fn refresh_reparses_only_changed() {
         let d = tempfile::tempdir().unwrap();
         let cwd = Path::new("/w/K/r");
-        let wroot = Path::new("/w");
+        let wr = WorktreeRoot::new(PathBuf::from("/w"));
         let proj = d.path().join("proj");
         let pd = proj.join(encode_project_name(cwd));
         let a = write(
@@ -416,19 +462,21 @@ mod tests {
             &session_line("b", cwd, "2026-01-01T00:00:00Z"),
         );
         let mut idx = SessionIndex::default();
-        idx.refresh(&proj, wroot);
+        assert!(idx.refresh(&proj, &wr));
+        assert!(!idx.refresh(&proj, &wr));
         let before_b = idx.cache.get(&b).unwrap().clone();
         let mut f = fs::OpenOptions::new().append(true).open(&a).unwrap();
         f.write_all(session_line("a", cwd, "2026-02-02T00:00:00Z").as_bytes())
             .unwrap();
         drop(f);
-        idx.refresh(&proj, wroot);
+        assert!(idx.refresh(&proj, &wr));
         let ma = idx.cache.get(&a).unwrap().2.clone().unwrap();
         assert_eq!(ma.user_messages, 2);
         assert_eq!(ma.last_activity.as_deref(), Some("2026-02-02T00:00:00Z"));
         assert_eq!(idx.cache.get(&b).unwrap(), &before_b);
         fs::remove_file(&b).unwrap();
-        idx.refresh(&proj, wroot);
+        assert!(idx.refresh(&proj, &wr));
+        assert!(!idx.refresh(&proj, &wr));
         assert!(!idx.cache.contains_key(&b));
     }
 
@@ -450,7 +498,7 @@ mod tests {
             &session_line("b", &mine, "2026-01-01T00:00:00Z"),
         );
         let mut idx = SessionIndex::default();
-        idx.refresh(&proj, &root);
+        idx.refresh(&proj, &WorktreeRoot::new(root.clone()));
         assert!(idx.cache.contains_key(&good));
         assert!(!idx.cache.contains_key(&foreign));
     }

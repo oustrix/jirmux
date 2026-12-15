@@ -47,7 +47,7 @@ export default function ConfirmWorktree({ plan, busy, onConfirm, onClose }: Prop
   return (
     <div className="confirm">
       <p>{text}</p>
-      {plan.kind === "AddNewBranch" && needsBase && (
+      {needsBase && (
         <select value={base} onChange={(e) => setBase(e.target.value)}>
           <option value="">Выберите базовую ветку…</option>
           {plan.local_branches.map((b) => (

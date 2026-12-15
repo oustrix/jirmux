@@ -1,18 +1,18 @@
 import { toColumns } from "../board";
-import type { Board as BoardData, Issue } from "../api";
+import type { Board as BoardData, Issue, SessionSummary } from "../api";
+import { hhmmss } from "../time";
 import TaskCard from "./TaskCard";
 
 interface Props {
   board: BoardData;
   error: string | null;
+  summaries: Record<string, SessionSummary>;
   lastOk: Date | null;
   selectedKey: string | null;
   onSelect: (issue: Issue) => void;
   onRefresh: () => void;
   onOpenSettings: () => void;
 }
-
-const hhmmss = (d: Date) => d.toLocaleTimeString("ru-RU", { hour12: false });
 
 export default function Board(p: Props) {
   const columns = toColumns(p.board.issues);
@@ -51,6 +51,8 @@ export default function Board(p: Props) {
                   key={i.key}
                   issue={i}
                   selected={p.selectedKey === i.key}
+                  count={p.summaries[i.key]?.count ?? 0}
+                  latest={p.summaries[i.key]?.latest ?? null}
                   onSelect={p.onSelect}
                 />
               ))}

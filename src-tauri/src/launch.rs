@@ -1,3 +1,4 @@
+use crate::config;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -42,13 +43,10 @@ pub fn find_rex(candidates: &[PathBuf]) -> Option<PathBuf> {
 /// (the app may be started from Finder with a minimal PATH), then well-known
 /// install locations.
 fn default_rex_candidates() -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).map(|d| d.join("rex")).collect())
-        .unwrap_or_default();
-    out.push(PathBuf::from("/usr/local/bin/rex"));
-    out.push(PathBuf::from("/opt/homebrew/bin/rex"));
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-    out.push(home.join(
+    let mut out: Vec<PathBuf> = std::env::split_paths(&config::augmented_path())
+        .map(|d| d.join("rex"))
+        .collect();
+    out.push(config::home_dir().join(
         "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
     ));
     out
@@ -67,6 +65,7 @@ pub fn launch(shell_cmd: &str) -> Result<(), String> {
     let rex = find_rex(&default_rex_candidates())
         .ok_or_else(|| "Не найден rex: установите Rex или добавьте его в PATH".to_string())?;
     let output = Command::new(&rex)
+        .env("PATH", config::augmented_path())
         .args(["run", "--interactive", "--", "zsh", "-lc", shell_cmd])
         .output()
         .map_err(|e| format!("Не удалось запустить rex ({}): {e}", rex.display()))?;
@@ -83,7 +82,6 @@ pub fn launch(shell_cmd: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
-
 mod tests {
     use super::*;
 

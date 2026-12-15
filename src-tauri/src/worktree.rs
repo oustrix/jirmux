@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,7 +9,7 @@ pub struct Repo {
     pub path: PathBuf,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind")]
 pub enum WorktreePlan {
     Reuse {
@@ -31,16 +31,9 @@ pub enum WorktreePlan {
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    // Finder-launched apps get a minimal PATH; hooks may need Homebrew tools.
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut dirs = vec![
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-    ];
-    dirs.extend(std::env::split_paths(&path));
-    let path = std::env::join_paths(dirs).unwrap_or(path);
+    // Hooks may need Homebrew tools, absent from a Finder-launched PATH.
     Command::new("git")
-        .env("PATH", path)
+        .env("PATH", crate::config::augmented_path())
         .arg("-C")
         .arg(repo)
         .args(args)
@@ -76,16 +69,6 @@ pub fn list_repos(roots: &[PathBuf]) -> Vec<Repo> {
     }
     repos.sort_by(|a, b| a.name.cmp(&b.name));
     repos
-}
-
-/// Variant name as the frontend sees it (`kind` tag).
-pub fn plan_kind(plan: &WorktreePlan) -> &'static str {
-    match plan {
-        WorktreePlan::Reuse { .. } => "Reuse",
-        WorktreePlan::AddExistingBranch { .. } => "AddExistingBranch",
-        WorktreePlan::AddNewBranch { .. } => "AddNewBranch",
-        WorktreePlan::Conflict { .. } => "Conflict",
-    }
 }
 
 /// (path, branch ref) of every entry in `git worktree list --porcelain`.

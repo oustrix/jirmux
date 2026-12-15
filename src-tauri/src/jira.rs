@@ -262,7 +262,7 @@ impl JiraClient {
     }
 
     pub async fn sprint_field_id(&self) -> Result<String, JiraError> {
-        if let Some(id) = self.sprint_field.lock().unwrap().clone() {
+        if let Some(id) = crate::config::lock(&self.sprint_field).clone() {
             return Ok(id);
         }
         let v = self
@@ -276,7 +276,7 @@ impl JiraClient {
             .and_then(|f| f["id"].as_str())
             .ok_or_else(|| JiraError::Parse("поле Sprint не найдено".into()))?
             .to_string();
-        *self.sprint_field.lock().unwrap() = Some(id.clone());
+        *crate::config::lock(&self.sprint_field) = Some(id.clone());
         Ok(id)
     }
 

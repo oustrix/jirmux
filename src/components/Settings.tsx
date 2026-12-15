@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { getSettings, saveSettings } from "../api";
+import { getSettings, saveSettings, type Settings as SettingsDto } from "../api";
+import { toApiError } from "../errors";
 
 interface Props {
   onSaved: () => void;
@@ -7,11 +8,10 @@ interface Props {
 }
 
 export default function Settings({ onSaved, onClose }: Props) {
-  const [loaded, setLoaded] = useState(false);
+  const [initial, setInitial] = useState<SettingsDto | null>(null);
   const [jiraUrl, setJiraUrl] = useState("");
   const [roots, setRoots] = useState<string[]>([]);
   const [token, setToken] = useState("");
-  const [hasToken, setHasToken] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -22,13 +22,12 @@ export default function Settings({ onSaved, onClose }: Props) {
         if (!alive) return;
         setJiraUrl(s.jira_url);
         setRoots(s.repo_roots);
-        setHasToken(s.has_token);
-        setLoaded(true);
+        setInitial(s);
       })
       .catch((e) => {
         if (!alive) return;
-        setError(String(e));
-        setLoaded(true);
+        setError(toApiError(e).message);
+        setInitial({ jira_url: "", repo_roots: [], has_token: false });
       });
     return () => {
       alive = false;
@@ -37,6 +36,8 @@ export default function Settings({ onSaved, onClose }: Props) {
 
   const setRoot = (i: number, v: string) =>
     setRoots((r) => r.map((x, j) => (j === i ? v : x)));
+
+  const hasToken = initial?.has_token ?? false;
 
   const save = async () => {
     const url = jiraUrl.trim();
@@ -59,12 +60,13 @@ export default function Settings({ onSaved, onClose }: Props) {
       );
       onSaved();
     } catch (e) {
-      setError(String(e));
+      setError(toApiError(e).message);
+    } finally {
       setSaving(false);
     }
   };
 
-  if (!loaded) return <div className="placeholder">Загрузка…</div>;
+  if (!initial) return <div className="placeholder">Загрузка…</div>;
 
   return (
     <div className="settings">

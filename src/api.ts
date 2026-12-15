@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { toApiError } from "./errors";
 
 export interface Sprint {
   id: number;
@@ -55,57 +56,70 @@ export type WorktreePlan =
     }
   | { kind: "Conflict"; reason: string };
 
+export interface SessionSummary {
+  count: number;
+  latest: string | null;
+}
+
 export interface Settings {
   jira_url: string;
   repo_roots: string[];
   has_token: boolean;
 }
 
-export const getBoard = () => invoke<Board>("get_board");
+/** Every command rejects with a normalized `{code, message}` (see errors.ts). */
+function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  return invoke<T>(cmd, args).catch((e) => {
+    throw toApiError(e);
+  });
+}
+
+export const getBoard = () => call<Board>("get_board");
 
 export const getTaskSessions = (key: string) =>
-  invoke<RepoSessions[]>("get_task_sessions", { key });
+  call<RepoSessions[]>("get_task_sessions", { key });
 
-export const refreshSessions = () => invoke<void>("refresh_sessions");
+export const getSessionSummaries = (keys: string[]) =>
+  call<Record<string, SessionSummary>>("get_session_summaries", { keys });
 
-export const listRepos = () => invoke<Repo[]>("list_repos");
+export const refreshSessions = () => call<void>("refresh_sessions");
+
+export const listRepos = () => call<Repo[]>("list_repos");
 
 export const planWorktree = (key: string, repoPath: string) =>
-  invoke<WorktreePlan>("plan_worktree", { key, repoPath });
+  call<WorktreePlan>("plan_worktree", { key, repoPath });
 
 export const createWorktreeAndStart = (
   key: string,
   summary: string,
   repoPath: string,
   base: string | undefined,
-  expectedKind: WorktreePlan["kind"],
+  expectedPlan: WorktreePlan,
 ) =>
-  invoke<string>("create_worktree_and_start", {
+  call<string>("create_worktree_and_start", {
     key,
     summary,
     repoPath,
     base: base ?? null,
-    expectedKind,
+    expectedPlan,
   });
 
-export const PLAN_CHANGED = "План изменился, подтвердите ещё раз";
-
 export const startSession = (key: string, summary: string, repo: string) =>
-  invoke<void>("start_session", { key, summary, repo });
+  call<void>("start_session", { key, summary, repo });
 
 export const resumeSession = (sessionId: string) =>
-  invoke<void>("resume_session", { sessionId });
+  call<void>("resume_session", { sessionId });
 
-export const openInJira = (key: string) => invoke<void>("open_in_jira", { key });
+export const openInJira = (key: string) => call<void>("open_in_jira", { key });
 
-export const getSettings = () => invoke<Settings>("get_settings");
+export const getSettings = () => call<Settings>("get_settings");
 
 export const saveSettings = (
   jiraUrl: string,
   repoRoots: string[],
   token?: string,
 ) =>
-  invoke<void>("save_settings", {
+  call<void>("save_settings", {
     jiraUrl,
     repoRoots,
     token: token ?? null,

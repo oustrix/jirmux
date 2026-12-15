@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { toApiError, type ApiError } from "./errors";
 
 export function usePoll<T>(
   fn: () => Promise<T>,
   intervalMs: number,
 ): {
   data: T | null;
-  error: string | null;
+  error: ApiError | null;
   lastOk: Date | null;
   refresh: () => void;
 } {
   const [data, setData] = useState<T | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<ApiError | null>(null);
   const [lastOk, setLastOk] = useState<Date | null>(null);
   const fnRef = useRef(fn);
   fnRef.current = fn;
@@ -28,7 +29,7 @@ export function usePoll<T>(
       setLastOk(new Date());
     } catch (e) {
       if (!alive.current) return;
-      setError(String(e));
+      setError(toApiError(e));
     } finally {
       inFlight.current = false;
     }

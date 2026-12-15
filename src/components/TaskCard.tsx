@@ -1,46 +1,17 @@
-import { useCallback, useEffect, useState } from "react";
-import { getTaskSessions, onSessionsChanged, type Issue } from "../api";
+import { memo } from "react";
+import type { Issue } from "../api";
 import { relativeTime } from "../time";
 
 interface Props {
   issue: Issue;
   selected: boolean;
+  count: number;
+  latest: string | null;
   onSelect: (issue: Issue) => void;
 }
 
-export default function TaskCard({ issue, selected, onSelect }: Props) {
-  const [info, setInfo] = useState<{ count: number; latest: string | null } | null>(
-    null,
-  );
-
-  const load = useCallback(() => {
-    getTaskSessions(issue.key)
-      .then((groups) => {
-        const all = groups.flatMap((g) => g.sessions);
-        const latest = all.reduce<string | null>(
-          (m, s) =>
-            s.last_activity && (!m || s.last_activity > m) ? s.last_activity : m,
-          null,
-        );
-        setInfo({ count: all.length, latest });
-      })
-      .catch(() => {});
-  }, [issue.key]);
-
-  useEffect(() => {
-    load();
-    let unlisten: (() => void) | undefined;
-    let cancelled = false;
-    onSessionsChanged(load)
-      .then((u) => (cancelled ? u() : (unlisten = u)))
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-      unlisten?.();
-    };
-  }, [load]);
-
-  const when = info?.latest ? relativeTime(info.latest) : "";
+export default memo(function TaskCard({ issue, selected, count, latest, onSelect }: Props) {
+  const when = latest ? relativeTime(latest) : "";
   return (
     <button
       type="button"
@@ -53,15 +24,15 @@ export default function TaskCard({ issue, selected, onSelect }: Props) {
         <span>{issue.issue_type}</span>
         {issue.priority && <span>{issue.priority}</span>}
       </div>
-      {info && info.count > 0 && (
+      {count > 0 && (
         <div className="badge">
-          {info.count} {plural(info.count)}
+          {count} {plural(count)}
           {when && ` · ${when}`}
         </div>
       )}
     </button>
   );
-}
+});
 
 function plural(n: number): string {
   const m10 = n % 10;

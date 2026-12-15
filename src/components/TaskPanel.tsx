@@ -2,9 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   createWorktreeAndStart,
   getTaskSessions,
-  onSessionsChanged,
   openInJira,
-  PLAN_CHANGED,
   planWorktree,
   refreshSessions,
   resumeSession,
@@ -14,6 +12,8 @@ import {
   type RepoSessions,
   type WorktreePlan,
 } from "../api";
+import { toApiError } from "../errors";
+import { useSessionsChanged } from "../useSessionsChanged";
 import { pushRecent } from "../recentRepos";
 import { relativeTime } from "../time";
 import ConfirmWorktree from "./ConfirmWorktree";
@@ -47,27 +47,15 @@ export default function TaskPanel({ issue, onClose }: Props) {
     setLoading(true);
     getTaskSessions(key)
       .then((g) => alive.current && id === reqId.current && setGroups(g))
-      .catch((e) => alive.current && id === reqId.current && setError(String(e)))
+      .catch((e) => alive.current && id === reqId.current && setError(toApiError(e).message))
       .finally(() => alive.current && id === reqId.current && setLoading(false));
   }, [key]);
 
   useEffect(() => {
-    setGroups(null);
-    setError(null);
-    setPicking(false);
-    setPending(null);
     // Explicit rescan on open; the watcher keeps the index fresh afterwards.
     refreshSessions().catch(() => {}).finally(load);
-    let unlisten: (() => void) | undefined;
-    let cancelled = false;
-    onSessionsChanged(load)
-      .then((u) => (cancelled ? u() : (unlisten = u)))
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-      unlisten?.();
-    };
-  }, [key, load]);
+  }, [load]);
+  useSessionsChanged(load);
 
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
@@ -87,7 +75,7 @@ export default function TaskPanel({ issue, onClose }: Props) {
       await fn();
       if (alive.current) after?.();
     } catch (e) {
-      if (alive.current) setError(String(e));
+      if (alive.current) setError(toApiError(e).message);
     } finally {
       if (alive.current) setBusy(false);
     }
@@ -105,9 +93,9 @@ export default function TaskPanel({ issue, onClose }: Props) {
     return run(
       async () => {
         try {
-          await createWorktreeAndStart(key, issue.summary, repo.path, base ?? undefined, plan.kind);
+          await createWorktreeAndStart(key, issue.summary, repo.path, base ?? undefined, plan);
         } catch (e) {
-          if (String(e).includes(PLAN_CHANGED)) {
+          if (toApiError(e).code === "plan_changed") {
             // Plan changed under us: re-plan and re-show the dialog.
             const fresh = await planWorktree(key, repo.path);
             if (alive.current) setPending({ repo, plan: fresh });

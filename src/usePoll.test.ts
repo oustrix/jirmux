@@ -22,7 +22,7 @@ describe("usePoll", () => {
       await vi.advanceTimersByTimeAsync(1000);
     });
     expect(result.current.data).toEqual({ n: 1 });
-    expect(result.current.error).toBe("boom");
+    expect(result.current.error).toEqual({ code: "error", message: "boom" });
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1000);

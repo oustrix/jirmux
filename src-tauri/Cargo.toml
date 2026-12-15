@@ -28,7 +28,7 @@ toml = "0.8"
 keyring = { version = "3", features = ["apple-native"] }
 dirs = "5"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
-thiserror = "1"
+thiserror = "2"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 notify = "6"
 uuid = { version = "1.29.3", features = ["v4"] }

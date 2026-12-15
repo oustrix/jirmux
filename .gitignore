@@ -27,3 +27,6 @@ src-tauri/gen/schemas
 
 # revmux review archive
 .revmux/tasks/
+
+# личные настройки Claude Code
+.claude/settings.local.json

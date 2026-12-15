@@ -19,11 +19,13 @@ npm run tauri build    # сборка .app
 
 Готовое приложение: `src-tauri/target/release/bundle/macos/jirmux.app`.
 
-Тесты: `npm test` и `cd src-tauri && cargo test`.
+Все проверки, как в CI: `npm run check` (Biome, `cargo fmt/clippy/test`, `npm test`, сборка фронтенда). Форматирование фронтенда: `npm run format`.
+
+Версии Rust и Node зафиксированы в `rust-toolchain.toml` и `.nvmrc`. TS-типы DTO в `src/bindings` генерирует ts-rs из Rust-структур при `cargo test`: после изменения DTO запустите тесты и закоммитьте обновлённые файлы.
 
 ## Первый запуск
 
-Откроется экран настроек: укажите URL Jira и персональный токен доступа (PAT). Токен хранится только в macOS Keychain (service `jirmux`, account `jira-token`), в файлы не записывается. Настройки можно открыть позже по шестерёнке на доске.
+Откроется экран настроек: укажите URL Jira и персональный токен доступа (PAT). Токен хранится только в macOS Keychain (service `jirmux`, account `jira-token`), в файлы не записывается. Настройки можно открыть позже по Cmd+,. Доска обновляется автоматически каждые 10 секунд.
 
 Если Jira отвечает ошибкой вроде `invalid peer certificate: UnknownIssuer`, её сертификат подписан корпоративным центром, которому macOS не доверяет. Лучше всего доверить его корневой сертификат в системе:
 
@@ -31,7 +33,7 @@ npm run tauri build    # сборка .app
 security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keychain-db <корневой-сертификат>.pem
 ```
 
-Если это невозможно, в настройках есть галочка «Не проверять TLS-сертификат Jira». Она отключает проверку только для запросов jirmux к Jira, но делает соединение уязвимым к подмене.
+Если это невозможно, в настройках есть галочка «Skip Jira TLS certificate verification». Она отключает проверку только для запросов jirmux к Jira, но делает соединение уязвимым к подмене.
 
 ## Где что лежит
 
@@ -51,13 +53,13 @@ security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keych
 
 ## Релизы и обновления
 
-Приложение само проверяет обновления в GitHub Releases `oustrix/jirmux` (при запуске и раз в 6 часов) и ставит их по кнопке в блоке «О приложении». Обновления подписаны ключом Tauri updater.
+Приложение само проверяет обновления в GitHub Releases `oustrix/jirmux` (при запуске и раз в 6 часов) и ставит их по кнопке в блоке «About» в настройках. Обновления подписаны ключом Tauri updater.
 
 - Ключи уже созданы: `~/.tauri/jirmux.key` (приватный, не коммитить) и `~/.tauri/jirmux.key.pub`. Чтобы создать заново: `npm run tauri signer generate -- -w ~/.tauri/jirmux.key`.
 - Публичный ключ лежит в `src-tauri/tauri.conf.json`, поле `plugins.updater.pubkey`. При смене ключа его нужно обновить.
 - В настройках репозитория GitHub (Settings, Secrets and variables, Actions) заведите два секрета: `TAURI_SIGNING_PRIVATE_KEY` (содержимое `~/.tauri/jirmux.key`) и `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (пароль ключа).
 - Релиз: на ветке `main` с чистым деревом выполните `scripts/release.sh X.Y.Z`. Скрипт поднимает версию в `tauri.conf.json`, `package.json` (и lock-файле), `Cargo.toml` (и `Cargo.lock`), коммитит `release vX.Y.Z` и ставит тег `vX.Y.Z`. Он ничего не пушит; затем выполните `git push origin main && git push origin vX.Y.Z`.
-- Что делает CI: `.github/workflows/ci.yml` на push в `main` и на pull request гоняет `npm test`, `npm run build`, `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`. `.github/workflows/release.yml` на тег `v*` собирает подписанное `.app` и публикует релиз с `latest.json` и `.app.tar.gz.sig`.
+- Что делает CI: `.github/workflows/ci.yml` на push в `main` и на pull request гоняет Biome (`npm run lint`), `npm test`, `npm run build`, `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, проверку, что `src/bindings` закоммичены, и аудит зависимостей (`cargo audit`, `npm audit`). Dependabot раз в неделю присылает PR с обновлениями. `.github/workflows/release.yml` на тег `v*` собирает подписанное `.app` и публикует релиз с `latest.json` и `.app.tar.gz.sig`.
 - Обновления получают только сборки, в которые вшит настоящий публичный ключ: старые сборки без него обновиться не смогут.
 - Репозиторий использует SHA-256 (`git rev-parse --show-object-format`), поэтому GitHub должен принимать SHA-256 репозитории, иначе push и Actions работать не будут.
 - Локальный `npm run tauri build` работает без секретов (`createUpdaterArtifacts` выключен); CI включает его через `--config`.

@@ -1,7 +1,6 @@
-export interface ApiError {
-  code: string;
-  message: string;
-}
+import type { ApiError } from "./bindings/ApiError";
+
+export type { ApiError } from "./bindings/ApiError";
 
 /** Normalizes anything a command can reject with into `{code, message}`. */
 export function toApiError(e: unknown): ApiError {

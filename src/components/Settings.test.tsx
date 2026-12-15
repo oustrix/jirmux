@@ -1,5 +1,11 @@
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 const api = vi.hoisted(() => ({
   getSettings: vi.fn(),
@@ -38,14 +44,14 @@ describe("Settings TLS checkbox", () => {
     const onSaved = vi.fn();
     render(<Settings onSaved={onSaved} updater={updater} />);
     const box = (await screen.findByLabelText(
-      "Не проверять TLS-сертификат Jira",
+      "Skip Jira TLS certificate verification",
     )) as HTMLInputElement;
     expect(box.checked).toBe(false);
-    expect(screen.queryByText(/Небезопасно/)).toBeNull();
+    expect(screen.queryByText(/Insecure/)).toBeNull();
 
     fireEvent.click(box);
-    expect(screen.getByText(/Небезопасно/)).toBeTruthy();
-    fireEvent.click(screen.getByText("Сохранить"));
+    expect(screen.getByText(/Insecure/)).toBeTruthy();
+    fireEvent.click(screen.getByText("Save"));
 
     await waitFor(() => expect(onSaved).toHaveBeenCalled());
     expect(api.saveSettings).toHaveBeenCalledWith(
@@ -60,10 +66,10 @@ describe("Settings TLS checkbox", () => {
     loaded(true);
     render(<Settings onSaved={vi.fn()} updater={updater} />);
     const box = (await screen.findByLabelText(
-      "Не проверять TLS-сертификат Jira",
+      "Skip Jira TLS certificate verification",
     )) as HTMLInputElement;
     expect(box.checked).toBe(true);
-    fireEvent.click(screen.getByText("Сохранить"));
+    fireEvent.click(screen.getByText("Save"));
     await waitFor(() =>
       expect(api.saveSettings).toHaveBeenCalledWith(
         "https://jira.example",

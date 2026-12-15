@@ -1,16 +1,20 @@
 use serde::{Serialize, Serializer};
 use std::sync::Mutex;
 use std::time::Duration;
+use ts_rs::TS;
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
 pub struct Sprint {
+    #[ts(type = "number")]
     pub id: i64,
     pub name: String,
     pub state: String,
     pub start_date: Option<String>,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
 pub struct Issue {
     pub key: String,
     pub summary: String,
@@ -21,7 +25,8 @@ pub struct Issue {
     pub sprints: Vec<Sprint>,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, TS)]
+#[ts(export)]
 pub struct Board {
     pub sprint: Option<Sprint>,
     pub issues: Vec<Issue>,
@@ -29,13 +34,13 @@ pub struct Board {
 
 #[derive(Debug, thiserror::Error)]
 pub enum JiraError {
-    #[error("Jira: не авторизован (401)")]
+    #[error("Jira: unauthorized (401)")]
     Unauthorized,
     #[error("Jira: HTTP {0}")]
     Http(u16),
-    #[error("Jira: сеть: {0}")]
+    #[error("Jira: network: {0}")]
     Network(String),
-    #[error("Jira: разбор ответа: {0}")]
+    #[error("Jira: parsing the response: {0}")]
     Parse(String),
 }
 
@@ -287,11 +292,11 @@ impl JiraClient {
             .await?;
         let id = v
             .as_array()
-            .ok_or_else(|| JiraError::Parse("field: ожидался массив".into()))?
+            .ok_or_else(|| JiraError::Parse("field: expected an array".into()))?
             .iter()
             .find(|f| f["schema"]["custom"].as_str() == Some(SPRINT_SCHEMA))
             .and_then(|f| f["id"].as_str())
-            .ok_or_else(|| JiraError::Parse("поле Sprint не найдено".into()))?
+            .ok_or_else(|| JiraError::Parse("Sprint field not found".into()))?
             .to_string();
         *crate::config::lock(&self.sprint_field) = Some(id.clone());
         Ok(id)
@@ -308,7 +313,7 @@ impl JiraClient {
             .await?;
         let raw = v["issues"]
             .as_array()
-            .ok_or_else(|| JiraError::Parse("search: нет issues".into()))?;
+            .ok_or_else(|| JiraError::Parse("search: no issues".into()))?;
         let mut issues = Vec::with_capacity(raw.len());
         for it in raw {
             let f = &it["fields"];
@@ -316,7 +321,7 @@ impl JiraClient {
             issues.push(Issue {
                 key: it["key"]
                     .as_str()
-                    .ok_or_else(|| JiraError::Parse("нет key".into()))?
+                    .ok_or_else(|| JiraError::Parse("missing key".into()))?
                     .to_string(),
                 summary: s(&f["summary"]),
                 status: s(&f["status"]["name"]),

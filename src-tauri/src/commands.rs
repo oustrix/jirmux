@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_opener::OpenerExt;
+use ts_rs::TS;
 
 pub struct AppState {
     pub config: Mutex<Config>,
@@ -52,7 +53,8 @@ type Shared<'a> = State<'a, Arc<AppState>>;
 
 /// Error returned by every command. `code` is stable and branched on by the
 /// frontend: `not_configured`, `plan_changed` or `error`.
-#[derive(Serialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Debug, Clone, PartialEq, TS)]
+#[ts(export, rename = "ApiError")]
 pub struct CmdError {
     pub code: String,
     pub message: String,
@@ -66,10 +68,13 @@ impl CmdError {
         }
     }
     fn not_configured() -> Self {
-        Self::new("not_configured", "Jira не настроена: укажите URL и токен")
+        Self::new(
+            "not_configured",
+            "Jira is not configured: enter the URL and token",
+        )
     }
     fn plan_changed() -> Self {
-        Self::new("plan_changed", "План изменился, подтвердите ещё раз")
+        Self::new("plan_changed", "The plan has changed, please confirm again")
     }
 }
 
@@ -79,13 +84,15 @@ impl From<String> for CmdError {
     }
 }
 
-#[derive(Serialize, Debug, PartialEq)]
+#[derive(Serialize, Debug, PartialEq, TS)]
+#[ts(export)]
 pub struct SessionSummary {
     pub count: u32,
     pub latest: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, TS)]
+#[ts(export, rename = "Settings")]
 pub struct SettingsDto {
     pub jira_url: String,
     pub repo_roots: Vec<String>,
@@ -93,7 +100,8 @@ pub struct SettingsDto {
     pub jira_insecure_tls: bool,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, TS)]
+#[ts(export)]
 pub struct RepoSessions {
     pub repo: String,
     pub path: String,
@@ -106,11 +114,11 @@ pub struct RepoSessions {
 fn resolve_resume(index: &SessionIndex, session_id: &str) -> Result<PathBuf, String> {
     let meta = index
         .find_session(session_id)
-        .ok_or_else(|| "Сессия не найдена".to_string())?;
+        .ok_or_else(|| "Session not found".to_string())?;
     if meta.cwd.is_dir() {
         Ok(meta.cwd.clone())
     } else {
-        Err("Папка сессии удалена".to_string())
+        Err("The session folder has been deleted".to_string())
     }
 }
 
@@ -180,14 +188,14 @@ fn repo_from_path(repo_path: &str) -> Result<Repo, String> {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .ok_or_else(|| "некорректный путь репозитория".to_string())?;
+        .ok_or_else(|| "invalid repository path".to_string())?;
     Ok(Repo { name, path })
 }
 
 /// Folder name only: no separators, no `.`/`..`.
 fn safe_component(s: &str) -> Result<(), String> {
     if s.is_empty() || s == "." || s == ".." || s.contains('/') || s.contains('\\') {
-        return Err(format!("некорректное имя: {s}"));
+        return Err(format!("invalid name: {s}"));
     }
     Ok(())
 }
@@ -199,7 +207,7 @@ fn existing_worktree(root: &Path, key: &str, repo: &str) -> Result<PathBuf, Stri
     if dir.is_dir() {
         Ok(dir)
     } else {
-        Err(format!("Worktree не найден: {}", dir.display()))
+        Err(format!("Worktree not found: {}", dir.display()))
     }
 }
 
@@ -219,7 +227,7 @@ where
 {
     tauri::async_runtime::spawn_blocking(f)
         .await
-        .map_err(|e| CmdError::from(format!("внутренняя ошибка: {e}")))?
+        .map_err(|e| CmdError::from(format!("internal error: {e}")))?
 }
 
 /// Rescans session files and calls `notify` when the index changed.
@@ -581,7 +589,7 @@ mod tests {
         fs::remove_dir_all(&wt).unwrap();
         assert_eq!(
             resolve_resume(&idx, "id").unwrap_err(),
-            "Папка сессии удалена"
+            "The session folder has been deleted"
         );
     }
 

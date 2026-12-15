@@ -8,7 +8,12 @@ interface Props {
   onClose: () => void;
 }
 
-export default function ConfirmWorktree({ plan, busy, onConfirm, onClose }: Props) {
+export default function ConfirmWorktree({
+  plan,
+  busy,
+  onConfirm,
+  onClose,
+}: Props) {
   const [base, setBase] = useState("");
 
   if (plan.kind === "Conflict") {
@@ -17,7 +22,7 @@ export default function ConfirmWorktree({ plan, busy, onConfirm, onClose }: Prop
         <p>{plan.reason}</p>
         <div className="actions">
           <button type="button" onClick={onClose}>
-            Закрыть
+            Close
           </button>
         </div>
       </div>
@@ -27,19 +32,24 @@ export default function ConfirmWorktree({ plan, busy, onConfirm, onClose }: Prop
   const needsBase = plan.kind === "AddNewBranch" && plan.base == null;
   let text: React.ReactNode;
   if (plan.kind === "Reuse") {
-    text = <>Использовать существующий worktree <code>{plan.path}</code></>;
+    text = (
+      <>
+        Use the existing worktree <code>{plan.path}</code>
+      </>
+    );
   } else if (plan.kind === "AddExistingBranch") {
     text = (
       <>
-        Создать worktree <code>{plan.path}</code> из существующей ветки{" "}
+        Create worktree <code>{plan.path}</code> from the existing branch{" "}
         <code>{plan.branch}</code>
       </>
     );
   } else {
     text = (
       <>
-        Создать ветку <code>{plan.branch}</code> от{" "}
-        <code>{plan.base ?? (base || "…")}</code> и worktree <code>{plan.path}</code>
+        Create branch <code>{plan.branch}</code> from{" "}
+        <code>{plan.base ?? (base || "…")}</code> and worktree{" "}
+        <code>{plan.path}</code>
       </>
     );
   }
@@ -49,7 +59,7 @@ export default function ConfirmWorktree({ plan, busy, onConfirm, onClose }: Prop
       <p>{text}</p>
       {needsBase && (
         <select value={base} onChange={(e) => setBase(e.target.value)}>
-          <option value="">Выберите базовую ветку…</option>
+          <option value="">Choose a base branch…</option>
           {plan.local_branches.map((b) => (
             <option key={b} value={b}>
               {b}
@@ -59,7 +69,7 @@ export default function ConfirmWorktree({ plan, busy, onConfirm, onClose }: Prop
       )}
       <div className="actions">
         <button type="button" onClick={onClose} disabled={busy}>
-          Отмена
+          Cancel
         </button>
         <button
           type="button"
@@ -67,7 +77,7 @@ export default function ConfirmWorktree({ plan, busy, onConfirm, onClose }: Prop
           disabled={busy || (needsBase && !base)}
           onClick={() => onConfirm(needsBase ? base : null)}
         >
-          {plan.kind === "Reuse" ? "Запустить" : "Создать и запустить"}
+          {plan.kind === "Reuse" ? "Start" : "Create and start"}
         </button>
       </div>
     </div>

@@ -10,7 +10,7 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-# Четыре независимые job идут параллельно.
+# Независимые job идут параллельно.
 # Checkout повторяется в каждой job: actions/checkout всегда создаёт SHA-1-репозиторий,
 # а этот репозиторий в SHA-256, локальный composite action до checkout недоступен.
 jobs:
@@ -23,9 +23,8 @@ jobs:
           git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
           git -c protocol.version=2 fetch -q --no-tags --depth=1 origin "+${GITHUB_SHA}:refs/remotes/origin/checkout"
           git checkout -q --detach "${GITHUB_SHA}"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
+      # версия и компоненты берутся из rust-toolchain.toml
+      - run: rustup toolchain install
       - name: cargo fmt --check
         working-directory: src-tauri
         run: cargo fmt --check
@@ -41,9 +40,10 @@ jobs:
           git checkout -q --detach "${GITHUB_SHA}"
       - uses: actions/setup-node@v4
         with:
-          node-version: lts/*
+          node-version-file: .nvmrc
           cache: npm
       - run: npm ci
+      - run: npm run lint
       - run: npm test
       - run: npm run build
 
@@ -60,9 +60,7 @@ jobs:
       # настоящий фронтенд проверяет job frontend
       - name: Stub dist/
         run: mkdir -p dist && echo '<!doctype html><title>jirmux</title>' > dist/index.html
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
@@ -82,7 +80,7 @@ jobs:
           git checkout -q --detach "${GITHUB_SHA}"
       - name: Stub dist/
         run: mkdir -p dist && echo '<!doctype html><title>jirmux</title>' > dist/index.html
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
@@ -90,3 +88,30 @@ jobs:
       - name: cargo test
         working-directory: src-tauri
         run: cargo test
+      # cargo test перегенерирует src/bindings (ts-rs); расхождение значит, что TS-типы не закоммичены
+      - name: TS bindings are up to date
+        run: |
+          if [ -n "$(git status --porcelain -- src/bindings)" ]; then
+            git status --porcelain -- src/bindings
+            echo "src/bindings устарели: запустите cargo test и закоммитьте изменения" >&2
+            exit 1
+          fi
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (SHA-256)
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
+          git -c protocol.version=2 fetch -q --no-tags --depth=1 origin "+${GITHUB_SHA}:refs/remotes/origin/checkout"
+          git checkout -q --detach "${GITHUB_SHA}"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      # известные уязвимости в Rust-зависимостях (RustSec)
+      - name: cargo audit
+        working-directory: src-tauri
+        run: cargo audit
+      - name: npm audit
+        run: npm audit --omit=dev --audit-level=high

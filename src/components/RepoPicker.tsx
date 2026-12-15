@@ -11,19 +11,31 @@ interface Props {
   onError: (msg: string) => void;
 }
 
-export default function RepoPicker({ existing, disabled, onPick, onCancel, onError }: Props) {
+export default function RepoPicker({
+  existing,
+  disabled,
+  onPick,
+  onCancel,
+  onError,
+}: Props) {
   const [repos, setRepos] = useState<Repo[] | null>(null);
   const [filter, setFilter] = useState("");
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: load once on mount; onError is an inline callback from the parent
   useEffect(() => {
     let cancelled = false;
     listRepos()
-      .then((r) => !cancelled && setRepos(r))
-      .catch((e) => !cancelled && (setRepos([]), onError(toApiError(e).message)));
+      .then((r) => {
+        if (!cancelled) setRepos(r);
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        setRepos([]);
+        onError(toApiError(e).message);
+      });
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const shown = useMemo(() => {
@@ -38,24 +50,29 @@ export default function RepoPicker({ existing, disabled, onPick, onCancel, onErr
       <div className="picker-head">
         <input
           autoFocus
-          placeholder="Поиск репозитория…"
+          placeholder="Search repositories…"
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
         />
         {onCancel && (
           <button type="button" onClick={onCancel}>
-            Отмена
+            Cancel
           </button>
         )}
       </div>
-      {repos === null && <div className="muted">Загрузка…</div>}
+      {repos === null && <div className="muted">Loading…</div>}
       {repos !== null && shown.length === 0 && (
-        <div className="muted">Репозитории не найдены</div>
+        <div className="muted">No repositories found</div>
       )}
       <ul className="repo-list">
         {shown.map((r) => (
           <li key={r.path}>
-            <button type="button" disabled={disabled} onClick={() => onPick(r)} title={r.path}>
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => onPick(r)}
+              title={r.path}
+            >
               {r.name}
             </button>
           </li>

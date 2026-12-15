@@ -1,19 +1,23 @@
-const LOCALE = "ru-RU";
+const LOCALE = "en-GB";
 
-export const hhmmss = (d: Date) => d.toLocaleTimeString(LOCALE, { hour12: false });
+export const hhmmss = (d: Date) =>
+  d.toLocaleTimeString(LOCALE, { hour12: false });
 
-export function relativeTime(iso: string | null, now: Date = new Date()): string {
+export function relativeTime(
+  iso: string | null,
+  now: Date = new Date(),
+): string {
   if (!iso) return "";
   const t = new Date(iso).getTime();
   if (Number.isNaN(t)) return "";
   const sec = Math.max(0, Math.floor((now.getTime() - t) / 1000));
-  if (sec < 60) return "только что";
+  if (sec < 60) return "just now";
   const min = Math.floor(sec / 60);
-  if (min < 60) return `${min} мин назад`;
+  if (min < 60) return `${min} min ago`;
   const h = Math.floor(min / 60);
-  if (h < 24) return `${h} ч назад`;
+  if (h < 24) return `${h} h ago`;
   const d = Math.floor(h / 24);
-  if (d === 1) return "вчера";
-  if (d < 30) return `${d} дн назад`;
+  if (d === 1) return "yesterday";
+  if (d < 30) return `${d} days ago`;
   return new Date(t).toLocaleDateString(LOCALE);
 }

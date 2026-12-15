@@ -2,15 +2,18 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use ts_rs::TS;
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, TS)]
+#[ts(export)]
 pub struct Repo {
     pub name: String,
     pub path: PathBuf,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
 #[serde(tag = "kind")]
+#[ts(export)]
 pub enum WorktreePlan {
     Reuse {
         path: PathBuf,
@@ -38,7 +41,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
         .arg(repo)
         .args(args)
         .output()
-        .map_err(|e| format!("не удалось запустить git: {e}"))
+        .map_err(|e| format!("failed to run git: {e}"))
 }
 
 fn git_ok(repo: &Path, args: &[&str]) -> bool {
@@ -150,7 +153,7 @@ pub fn plan(repo: &Repo, key: &str, worktrees_root: &Path) -> Result<WorktreePla
         } else {
             WorktreePlan::Conflict {
                 reason: format!(
-                    "папка {} уже существует и это не worktree ветки {key}",
+                    "folder {} already exists and is not a worktree of branch {key}",
                     path.display()
                 ),
             }
@@ -162,7 +165,7 @@ pub fn plan(repo: &Repo, key: &str, worktrees_root: &Path) -> Result<WorktreePla
         .find(|(_, b)| b.as_deref() == Some(&branch_ref))
     {
         return Ok(WorktreePlan::Conflict {
-            reason: format!("ветка {key} уже выгружена в {}", p.display()),
+            reason: format!("branch {key} is already checked out at {}", p.display()),
         });
     }
 
@@ -210,9 +213,9 @@ pub fn create(
         } => {
             let base = base_override
                 .or(base.as_deref())
-                .ok_or_else(|| "не выбрана базовая ветка".to_string())?;
+                .ok_or_else(|| "no base branch selected".to_string())?;
             if !local_branches(&repo.path).iter().any(|b| b == base) {
-                return Err(format!("базовая ветка {base} не найдена среди локальных"));
+                return Err(format!("base branch {base} not found among local branches"));
             }
             let p = path.to_string_lossy();
             // Full ref: a bare name would resolve to a same-named tag first.

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  type EnvVar,
   getSettings,
   type Settings as SettingsDto,
   saveSettings,
@@ -18,6 +19,7 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
   const [initial, setInitial] = useState<SettingsDto | null>(null);
   const [jiraUrl, setJiraUrl] = useState("");
   const [roots, setRoots] = useState<string[]>([]);
+  const [env, setEnv] = useState<EnvVar[]>([]);
   const [token, setToken] = useState("");
   const [insecureTls, setInsecureTls] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -31,6 +33,7 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
         setJiraUrl(s.jira_url);
         setRoots(s.repo_roots);
         setInsecureTls(s.jira_insecure_tls);
+        setEnv(s.agent_env);
         setInitial(s);
       })
       .catch((e) => {
@@ -52,6 +55,9 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
   const setRoot = (i: number, v: string) =>
     setRoots((r) => r.map((x, j) => (j === i ? v : x)));
 
+  const setEnvField = (i: number, field: keyof EnvVar, v: string) =>
+    setEnv((r) => r.map((x, j) => (j === i ? { ...x, [field]: v } : x)));
+
   const hasToken = initial?.has_token ?? false;
 
   const save = async () => {
@@ -64,6 +70,20 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
       setError("Enter a token (PAT)");
       return;
     }
+    const cleanEnv: EnvVar[] = [];
+    for (const v of env) {
+      const name = v.name.trim();
+      if (name === "") continue;
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+        setError(`Invalid environment variable name: ${name}`);
+        return;
+      }
+      if (cleanEnv.some((x) => x.name === name)) {
+        setError(`Duplicate environment variable: ${name}`);
+        return;
+      }
+      cleanEnv.push({ name, value: v.value });
+    }
     setSaving(true);
     setError(null);
     try {
@@ -73,7 +93,7 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
         roots.map((r) => r.trim()).filter((r) => r !== ""),
         t === "" ? undefined : t,
         insecureTls,
-        initial?.agent_env ?? [],
+        cleanEnv,
       );
       onSaved();
     } catch (e) {
@@ -137,6 +157,39 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
         <button type="button" onClick={() => setRoots((rs) => [...rs, ""])}>
           Add
         </button>
+      </div>
+      <div className="settings-roots">
+        <span>Agent environment</span>
+        {env.map((v, i) => (
+          // biome-ignore lint/suspicious/noArrayIndexKey: rows are edited in place; a content key would remount the input on every keystroke
+          <div className="settings-root" key={i}>
+            <input
+              aria-label={`Variable name ${i + 1}`}
+              value={v.name}
+              placeholder="NAME"
+              onChange={(e) => setEnvField(i, "name", e.target.value)}
+            />
+            <input
+              aria-label={`Variable value ${i + 1}`}
+              value={v.value}
+              placeholder="value"
+              onChange={(e) => setEnvField(i, "value", e.target.value)}
+            />
+            <button
+              type="button"
+              onClick={() => setEnv((rs) => rs.filter((_, j) => j !== i))}
+            >
+              Remove
+            </button>
+          </div>
+        ))}
+        <button
+          type="button"
+          onClick={() => setEnv((rs) => [...rs, { name: "", value: "" }])}
+        >
+          Add variable
+        </button>
+        <div className="hint">Applied to new and resumed agent sessions.</div>
       </div>
       {error && <div className="err-text">{error}</div>}
       <AboutBlock updater={updater} />

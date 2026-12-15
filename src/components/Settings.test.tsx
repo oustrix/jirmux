@@ -36,7 +36,7 @@ const loaded = (insecure: boolean) =>
     repo_roots: ["/r"],
     has_token: true,
     jira_insecure_tls: insecure,
-    agent_env: [],
+    agent_env: [{ name: "HTTP_PROXY", value: "http://p" }],
   });
 
 describe("Settings TLS checkbox", () => {
@@ -60,7 +60,7 @@ describe("Settings TLS checkbox", () => {
       ["/r"],
       undefined,
       true,
-      [],
+      [{ name: "HTTP_PROXY", value: "http://p" }],
     );
   });
 
@@ -78,8 +78,81 @@ describe("Settings TLS checkbox", () => {
         ["/r"],
         undefined,
         true,
-        [],
+        [{ name: "HTTP_PROXY", value: "http://p" }],
       ),
     );
+  });
+});
+
+describe("Settings agent env", () => {
+  const type = (label: string, value: string) =>
+    fireEvent.change(screen.getByLabelText(label), { target: { value } });
+
+  it("edits and sends agent env", async () => {
+    loaded(false);
+    render(<Settings onSaved={vi.fn()} updater={updater} />);
+    const first = (await screen.findByLabelText(
+      "Variable name 1",
+    )) as HTMLInputElement;
+    expect(first.value).toBe("HTTP_PROXY");
+    fireEvent.click(screen.getByText("Add variable"));
+    type("Variable name 2", "NO_PROXY");
+    type("Variable value 2", "localhost");
+    fireEvent.click(screen.getByText("Save"));
+    await waitFor(() =>
+      expect(api.saveSettings).toHaveBeenCalledWith(
+        "https://jira.example",
+        ["/r"],
+        undefined,
+        false,
+        [
+          { name: "HTTP_PROXY", value: "http://p" },
+          { name: "NO_PROXY", value: "localhost" },
+        ],
+      ),
+    );
+  });
+
+  it("drops empty-name rows", async () => {
+    loaded(false);
+    render(<Settings onSaved={vi.fn()} updater={updater} />);
+    await screen.findByLabelText("Variable name 1");
+    fireEvent.click(screen.getByText("Add variable"));
+    type("Variable value 2", "orphan");
+    fireEvent.click(screen.getByText("Save"));
+    await waitFor(() =>
+      expect(api.saveSettings).toHaveBeenCalledWith(
+        "https://jira.example",
+        ["/r"],
+        undefined,
+        false,
+        [{ name: "HTTP_PROXY", value: "http://p" }],
+      ),
+    );
+  });
+
+  it("rejects invalid name", async () => {
+    loaded(false);
+    render(<Settings onSaved={vi.fn()} updater={updater} />);
+    await screen.findByLabelText("Variable name 1");
+    type("Variable name 1", "1X");
+    fireEvent.click(screen.getByText("Save"));
+    expect(
+      await screen.findByText("Invalid environment variable name: 1X"),
+    ).toBeTruthy();
+    expect(api.saveSettings).not.toHaveBeenCalled();
+  });
+
+  it("rejects duplicate names", async () => {
+    loaded(false);
+    render(<Settings onSaved={vi.fn()} updater={updater} />);
+    await screen.findByLabelText("Variable name 1");
+    fireEvent.click(screen.getByText("Add variable"));
+    type("Variable name 2", " HTTP_PROXY ");
+    fireEvent.click(screen.getByText("Save"));
+    expect(
+      await screen.findByText("Duplicate environment variable: HTTP_PROXY"),
+    ).toBeTruthy();
+    expect(api.saveSettings).not.toHaveBeenCalled();
   });
 });

@@ -26,7 +26,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 keyring = { version = "3", features = ["apple-native"] }
-dirs = "5"
+dirs = "7"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 thiserror = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }

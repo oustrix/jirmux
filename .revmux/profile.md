@@ -1,0 +1,32 @@
+# jirmux — review profile
+
+## What it is
+- Personal macOS desktop app (Tauri 2: Rust backend in `src-tauri/src`, React/TS frontend in `src`), single user, runs locally.
+- Kanban of the user's tasks in the active Jira sprint (corporate Jira Server/DC, PAT auth); per task, git worktrees at `~/.jirmux/worktrees/<KEY>/<repo>` on branch `<KEY>`, and the Claude Code sessions started inside them, resumed/started in a new Rex terminal tab via `rex run`.
+- Spec: `docs/superpowers/specs/2026-12-14-jirmux-design.md`. Agent notes: `AGENTS.md`.
+
+## What a real failure is here
+- Anything that writes to Jira (only `GET /rest/api/2/search` and `/rest/api/2/field` are allowed).
+- Git doing anything beyond `worktree list --porcelain`, `worktree add`, `rev-parse`, `show-ref`, `symbolic-ref` in production code; touching the user's main checkout (checkout/reset/fetch/push).
+- A worktree created without the user's confirmation, or different from the plan the user confirmed.
+- The Jira token stored anywhere but the macOS Keychain, logged, or echoed.
+- Sessions linked to the wrong task (linking is by cwd inside `~/.jirmux/worktrees/<KEY>/<repo>` only), or a session resumed in the wrong directory.
+- Shell injection through paths/ids/names passed to `zsh -lc` for `rex run`.
+- The user locked out of Settings, or the board silently stuck/blank after an error; frontend↔Tauri contract mismatches (command names, camelCase args, snake_case DTO fields, `ApiError {code, message}`).
+- Breaks when launched from Finder (minimal PATH; `config::augmented_path()` exists for this).
+
+## Blast radius
+- One user's machine; no server, no other users. Worst cases: wrong/extra git branches or worktrees in the user's repos, lost trust in what the board shows, a leaked token.
+
+## Reporting bar
+- Report correctness, safety and contract issues above. Performance only where it is user-visible (10 s Jira poll, filesystem watcher on `~/.claude/projects`, files up to several MB).
+- Skip style nits, naming taste, and "could add more tests" unless a specific untested path above can break.
+
+## Deliberate choices (not defects)
+- Read-only board: no status changes from the app.
+- Polling Jira every 10 s (user's explicit choice).
+- Only one sprint shown: the latest-started open sprint.
+- Sessions outside `~/.jirmux/worktrees` (including pre-app sessions) are intentionally not shown.
+- New branch is based on the local default branch without fetch.
+- Branch name is exactly the Jira key; no `feature/` prefix.
+- macOS only; UI copy is Russian.

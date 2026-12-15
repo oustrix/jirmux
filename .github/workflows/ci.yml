@@ -5,35 +5,88 @@ on:
     branches: [main]
   pull_request:
 
+# новый push в ту же ветку/PR отменяет устаревший прогон
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Четыре независимые job идут параллельно.
+# Checkout повторяется в каждой job: actions/checkout всегда создаёт SHA-1-репозиторий,
+# а этот репозиторий в SHA-256, локальный composite action до checkout недоступен.
 jobs:
-  test:
-    runs-on: macos-latest
+  fmt:
+    runs-on: ubuntu-latest
     steps:
-      # actions/checkout всегда создаёт SHA-1-репозиторий, а этот репозиторий в SHA-256
       - name: Checkout (SHA-256)
         run: |
           git init -q --object-format=sha256 .
           git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
           git -c protocol.version=2 fetch -q --no-tags --depth=1 origin "+${GITHUB_SHA}:refs/remotes/origin/checkout"
           git checkout -q --detach "${GITHUB_SHA}"
-          git log -1 --oneline
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: cargo fmt --check
+        working-directory: src-tauri
+        run: cargo fmt --check
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (SHA-256)
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
+          git -c protocol.version=2 fetch -q --no-tags --depth=1 origin "+${GITHUB_SHA}:refs/remotes/origin/checkout"
+          git checkout -q --detach "${GITHUB_SHA}"
       - uses: actions/setup-node@v4
         with:
           node-version: lts/*
           cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  clippy:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout (SHA-256)
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
+          git -c protocol.version=2 fetch -q --no-tags --depth=1 origin "+${GITHUB_SHA}:refs/remotes/origin/checkout"
+          git checkout -q --detach "${GITHUB_SHA}"
+      # Tauri встраивает frontendDist при компиляции; для clippy/test достаточно заглушки,
+      # настоящий фронтенд проверяет job frontend
+      - name: Stub dist/
+        run: mkdir -p dist && echo '<!doctype html><title>jirmux</title>' > dist/index.html
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, rustfmt
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      - run: npm ci
-      - run: npm test
-      # tauri generate_context требует ../dist, его создаёт сборка фронтенда
-      - run: npm run build
-      - name: Rust checks
+          key: clippy
+      - name: cargo clippy
         working-directory: src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+
+  test:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout (SHA-256)
         run: |
-          cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
+          git -c protocol.version=2 fetch -q --no-tags --depth=1 origin "+${GITHUB_SHA}:refs/remotes/origin/checkout"
+          git checkout -q --detach "${GITHUB_SHA}"
+      - name: Stub dist/
+        run: mkdir -p dist && echo '<!doctype html><title>jirmux</title>' > dist/index.html
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: test
+      - name: cargo test
+        working-directory: src-tauri
+        run: cargo test

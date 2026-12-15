@@ -149,6 +149,11 @@ impl WorktreeRoot {
             prefixes,
         }
     }
+
+    /// The task key of a cwd inside `<root>/KEY/repo`.
+    pub fn task_key(&self, cwd: &Path) -> Option<String> {
+        link(cwd, &self.forms).map(|(key, _)| key)
+    }
 }
 
 /// Claude Code's project-dir name for a cwd: every non-alphanumeric char
@@ -488,6 +493,17 @@ mod tests {
         let roots = [root.clone()];
         assert_eq!(link(&root.join("ALFAIAAS-6675"), &roots), None);
         assert_eq!(link(Path::new("/elsewhere"), &roots), None);
+    }
+
+    #[test]
+    fn task_key_of_worktree_cwd() {
+        let root = WorktreeRoot::new(PathBuf::from("/r"));
+        assert_eq!(
+            root.task_key(Path::new("/r/ALFAIAAS-1/repo/sub")),
+            Some("ALFAIAAS-1".to_string())
+        );
+        assert_eq!(root.task_key(Path::new("/r/ALFAIAAS-1")), None);
+        assert_eq!(root.task_key(Path::new("/elsewhere/K/repo")), None);
     }
 
     #[test]

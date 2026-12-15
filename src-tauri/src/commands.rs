@@ -485,12 +485,10 @@ pub async fn create_worktree_and_start(
         let path = worktree::create(&repo, &plan, base.as_deref())?;
         let id = uuid::Uuid::new_v4().to_string();
         let env = lock(&st.config).agent_env.clone();
-        launch::launch(&launch::new_command(
-            &path,
-            &id,
-            &launch::session_name(&key, &summary),
-            &env,
-        ))?;
+        launch::launch(
+            &key,
+            &launch::new_command(&path, &id, &launch::session_name(&key, &summary), &env),
+        )?;
         Ok(path.to_string_lossy().into_owned())
     })
     .await
@@ -508,12 +506,10 @@ pub async fn start_session(
         let dir = existing_worktree(&config::worktrees_root(), &key, &repo)?;
         let id = uuid::Uuid::new_v4().to_string();
         let env = lock(&st.config).agent_env.clone();
-        Ok(launch::launch(&launch::new_command(
-            &dir,
-            &id,
-            &launch::session_name(&key, &summary),
-            &env,
-        ))?)
+        Ok(launch::launch(
+            &key,
+            &launch::new_command(&dir, &id, &launch::session_name(&key, &summary), &env),
+        )?)
     })
     .await
 }
@@ -528,12 +524,14 @@ pub async fn resume_session(
     blocking(move || {
         refresh_index(&app, &st);
         let cwd = resolve_resume(&lock(&st.index), &session_id)?;
+        let key = WorktreeRoot::new(config::worktrees_root())
+            .task_key(&cwd)
+            .ok_or_else(|| "The session is not linked to a task".to_string())?;
         let env = lock(&st.config).agent_env.clone();
-        Ok(launch::launch(&launch::resume_command(
-            &cwd,
-            &session_id,
-            &env,
-        ))?)
+        Ok(launch::launch(
+            &key,
+            &launch::resume_command(&cwd, &session_id, &env),
+        )?)
     })
     .await
 }

@@ -76,18 +76,50 @@ pub fn session_name(key: &str, summary: &str) -> String {
         .collect()
 }
 
-/// Opens a new Rex tab running `shell_cmd` in a login zsh. Does not wait for
-/// the session to finish: `rex run` returns once the block is created.
-pub fn launch(shell_cmd: &str) -> Result<(), String> {
-    let rex = find_rex(&default_rex_candidates())
-        .ok_or_else(|| "rex not found: install Rex or add it to PATH".to_string())?;
-    let output = Command::new(&rex)
+#[derive(serde::Deserialize)]
+struct RexSessions {
+    sessions: Vec<RexSession>,
+}
+
+#[derive(serde::Deserialize)]
+struct RexSession {
+    session_id: String,
+    label: Option<String>,
+}
+
+/// Id of the first session labeled `label` in `rex ls --json` output.
+fn session_id_by_label(json: &str, label: &str) -> Result<Option<String>, String> {
+    let list: RexSessions =
+        serde_json::from_str(json).map_err(|e| format!("Unexpected `rex ls` output: {e}"))?;
+    Ok(list
+        .sessions
+        .into_iter()
+        .find(|s| s.label.as_deref() == Some(label))
+        .map(|s| s.session_id))
+}
+
+/// A new window in the task's Rex session, or a new session labeled with the
+/// task key. The target is always explicit: started from Finder there is no
+/// REX_SESSION, and with several sessions Rex refuses to guess.
+fn rex_args(task_key: &str, session_id: Option<&str>, shell_cmd: &str) -> Vec<String> {
+    let mut args: Vec<&str> = match session_id {
+        Some(id) => vec!["run", "-s", id],
+        None => vec!["new", task_key],
+    };
+    args.extend(["--interactive", "--", "zsh", "-lc", shell_cmd]);
+    args.into_iter().map(String::from).collect()
+}
+
+fn run_rex(rex: &Path, args: &[String]) -> Result<String, String> {
+    let output = Command::new(rex)
         .env("PATH", config::augmented_path())
-        .args(["run", "--interactive", "--", "zsh", "-lc", shell_cmd])
+        .env_remove("REX_SESSION")
+        .env_remove("REX_BLOCK")
+        .args(args)
         .output()
         .map_err(|e| format!("Failed to start rex ({}): {e}", rex.display()))?;
     if output.status.success() {
-        Ok(())
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         Err(if stderr.is_empty() {
@@ -96,6 +128,17 @@ pub fn launch(shell_cmd: &str) -> Result<(), String> {
             stderr
         })
     }
+}
+
+/// Runs `shell_cmd` in a login zsh, in a new window of the Rex session
+/// labeled `task_key` (created when missing). Does not wait for the command
+/// to finish: rex returns once the block is created.
+pub fn launch(task_key: &str, shell_cmd: &str) -> Result<(), String> {
+    let rex = find_rex(&default_rex_candidates())
+        .ok_or_else(|| "rex not found: install Rex or add it to PATH".to_string())?;
+    let list = run_rex(&rex, &["ls".into(), "--json".into()])?;
+    let session = session_id_by_label(&list, task_key)?;
+    run_rex(&rex, &rex_args(task_key, session.as_deref(), shell_cmd)).map(|_| ())
 }
 
 #[cfg(test)]
@@ -176,6 +219,50 @@ mod tests {
     fn missing_rex_is_reported() {
         let tmp = tempfile::tempdir().unwrap();
         assert_eq!(find_rex(&[tmp.path().join("nope")]), None);
+    }
+
+    #[test]
+    fn finds_session_id_by_label() {
+        let json = r#"{"sessions":[
+            {"session_id":"session:a","label":"other"},
+            {"session_id":"session:b","label":"ALFAIAAS-1"},
+            {"session_id":"session:c"}
+        ]}"#;
+        assert_eq!(
+            session_id_by_label(json, "ALFAIAAS-1").unwrap(),
+            Some("session:b".to_string())
+        );
+        assert_eq!(session_id_by_label(json, "ALFAIAAS-2").unwrap(), None);
+        assert_eq!(
+            session_id_by_label(r#"{"sessions":[]}"#, "X").unwrap(),
+            None
+        );
+        assert!(session_id_by_label("not json", "X").is_err());
+    }
+
+    #[test]
+    fn rex_args_target_existing_session() {
+        assert_eq!(
+            rex_args("K-1", Some("session:b"), "cmd"),
+            [
+                "run",
+                "-s",
+                "session:b",
+                "--interactive",
+                "--",
+                "zsh",
+                "-lc",
+                "cmd"
+            ]
+        );
+    }
+
+    #[test]
+    fn rex_args_create_task_session() {
+        assert_eq!(
+            rex_args("K-1", None, "cmd"),
+            ["new", "K-1", "--interactive", "--", "zsh", "-lc", "cmd"]
+        );
     }
 
     #[test]

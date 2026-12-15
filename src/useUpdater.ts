@@ -8,6 +8,9 @@ import {
   type UpdateState,
 } from "./updater";
 
+const kindOf = (r: { current: UpdateState }): UpdateState["kind"] =>
+  r.current.kind;
+
 const errMessage = (e: unknown): string =>
   e instanceof Error ? e.message : String(e);
 
@@ -39,15 +42,25 @@ export function useUpdater(intervalMs = 6 * 60 * 60 * 1000): {
       if (manual) setState({ kind: "checking" });
       try {
         const u = await checkForUpdate();
+        const now = kindOf(stateRef);
+        if (now === "downloading" || now === "ready") return;
         if (u) {
-          updateRef.current = u;
+          const old = updateRef.current;
+          if (old && old.version === u.version) {
+            void u.close?.().catch(() => {});
+          } else {
+            void old?.close?.().catch(() => {});
+            updateRef.current = u;
+          }
           setState({ kind: "available", version: u.version });
         } else if (manual) {
           setState({ kind: "upToDate" });
         } else {
-          setState(prev);
+          setState(prev.kind === "available" ? { kind: "idle" } : prev);
         }
       } catch (e) {
+        const now = kindOf(stateRef);
+        if (now === "downloading" || now === "ready") return;
         setState(manual ? { kind: "error", message: errMessage(e) } : prev);
       } finally {
         checking.current = false;

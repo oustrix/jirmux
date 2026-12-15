@@ -92,4 +92,36 @@ describe("useUpdater", () => {
     await flush();
     expect(h.relaunch).toHaveBeenCalledTimes(1);
   });
+
+  it("check resolving mid-download does not clobber state", async () => {
+    const dl = vi.fn(() => new Promise<void>(() => {}));
+    const upd = { version: "0.2.0", downloadAndInstall: dl };
+    h.check.mockResolvedValueOnce(upd);
+    const { result } = renderHook(() => useUpdater(1000));
+    await flush();
+    let resolve!: (v: unknown) => void;
+    h.check.mockReturnValueOnce(new Promise((r) => (resolve = r)));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    act(() => result.current.install());
+    await flush();
+    expect(result.current.state.kind).toBe("downloading");
+    await act(async () => resolve({ version: "0.3.0", downloadAndInstall: vi.fn() }));
+    expect(result.current.state.kind).toBe("downloading");
+    act(() => result.current.install());
+    await flush();
+    expect(dl).toHaveBeenCalledTimes(1);
+  });
+
+  it("silent null while available goes idle", async () => {
+    h.check.mockResolvedValueOnce({ version: "0.2.0" });
+    const { result } = renderHook(() => useUpdater(1000));
+    await flush();
+    h.check.mockResolvedValueOnce(null);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(result.current.state).toEqual({ kind: "idle" });
+  });
 });

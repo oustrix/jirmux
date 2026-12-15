@@ -37,11 +37,18 @@ if (( 10#$n1 < 10#$c1 || (10#$n1 == 10#$c1 && (10#$n2 < 10#$c2 || (10#$n2 == 10#
   exit 1
 fi
 
-# при любой ошибке после первой правки возвращаем файлы; отключается после коммита
+# при любой ошибке после первой правки откатываем всё: файлы версии и, если он уже
+# создан, коммит релиза; ловушка снимается только после успешного тега
 files=(src-tauri/tauri.conf.json package.json package-lock.json src-tauri/Cargo.toml src-tauri/Cargo.lock)
+start="$(git rev-parse HEAD)"
 rollback() {
-  echo "ошибка: откатываю изменения файлов версии" >&2
+  trap - ERR EXIT
+  echo "ошибка: откатываю релиз v$ver" >&2
   rm -f src-tauri/tauri.conf.json.new src-tauri/Cargo.toml.new
+  git tag -d "v$ver" >/dev/null 2>&1 || true
+  if [[ "$(git rev-parse HEAD)" != "$start" ]]; then
+    git reset -q --soft "$start"
+  fi
   git reset -q -- "${files[@]}" 2>/dev/null || true
   git checkout -- "${files[@]}"
 }
@@ -65,8 +72,8 @@ npm version "$ver" --no-git-tag-version >/dev/null
 
 git add src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock package.json package-lock.json
 git commit -m "release v$ver"
-trap - ERR EXIT
 git tag -a "v$ver" -m "v$ver"
+trap - ERR EXIT
 
 echo
 echo "Готово. Отправьте вручную:"

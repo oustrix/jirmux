@@ -124,4 +124,79 @@ describe("useUpdater", () => {
     });
     expect(result.current.state).toEqual({ kind: "idle" });
   });
+
+  it("same version again keeps the existing update and closes the new one", async () => {
+    const dlOld = vi.fn(() => Promise.resolve());
+    const old = { version: "0.2.0", downloadAndInstall: dlOld, close: vi.fn(() => Promise.resolve()) };
+    const again = { version: "0.2.0", downloadAndInstall: vi.fn(), close: vi.fn(() => Promise.resolve()) };
+    h.check.mockResolvedValueOnce(old).mockResolvedValueOnce(again);
+    const { result } = renderHook(() => useUpdater(1000));
+    await flush();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(again.close).toHaveBeenCalledTimes(1);
+    expect(old.close).not.toHaveBeenCalled();
+    act(() => result.current.install());
+    await flush();
+    expect(dlOld).toHaveBeenCalledTimes(1);
+    expect(again.downloadAndInstall).not.toHaveBeenCalled();
+  });
+
+  it("newer version closes the old update and installs the new one", async () => {
+    const old = { version: "0.2.0", downloadAndInstall: vi.fn(), close: vi.fn(() => Promise.resolve()) };
+    const dlNew = vi.fn(() => Promise.resolve());
+    const newer = { version: "0.3.0", downloadAndInstall: dlNew, close: vi.fn(() => Promise.resolve()) };
+    h.check.mockResolvedValueOnce(old).mockResolvedValueOnce(newer);
+    const { result } = renderHook(() => useUpdater(1000));
+    await flush();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(old.close).toHaveBeenCalledTimes(1);
+    expect(newer.close).not.toHaveBeenCalled();
+    expect(result.current.state).toEqual({ kind: "available", version: "0.3.0" });
+    act(() => result.current.install());
+    await flush();
+    expect(dlNew).toHaveBeenCalledTimes(1);
+    expect(old.downloadAndInstall).not.toHaveBeenCalled();
+  });
+
+  it("result arriving mid-download is closed, the installing update is not", async () => {
+    const installing = {
+      version: "0.2.0",
+      downloadAndInstall: vi.fn(() => new Promise<void>(() => {})),
+      close: vi.fn(() => Promise.resolve()),
+    };
+    h.check.mockResolvedValueOnce(installing);
+    const { result } = renderHook(() => useUpdater(1000));
+    await flush();
+    let resolve!: (v: unknown) => void;
+    h.check.mockReturnValueOnce(new Promise((r) => (resolve = r)));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    act(() => result.current.install());
+    await flush();
+    const late = { version: "0.3.0", downloadAndInstall: vi.fn(), close: vi.fn(() => Promise.resolve()) };
+    await act(async () => resolve(late));
+    expect(late.close).toHaveBeenCalledTimes(1);
+    expect(installing.close).not.toHaveBeenCalled();
+    expect(result.current.state.kind).toBe("downloading");
+  });
+
+  it("silent null while available closes the stale update", async () => {
+    const old = { version: "0.2.0", downloadAndInstall: vi.fn(), close: vi.fn(() => Promise.resolve()) };
+    h.check.mockResolvedValueOnce(old).mockResolvedValueOnce(null);
+    const { result } = renderHook(() => useUpdater(1000));
+    await flush();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(old.close).toHaveBeenCalledTimes(1);
+    expect(result.current.state).toEqual({ kind: "idle" });
+    act(() => result.current.install());
+    await flush();
+    expect(old.downloadAndInstall).not.toHaveBeenCalled();
+  });
 });

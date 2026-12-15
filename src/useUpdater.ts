@@ -43,7 +43,11 @@ export function useUpdater(intervalMs = 6 * 60 * 60 * 1000): {
       try {
         const u = await checkForUpdate();
         const now = kindOf(stateRef);
-        if (now === "downloading" || now === "ready") return;
+        if (now === "downloading" || now === "ready") {
+          // the in-flight install owns updateRef; this result is not needed
+          if (u && u !== updateRef.current) void u.close?.().catch(() => {});
+          return;
+        }
         if (u) {
           const old = updateRef.current;
           if (old && old.version === u.version) {
@@ -56,6 +60,10 @@ export function useUpdater(intervalMs = 6 * 60 * 60 * 1000): {
         } else if (manual) {
           setState({ kind: "upToDate" });
         } else {
+          if (prev.kind === "available") {
+            void updateRef.current?.close?.().catch(() => {});
+            updateRef.current = null;
+          }
           setState(prev.kind === "available" ? { kind: "idle" } : prev);
         }
       } catch (e) {

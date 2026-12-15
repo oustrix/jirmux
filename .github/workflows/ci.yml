@@ -9,7 +9,14 @@ jobs:
   test:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout всегда создаёт SHA-1-репозиторий, а этот репозиторий в SHA-256
+      - name: Checkout (SHA-256)
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
+          git -c protocol.version=2 fetch -q --no-tags --depth=1 origin "+${GITHUB_SHA}:refs/remotes/origin/checkout"
+          git checkout -q --detach "${GITHUB_SHA}"
+          git log -1 --oneline
       - uses: actions/setup-node@v4
         with:
           node-version: lts/*

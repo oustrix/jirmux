@@ -1,6 +1,6 @@
 [package]
 name = "jirmux"
-version = "0.1.0"
+version = "0.1.1"
 description = "jirmux — канбан задач спринта с сессиями Claude Code"
 authors = ["oustrix"]
 edition = "2024"

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { listRepos, type Repo } from "../api";
+import { toApiError } from "../errors";
 import { getRecent, sortRepos } from "../recentRepos";
 
 interface Props {
@@ -18,7 +19,7 @@ export default function RepoPicker({ existing, disabled, onPick, onCancel, onErr
     let cancelled = false;
     listRepos()
       .then((r) => !cancelled && setRepos(r))
-      .catch((e) => !cancelled && (setRepos([]), onError(String(e))));
+      .catch((e) => !cancelled && (setRepos([]), onError(toApiError(e).message)));
     return () => {
       cancelled = true;
     };

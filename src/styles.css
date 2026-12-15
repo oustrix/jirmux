@@ -88,6 +88,9 @@ button { font: inherit; color: inherit; }
 .settings button:not(:disabled):hover { border-color: var(--accent); }
 .settings button:disabled { opacity: .5; cursor: default; }
 .settings button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.settings label.settings-check { flex-direction: row; align-items: center; gap: 8px; }
+.settings .hint { font-size: 12px; color: var(--muted); }
+.settings .hint.warn { color: var(--err); }
 .settings-root { display: flex; gap: 6px; }
 .settings-root input { flex: 1; }
 .settings-actions { display: flex; gap: 8px; justify-content: flex-end; }

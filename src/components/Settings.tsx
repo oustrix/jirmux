@@ -15,6 +15,7 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
   const [jiraUrl, setJiraUrl] = useState("");
   const [roots, setRoots] = useState<string[]>([]);
   const [token, setToken] = useState("");
+  const [insecureTls, setInsecureTls] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -25,12 +26,18 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
         if (!alive) return;
         setJiraUrl(s.jira_url);
         setRoots(s.repo_roots);
+        setInsecureTls(s.jira_insecure_tls);
         setInitial(s);
       })
       .catch((e) => {
         if (!alive) return;
         setError(toApiError(e).message);
-        setInitial({ jira_url: "", repo_roots: [], has_token: false });
+        setInitial({
+          jira_url: "",
+          repo_roots: [],
+          has_token: false,
+          jira_insecure_tls: false,
+        });
       });
     return () => {
       alive = false;
@@ -60,6 +67,7 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
         url,
         roots.map((r) => r.trim()).filter((r) => r !== ""),
         t === "" ? undefined : t,
+        insecureTls,
       );
       onSaved();
     } catch (e) {
@@ -91,6 +99,20 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
           onChange={(e) => setToken(e.target.value)}
         />
       </label>
+      <label className="settings-check">
+        <input
+          type="checkbox"
+          checked={insecureTls}
+          onChange={(e) => setInsecureTls(e.target.checked)}
+        />
+        Не проверять TLS-сертификат Jira
+      </label>
+      {insecureTls && (
+        <div className="hint warn">
+          Небезопасно: соединение с Jira не защищено от подмены. Включайте, только если
+          сертификат подписан корпоративным центром, которому система не доверяет.
+        </div>
+      )}
       <div className="settings-roots">
         <span>Корни репозиториев</span>
         {roots.map((r, i) => (

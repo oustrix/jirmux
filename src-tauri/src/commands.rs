@@ -90,6 +90,7 @@ pub struct SettingsDto {
     pub jira_url: String,
     pub repo_roots: Vec<String>,
     pub has_token: bool,
+    pub jira_insecure_tls: bool,
 }
 
 #[derive(Serialize, Debug)]
@@ -161,6 +162,7 @@ fn settings_dto(cfg: &Config, has_token: bool) -> SettingsDto {
             .map(|p| p.to_string_lossy().into_owned())
             .collect(),
         has_token,
+        jira_insecure_tls: cfg.jira_insecure_tls,
     }
 }
 
@@ -303,7 +305,10 @@ async fn jira_client(state: &AppState) -> Result<Arc<JiraClient>, CmdError> {
     if let Some(c) = state.jira.lock().await.clone() {
         return Ok(c);
     }
-    let url = lock(&state.config).jira_url.trim().to_string();
+    let (url, insecure_tls) = {
+        let cfg = lock(&state.config);
+        (cfg.jira_url.trim().to_string(), cfg.jira_insecure_tls)
+    };
     if url.is_empty() {
         return Err(CmdError::not_configured());
     }
@@ -313,7 +318,7 @@ async fn jira_client(state: &AppState) -> Result<Arc<JiraClient>, CmdError> {
         .ok_or_else(CmdError::not_configured)?;
     let mut guard = state.jira.lock().await;
     Ok(guard
-        .get_or_insert_with(|| Arc::new(JiraClient::new(url, token)))
+        .get_or_insert_with(|| Arc::new(JiraClient::new(url, token, insecure_tls)))
         .clone())
 }
 
@@ -337,12 +342,14 @@ pub async fn save_settings(
     jira_url: String,
     repo_roots: Vec<String>,
     token: Option<String>,
+    jira_insecure_tls: bool,
 ) -> Result<(), CmdError> {
     let st = state.inner().clone();
     let saved = blocking(move || {
         let cfg = Config {
             jira_url: jira_url.trim().to_string(),
             repo_roots: repo_roots.into_iter().map(PathBuf::from).collect(),
+            jira_insecure_tls,
         };
         persist_settings(
             &config::config_path(),
@@ -757,6 +764,7 @@ mod tests {
         let cfg = Config {
             jira_url: "https://jira.example".into(),
             repo_roots: vec![],
+            jira_insecure_tls: false,
         };
         let err = persist_settings(&path, &cfg, Some(" t "), |_| Err("denied".into()));
         assert_eq!(err.unwrap_err(), "denied");

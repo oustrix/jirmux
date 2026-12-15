@@ -25,6 +25,14 @@ npm run tauri build    # сборка .app
 
 Откроется экран настроек: укажите URL Jira и персональный токен доступа (PAT). Токен хранится только в macOS Keychain (service `jirmux`, account `jira-token`), в файлы не записывается. Настройки можно открыть позже по шестерёнке на доске.
 
+Если Jira отвечает ошибкой вроде `invalid peer certificate: UnknownIssuer`, её сертификат подписан корпоративным центром, которому macOS не доверяет. Лучше всего доверить его корневой сертификат в системе:
+
+```
+security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keychain-db <корневой-сертификат>.pem
+```
+
+Если это невозможно, в настройках есть галочка «Не проверять TLS-сертификат Jira». Она отключает проверку только для запросов jirmux к Jira, но делает соединение уязвимым к подмене.
+
 ## Где что лежит
 
 - Конфиг: `~/Library/Application Support/jirmux/config.toml` (`jira_url`, `repo_roots`; по умолчанию `repo_roots = ["~/go/alfa/iaas"]`)

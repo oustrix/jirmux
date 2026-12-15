@@ -65,6 +65,7 @@ export interface Settings {
   jira_url: string;
   repo_roots: string[];
   has_token: boolean;
+  jira_insecure_tls: boolean;
 }
 
 /** Every command rejects with a normalized `{code, message}` (see errors.ts). */
@@ -117,12 +118,14 @@ export const getSettings = () => call<Settings>("get_settings");
 export const saveSettings = (
   jiraUrl: string,
   repoRoots: string[],
-  token?: string,
+  token: string | undefined,
+  jiraInsecureTls: boolean,
 ) =>
   call<void>("save_settings", {
     jiraUrl,
     repoRoots,
     token: token ?? null,
+    jiraInsecureTls,
   });
 
 export const onSessionsChanged = (cb: () => void): Promise<UnlistenFn> =>

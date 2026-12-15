@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     pub jira_url: String,
     pub repo_roots: Vec<PathBuf>,
+    /// Do not verify Jira's TLS certificate (e.g. a corporate CA the system
+    /// does not trust). Off unless the user turns it on in Settings.
+    #[serde(default)]
+    pub jira_insecure_tls: bool,
 }
 
 impl Default for Config {
@@ -13,6 +17,7 @@ impl Default for Config {
         Config {
             jira_url: String::new(),
             repo_roots: vec![home_dir().join("go/alfa/iaas")],
+            jira_insecure_tls: false,
         }
     }
 }
@@ -107,10 +112,38 @@ mod tests {
         let cfg = Config {
             jira_url: "https://jira.example".into(),
             repo_roots: vec![tmp.path().to_path_buf()],
+            jira_insecure_tls: false,
         };
         let path = tmp.path().join("a/b/config.toml");
         save_config(&path, &cfg).unwrap();
         assert_eq!(load_config(&path), cfg);
+    }
+
+    #[test]
+    fn config_without_tls_flag_loads_with_verification_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "jira_url = \"https://jira.example\"\nrepo_roots = [\"/r\"]\n",
+        )
+        .unwrap();
+        let cfg = load_config(&path);
+        assert_eq!(cfg.jira_url, "https://jira.example");
+        assert!(!cfg.jira_insecure_tls);
+    }
+
+    #[test]
+    fn tls_flag_roundtrips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let cfg = Config {
+            jira_url: "https://jira.example".into(),
+            repo_roots: vec![],
+            jira_insecure_tls: true,
+        };
+        save_config(&path, &cfg).unwrap();
+        assert!(load_config(&path).jira_insecure_tls);
     }
 
     #[test]

@@ -3,8 +3,8 @@ use crate::jira::{Board, JiraClient};
 use crate::launch;
 use crate::sessions::{self, SessionIndex, SessionMeta, WorktreeRoot};
 use crate::worktree::{self, Repo, WorktreePlan};
-use serde::Serialize;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -91,6 +91,13 @@ pub struct SessionSummary {
     pub latest: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, TS, Clone, Debug, PartialEq)]
+#[ts(export)]
+pub struct EnvVar {
+    pub name: String,
+    pub value: String,
+}
+
 #[derive(Serialize, TS)]
 #[ts(export, rename = "Settings")]
 pub struct SettingsDto {
@@ -98,6 +105,7 @@ pub struct SettingsDto {
     pub repo_roots: Vec<String>,
     pub has_token: bool,
     pub jira_insecure_tls: bool,
+    pub agent_env: Vec<EnvVar>,
 }
 
 #[derive(Serialize, Debug, TS)]
@@ -171,7 +179,37 @@ fn settings_dto(cfg: &Config, has_token: bool) -> SettingsDto {
             .collect(),
         has_token,
         jira_insecure_tls: cfg.jira_insecure_tls,
+        agent_env: cfg
+            .agent_env
+            .iter()
+            .map(|(name, value)| EnvVar {
+                name: name.clone(),
+                value: value.clone(),
+            })
+            .collect(),
     }
+}
+
+/// Settings rows to a validated map: names are trimmed (values are not),
+/// rows with an empty name are dropped, duplicates and bad names are errors.
+fn env_map(vars: Vec<EnvVar>) -> Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
+    for v in vars {
+        let name = v.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if config::zsh_reserved(name) {
+            return Err(format!("Reserved shell variable: {name}"));
+        }
+        if !config::valid_env_name(name) {
+            return Err(format!("Invalid environment variable name: {name}"));
+        }
+        if map.insert(name.to_string(), v.value).is_some() {
+            return Err(format!("Duplicate environment variable: {name}"));
+        }
+    }
+    Ok(map)
 }
 
 fn repos_for(cfg: &Config) -> Vec<Repo> {
@@ -351,13 +389,16 @@ pub async fn save_settings(
     repo_roots: Vec<String>,
     token: Option<String>,
     jira_insecure_tls: bool,
+    agent_env: Vec<EnvVar>,
 ) -> Result<(), CmdError> {
     let st = state.inner().clone();
     let saved = blocking(move || {
+        let agent_env = env_map(agent_env)?;
         let cfg = Config {
             jira_url: jira_url.trim().to_string(),
             repo_roots: repo_roots.into_iter().map(PathBuf::from).collect(),
             jira_insecure_tls,
+            agent_env,
         };
         persist_settings(
             &config::config_path(),
@@ -430,21 +471,25 @@ pub async fn plan_worktree(key: String, repo_path: String) -> Result<WorktreePla
 
 #[tauri::command]
 pub async fn create_worktree_and_start(
+    state: Shared<'_>,
     key: String,
     summary: String,
     repo_path: String,
     base: Option<String>,
     expected_plan: WorktreePlan,
 ) -> Result<String, CmdError> {
+    let st = state.inner().clone();
     blocking(move || {
         let repo = repo_from_path(&repo_path)?;
         let plan = checked_plan(&repo, &key, &config::worktrees_root(), &expected_plan)?;
         let path = worktree::create(&repo, &plan, base.as_deref())?;
         let id = uuid::Uuid::new_v4().to_string();
+        let env = lock(&st.config).agent_env.clone();
         launch::launch(&launch::new_command(
             &path,
             &id,
             &launch::session_name(&key, &summary),
+            &env,
         ))?;
         Ok(path.to_string_lossy().into_owned())
     })
@@ -452,14 +497,22 @@ pub async fn create_worktree_and_start(
 }
 
 #[tauri::command]
-pub async fn start_session(key: String, summary: String, repo: String) -> Result<(), CmdError> {
+pub async fn start_session(
+    state: Shared<'_>,
+    key: String,
+    summary: String,
+    repo: String,
+) -> Result<(), CmdError> {
+    let st = state.inner().clone();
     blocking(move || {
         let dir = existing_worktree(&config::worktrees_root(), &key, &repo)?;
         let id = uuid::Uuid::new_v4().to_string();
+        let env = lock(&st.config).agent_env.clone();
         Ok(launch::launch(&launch::new_command(
             &dir,
             &id,
             &launch::session_name(&key, &summary),
+            &env,
         ))?)
     })
     .await
@@ -475,7 +528,12 @@ pub async fn resume_session(
     blocking(move || {
         refresh_index(&app, &st);
         let cwd = resolve_resume(&lock(&st.index), &session_id)?;
-        Ok(launch::launch(&launch::resume_command(&cwd, &session_id))?)
+        let env = lock(&st.config).agent_env.clone();
+        Ok(launch::launch(&launch::resume_command(
+            &cwd,
+            &session_id,
+            &env,
+        ))?)
     })
     .await
 }
@@ -765,6 +823,55 @@ mod tests {
         assert!(!root.join("K-1").exists());
     }
 
+    fn ev(n: &str, v: &str) -> EnvVar {
+        EnvVar {
+            name: n.into(),
+            value: v.into(),
+        }
+    }
+
+    #[test]
+    fn drops_rows_with_empty_name() {
+        let got = env_map(vec![ev(" A ", " v "), ev("  ", "x")]).unwrap();
+        assert_eq!(got, BTreeMap::from([("A".to_string(), " v ".to_string())]));
+    }
+
+    #[test]
+    fn rejects_duplicate_env_names() {
+        assert_eq!(
+            env_map(vec![ev("A", "1"), ev("A", "2")]).unwrap_err(),
+            "Duplicate environment variable: A"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_env_names() {
+        assert_eq!(
+            env_map(vec![ev("1X", "v")]).unwrap_err(),
+            "Invalid environment variable name: 1X"
+        );
+    }
+
+    #[test]
+    fn rejects_zsh_reserved_env_names() {
+        assert_eq!(
+            env_map(vec![ev(" status ", "v")]).unwrap_err(),
+            "Reserved shell variable: status"
+        );
+    }
+
+    #[test]
+    fn settings_dto_lists_env() {
+        let cfg = Config {
+            agent_env: BTreeMap::from([("B".into(), "2".into()), ("A".into(), "1".into())]),
+            ..Default::default()
+        };
+        assert_eq!(
+            settings_dto(&cfg, false).agent_env,
+            vec![ev("A", "1"), ev("B", "2")]
+        );
+    }
+
     #[test]
     fn persist_settings_writes_token_before_config() {
         let t = tempfile::tempdir().unwrap();
@@ -773,6 +880,7 @@ mod tests {
             jira_url: "https://jira.example".into(),
             repo_roots: vec![],
             jira_insecure_tls: false,
+            agent_env: Default::default(),
         };
         let err = persist_settings(&path, &cfg, Some(" t "), |_| Err("denied".into()));
         assert_eq!(err.unwrap_err(), "denied");

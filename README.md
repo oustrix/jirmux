@@ -38,6 +38,7 @@ security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keych
 ## Где что лежит
 
 - Конфиг: `~/Library/Application Support/jirmux/config.toml` (`jira_url`, `repo_roots`; по умолчанию `repo_roots = ["~/go/alfa/iaas"]`)
+- Таблица `[agent_env]` в том же конфиге: переменные окружения для запусков агента (новые и возобновлённые сессии), задаются в Settings; значения хранятся открытым текстом
 - Worktree: `~/.jirmux/worktrees/<KEY>/<repo>`, ветка называется ровно `<KEY>`
 
 Показываются только сессии Claude Code, запущенные внутри этих worktree (по `cwd` сессии); сессии вне `~/.jirmux/worktrees` и сессии удалённых worktree не отображаются.

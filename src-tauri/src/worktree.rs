@@ -201,6 +201,8 @@ pub fn create(
         WorktreePlan::Reuse { path } => Ok(path.clone()),
         WorktreePlan::AddExistingBranch { path, branch } => {
             let p = path.to_string_lossy();
+            // Bare on purpose: git checks out <branch> only when given its
+            // short name; `refs/heads/<branch>` would detach HEAD.
             run_add(repo, path, &["worktree", "add", &p, branch])
         }
         WorktreePlan::AddNewBranch {
@@ -213,7 +215,13 @@ pub fn create(
                 return Err(format!("базовая ветка {base} не найдена среди локальных"));
             }
             let p = path.to_string_lossy();
-            run_add(repo, path, &["worktree", "add", "-b", branch, &p, base])
+            // Full ref: a bare name would resolve to a same-named tag first.
+            let base_ref = format!("refs/heads/{base}");
+            run_add(
+                repo,
+                path,
+                &["worktree", "add", "-b", branch, &p, &base_ref],
+            )
         }
         WorktreePlan::Conflict { reason } => Err(reason.clone()),
     }
@@ -431,6 +439,44 @@ mod tests {
         assert_eq!(
             git(&path, &["rev-parse", "--abbrev-ref", "HEAD"]),
             "ALFAIAAS-1"
+        );
+    }
+
+    #[test]
+    fn new_branch_starts_at_base_branch_not_same_named_tag() {
+        let t = TempDir::new().unwrap();
+        let root = t.path().join("wt");
+        let repo = init_repo(t.path(), "a", "master");
+        git(&repo.path, &["branch", "rel"]);
+        git(&repo.path, &["commit", "--allow-empty", "-m", "second"]);
+        git(&repo.path, &["tag", "rel"]);
+        let branch_commit = git(&repo.path, &["rev-parse", "refs/heads/rel"]);
+        let tag_commit = git(&repo.path, &["rev-parse", "refs/tags/rel"]);
+        assert_ne!(branch_commit, tag_commit);
+        let p = plan(&repo, "ALFAIAAS-1", &root).unwrap();
+        let path = create(&repo, &p, Some("rel")).unwrap();
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]), branch_commit);
+        assert_eq!(
+            git(&path, &["symbolic-ref", "HEAD"]),
+            "refs/heads/ALFAIAAS-1"
+        );
+    }
+
+    #[test]
+    fn existing_branch_is_checked_out_not_detached_despite_same_named_tag() {
+        let t = TempDir::new().unwrap();
+        let root = t.path().join("wt");
+        let repo = init_repo(t.path(), "a", "master");
+        git(&repo.path, &["branch", "ALFAIAAS-1"]);
+        git(&repo.path, &["commit", "--allow-empty", "-m", "second"]);
+        git(&repo.path, &["tag", "ALFAIAAS-1"]);
+        let branch_commit = git(&repo.path, &["rev-parse", "refs/heads/ALFAIAAS-1"]);
+        let p = plan(&repo, "ALFAIAAS-1", &root).unwrap();
+        let path = create(&repo, &p, None).unwrap();
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]), branch_commit);
+        assert_eq!(
+            git(&path, &["symbolic-ref", "HEAD"]),
+            "refs/heads/ALFAIAAS-1"
         );
     }
 }

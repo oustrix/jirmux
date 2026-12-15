@@ -31,3 +31,16 @@ npm run tauri build    # сборка .app
 - Worktree: `~/.jirmux/worktrees/<KEY>/<repo>`, ветка называется ровно `<KEY>`
 
 Показываются только сессии Claude Code, запущенные внутри этих worktree (по `cwd` сессии); сессии вне `~/.jirmux/worktrees` и сессии удалённых worktree не отображаются.
+
+## Релизы и обновления
+
+Приложение само проверяет обновления в GitHub Releases `oustrix/jirmux` (при запуске и раз в 6 часов) и ставит их по кнопке в блоке «О приложении». Обновления подписаны ключом Tauri updater.
+
+- Ключи уже созданы: `~/.tauri/jirmux.key` (приватный, не коммитить) и `~/.tauri/jirmux.key.pub`. Чтобы создать заново: `npm run tauri signer generate -- -w ~/.tauri/jirmux.key`.
+- Публичный ключ лежит в `src-tauri/tauri.conf.json`, поле `plugins.updater.pubkey`. При смене ключа его нужно обновить.
+- В настройках репозитория GitHub (Settings, Secrets and variables, Actions) заведите два секрета: `TAURI_SIGNING_PRIVATE_KEY` (содержимое `~/.tauri/jirmux.key`) и `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (пароль ключа).
+- Релиз: на ветке `main` с чистым деревом выполните `scripts/release.sh X.Y.Z`. Скрипт поднимает версию в `tauri.conf.json`, `package.json` (и lock-файле), `Cargo.toml` (и `Cargo.lock`), коммитит `release vX.Y.Z` и ставит тег `vX.Y.Z`. Он ничего не пушит; затем выполните `git push origin main && git push origin vX.Y.Z`.
+- Что делает CI: `.github/workflows/ci.yml` на push в `main` и на pull request гоняет `npm test`, `npm run build`, `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`. `.github/workflows/release.yml` на тег `v*` собирает подписанное `.app` и публикует релиз с `latest.json` и `.app.tar.gz.sig`.
+- Обновления получают только сборки, в которые вшит настоящий публичный ключ: старые сборки без него обновиться не смогут.
+- Репозиторий использует SHA-256 (`git rev-parse --show-object-format`), поэтому GitHub должен принимать SHA-256 репозитории, иначе push и Actions работать не будут.
+- Локальный `npm run tauri build` работает без секретов (`createUpdaterArtifacts` выключен); CI включает его через `--config`.

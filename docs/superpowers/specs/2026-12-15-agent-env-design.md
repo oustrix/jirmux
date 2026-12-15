@@ -20,9 +20,9 @@
 ## Дизайн
 
 - `Config.agent_env: BTreeMap<String, String>` с `#[serde(default)]`. В TOML это таблица `[agent_env]`. BTreeMap выбран ради стабильного порядка.
-- `launch::new_command` и `launch::resume_command` принимают `&BTreeMap<String,String>` и вставляют `export NAME='value'; ` после `cd` и перед `exec claude`. Значение экранируется через `shell_quote`.
+- `launch::new_command` и `launch::resume_command` принимают `&BTreeMap<String,String>` и вставляют экспорты перед проверками claude и `cd`, чтобы проверка видела переопределённый PATH. Каждый экспорт имеет видимый отказ: `export NAME='value' || { echo 'Cannot set NAME'; read; exit 1; }; `. Значение экранируется через `shell_quote`.
 - Имя проверяется на бэкенде по шаблону `^[A-Za-z_][A-Za-z0-9_]*$` в `save_settings`. Ошибка пишется на английском и называет имя. В `launch` невалидные имена из вручную отредактированного конфига тоже пропускаются, чтобы такое имя не попало в shell.
-- DTO: `SettingsDto.agent_env: Vec<EnvVar {name, value}>`. В UI порядок строк важен, поэтому список, а не map. Аргумент `save_settings` принимает `agent_env: Vec<EnvVar>`. Повтор одного имени — ошибка.
+- DTO: `SettingsDto.agent_env: Vec<EnvVar {name, value}>`. Для редактирования в UI используется список, а хранилище (BTreeMap) возвращает строки отсортированными по имени. Аргумент `save_settings` принимает `agent_env: Vec<EnvVar>`. Повтор одного имени — ошибка.
 - UI: блок "Agent environment" в Settings со строками `NAME` | `value`, кнопками Remove и Add, как у Repository roots. Строки с пустым именем отбрасываются. Проверка формата имени дублируется на фронте, чтобы ошибка появлялась сразу при Save.
 - Изменения применяются к следующим запускам, уже открытые сессии их не получают.
 

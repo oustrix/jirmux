@@ -189,7 +189,10 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
         >
           Add variable
         </button>
-        <div className="hint">Applied to new and resumed agent sessions.</div>
+        <div className="hint">
+          Applied to new and resumed agent sessions. Values are used literally
+          ($VAR is not expanded) and stored in plain text.
+        </div>
       </div>
       {error && <div className="err-text">{error}</div>}
       <AboutBlock updater={updater} />

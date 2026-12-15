@@ -41,6 +41,7 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
           repo_roots: [],
           has_token: false,
           jira_insecure_tls: false,
+          agent_env: [],
         });
       });
     return () => {
@@ -72,6 +73,7 @@ export default function Settings({ onSaved, onClose, updater }: Props) {
         roots.map((r) => r.trim()).filter((r) => r !== ""),
         t === "" ? undefined : t,
         insecureTls,
+        initial?.agent_env ?? [],
       );
       onSaved();
     } catch (e) {

@@ -36,6 +36,7 @@ const loaded = (insecure: boolean) =>
     repo_roots: ["/r"],
     has_token: true,
     jira_insecure_tls: insecure,
+    agent_env: [],
   });
 
 describe("Settings TLS checkbox", () => {
@@ -59,6 +60,7 @@ describe("Settings TLS checkbox", () => {
       ["/r"],
       undefined,
       true,
+      [],
     );
   });
 
@@ -76,6 +78,7 @@ describe("Settings TLS checkbox", () => {
         ["/r"],
         undefined,
         true,
+        [],
       ),
     );
   });

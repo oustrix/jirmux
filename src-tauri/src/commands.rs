@@ -978,16 +978,9 @@ impl Env for AppEnv {
         cancel: &Cancel,
         on_event: &mut dyn FnMut(&Event),
     ) -> Result<RunResult, String> {
+        let bin = crate::launch::find_claude().ok_or(agent::CLAUDE_NOT_FOUND)?;
         let env = self.config().agent_env;
-        agent::run(
-            &agent::shell_cmd(args),
-            cwd,
-            &env,
-            timeout,
-            log,
-            cancel,
-            on_event,
-        )
+        agent::run(&bin, args, cwd, &env, timeout, log, cancel, on_event)
     }
 
     fn index(&self) -> Vec<IndexedProject> {

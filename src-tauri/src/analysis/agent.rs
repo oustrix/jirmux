@@ -145,7 +145,7 @@ pub fn claude_args(
     args.push(mcp_config.to_string_lossy().into_owned());
     args.extend(["--settings".into(), "{\"disableAllHooks\":true}".into()]);
     args.extend(["--permission-mode".into(), "dontAsk".into()]);
-    args.extend(["--setting-sources".into(), "project".into()]);
+    args.extend(["--setting-sources".into(), String::new()]);
     args.extend(["--max-turns".into(), max_turns.to_string()]);
     args.extend([
         "--output-format".into(),
@@ -303,9 +303,12 @@ impl Cancel {
     }
 }
 
-/// `claude` followed by the quoted arguments.
-pub fn shell_cmd(args: &[String]) -> String {
-    let mut s = String::from("claude");
+/// Error when no `claude` binary is found.
+pub const CLAUDE_NOT_FOUND: &str = "claude not found in PATH";
+
+/// The quoted absolute path of `claude` followed by the quoted arguments.
+pub fn shell_cmd(bin: &Path, args: &[String]) -> String {
+    let mut s = launch::shell_quote(&bin.to_string_lossy());
     for a in args {
         s.push(' ');
         s.push_str(&launch::shell_quote(a));
@@ -313,11 +316,27 @@ pub fn shell_cmd(args: &[String]) -> String {
     s
 }
 
+/// The `zsh -lc` script: user env, then `claude`'s own directory first in
+/// PATH (MCP servers started through `node`/`npx` need nvm's bin dir, which
+/// a login shell from Finder does not have), then `exec claude …`.
+fn script(bin: &Path, args: &[String], env: &BTreeMap<String, String>) -> String {
+    let dir = bin.parent().unwrap_or(Path::new("/"));
+    format!(
+        "{}export PATH={}:\"$PATH\"; exec {}",
+        launch::exports(env),
+        launch::shell_quote(&dir.to_string_lossy()),
+        shell_cmd(bin, args),
+    )
+}
+
 /// How long the process may linger after the `result` event before its group is killed.
 const GRACE: Duration = Duration::from_secs(5);
 
+/// Runs `claude` (absolute path `bin`) with `args`.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
-    shell_cmd: &str,
+    bin: &Path,
+    args: &[String],
     cwd: &Path,
     env: &BTreeMap<String, String>,
     timeout: Duration,
@@ -325,9 +344,7 @@ pub fn run(
     cancel: &Cancel,
     on_event: impl FnMut(&Event),
 ) -> Result<RunResult, String> {
-    run_checking(
-        "claude", shell_cmd, cwd, env, timeout, GRACE, log, cancel, on_event,
-    )
+    run_checking(bin, args, cwd, env, timeout, GRACE, log, cancel, on_event)
 }
 
 fn kill_group(pgid: i32) {
@@ -337,13 +354,13 @@ fn kill_group(pgid: i32) {
     }
 }
 
-/// Runs `shell_cmd` through a login zsh (so nvm-installed `claude` is found),
-/// after checking that `bin` resolves. The process leads its own group, which
+/// Runs `bin` with `args` through a login zsh (the user's profile env),
+/// after checking that `bin` exists. The process leads its own group, which
 /// is killed as a whole: zsh, claude and the MCP servers it started.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_checking(
-    bin: &str,
-    shell_cmd: &str,
+fn run_checking(
+    bin: &Path,
+    args: &[String],
     cwd: &Path,
     env: &BTreeMap<String, String>,
     timeout: Duration,
@@ -352,21 +369,20 @@ pub(crate) fn run_checking(
     cancel: &Cancel,
     mut on_event: impl FnMut(&Event),
 ) -> Result<RunResult, String> {
-    let script = format!(
-        "{}command -v {} >/dev/null || {{ echo 'claude not found in PATH' >&2; exit 127; }}; exec {shell_cmd}",
-        launch::exports(env),
-        launch::shell_quote(bin),
-    );
+    if !bin.is_file() {
+        return Err(CLAUDE_NOT_FOUND.into());
+    }
     // Appended: one analysis runs two steps into the same log, which the
     // caller truncates when the analysis starts.
     let mut log_file = OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
         .open(log)
         .map_err(|e| format!("Cannot write log: {e}"))?;
     let mut child = Command::new("zsh")
         .arg("-lc")
-        .arg(script)
+        .arg(script(bin, args, env))
         .current_dir(cwd)
         .env("PATH", config::augmented_path())
         .stdin(Stdio::null())
@@ -529,7 +545,7 @@ mod tests {
             assert_eq!(arg_after(&a, "--settings"), "{\"disableAllHooks\":true}");
             assert_eq!(arg_after(&a, "--mcp-config"), "/tmp/mcp.json");
             assert_eq!(arg_after(&a, "--permission-mode"), "dontAsk");
-            assert_eq!(arg_after(&a, "--setting-sources"), "project");
+            assert_eq!(arg_after(&a, "--setting-sources"), "");
             let denied = arg_after(&a, "--disallowedTools");
             assert!(denied.contains("mcp__atlassian__jira_create_issue"));
             assert!(denied.contains("mcp__atlassian__confluence_update_page"));
@@ -688,25 +704,25 @@ mod tests {
                 dir: tempfile::tempdir().unwrap(),
             }
         }
-        fn script(&self, body: &str) -> String {
-            let path = self.dir.path().join("fake-claude.sh");
+        fn script(&self, body: &str) -> PathBuf {
+            let path = self.dir.path().join("fake claude.sh");
             std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            crate::launch::shell_quote(&path.to_string_lossy())
+            path
         }
         fn log(&self) -> PathBuf {
             self.dir.path().join("run.log")
         }
         fn go(
             &self,
-            cmd: &str,
+            cmd: &Path,
             timeout: Duration,
             cancel: &Cancel,
             events: &mut Vec<String>,
         ) -> Result<RunResult, String> {
             run_checking(
-                "sh",
                 cmd,
+                &[],
                 self.dir.path(),
                 &BTreeMap::new(),
                 timeout,
@@ -810,8 +826,8 @@ mod tests {
         let cmd = f.script(&format!("echo '{RESULT}'\nsleep 600"));
         let cancel = Cancel::default();
         let r = run_checking(
-            "sh",
             &cmd,
+            &[],
             f.dir.path(),
             &BTreeMap::new(),
             Duration::from_secs(60),
@@ -906,8 +922,8 @@ mod tests {
     fn runner_reports_missing_binary() {
         let f = Fixture::new();
         let e = run_checking(
-            "definitely-missing-bin",
-            "echo hi",
+            &f.dir.path().join("missing-claude"),
+            &[],
             f.dir.path(),
             &BTreeMap::new(),
             Duration::from_secs(20),
@@ -917,6 +933,37 @@ mod tests {
             |_| {},
         )
         .unwrap_err();
-        assert_eq!(e, "claude not found in PATH");
+        assert_eq!(e, CLAUDE_NOT_FOUND);
+        assert!(!f.log().exists());
+    }
+
+    #[test]
+    fn script_execs_absolute_path_with_its_dir_on_path() {
+        let s = script(
+            Path::new("/Users/me/.nvm/versions/node/v22.1.0/bin/claude"),
+            &["-p".into(), "it's".into()],
+            &BTreeMap::from([("A".to_string(), "1".to_string())]),
+        );
+        assert_eq!(
+            s,
+            "export A='1'; export PATH='/Users/me/.nvm/versions/node/v22.1.0/bin':\"$PATH\"; \
+             exec '/Users/me/.nvm/versions/node/v22.1.0/bin/claude' '-p' 'it'\\''s'"
+        );
+    }
+
+    #[test]
+    fn run_sees_claude_dir_on_path() {
+        let f = Fixture::new();
+        let cmd = f.script(&format!(
+            "case \":$PATH:\" in *':{}:'*) echo '{RESULT}';; esac",
+            f.dir.path().display()
+        ));
+        let r = f.go(
+            &cmd,
+            Duration::from_secs(20),
+            &Cancel::default(),
+            &mut vec![],
+        );
+        assert!(r.unwrap().ok);
     }
 }

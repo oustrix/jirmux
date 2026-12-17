@@ -56,7 +56,7 @@ pub fn new_command(
     )
 }
 
-/// Returns the first candidate that exists on disk.
+/// Returns the first candidate that exists on disk (used for `claude` too).
 pub fn find_rex(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|p| p.is_file()).cloned()
 }
@@ -72,6 +72,44 @@ fn default_rex_candidates() -> Vec<PathBuf> {
         "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
     ));
     out
+}
+
+/// `v18.2.0` → `[18, 2, 0]`; `None` for anything else.
+fn node_version(dir_name: &str) -> Option<Vec<u64>> {
+    dir_name
+        .strip_prefix('v')?
+        .split('.')
+        .map(|p| p.parse().ok())
+        .collect()
+}
+
+/// Candidate locations for `claude`: every directory of PATH, the native
+/// installer's places, then nvm's Node versions, newest first. From Finder
+/// nvm is not loaded (it lives in `.zshrc`), so its bin dirs are searched here.
+fn claude_candidates(path_var: &std::ffi::OsStr, home: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::env::split_paths(path_var)
+        .map(|d| d.join("claude"))
+        .collect();
+    out.push(home.join(".local/bin/claude"));
+    out.push(home.join(".claude/local/claude"));
+    let mut nvm: Vec<(Vec<u64>, PathBuf)> = std::fs::read_dir(home.join(".nvm/versions/node"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| Some((node_version(&e.file_name().to_string_lossy())?, e.path())))
+        .collect();
+    nvm.sort_by(|a, b| b.0.cmp(&a.0));
+    out.extend(nvm.into_iter().map(|(_, d)| d.join("bin/claude")));
+    out
+}
+
+/// Absolute path of the `claude` binary, searched like `rex`: the app may
+/// be started from Finder with a minimal PATH.
+pub fn find_claude() -> Option<PathBuf> {
+    find_rex(&claude_candidates(
+        &config::augmented_path(),
+        &config::home_dir(),
+    ))
 }
 
 pub fn session_name(key: &str, summary: &str) -> String {
@@ -257,6 +295,51 @@ mod tests {
     fn missing_rex_is_reported() {
         let tmp = tempfile::tempdir().unwrap();
         assert_eq!(find_rex(&[tmp.path().join("nope")]), None);
+    }
+
+    fn touch(p: &Path) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "").unwrap();
+    }
+
+    #[test]
+    fn claude_candidates_order_and_nvm_semver() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        let nvm = home.join(".nvm/versions/node");
+        for v in ["v9.11.2", "v18.2.0", "v18.10.1", "system", "v20.x"] {
+            std::fs::create_dir_all(nvm.join(v).join("bin")).unwrap();
+        }
+        let bin = t.path().join("bin");
+        let c = claude_candidates(bin.as_os_str(), &home);
+        assert_eq!(
+            c,
+            [
+                bin.join("claude"),
+                home.join(".local/bin/claude"),
+                home.join(".claude/local/claude"),
+                nvm.join("v18.10.1/bin/claude"),
+                nvm.join("v18.2.0/bin/claude"),
+                nvm.join("v9.11.2/bin/claude"),
+            ]
+        );
+        // Newest Node with claude installed wins over an older one.
+        touch(&nvm.join("v9.11.2/bin/claude"));
+        touch(&nvm.join("v18.2.0/bin/claude"));
+        assert_eq!(find_rex(&c), Some(nvm.join("v18.2.0/bin/claude")));
+        touch(&home.join(".claude/local/claude"));
+        assert_eq!(find_rex(&c), Some(home.join(".claude/local/claude")));
+        touch(&bin.join("claude"));
+        assert_eq!(find_rex(&c), Some(bin.join("claude")));
+    }
+
+    #[test]
+    fn claude_candidates_without_nvm() {
+        let t = tempfile::tempdir().unwrap();
+        let bin = t.path().join("bin");
+        let c = claude_candidates(bin.as_os_str(), t.path());
+        assert_eq!(c.len(), 3);
+        assert_eq!(find_rex(&c), None);
     }
 
     #[test]

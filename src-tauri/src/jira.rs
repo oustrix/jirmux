@@ -85,6 +85,10 @@ impl Serialize for JiraError {
 const JQL: &str = "assignee = currentUser() AND sprint in openSprints() ORDER BY Rank ASC";
 /// Larger description images are shown as a placeholder.
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Description images downloaded at once.
+const IMAGE_FETCHES: usize = 4;
+/// A failed image is tried again after this long.
+const FAILED_IMAGE_RETRY: Duration = Duration::from_secs(5 * 60);
 const SPRINT_SCHEMA: &str = "com.pyxis.greenhopper.jira:gh-sprint";
 const EPIC_LINK_SCHEMA: &str = "com.pyxis.greenhopper.jira:gh-epic-link";
 const STORY_POINTS_NAME: &str = "Story Points";
@@ -271,6 +275,8 @@ pub struct JiraClient {
     fields: Mutex<Option<FieldIds>>,
     /// Inlined description images by absolute URL; only successes are kept.
     images: Mutex<HashMap<String, String>>,
+    /// Images that could not be inlined, with the time of the attempt.
+    failed_images: Mutex<HashMap<String, std::time::Instant>>,
 }
 
 /// The error and all its sources, joined with ": ". reqwest's own message is
@@ -302,6 +308,7 @@ impl JiraClient {
             http,
             fields: Mutex::new(None),
             images: Mutex::new(HashMap::new()),
+            failed_images: Mutex::new(HashMap::new()),
         }
     }
 
@@ -384,24 +391,56 @@ impl JiraClient {
     /// Cleaned description HTML with Jira-hosted images inlined as data
     /// URLs; images that cannot be fetched lose their `src`.
     pub async fn render_description(&self, html: &str) -> String {
-        let mut images = HashMap::new();
-        for url in crate::description::image_srcs(html, &self.base) {
-            if let Some(data) = self.image_data_url(&url).await {
-                images.insert(url, data);
+        use futures_util::StreamExt;
+        let images: HashMap<String, String> =
+            futures_util::stream::iter(crate::description::image_srcs(html, &self.base))
+                .map(|url| async move {
+                    let data = self.cached_image(&url).await;
+                    data.map(|d| (url, d))
+                })
+                .buffer_unordered(IMAGE_FETCHES)
+                .filter_map(|x| async move { x })
+                .collect()
+                .await;
+        crate::description::sanitize(html, &self.base, &images)
+    }
+
+    /// `image_data_url` behind two caches: successes for the client's
+    /// lifetime, failures for `FAILED_IMAGE_RETRY` (the details poll would
+    /// otherwise retry them every minute).
+    async fn cached_image(&self, url: &str) -> Option<String> {
+        if let Some(hit) = crate::config::lock(&self.images).get(url) {
+            return Some(hit.clone());
+        }
+        if crate::config::lock(&self.failed_images)
+            .get(url)
+            .is_some_and(|t| t.elapsed() < FAILED_IMAGE_RETRY)
+        {
+            return None;
+        }
+        let data = self.image_data_url(url).await;
+        match &data {
+            Some(d) => {
+                crate::config::lock(&self.images).insert(url.to_string(), d.clone());
+            }
+            None => {
+                crate::config::lock(&self.failed_images)
+                    .insert(url.to_string(), std::time::Instant::now());
             }
         }
-        crate::description::sanitize(html, &self.base, &images)
+        data
     }
 
     /// `data:` URL of an image on the Jira host; `None` for other hosts,
     /// failed requests, non-images and anything over `MAX_IMAGE_BYTES`.
     async fn image_data_url(&self, url: &str) -> Option<String> {
         use base64::Engine;
-        if !url.starts_with(&format!("{}/", self.base)) {
+        let same_origin = match (ammonia::Url::parse(url), ammonia::Url::parse(&self.base)) {
+            (Ok(u), Ok(b)) => u.origin() == b.origin(),
+            _ => false,
+        };
+        if !same_origin {
             return None;
-        }
-        if let Some(hit) = crate::config::lock(&self.images).get(url) {
-            return Some(hit.clone());
         }
         let mut resp = self
             .http
@@ -438,12 +477,10 @@ impl JiraClient {
                 return None;
             }
         }
-        let data = format!(
+        Some(format!(
             "data:{mime};base64,{}",
             base64::engine::general_purpose::STANDARD.encode(&body)
-        );
-        crate::config::lock(&self.images).insert(url.to_string(), data.clone());
-        Some(data)
+        ))
     }
 
     pub async fn fetch_issue_details(&self, key: &str) -> Result<IssueDetails, JiraError> {
@@ -609,6 +646,69 @@ mod tests {
             .await;
         assert_eq!(out.matches("<img").count(), 4, "{out}");
         assert!(!out.contains("src="), "{out}");
+    }
+
+    #[tokio::test]
+    async fn inline_images_fetches_concurrently() {
+        let server = MockServer::start().await;
+        for p in ["/a.png", "/b.png", "/c.png"] {
+            Mock::given(method("GET"))
+                .and(path(p))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "image/png")
+                        .set_body_bytes(vec![1u8])
+                        .set_delay(Duration::from_millis(600)),
+                )
+                .mount(&server)
+                .await;
+        }
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let started = std::time::Instant::now();
+        let out = c
+            .render_description(r#"<img src="/a.png"><img src="/b.png"><img src="/c.png">"#)
+            .await;
+        assert_eq!(out.matches("data:image/png").count(), 3, "{out}");
+        assert!(started.elapsed() < Duration::from_millis(1500));
+    }
+
+    #[tokio::test]
+    async fn inline_images_remembers_failures() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/a.png"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        for _ in 0..2 {
+            let out = c.render_description(r#"<img src="/a.png">"#).await;
+            assert!(!out.contains("src="), "{out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_images_matches_host_by_origin() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/a.png"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(vec![1u8]),
+            )
+            .mount(&server)
+            .await;
+        // Configured with an upper-case host; Jira renders a lower-case one.
+        let base = server.uri().replace("127.0.0.1", "LOCALHOST");
+        let html = format!(
+            r#"<img src="{}/a.png">"#,
+            server.uri().replace("127.0.0.1", "localhost")
+        );
+        let c = JiraClient::new(base, "t".into(), false);
+        let out = c.render_description(&html).await;
+        assert!(out.contains("data:image/png"), "{out}");
     }
 
     #[tokio::test]

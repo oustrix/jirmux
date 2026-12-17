@@ -43,20 +43,15 @@ pub fn sanitize(html: &str, base: &str, images: &HashMap<String, String>) -> Str
     b.add_tags(["font"])
         .add_tag_attributes("font", ["color"])
         .add_generic_attributes(["class"])
-        .url_schemes(HashSet::from(["http", "https", "mailto", "data"]))
+        // No "data": the scheme check runs on the original value, and the
+        // filter's data: URLs for images are not checked again.
+        .url_schemes(HashSet::from(["http", "https", "mailto"]))
         .url_relative(UrlRelative::RewriteWithBase(base))
         .attribute_filter(move |element, attribute, value| {
             if element == "img" && attribute == "src" {
                 // Only data URLs the backend produced itself.
                 let abs = resolve.join(value).ok()?;
                 return images.get(abs.as_str()).cloned().map(Cow::Owned);
-            }
-            if value
-                .trim_start()
-                .get(..5)
-                .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
-            {
-                return None;
             }
             Some(value.into())
         });
@@ -102,6 +97,17 @@ mod tests {
             "{out}"
         );
         assert!(out.contains(r#"href="mailto:a@b.c""#), "{out}");
+    }
+
+    #[test]
+    fn sanitize_drops_obfuscated_data_links() {
+        let out = sanitize(
+            r#"<a href="da&#10;ta:text/html,x">a</a><a href="&#1;data:text/html,x">b</a><span title="data: ok">c</span>"#,
+            BASE,
+            &HashMap::new(),
+        );
+        assert!(!out.contains("href"), "{out}");
+        assert!(out.contains(r#"title="data: ok""#), "{out}");
     }
 
     #[test]

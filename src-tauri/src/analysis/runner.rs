@@ -109,9 +109,16 @@ pub struct AnalysisView {
     pub auto_enabled: bool,
 }
 
+/// A queued task and who asked for it.
+struct Entry {
+    key: String,
+    /// The user's Run: starts even with automatic analysis off.
+    manual: bool,
+}
+
 #[derive(Default)]
 struct Inner {
-    queue: VecDeque<String>,
+    queue: VecDeque<Entry>,
     /// A cancelled run stays here until it has finished; meanwhile the same
     /// key may wait in `queue` (re-run) but is not started twice.
     running: HashMap<String, Cancel>,
@@ -138,18 +145,25 @@ fn auto(cfg: &Config) -> bool {
     cfg.analysis.enabled && cfg.repo_root.is_some()
 }
 
-/// Puts `key` in the queue once, `front` moving it to the head; returns
-/// whether the queue changed.
-fn queue_put(queue: &mut VecDeque<String>, key: &str, front: bool) -> bool {
-    let pos = queue.iter().position(|k| k == key);
-    if front {
+fn queue_pos(queue: &VecDeque<Entry>, key: &str) -> Option<usize> {
+    queue.iter().position(|e| e.key == key)
+}
+
+/// Puts `key` in the queue once; a manual entry goes to the head (an
+/// automatic one already there becomes manual), an automatic one to the
+/// tail. Returns whether the order changed.
+fn queue_put(queue: &mut VecDeque<Entry>, key: &str, manual: bool) -> bool {
+    let pos = queue_pos(queue, key);
+    if manual {
         if let Some(i) = pos {
             queue.remove(i);
         }
-        queue.push_front(key.to_string());
+        let key = key.to_string();
+        queue.push_front(Entry { key, manual });
         pos != Some(0)
     } else if pos.is_none() {
-        queue.push_back(key.to_string());
+        let key = key.to_string();
+        queue.push_back(Entry { key, manual });
         true
     } else {
         false
@@ -244,28 +258,29 @@ impl Runner {
         env.emit(st);
     }
 
-    /// Puts `key` in the queue once (`front` moves it to the head) and marks
-    /// it `Queued`; the previous result's repositories and metrics stay
-    /// until the run starts. A running key is only queued: its run's finish
-    /// writes the state.
-    pub fn enqueue(&self, env: &dyn Env, key: &str, front: bool) -> Result<(), String> {
-        self.enqueue_seen(env, key, front, None)
+    /// Puts `key` in the queue once and marks it `Queued`; the previous
+    /// result's repositories and metrics stay until the run starts.
+    /// A `manual` entry (the user's Run) goes first and starts even with
+    /// automatic analysis off; it may wait behind a run of the same key,
+    /// whose finish then writes the state. An automatic entry goes last and
+    /// is dropped while the key runs.
+    pub fn enqueue(&self, env: &dyn Env, key: &str, manual: bool) -> Result<(), String> {
+        self.enqueue_seen(env, key, manual, None)
     }
 
     /// `enqueue`, also recording the board's `updated` the run will answer.
-    /// Only a front (manual) enqueue may wait behind a run of the same key.
     fn enqueue_seen(
         &self,
         env: &dyn Env,
         key: &str,
-        front: bool,
+        manual: bool,
         seen_updated: Option<&str>,
     ) -> Result<(), String> {
         safe_component(key)?;
         self.update_idle(
             env,
             key,
-            |inner, running| (front || !running) && queue_put(&mut inner.queue, key, front),
+            |inner, running| (manual || !running) && queue_put(&mut inner.queue, key, manual),
             |slot, _| {
                 // A new task has no state yet: the default status is `Queued`
                 // too, but the file must exist for the UI and the next start.
@@ -302,7 +317,7 @@ impl Runner {
                     c.cancel(reason);
                 }
                 let before = inner.queue.len();
-                inner.queue.retain(|k| k != key);
+                inner.queue.retain(|e| e.key != key);
                 inner.queue.len() != before
             },
             |slot, dequeued| {
@@ -342,6 +357,7 @@ impl Runner {
             inner
                 .queue
                 .iter()
+                .map(|e| &e.key)
                 .chain(inner.running.keys())
                 .filter(|k| !keys.contains(k.as_str()))
                 .cloned()
@@ -352,9 +368,12 @@ impl Runner {
         }
     }
 
-    /// Starts queued tasks while fewer than `concurrency` run.
+    /// Starts queued tasks while fewer than `concurrency` run: manual ones
+    /// always, automatic ones only with automatic analysis on.
     pub fn pump(self: &Arc<Self>, deps: Deps) {
-        let limit = deps.config().analysis.concurrency.max(1) as usize;
+        let cfg = deps.config();
+        let limit = cfg.analysis.concurrency.max(1) as usize;
+        let auto = auto(&cfg);
         let mut started = false;
         {
             let mut inner = lock(&self.inner);
@@ -367,11 +386,13 @@ impl Runner {
                 let Some(i) = inner
                     .queue
                     .iter()
-                    .position(|k| !inner.running.contains_key(k))
+                    .position(|e| (e.manual || auto) && !inner.running.contains_key(&e.key))
                 else {
                     break;
                 };
-                let key = inner.queue.remove(i).unwrap_or_default();
+                let Some(Entry { key, .. }) = inner.queue.remove(i) else {
+                    break;
+                };
                 let cancel = Cancel::default();
                 inner.running.insert(key.clone(), cancel.clone());
                 let (runner, deps) = (self.clone(), deps.clone());
@@ -384,9 +405,10 @@ impl Runner {
         }
     }
 
-    /// Queues again what was queued or running when the app last quit, and
-    /// starts it when automatic analysis is on (else it waits, `Queued`).
-    /// Runs that ended without a result get one more try at the first board.
+    /// Queues again, as automatic entries, what was queued or running when
+    /// the app last quit: it starts when automatic analysis is on (else it
+    /// waits, `Queued`, even behind a manual run). Runs that ended without a
+    /// result get one more try at the first board.
     pub fn startup(self: &Arc<Self>, deps: Deps) {
         for st in self.store.load_all() {
             if st.is_active() {
@@ -395,9 +417,7 @@ impl Runner {
                 lock(&self.inner).retry_at_start.insert(st.key);
             }
         }
-        if auto(&deps.config()) {
-            self.pump(deps);
-        }
+        self.pump(deps);
     }
 
     /// Stops starting runs, cancels the running ones and waits a little for
@@ -493,11 +513,7 @@ impl Runner {
 
     pub fn view(&self, key: &str, cfg: &Config) -> Result<AnalysisView, String> {
         safe_component(key)?;
-        let queue_position = lock(&self.inner)
-            .queue
-            .iter()
-            .position(|k| k == key)
-            .map(|i| i as u32);
+        let queue_position = queue_pos(&lock(&self.inner).queue, key).map(|i| i as u32);
         Ok(AnalysisView {
             state: self.store.load(key),
             html: self.store.read_result(key).map(|md| render::to_html(&md)),
@@ -521,7 +537,7 @@ impl Runner {
             let requeued = {
                 let mut inner = lock(&self.inner);
                 inner.running.remove(&key);
-                inner.queue.contains(&key)
+                queue_pos(&inner.queue, &key).is_some()
             };
             finish(&mut st, outcome, requeued, cancel.reason());
             *slot = Some(st);
@@ -933,7 +949,8 @@ mod tests {
             self.runner.store.save(&st).unwrap();
         }
         fn queued(&self) -> Vec<String> {
-            let mut q: Vec<_> = lock(&self.runner.inner).queue.iter().cloned().collect();
+            let inner = lock(&self.runner.inner);
+            let mut q: Vec<_> = inner.queue.iter().map(|e| e.key.clone()).collect();
             q.sort();
             q
         }
@@ -1044,7 +1061,7 @@ mod tests {
     #[test]
     fn run_without_repo_root_fails_cleanly() {
         let w = world(false);
-        w.start("K-1");
+        w.runner.run_now(w.deps(), "K-1").unwrap();
         wait_until("failed", || {
             w.status("K-1") == Some(Status::Failed) && w.idle()
         });
@@ -1258,11 +1275,28 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert!(w.fake.calls().is_empty());
         assert_eq!(w.queued(), ["K-1", "K-2"]);
-        // A manual run still starts.
-        w.runner.rerun(w.fake.as_ref(), "K-9").unwrap();
-        w.runner.pump(w.deps());
-        wait_until("manual run", || w.status("K-9") == Some(Status::Done));
-        w.runner.shutdown();
+        // A manual run starts alone: the restored runs keep waiting, though
+        // there is room for one more and the manual run's finish pumps again.
+        w.runner.run_now(w.deps(), "K-9").unwrap();
+        wait_until("manual run", || {
+            w.status("K-9") == Some(Status::Done) && lock(&w.runner.inner).running.is_empty()
+        });
+        assert_eq!(w.fake.calls().len(), 2);
+        assert_eq!(w.queued(), ["K-1", "K-2"]);
+        assert_eq!(w.status("K-1"), Some(Status::Queued));
+        // Run on a restored task makes it manual: it starts, K-2 waits.
+        w.runner.run_now(w.deps(), "K-1").unwrap();
+        wait_until("K-1 run", || {
+            w.status("K-1") == Some(Status::Done) && lock(&w.runner.inner).running.is_empty()
+        });
+        assert_eq!(w.fake.calls().len(), 4);
+        assert_eq!(w.queued(), ["K-2"]);
+        // Automatic analysis turned on: the next board starts the rest.
+        lock(&w.fake.cfg).analysis.enabled = true;
+        w.runner.observe(&board, w.deps());
+        wait_until("K-2 run", || {
+            w.status("K-2") == Some(Status::Done) && w.idle()
+        });
     }
 
     #[test]

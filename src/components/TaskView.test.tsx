@@ -61,11 +61,18 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-const show = (props: Partial<{ sessionCount: number; onBack: () => void }>) =>
+const show = (
+  props: Partial<{
+    sessionCount: number;
+    boardError: string | null;
+    onBack: () => void;
+  }>,
+) =>
   render(
     <TaskView
       issue={issue}
       sessionCount={props.sessionCount ?? 0}
+      boardError={props.boardError ?? null}
       onBack={props.onBack ?? vi.fn()}
     />,
   );
@@ -136,6 +143,14 @@ describe("TaskView", () => {
     show({});
     expect((await screen.findByRole("tooltip")).textContent).toBe(
       "Jira: HTTP 503",
+    );
+  });
+
+  it("marks a failing board poll in the header", async () => {
+    show({ boardError: "Jira: network: timeout" });
+    await screen.findByText("Ivan");
+    expect(screen.getByRole("tooltip").textContent).toBe(
+      "Jira: network: timeout",
     );
   });
 

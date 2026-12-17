@@ -56,6 +56,7 @@ export default function App() {
         key={selected.key}
         issue={selected}
         sessionCount={summaries[selected.key]?.count ?? 0}
+        boardError={error?.message ?? null}
         onBack={backToBoard}
       />
     );

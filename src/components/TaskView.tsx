@@ -16,6 +16,8 @@ import SessionsTab from "./SessionsTab";
 interface Props {
   issue: Issue;
   sessionCount: number;
+  /** The last board poll's error: the header fields come from the board. */
+  boardError: string | null;
   onBack: () => void;
 }
 
@@ -27,7 +29,12 @@ type TabId = (typeof TABS)[number]["id"];
 
 const DETAILS_POLL_MS = 60_000;
 
-export default function TaskView({ issue, sessionCount, onBack }: Props) {
+export default function TaskView({
+  issue,
+  sessionCount,
+  boardError,
+  onBack,
+}: Props) {
   const key = issue.key;
   const [tab, setTab] = useState<TabId>("description");
   const [error, setError] = useState<string | null>(null);
@@ -41,6 +48,8 @@ export default function TaskView({ issue, sessionCount, onBack }: Props) {
   useEffect(() => {
     refreshSessions().catch(() => {});
   }, []);
+
+  const pollError = boardError ?? details.error?.message ?? null;
 
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
@@ -62,7 +71,7 @@ export default function TaskView({ issue, sessionCount, onBack }: Props) {
           ← Board
         </button>
         <span className="task-key">{key}</span>
-        {details.error && <ErrorDot message={details.error.message} />}
+        {pollError && <ErrorDot message={pollError} />}
         <button type="button" className="link" onClick={jira}>
           ↗ Jira
         </button>

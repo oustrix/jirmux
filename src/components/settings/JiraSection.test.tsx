@@ -22,7 +22,7 @@ import JiraSection from "./JiraSection";
 
 const saved: Settings = {
   jira_url: "https://old",
-  repo_roots: [],
+  repo_root: null,
   has_token: true,
   jira_insecure_tls: false,
   agent_env: [],

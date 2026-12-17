@@ -8,6 +8,8 @@
   --muted: #6b7280;
   --accent: #5b6cf0;
   --err: #e5484d;
+  --ok: #2e9e5b;
+  --warn: #c98a00;
   --mono: ui-monospace, "SF Mono", Menlo, monospace;
   font:
     13px / 1.4 -apple-system,
@@ -26,6 +28,8 @@
     --muted: #8b8f98;
     --accent: #8a96ff;
     --err: #ff6369;
+    --ok: #4cc38a;
+    --warn: #f5b83d;
   }
 }
 * {

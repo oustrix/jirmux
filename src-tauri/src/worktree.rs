@@ -56,20 +56,17 @@ fn git_stdout(repo: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
-pub fn list_repos(roots: &[PathBuf]) -> Vec<Repo> {
-    let mut repos = Vec::new();
-    for root in roots {
-        let Ok(rd) = fs::read_dir(root) else { continue };
-        for e in rd.flatten() {
-            let path = e.path();
-            if path.join(".git").is_dir() {
-                repos.push(Repo {
-                    name: e.file_name().to_string_lossy().into_owned(),
-                    path,
-                });
-            }
-        }
-    }
+pub fn list_repos(root: &Path) -> Vec<Repo> {
+    let mut repos: Vec<Repo> = fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().join(".git").is_dir())
+        .map(|e| Repo {
+            name: e.file_name().to_string_lossy().into_owned(),
+            path: e.path(),
+        })
+        .collect();
     repos.sort_by(|a, b| a.name.cmp(&b.name));
     repos
 }
@@ -94,7 +91,7 @@ fn worktree_entries(repo: &Path) -> Result<Vec<(PathBuf, Option<String>)>, Strin
     Ok(out)
 }
 
-fn canon(p: &Path) -> PathBuf {
+pub(crate) fn canon(p: &Path) -> PathBuf {
     fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
@@ -122,7 +119,9 @@ fn branch_exists(repo: &Path, name: &str) -> bool {
     )
 }
 
-fn pick_base(repo: &Path) -> Option<String> {
+/// The branch new work starts from: origin's HEAD if it exists locally, else
+/// `master` or `main`.
+pub fn default_branch(repo: &Path) -> Option<String> {
     if let Some(head) = git_stdout(
         repo,
         &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
@@ -179,7 +178,7 @@ pub fn plan(repo: &Repo, key: &str, worktrees_root: &Path) -> Result<WorktreePla
     Ok(WorktreePlan::AddNewBranch {
         path,
         branch: key.to_string(),
-        base: pick_base(&repo.path),
+        base: default_branch(&repo.path),
         local_branches: local_branches(&repo.path),
     })
 }
@@ -284,7 +283,7 @@ mod tests {
                 t.path().join("c").to_str().unwrap(),
             ],
         );
-        let repos = list_repos(&[t.path().to_path_buf()]);
+        let repos = list_repos(t.path());
         let names: Vec<_> = repos.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, vec!["a"]);
     }

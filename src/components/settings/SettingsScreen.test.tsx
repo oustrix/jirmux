@@ -15,7 +15,7 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("../../api", () => api);
 type StubProps = {
-  settings: { jira_url: string; repo_roots: string[] };
+  settings: { jira_url: string; repo_root: string | null };
   onChanged: (patch: object) => void;
 };
 const stubs = vi.hoisted(() => ({
@@ -34,13 +34,8 @@ vi.mock("./JiraSection", () => ({
 vi.mock("./ReposSection", () => ({
   default: ({ settings, onChanged }: StubProps) => (
     <div>
-      repos stub {settings.repo_roots.join(",")}
-      <button
-        type="button"
-        onClick={() =>
-          onChanged({ repo_roots: [...settings.repo_roots, "/a"] })
-        }
-      >
+      repos stub {settings.repo_root ?? ""}
+      <button type="button" onClick={() => onChanged({ repo_root: "/a" })}>
         stub add
       </button>
     </div>
@@ -78,7 +73,7 @@ beforeEach(() => {
   api.connectJira.mockReset().mockResolvedValue(undefined);
   api.getSettings.mockReset().mockResolvedValue({
     jira_url: "",
-    repo_roots: [],
+    repo_root: null,
     has_token: false,
     jira_insecure_tls: false,
     agent_env: [],

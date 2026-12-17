@@ -42,7 +42,7 @@ describe("envToSend", () => {
 
 const base: Settings = {
   jira_url: "",
-  repo_roots: [],
+  repo_root: null,
   has_token: false,
   jira_insecure_tls: false,
   agent_env: [{ name: "FOO", value: "1" }],

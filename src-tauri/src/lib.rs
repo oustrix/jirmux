@@ -1,3 +1,4 @@
+pub mod code_index;
 pub mod commands;
 pub mod config;
 pub mod description;
@@ -39,7 +40,7 @@ pub fn run() {
             commands::get_settings,
             commands::connect_jira,
             commands::check_jira,
-            commands::set_repo_roots,
+            commands::set_repo_root,
             commands::set_agent_env,
             commands::set_status_order,
             commands::get_board,
@@ -48,6 +49,8 @@ pub fn run() {
             commands::get_session_summaries,
             commands::refresh_sessions,
             commands::list_repos,
+            commands::code_index_status,
+            commands::code_index_repos,
             commands::plan_worktree,
             commands::create_worktree_and_start,
             commands::start_session,

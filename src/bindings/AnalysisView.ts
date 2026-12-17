@@ -9,4 +9,12 @@ html: string | null,
 /**
  * Tasks ahead in the queue; `None` when not queued.
  */
-queue_position: number | null, };
+queue_position: number | null, 
+/**
+ * Without a repository root nothing can be analysed.
+ */
+repo_root_set: boolean, 
+/**
+ * Automatic analysis (`analysis.enabled`); manual runs work either way.
+ */
+auto_enabled: boolean, };

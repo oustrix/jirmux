@@ -48,6 +48,9 @@ pub struct RepoMeta {
 pub struct AnalysisState {
     pub key: String,
     pub status: Status,
+    /// With `Cancelled`: the user pressed Cancel. Otherwise the run was
+    /// cancelled because its task left the board, and may be retried.
+    pub cancelled_by_user: bool,
     pub stage: Option<Stage>,
     pub task_hash: Option<String>,
     pub task_updated: Option<String>,

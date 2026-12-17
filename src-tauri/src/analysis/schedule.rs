@@ -23,7 +23,25 @@ fn active(s: &AnalysisState) -> bool {
     matches!(s.status, Status::Queued | Status::Running)
 }
 
-pub fn on_board(state: Option<&AnalysisState>, status_category: &str, updated: &str) -> Seen {
+/// A run that ended without ever producing a result, for a reason other
+/// than the user's Cancel: it failed, or its task left the board.
+pub fn retryable(s: &AnalysisState) -> bool {
+    s.task_hash.is_none()
+        && match s.status {
+            Status::Failed => true,
+            Status::Cancelled => !s.cancelled_by_user,
+            _ => false,
+        }
+}
+
+/// `first_since_start`: the first board after the app started that has
+/// this task; a retryable task gets one more try then.
+pub fn on_board(
+    state: Option<&AnalysisState>,
+    status_category: &str,
+    updated: &str,
+    first_since_start: bool,
+) -> Seen {
     let Some(st) = state else {
         return if status_category == "done" {
             Seen::Nothing
@@ -31,10 +49,15 @@ pub fn on_board(state: Option<&AnalysisState>, status_category: &str, updated: &
             Seen::Enqueue
         };
     };
-    if active(st) || st.seen_updated.as_deref() == Some(updated) {
+    let changed = st.seen_updated.as_deref() != Some(updated);
+    if active(st) {
         Seen::Nothing
-    } else {
+    } else if retryable(st) && status_category != "done" && (changed || first_since_start) {
+        Seen::Enqueue
+    } else if changed {
         Seen::NeedHash
+    } else {
+        Seen::Nothing
     }
 }
 
@@ -57,7 +80,8 @@ pub fn on_hash(
             state.pending_since = Some(now);
         }
     } else {
-        state.outdated = true;
+        // Without an analysis there is nothing to be out of date.
+        state.outdated = state.task_hash.is_some();
         state.pending_hash = None;
         state.pending_since = None;
     }
@@ -86,26 +110,26 @@ mod tests {
 
     #[test]
     fn new_task_enqueued_unless_done() {
-        assert_eq!(on_board(None, "new", "u"), Seen::Enqueue);
-        assert_eq!(on_board(None, "indeterminate", "u"), Seen::Enqueue);
-        assert_eq!(on_board(None, "done", "u"), Seen::Nothing);
+        assert_eq!(on_board(None, "new", "u", false), Seen::Enqueue);
+        assert_eq!(on_board(None, "indeterminate", "u", false), Seen::Enqueue);
+        assert_eq!(on_board(None, "done", "u", false), Seen::Nothing);
     }
 
     #[test]
     fn running_task_ignored() {
         for s in [Status::Queued, Status::Running] {
-            assert_eq!(on_board(Some(&st(s)), "new", "u2"), Seen::Nothing);
+            assert_eq!(on_board(Some(&st(s)), "new", "u2", true), Seen::Nothing);
         }
     }
 
     #[test]
     fn same_updated_is_nothing() {
         assert_eq!(
-            on_board(Some(&st(Status::Done)), "new", "u1"),
+            on_board(Some(&st(Status::Done)), "new", "u1", true),
             Seen::Nothing
         );
         assert_eq!(
-            on_board(Some(&st(Status::Done)), "new", "u2"),
+            on_board(Some(&st(Status::Done)), "new", "u2", false),
             Seen::NeedHash
         );
     }
@@ -157,6 +181,58 @@ mod tests {
         assert!(s.outdated);
         assert_eq!(s.pending_hash, None);
         assert_eq!(s.pending_since, None);
+    }
+
+    fn no_result(status: Status) -> AnalysisState {
+        AnalysisState {
+            task_hash: None,
+            ..st(status)
+        }
+    }
+
+    #[test]
+    fn failed_without_result_retried_on_change_or_first_board() {
+        let s = no_result(Status::Failed);
+        assert_eq!(
+            on_board(Some(&s), "indeterminate", "u2", false),
+            Seen::Enqueue
+        );
+        assert_eq!(on_board(Some(&s), "new", "u1", true), Seen::Enqueue);
+        // Same board again: no retry loop.
+        assert_eq!(on_board(Some(&s), "new", "u1", false), Seen::Nothing);
+        // A done task is not analysed.
+        assert_eq!(on_board(Some(&s), "done", "u1", true), Seen::Nothing);
+        assert_eq!(on_board(Some(&s), "done", "u2", false), Seen::NeedHash);
+    }
+
+    #[test]
+    fn only_board_cancels_are_retried() {
+        let mut s = no_result(Status::Cancelled);
+        assert!(retryable(&s));
+        assert_eq!(on_board(Some(&s), "new", "u2", false), Seen::Enqueue);
+        s.cancelled_by_user = true;
+        assert!(!retryable(&s));
+        assert_eq!(on_board(Some(&s), "new", "u1", true), Seen::Nothing);
+        assert_eq!(on_board(Some(&s), "new", "u2", false), Seen::NeedHash);
+    }
+
+    #[test]
+    fn failed_rerun_with_result_not_retried() {
+        let s = st(Status::Failed);
+        assert!(!retryable(&s));
+        assert_eq!(on_board(Some(&s), "new", "u1", true), Seen::Nothing);
+        for status in [Status::Done, Status::Queued, Status::Running] {
+            assert!(!retryable(&no_result(status)));
+        }
+    }
+
+    #[test]
+    fn never_analysed_is_not_outdated() {
+        let mut s = no_result(Status::Cancelled);
+        s.cancelled_by_user = true;
+        on_hash(&mut s, "indeterminate", "u2", "h2", 1000);
+        assert!(!s.outdated);
+        assert_eq!(s.seen_updated.as_deref(), Some("u2"));
     }
 
     #[test]

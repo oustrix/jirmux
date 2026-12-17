@@ -33,6 +33,8 @@ use ts_rs::TS;
 const NO_REPO_ROOT: &str = "Choose a repository root in Settings to analyse tasks";
 /// How long `shutdown` waits for the runs to kill their process groups.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
+/// After a failed Jira lookup a task's change is not checked again for this long.
+const CONTEXT_BACKOFF: Duration = Duration::from_secs(5 * 60);
 
 /// What a run takes from the outside world; faked in tests.
 pub trait Env: Send + Sync {
@@ -73,6 +75,10 @@ pub struct AnalysisView {
     pub html: Option<String>,
     /// Tasks ahead in the queue; `None` when not queued.
     pub queue_position: Option<u32>,
+    /// Without a repository root nothing can be analysed.
+    pub repo_root_set: bool,
+    /// Automatic analysis (`analysis.enabled`); manual runs work either way.
+    pub auto_enabled: bool,
 }
 
 #[derive(Default)]
@@ -81,6 +87,14 @@ struct Inner {
     /// A cancelled run stays here until it has finished; meanwhile the same
     /// key may wait in `queue` (re-run) but is not started twice.
     running: HashMap<String, Cancel>,
+    /// Running keys the user cancelled (not the board): their run ends
+    /// `Cancelled` for good.
+    user_cancelled: HashSet<String>,
+    /// Retryable tasks (`schedule::retryable`) found at startup; the first
+    /// board that has them gives them one more try.
+    retry_at_start: HashSet<String>,
+    /// When the Jira lookup for a task's change last failed.
+    context_failed: HashMap<String, Instant>,
 }
 
 pub struct Runner {
@@ -101,6 +115,11 @@ fn now() -> i64 {
 
 fn active(s: &AnalysisState) -> bool {
     matches!(s.status, Status::Queued | Status::Running)
+}
+
+/// Runs start on their own (board changes, app start) only with this.
+fn auto(cfg: &Config) -> bool {
+    cfg.analysis.enabled && cfg.repo_root.is_some()
 }
 
 impl Runner {
@@ -181,6 +200,7 @@ impl Runner {
                     ..Default::default()
                 });
                 st.status = Status::Queued;
+                st.cancelled_by_user = false;
                 st.stage = None;
                 st.error = None;
                 if let Some(u) = seen_updated {
@@ -192,8 +212,13 @@ impl Runner {
         Ok(())
     }
 
-    /// Takes `key` out of the queue and cancels its run, if any.
+    /// The user's Cancel: takes `key` out of the queue and cancels its run,
+    /// if any. It stays cancelled until the next manual run or task change.
     pub fn cancel(&self, env: &dyn Env, key: &str) -> Result<(), String> {
+        self.cancel_as(env, key, true)
+    }
+
+    fn cancel_as(&self, env: &dyn Env, key: &str, by_user: bool) -> Result<(), String> {
         safe_component(key)?;
         let _files = lock(&self.files);
         let (dequeued, running) = {
@@ -201,11 +226,15 @@ impl Runner {
             let before = inner.queue.len();
             inner.queue.retain(|k| k != key);
             let running = inner.running.get(key).inspect(|c| c.cancel()).is_some();
+            if running && by_user {
+                inner.user_cancelled.insert(key.to_string());
+            }
             (inner.queue.len() != before, running)
         };
         if dequeued && !running {
             let mut st = self.state_or_new(key);
             st.status = Status::Cancelled;
+            st.cancelled_by_user = by_user;
             st.stage = None;
             self.save(env, &st);
         }
@@ -236,7 +265,7 @@ impl Runner {
                 .collect()
         };
         for k in gone {
-            let _ = self.cancel(env, &k);
+            let _ = self.cancel_as(env, &k, false);
         }
     }
 
@@ -265,12 +294,19 @@ impl Runner {
         }
     }
 
-    /// Queues again what was queued or running when the app last quit.
-    pub fn startup(&self, env: &dyn Env) {
+    /// Queues again what was queued or running when the app last quit, and
+    /// starts it when automatic analysis is on (else it waits, `Queued`).
+    /// Runs that ended without a result get one more try at the first board.
+    pub fn startup(self: &Arc<Self>, deps: Deps) {
         for st in self.store.load_all() {
             if active(&st) {
-                let _ = self.enqueue(env, &st.key, false);
+                let _ = self.enqueue(deps.as_ref(), &st.key, false);
+            } else if schedule::retryable(&st) {
+                lock(&self.inner).retry_at_start.insert(st.key);
             }
+        }
+        if auto(&deps.config()) {
+            self.pump(deps);
         }
     }
 
@@ -304,21 +340,25 @@ impl Runner {
         self.retain(env, &keys);
         // Without a repository root every run would fail and leave a state
         // that keeps the task from being analysed once the root is set.
-        if cfg.analysis.enabled && cfg.repo_root.is_some() {
+        if auto(&cfg) {
             let t = now();
             for issue in issues.iter().filter(|i| safe_component(&i.key).is_ok()) {
                 self.observe_one(env, issue, t, cfg.analysis.debounce_min);
             }
+            // Retries at start are for tasks on the first board only.
+            lock(&self.inner).retry_at_start.clear();
+            self.pump(deps);
         }
-        self.pump(deps);
     }
 
     fn observe_one(&self, env: &dyn Env, issue: &Issue, now: i64, debounce_min: u64) {
         let key = &issue.key;
+        let first_since_start = lock(&self.inner).retry_at_start.remove(key);
         let seen = schedule::on_board(
             self.store.load(key).as_ref(),
             &issue.status_category,
             &issue.updated,
+            first_since_start,
         );
         match seen {
             Seen::Nothing => {}
@@ -327,9 +367,21 @@ impl Runner {
                 return;
             }
             Seen::NeedHash => {
-                let Ok(ctx) = env.context(key) else {
+                if lock(&self.inner)
+                    .context_failed
+                    .get(key)
+                    .is_some_and(|t| t.elapsed() < CONTEXT_BACKOFF)
+                {
+                    return;
+                }
+                let ctx = env.context(key);
+                let mut inner = lock(&self.inner);
+                let Ok(ctx) = ctx else {
+                    inner.context_failed.insert(key.clone(), Instant::now());
                     return;
                 };
+                inner.context_failed.remove(key);
+                drop(inner);
                 let hash = schedule::task_hash(&ctx.summary, &ctx.description);
                 let _files = lock(&self.files);
                 // Re-read: a run may have started during the Jira call.
@@ -365,7 +417,7 @@ impl Runner {
             .collect()
     }
 
-    pub fn view(&self, key: &str) -> Result<AnalysisView, String> {
+    pub fn view(&self, key: &str, cfg: &Config) -> Result<AnalysisView, String> {
         safe_component(key)?;
         let queue_position = lock(&self.inner)
             .queue
@@ -376,6 +428,8 @@ impl Runner {
             state: self.store.load(key),
             html: self.store.read_result(key).map(|md| render::to_html(&md)),
             queue_position,
+            repo_root_set: cfg.repo_root.is_some(),
+            auto_enabled: cfg.analysis.enabled,
         })
     }
 
@@ -385,6 +439,7 @@ impl Runner {
             let _files = lock(&self.files);
             let mut st = self.state_or_new(&key);
             st.status = Status::Running;
+            st.cancelled_by_user = false;
             st.stage = Some(Stage::Context);
             st.started_at = Some(now());
             st.finished_at = None;
@@ -401,10 +456,11 @@ impl Runner {
         let outcome = self.analyse(env, &mut st, &cancel);
         {
             let _files = lock(&self.files);
-            let requeued = {
+            let (requeued, by_user) = {
                 let mut inner = lock(&self.inner);
                 inner.running.remove(&key);
-                inner.queue.contains(&key)
+                let by_user = inner.user_cancelled.remove(&key);
+                (inner.queue.contains(&key), by_user)
             };
             st.stage = None;
             st.finished_at = Some(now());
@@ -415,7 +471,10 @@ impl Runner {
                 _ if requeued => st.status = Status::Queued,
                 Ok(()) => {}
                 Err(_) if stopped => st.status = Status::Queued,
-                Err(_) if cancel.is_cancelled() => st.status = Status::Cancelled,
+                Err(_) if cancel.is_cancelled() => {
+                    st.status = Status::Cancelled;
+                    st.cancelled_by_user = by_user;
+                }
                 Err(e) => {
                     st.status = Status::Failed;
                     st.error = Some(e);
@@ -629,6 +688,8 @@ mod tests {
         claude_json: String,
         index: Vec<IndexedProject>,
         select_ok: AtomicBool,
+        context_fails: AtomicBool,
+        context_calls: AtomicUsize,
         /// While set, every `claude` run waits (until cancelled).
         blocked: AtomicBool,
         in_flight: AtomicUsize,
@@ -658,6 +719,8 @@ mod tests {
                     .into_iter()
                     .collect(),
                 select_ok: AtomicBool::new(true),
+                context_fails: AtomicBool::new(false),
+                context_calls: AtomicUsize::new(0),
                 blocked: AtomicBool::new(false),
                 in_flight: AtomicUsize::new(0),
                 max_in_flight: AtomicUsize::new(0),
@@ -677,6 +740,10 @@ mod tests {
         }
 
         fn context(&self, key: &str) -> Result<TaskContext, String> {
+            self.context_calls.fetch_add(1, Ordering::SeqCst);
+            if self.context_fails.load(Ordering::SeqCst) {
+                return Err("Jira is down".into());
+            }
             Ok(TaskContext {
                 key: key.into(),
                 summary: lock(&self.summary).clone(),
@@ -798,6 +865,17 @@ mod tests {
         fn start(&self, key: &str) {
             self.runner.enqueue(self.fake.as_ref(), key, false).unwrap();
             self.runner.pump(self.deps());
+        }
+        fn view(&self, key: &str) -> Result<AnalysisView, String> {
+            self.runner.view(key, &self.fake.config())
+        }
+        fn save(&self, st: AnalysisState) {
+            self.runner.store.save(&st).unwrap();
+        }
+        fn queued(&self) -> Vec<String> {
+            let mut q: Vec<_> = lock(&self.runner.inner).queue.iter().cloned().collect();
+            q.sort();
+            q
         }
         fn idle(&self) -> bool {
             let inner = lock(&self.runner.inner);
@@ -958,7 +1036,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(w.fake.in_flight.load(Ordering::SeqCst), 2);
         assert_eq!(w.status("K-3"), Some(Status::Queued));
-        assert_eq!(w.runner.view("K-3").unwrap().queue_position, Some(0));
+        assert_eq!(w.view("K-3").unwrap().queue_position, Some(0));
         w.fake.blocked.store(false, Ordering::SeqCst);
         wait_until("all done", || {
             ["K-1", "K-2", "K-3"]
@@ -1014,6 +1092,21 @@ mod tests {
             w.status("K-1") == Some(Status::Cancelled) && w.idle()
         });
         assert_eq!(w.fake.calls().len(), 1);
+        for k in ["K-1", "K-2"] {
+            assert!(w.state(k).unwrap().cancelled_by_user, "{k}");
+        }
+        // The user's Cancel is not undone by the board, even after a restart.
+        w.fake.blocked.store(false, Ordering::SeqCst);
+        w.runner.startup(w.deps());
+        let board = [
+            issue("K-1", "new", "u1"),
+            issue("K-2", "indeterminate", "u2"),
+        ];
+        w.runner.observe(&board, w.deps());
+        w.runner.observe(&board, w.deps());
+        assert!(w.idle());
+        assert_eq!(w.fake.calls().len(), 1);
+        assert!(!w.state("K-2").unwrap().outdated);
         assert!(w.runner.cancel(w.fake.as_ref(), "../x").is_err());
         assert!(w.runner.enqueue(w.fake.as_ref(), "a/b", true).is_err());
     }
@@ -1068,11 +1161,20 @@ mod tests {
                 && w.idle()
         });
         assert_eq!(w.fake.calls().len(), 1);
+        for k in ["K-1", "K-2"] {
+            assert!(!w.state(k).unwrap().cancelled_by_user, "{k}");
+        }
+        // Back on the board with a change: analysed after all.
+        w.fake.blocked.store(false, Ordering::SeqCst);
+        w.runner.observe(&[issue("K-1", "new", "u2")], w.deps());
+        wait_until("done", || w.status("K-1") == Some(Status::Done) && w.idle());
+        assert_eq!(w.status("K-2"), Some(Status::Cancelled));
     }
 
     #[test]
     fn startup_requeues_unfinished() {
         let w = world(true);
+        lock(&w.fake.cfg).analysis.enabled = false;
         for (k, s) in [
             ("K-1", Status::Running),
             ("K-2", Status::Queued),
@@ -1088,13 +1190,149 @@ mod tests {
                 })
                 .unwrap();
         }
-        w.runner.startup(w.fake.as_ref());
-        let mut queued: Vec<_> = lock(&w.runner.inner).queue.iter().cloned().collect();
-        queued.sort();
-        assert_eq!(queued, ["K-1", "K-2"]);
+        w.runner.startup(w.deps());
+        assert_eq!(w.queued(), ["K-1", "K-2"]);
         assert_eq!(w.status("K-1"), Some(Status::Queued));
         assert_eq!(w.status("K-3"), Some(Status::Done));
         assert_eq!(w.status("K-4"), Some(Status::Failed));
+        // Automatic analysis is off: restored runs wait, even across boards.
+        let board = [issue("K-1", "new", "u"), issue("K-2", "new", "u")];
+        w.runner.observe(&board, w.deps());
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(w.fake.calls().is_empty());
+        assert_eq!(w.queued(), ["K-1", "K-2"]);
+        // A manual run still starts.
+        w.runner.rerun(w.fake.as_ref(), "K-9").unwrap();
+        w.runner.pump(w.deps());
+        wait_until("manual run", || w.status("K-9") == Some(Status::Done));
+        w.runner.shutdown();
+    }
+
+    #[test]
+    fn startup_starts_restored_runs_only_with_auto_and_root() {
+        let w = world(false);
+        let queued = |k: &str| AnalysisState {
+            key: k.into(),
+            ..Default::default()
+        };
+        w.save(queued("K-1"));
+        w.runner.startup(w.deps());
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(lock(&w.runner.inner).running.is_empty());
+        assert_eq!(w.status("K-1"), Some(Status::Queued));
+
+        let w = world(true);
+        w.save(queued("K-1"));
+        w.runner.startup(w.deps());
+        wait_until("done", || w.status("K-1") == Some(Status::Done) && w.idle());
+    }
+
+    #[test]
+    fn failing_task_not_requeued_every_poll() {
+        let w = world(true);
+        w.fake.select_ok.store(false, Ordering::SeqCst);
+        let board = [issue("K-1", "new", "u1")];
+        w.runner.observe(&board, w.deps());
+        wait_until("failed", || {
+            w.status("K-1") == Some(Status::Failed) && w.idle()
+        });
+        for _ in 0..3 {
+            w.runner.observe(&board, w.deps());
+        }
+        assert!(w.idle());
+        assert_eq!(w.fake.calls().len(), 1);
+        // The task changed: one more try, in any status category.
+        w.runner
+            .observe(&[issue("K-1", "indeterminate", "u2")], w.deps());
+        wait_until("retried", || {
+            w.fake.calls().len() == 2 && w.status("K-1") == Some(Status::Failed) && w.idle()
+        });
+        assert!(!w.state("K-1").unwrap().outdated);
+    }
+
+    #[test]
+    fn startup_retries_runs_without_result_once() {
+        let w = world(true);
+        w.fake.select_ok.store(false, Ordering::SeqCst);
+        let ended = |k: &str, status, by_user, hash: Option<&str>| AnalysisState {
+            key: k.into(),
+            status,
+            cancelled_by_user: by_user,
+            task_hash: hash.map(String::from),
+            seen_updated: Some("u1".into()),
+            ..Default::default()
+        };
+        w.save(ended("K-1", Status::Failed, false, None));
+        w.save(ended("K-2", Status::Cancelled, true, None));
+        w.save(ended("K-3", Status::Cancelled, false, None));
+        w.save(ended("K-4", Status::Failed, false, None));
+        w.save(ended("K-5", Status::Failed, false, Some("h")));
+        w.save(ended("K-6", Status::Failed, false, None));
+        w.runner.startup(w.deps());
+        assert!(w.idle());
+        let board = [
+            issue("K-1", "new", "u1"),
+            issue("K-2", "new", "u1"),
+            issue("K-3", "indeterminate", "u1"),
+            issue("K-4", "done", "u1"),
+            issue("K-5", "new", "u1"),
+        ];
+        w.runner.observe(&board, w.deps());
+        wait_until("retried", || {
+            ["K-1", "K-3"]
+                .iter()
+                .all(|k| w.status(k) == Some(Status::Failed))
+                && w.idle()
+        });
+        assert_eq!(w.fake.calls().len(), 2);
+        assert_eq!(w.status("K-2"), Some(Status::Cancelled));
+        // Once per start: neither the next board nor K-6 joining it later.
+        let mut board = board.to_vec();
+        board.push(issue("K-6", "new", "u1"));
+        w.runner.observe(&board, w.deps());
+        assert!(w.idle());
+        assert_eq!(w.fake.calls().len(), 2);
+    }
+
+    #[test]
+    fn failed_context_lookup_backs_off() {
+        let w = world(true);
+        w.save(AnalysisState {
+            key: "K-1".into(),
+            status: Status::Done,
+            task_hash: Some("old".into()),
+            seen_updated: Some("u1".into()),
+            ..Default::default()
+        });
+        w.fake.context_fails.store(true, Ordering::SeqCst);
+        let board = [issue("K-1", "indeterminate", "u2")];
+        w.runner.observe(&board, w.deps());
+        w.runner.observe(&board, w.deps());
+        assert_eq!(w.fake.context_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(w.state("K-1").unwrap().seen_updated.as_deref(), Some("u1"));
+        // Five minutes later it is asked again.
+        w.fake.context_fails.store(false, Ordering::SeqCst);
+        let past = Instant::now().checked_sub(CONTEXT_BACKOFF).unwrap();
+        lock(&w.runner.inner)
+            .context_failed
+            .insert("K-1".into(), past);
+        w.runner.observe(&board, w.deps());
+        assert_eq!(w.fake.context_calls.load(Ordering::SeqCst), 2);
+        let st = w.state("K-1").unwrap();
+        assert!(st.outdated);
+        assert_eq!(st.seen_updated.as_deref(), Some("u2"));
+        assert!(lock(&w.runner.inner).context_failed.is_empty());
+    }
+
+    #[test]
+    fn view_reports_root_and_auto() {
+        let w = world(false);
+        lock(&w.fake.cfg).analysis.enabled = false;
+        let v = w.view("K-1").unwrap();
+        assert!(!v.repo_root_set && !v.auto_enabled);
+        let w = world(true);
+        let v = w.view("K-1").unwrap();
+        assert!(v.repo_root_set && v.auto_enabled);
     }
 
     #[test]
@@ -1166,11 +1404,11 @@ mod tests {
     fn view_renders_result() {
         let w = world(true);
         w.runner.store.write_result("K-1", "# Title").unwrap();
-        let v = w.runner.view("K-1").unwrap();
+        let v = w.view("K-1").unwrap();
         assert_eq!(v.html.as_deref(), Some("<h1>Title</h1>\n"));
         assert_eq!(v.state, None);
         assert_eq!(v.queue_position, None);
-        assert!(w.runner.view("..").is_err());
+        assert!(w.view("..").is_err());
     }
 
     #[test]

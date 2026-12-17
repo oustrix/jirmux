@@ -3,7 +3,12 @@ import type { RepoMeta } from "./RepoMeta";
 import type { Stage } from "./Stage";
 import type { Status } from "./Status";
 
-export type AnalysisState = { key: string, status: Status, stage: Stage | null, task_hash: string | null, task_updated: string | null, seen_updated: string | null, outdated: boolean, pending_hash: string | null, 
+export type AnalysisState = { key: string, status: Status, 
+/**
+ * With `Cancelled`: the user pressed Cancel. Otherwise the run was
+ * cancelled because its task left the board, and may be retried.
+ */
+cancelled_by_user: boolean, stage: Stage | null, task_hash: string | null, task_updated: string | null, seen_updated: string | null, outdated: boolean, pending_hash: string | null, 
 /**
  * Unix seconds.
  */

@@ -106,6 +106,8 @@ describe("TaskView", () => {
       state: null,
       html: null,
       queue_position: null,
+      repo_root_set: true,
+      auto_enabled: true,
     });
     api.onAnalysisProgress.mockResolvedValue(() => {});
     show({});

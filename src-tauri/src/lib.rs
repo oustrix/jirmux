@@ -22,7 +22,7 @@ pub fn run() {
             let handle = app.handle().clone();
             let st = state.clone();
             st.analysis
-                .startup(commands::analysis_deps(handle.clone(), st.clone()).as_ref());
+                .startup(commands::analysis_deps(handle.clone(), st.clone()));
             std::thread::spawn(move || {
                 commands::refresh_index(&handle, &st);
                 commands::start_watcher(handle, st);

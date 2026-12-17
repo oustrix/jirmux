@@ -33,3 +33,7 @@ src-tauri/gen/schemas
 
 # спеки и планы superpowers — локальные, не в репозитории
 docs/superpowers/
+
+# локальные артефакты superpowers (макеты, журнал выполнения плана)
+.superpowers/
+.claude/worktrees/

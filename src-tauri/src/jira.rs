@@ -37,14 +37,27 @@ pub struct Board {
 
 #[derive(Debug, thiserror::Error)]
 pub enum JiraError {
-    #[error("Jira: unauthorized (401)")]
+    #[error("Jira: unauthorized")]
     Unauthorized,
     #[error("Jira: HTTP {0}")]
     Http(u16),
     #[error("Jira: network: {0}")]
     Network(String),
+    #[error("Jira: TLS certificate: {0}")]
+    Tls(String),
     #[error("Jira: parsing the response: {0}")]
     Parse(String),
+}
+
+/// Certificate failures get their own variant so the UI can offer to trust
+/// the certificate; everything else stays a plain network error.
+fn classify_network(chain: String) -> JiraError {
+    let lower = chain.to_lowercase();
+    if lower.contains("certificate") || lower.contains("unknownissuer") {
+        JiraError::Tls(chain)
+    } else {
+        JiraError::Network(chain)
+    }
 }
 
 impl Serialize for JiraError {
@@ -275,9 +288,9 @@ impl JiraClient {
             .header("Accept", "application/json")
             .send()
             .await
-            .map_err(|e| JiraError::Network(error_chain(&e)))?;
+            .map_err(|e| classify_network(error_chain(&e)))?;
         let status = resp.status();
-        if status.as_u16() == 401 {
+        if matches!(status.as_u16(), 401 | 403) {
             return Err(JiraError::Unauthorized);
         }
         if !status.is_success() {
@@ -533,6 +546,35 @@ mod tests {
         assert!(matches!(
             c.fetch_board().await,
             Err(JiraError::Unauthorized)
+        ));
+    }
+
+    #[tokio::test]
+    async fn forbidden_is_unauthorized() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/field"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        assert!(matches!(
+            c.sprint_field_id().await,
+            Err(JiraError::Unauthorized)
+        ));
+    }
+
+    #[test]
+    fn classify_network_detects_tls() {
+        assert!(matches!(
+            classify_network(
+                "error sending request: invalid peer certificate: UnknownIssuer".into()
+            ),
+            JiraError::Tls(_)
+        ));
+        assert!(matches!(
+            classify_network("error sending request: Connection refused".into()),
+            JiraError::Network(_)
         ));
     }
 

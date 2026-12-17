@@ -1,0 +1,95 @@
+.ob {
+  height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg);
+  color: var(--text);
+}
+.ob-card {
+  width: 420px;
+  max-width: calc(100% - 32px);
+  padding: 28px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.ob-dots {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 20px;
+}
+.ob-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid var(--border);
+  background: var(--card);
+}
+.ob-dot.on,
+.ob-dot.done {
+  border-color: var(--accent);
+}
+.ob-dot.on {
+  background: var(--accent);
+}
+.ob-line {
+  width: 48px;
+  height: 2px;
+  background: var(--border);
+}
+.ob-step {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.ob-step h1 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+.ob-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ob-field input {
+  width: 100%;
+}
+.ob-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.ob-tls {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ob-tls-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.ob-error {
+  font-size: 12px;
+  color: var(--err);
+}
+.ob-save {
+  min-height: 16px;
+}
+.ob-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+}
+.ob-actions button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.ob-actions button:disabled {
+  opacity: 0.6;
+}

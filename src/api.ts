@@ -68,22 +68,28 @@ export const openInJira = (key: string) => call<void>("open_in_jira", { key });
 
 export const getSettings = () => call<Settings>("get_settings");
 
-export const saveSettings = (
+export const connectJira = (
   jiraUrl: string,
-  repoRoots: string[],
   token: string | undefined,
   jiraInsecureTls: boolean,
-  agentEnv: EnvVar[],
-  statusOrder: string[],
 ) =>
-  call<void>("save_settings", {
+  call<void>("connect_jira", {
     jiraUrl,
-    repoRoots,
     token: token ?? null,
     jiraInsecureTls,
-    agentEnv,
-    statusOrder,
   });
+
+/** Re-checks the saved URL, token and TLS flag; persists nothing. */
+export const checkJira = () => call<void>("check_jira");
+
+export const setRepoRoots = (repoRoots: string[]) =>
+  call<void>("set_repo_roots", { repoRoots });
+
+export const setAgentEnv = (agentEnv: EnvVar[]) =>
+  call<void>("set_agent_env", { agentEnv });
+
+export const setStatusOrder = (statusOrder: string[]) =>
+  call<void>("set_status_order", { statusOrder });
 
 export const onSessionsChanged = (cb: () => void): Promise<UnlistenFn> =>
   listen("sessions-changed", () => cb());

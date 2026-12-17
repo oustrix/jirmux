@@ -19,7 +19,7 @@
 ## Устройство
 
 - `src-tauri/src`: `config` (конфиг, Keychain, `home_dir`, `augmented_path`, `lock`), `jira` (только чтение), `sessions` (индекс `~/.claude/projects`), `worktree`, `launch` (запуск через `rex run`), `commands` (тонкие Tauri-команды, логика вынесена в обычные функции)
-- `src`: `api.ts` — единственное место, где вызывается `invoke`; ошибки приходят как `ApiError {code, message}`, коды: `not_configured`, `plan_changed`, `error`
+- `src`: `api.ts` — единственное место, где вызывается `invoke`; ошибки приходят как `ApiError {code, message, detail?}`, коды: `not_configured`, `plan_changed`, `auth`, `tls`, `reserved_var` (в `detail` имя переменной), `error`
 - DTO сериализуются в snake_case; TS-типы для них генерирует ts-rs (`#[derive(TS)] #[ts(export)]`) в `src/bindings` при `cargo test`, руками их не писать и не править; новые DTO тоже помечать `TS`, `i64`/`u64` — через `#[ts(type = "number")]`; аргументы команд в JS пишутся в camelCase
 - Связь задачи и сессии определяется только по cwd внутри `~/.jirmux/worktrees/<KEY>/<repo>`; ветка называется ровно `<KEY>`
 
@@ -32,4 +32,4 @@
 - Для git-подпроцессов и поиска `rex` использовать `config::augmented_path()`: при запуске из Finder PATH минимальный
 - Строки в интерфейсе (и тексты ошибок бэкенда, которые в нём показываются) на английском
 - CSP задана в `tauri.conf.json` (`app.security.csp`); внешние ресурсы во фронтенде не подключать
-- Релизы и обновления: `tauri-plugin-updater`, endpoint `releases/latest/download/latest.json`, pubkey в `plugins.updater.pubkey`; релиз делает `scripts/release.sh X.Y.Z` (правит версии, коммит, тег, не пушит), сборку по тегу `v*` делает `.github/workflows/release.yml`; из фронтенда плагины вызываются только через `src/updater.ts`
+- Релизы и обновления: `tauri-plugin-updater`, endpoint `releases/latest/download/latest.json`, pubkey в `plugins.updater.pubkey`; релиз делает `scripts/release.sh X.Y.Z` (правит версии, коммит, тег, не пушит), сборку по тегу `v*` делает `.github/workflows/release.yml`; из фронтенда плагины вызываются только через `src/updater.ts` и `src/dialog.ts`

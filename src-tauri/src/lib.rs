@@ -12,6 +12,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(state.clone())
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -35,7 +36,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,
-            commands::save_settings,
+            commands::connect_jira,
+            commands::check_jira,
+            commands::set_repo_roots,
+            commands::set_agent_env,
+            commands::set_status_order,
             commands::get_board,
             commands::get_task_sessions,
             commands::get_session_summaries,

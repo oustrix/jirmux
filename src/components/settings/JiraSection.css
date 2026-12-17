@@ -1,0 +1,13 @@
+.st-jira-input {
+  width: 260px;
+  max-width: 100%;
+  text-align: right;
+}
+.st-jira-status {
+  font-size: 12px;
+  color: var(--muted);
+  text-align: right;
+}
+.st-jira-status.err-text {
+  color: var(--err);
+}

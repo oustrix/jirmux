@@ -1,5 +1,5 @@
 use crate::config::{self, Config, lock};
-use crate::jira::{Board, JiraClient};
+use crate::jira::{Board, JiraClient, JiraError};
 use crate::launch;
 use crate::sessions::{self, SessionIndex, SessionMeta, WorktreeRoot};
 use crate::worktree::{self, Repo, WorktreePlan};
@@ -15,6 +15,9 @@ use ts_rs::TS;
 pub struct AppState {
     pub config: Mutex<Config>,
     pub jira: tokio::sync::Mutex<Option<Arc<JiraClient>>>,
+    /// Held for a whole Jira connect (token read, check, Keychain and config
+    /// writes, client cache), so two connects never interleave their writes.
+    pub connect: tokio::sync::Mutex<()>,
     pub watching: AtomicBool,
     pub index: Mutex<SessionIndex>,
     /// Held across a whole scan + apply so refreshes never interleave and an
@@ -29,6 +32,7 @@ impl AppState {
         AppState {
             config: Mutex::new(config::load_config(&config::config_path())),
             jira: tokio::sync::Mutex::new(None),
+            connect: tokio::sync::Mutex::new(()),
             watching: AtomicBool::new(false),
             index: Mutex::new(SessionIndex::default()),
             refresh: Mutex::new(()),
@@ -41,6 +45,7 @@ impl AppState {
         AppState {
             config: Mutex::new(Config::default()),
             jira: tokio::sync::Mutex::new(None),
+            connect: tokio::sync::Mutex::new(()),
             watching: AtomicBool::new(false),
             index: Mutex::new(SessionIndex::default()),
             refresh: Mutex::new(()),
@@ -52,12 +57,17 @@ impl AppState {
 type Shared<'a> = State<'a, Arc<AppState>>;
 
 /// Error returned by every command. `code` is stable and branched on by the
-/// frontend: `not_configured`, `plan_changed` or `error`.
+/// frontend: `not_configured`, `plan_changed`, `auth`, `tls`, `reserved_var`
+/// or `error`. `message` is for display; `detail` carries machine-readable
+/// data for codes that need it (`reserved_var`: the variable name).
 #[derive(Serialize, Debug, Clone, PartialEq, TS)]
 #[ts(export, rename = "ApiError")]
 pub struct CmdError {
     pub code: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub detail: Option<String>,
 }
 
 impl CmdError {
@@ -65,6 +75,13 @@ impl CmdError {
         CmdError {
             code: code.into(),
             message: message.into(),
+            detail: None,
+        }
+    }
+    fn reserved_var(name: &str) -> Self {
+        CmdError {
+            detail: Some(name.into()),
+            ..Self::new("reserved_var", format!("Reserved shell variable: {name}"))
         }
     }
     fn not_configured() -> Self {
@@ -81,6 +98,17 @@ impl CmdError {
 impl From<String> for CmdError {
     fn from(message: String) -> Self {
         CmdError::new("error", message)
+    }
+}
+
+impl From<JiraError> for CmdError {
+    fn from(e: JiraError) -> Self {
+        let code = match e {
+            JiraError::Unauthorized => "auth",
+            JiraError::Tls(_) => "tls",
+            JiraError::Http(_) | JiraError::Network(_) | JiraError::Parse(_) => "error",
+        };
+        CmdError::new(code, e.to_string())
     }
 }
 
@@ -205,7 +233,7 @@ fn clean_status_order(rows: Vec<String>) -> Vec<String> {
 
 /// Settings rows to a validated map: names are trimmed (values are not),
 /// rows with an empty name are dropped, duplicates and bad names are errors.
-fn env_map(vars: Vec<EnvVar>) -> Result<BTreeMap<String, String>, String> {
+fn env_map(vars: Vec<EnvVar>) -> Result<BTreeMap<String, String>, CmdError> {
     let mut map = BTreeMap::new();
     for v in vars {
         let name = v.name.trim();
@@ -213,13 +241,13 @@ fn env_map(vars: Vec<EnvVar>) -> Result<BTreeMap<String, String>, String> {
             continue;
         }
         if config::zsh_reserved(name) {
-            return Err(format!("Reserved shell variable: {name}"));
+            return Err(CmdError::reserved_var(name));
         }
         if !config::valid_env_name(name) {
-            return Err(format!("Invalid environment variable name: {name}"));
+            return Err(format!("Invalid environment variable name: {name}").into());
         }
         if map.insert(name.to_string(), v.value).is_some() {
-            return Err(format!("Duplicate environment variable: {name}"));
+            return Err(format!("Duplicate environment variable: {name}").into());
         }
     }
     Ok(map)
@@ -327,18 +355,158 @@ fn checked_plan(
     Ok(plan)
 }
 
-/// Persists settings: the fallible Keychain write goes first, so a failure
-/// leaves `config.toml` untouched.
-fn persist_settings(
-    config_path: &Path,
-    cfg: &Config,
+/// Validates the connection before persisting anything: the Jira check runs
+/// first, then the Keychain write, then `config.toml`. A failed check writes
+/// nothing and a failed Keychain write leaves `config.toml` untouched, but a
+/// failed config write leaves the new token in Keychain while the config keeps
+/// the old URL and TLS flag. Without a new token the saved one is checked and
+/// kept. Only the Jira fields are applied, to the config as it is when the
+/// check finishes, so changes saved meanwhile by other sections survive. The whole run holds `st.connect`, so concurrent connects apply
+/// one after another and never pair one call's URL with another's token. On
+/// success the checked client becomes the shared one.
+#[allow(clippy::too_many_arguments)]
+async fn apply_jira<F, Fut>(
+    st: &Arc<AppState>,
+    config_path: PathBuf,
+    url: &str,
     token: Option<&str>,
-    set_token: impl FnOnce(&str) -> Result<(), String>,
-) -> Result<(), String> {
-    if let Some(t) = token.map(str::trim).filter(|t| !t.is_empty()) {
-        set_token(t)?;
+    insecure: bool,
+    saved_token: impl FnOnce() -> Option<String> + Send + 'static,
+    check: F,
+    set_token: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
+) -> Result<(), CmdError>
+where
+    F: FnOnce(Arc<JiraClient>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), JiraError>>,
+{
+    let _connect = st.connect.lock().await;
+    let result = check_and_save(
+        st,
+        config_path,
+        url,
+        token,
+        insecure,
+        saved_token,
+        check,
+        set_token,
+    )
+    .await;
+    // On failure drop the cached client anyway: even a failed config write
+    // may come after the token was replaced.
+    *st.jira.lock().await = result.as_ref().ok().cloned();
+    result.map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check_and_save<F, Fut>(
+    st: &Arc<AppState>,
+    config_path: PathBuf,
+    url: &str,
+    token: Option<&str>,
+    insecure: bool,
+    saved_token: impl FnOnce() -> Option<String> + Send + 'static,
+    check: F,
+    set_token: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
+) -> Result<Arc<JiraClient>, CmdError>
+where
+    F: FnOnce(Arc<JiraClient>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), JiraError>>,
+{
+    let url = url.trim().trim_end_matches('/').to_string();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("Jira URL must start with http:// or https://"
+            .to_string()
+            .into());
     }
-    config::save_config(config_path, cfg).map_err(|e| e.to_string())
+    let new_token = token
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string);
+    let effective = match new_token.clone() {
+        Some(t) => t,
+        None => blocking(move || Ok(saved_token()))
+            .await?
+            .filter(|t| !t.is_empty())
+            .ok_or_else(CmdError::not_configured)?,
+    };
+    let client = Arc::new(JiraClient::new(url.clone(), effective, insecure));
+    check(client.clone()).await?;
+    let st = st.clone();
+    blocking(move || {
+        if let Some(t) = new_token {
+            set_token(&t)?;
+        }
+        let mut guard = lock(&st.config);
+        let cfg = update_config(&config_path, &guard, |c| {
+            c.jira_url = url;
+            c.jira_insecure_tls = insecure;
+            Ok(())
+        })?;
+        *guard = cfg;
+        Ok(())
+    })
+    .await?;
+    Ok(client)
+}
+
+/// Applies `f` to a copy of the config and saves it; nothing is written when
+/// `f` fails or changes nothing.
+fn update_config(
+    config_path: &Path,
+    current: &Config,
+    f: impl FnOnce(&mut Config) -> Result<(), CmdError>,
+) -> Result<Config, CmdError> {
+    let mut cfg = current.clone();
+    f(&mut cfg)?;
+    if cfg != *current {
+        config::save_config(config_path, &cfg).map_err(|e| CmdError::from(e.to_string()))?;
+    }
+    Ok(cfg)
+}
+
+/// Checks the saved URL, token and TLS flag and persists nothing. Holds
+/// `st.connect`, so it runs after a connect in progress and checks what that
+/// connect saved. On success the checked client becomes the shared one; on
+/// failure the cached client is left as it is.
+async fn check_saved<F, Fut>(
+    st: &Arc<AppState>,
+    saved_token: impl FnOnce() -> Option<String> + Send + 'static,
+    check: F,
+) -> Result<(), CmdError>
+where
+    F: FnOnce(Arc<JiraClient>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), JiraError>>,
+{
+    let _connect = st.connect.lock().await;
+    let (url, insecure) = {
+        let cfg = lock(&st.config);
+        (cfg.jira_url.trim().to_string(), cfg.jira_insecure_tls)
+    };
+    if url.is_empty() {
+        return Err(CmdError::not_configured());
+    }
+    let token = blocking(move || Ok(saved_token()))
+        .await?
+        .filter(|t| !t.is_empty())
+        .ok_or_else(CmdError::not_configured)?;
+    let client = Arc::new(JiraClient::new(url, token, insecure));
+    check(client.clone()).await?;
+    *st.jira.lock().await = Some(client);
+    Ok(())
+}
+
+/// Runs `update_config` on the shared config and stores the result.
+async fn update_shared(
+    st: Arc<AppState>,
+    f: impl FnOnce(&mut Config) -> Result<(), CmdError> + Send + 'static,
+) -> Result<(), CmdError> {
+    blocking(move || {
+        let mut guard = lock(&st.config);
+        let cfg = update_config(&config::config_path(), &guard, f)?;
+        *guard = cfg;
+        Ok(())
+    })
+    .await
 }
 
 /// Waits out a burst of watcher events: returns after `quiet` with no event,
@@ -396,44 +564,67 @@ pub async fn get_settings(state: Shared<'_>) -> Result<SettingsDto, CmdError> {
 }
 
 #[tauri::command]
-pub async fn save_settings(
+pub async fn connect_jira(
     state: Shared<'_>,
     jira_url: String,
-    repo_roots: Vec<String>,
     token: Option<String>,
     jira_insecure_tls: bool,
-    agent_env: Vec<EnvVar>,
-    status_order: Vec<String>,
 ) -> Result<(), CmdError> {
-    let st = state.inner().clone();
-    let saved = blocking(move || {
-        let agent_env = env_map(agent_env)?;
-        let cfg = Config {
-            jira_url: jira_url.trim().to_string(),
-            repo_roots: repo_roots.into_iter().map(PathBuf::from).collect(),
-            jira_insecure_tls,
-            status_order: clean_status_order(status_order),
-            agent_env,
-        };
-        persist_settings(
-            &config::config_path(),
-            &cfg,
-            token.as_deref(),
-            config::set_token,
-        )?;
-        *lock(&st.config) = cfg;
+    apply_jira(
+        state.inner(),
+        config::config_path(),
+        &jira_url,
+        token.as_deref(),
+        jira_insecure_tls,
+        config::get_token,
+        |client| async move { client.sprint_field_id().await.map(|_| ()) },
+        config::set_token,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn check_jira(state: Shared<'_>) -> Result<(), CmdError> {
+    check_saved(state.inner(), config::get_token, |client| async move {
+        client.sprint_field_id().await.map(|_| ())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_repo_roots(state: Shared<'_>, repo_roots: Vec<String>) -> Result<(), CmdError> {
+    update_shared(state.inner().clone(), move |c| {
+        c.repo_roots = repo_roots.into_iter().map(PathBuf::from).collect();
         Ok(())
     })
-    .await;
-    // Even on a failed config write the token may already be new.
-    *state.jira.lock().await = None;
-    saved
+    .await
+}
+
+#[tauri::command]
+pub async fn set_agent_env(state: Shared<'_>, agent_env: Vec<EnvVar>) -> Result<(), CmdError> {
+    update_shared(state.inner().clone(), move |c| {
+        c.agent_env = env_map(agent_env)?;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_status_order(
+    state: Shared<'_>,
+    status_order: Vec<String>,
+) -> Result<(), CmdError> {
+    update_shared(state.inner().clone(), move |c| {
+        c.status_order = clean_status_order(status_order);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn get_board(state: Shared<'_>) -> Result<Board, CmdError> {
     let client = jira_client(&state).await?;
-    let mut board = client.fetch_board().await.map_err(|e| e.to_string())?;
+    let mut board = client.fetch_board().await?;
     board.status_order = lock(&state.config).status_order.clone();
     Ok(board)
 }
@@ -625,6 +816,15 @@ mod tests {
         let plan: WorktreePlan =
             serde_json::from_str(&serde_json::to_string(&reuse).unwrap()).unwrap();
         assert_eq!(plan, reuse);
+    }
+
+    #[test]
+    fn jira_error_codes() {
+        assert_eq!(CmdError::from(JiraError::Unauthorized).code, "auth");
+        assert_eq!(CmdError::from(JiraError::Tls("x".into())).code, "tls");
+        assert_eq!(CmdError::from(JiraError::Http(500)).code, "error");
+        assert_eq!(CmdError::from(JiraError::Network("x".into())).code, "error");
+        assert_eq!(CmdError::from(JiraError::Parse("x".into())).code, "error");
     }
 
     #[test]
@@ -854,7 +1054,9 @@ mod tests {
     #[test]
     fn rejects_duplicate_env_names() {
         assert_eq!(
-            env_map(vec![ev("A", "1"), ev("A", "2")]).unwrap_err(),
+            env_map(vec![ev("A", "1"), ev("A", "2")])
+                .unwrap_err()
+                .message,
             "Duplicate environment variable: A"
         );
     }
@@ -862,16 +1064,34 @@ mod tests {
     #[test]
     fn rejects_invalid_env_names() {
         assert_eq!(
-            env_map(vec![ev("1X", "v")]).unwrap_err(),
+            env_map(vec![ev("1X", "v")]).unwrap_err().message,
             "Invalid environment variable name: 1X"
         );
     }
 
     #[test]
     fn rejects_zsh_reserved_env_names() {
+        let err = env_map(vec![ev(" status ", "v")]).unwrap_err();
+        assert_eq!(err.code, "reserved_var");
+        assert_eq!(err.detail.as_deref(), Some("status"));
+        assert_eq!(err.message, "Reserved shell variable: status");
+    }
+
+    #[test]
+    fn cmd_error_serializes_detail_only_when_set() {
+        let plain = serde_json::to_value(CmdError::from("boom".to_string())).unwrap();
         assert_eq!(
-            env_map(vec![ev(" status ", "v")]).unwrap_err(),
-            "Reserved shell variable: status"
+            plain,
+            serde_json::json!({"code": "error", "message": "boom"})
+        );
+        let reserved = serde_json::to_value(CmdError::reserved_var("PATH")).unwrap();
+        assert_eq!(
+            reserved,
+            serde_json::json!({
+                "code": "reserved_var",
+                "message": "Reserved shell variable: PATH",
+                "detail": "PATH"
+            })
         );
     }
 
@@ -911,33 +1131,366 @@ mod tests {
         );
     }
 
-    #[test]
-    fn persist_settings_writes_token_before_config() {
+    fn base_cfg() -> Config {
+        Config {
+            jira_url: "https://old.example".into(),
+            repo_roots: vec![PathBuf::from("/r")],
+            jira_insecure_tls: false,
+            status_order: vec!["review".into()],
+            agent_env: BTreeMap::from([("A".into(), "1".into())]),
+        }
+    }
+
+    fn state_with(cfg: Config) -> Arc<AppState> {
+        let st = AppState::for_tests(PathBuf::from("/nonexistent"));
+        *lock(&st.config) = cfg;
+        Arc::new(st)
+    }
+
+    #[tokio::test]
+    async fn apply_jira_failure_changes_nothing() {
         let t = tempfile::tempdir().unwrap();
         let path = t.path().join("config.toml");
-        let cfg = Config {
-            jira_url: "https://jira.example".into(),
-            repo_roots: vec![],
-            jira_insecure_tls: false,
-            status_order: vec![],
-            agent_env: Default::default(),
-        };
-        let err = persist_settings(&path, &cfg, Some(" t "), |_| Err("denied".into()));
-        assert_eq!(err.unwrap_err(), "denied");
+        let st = state_with(base_cfg());
+        let err = apply_jira(
+            &st,
+            path.clone(),
+            "https://jira.example",
+            Some("t"),
+            false,
+            || None,
+            |_| async { Err(JiraError::Unauthorized) },
+            |_| panic!("token must not be set"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "auth");
         assert!(!path.exists());
+        assert_eq!(*lock(&st.config), base_cfg());
+    }
 
-        let got = std::cell::RefCell::new(None);
-        persist_settings(&path, &cfg, Some(" t "), |t| {
-            assert!(!path.exists(), "config written before token");
-            *got.borrow_mut() = Some(t.to_string());
+    #[tokio::test]
+    async fn apply_jira_success_persists_all() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("config.toml");
+        let got = Arc::new(Mutex::new(None));
+        let st = state_with(base_cfg());
+        let (p2, got2) = (path.clone(), got.clone());
+        apply_jira(
+            &st,
+            path.clone(),
+            " https://jira.example/ ",
+            Some(" t "),
+            true,
+            || None,
+            |_| async { Ok(()) },
+            move |t| {
+                assert!(!p2.exists(), "config written before token");
+                *got2.lock().unwrap() = Some(t.to_string());
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.lock().unwrap().as_deref(), Some("t"));
+        let cfg = lock(&st.config).clone();
+        assert_eq!(cfg.jira_url, "https://jira.example");
+        assert!(cfg.jira_insecure_tls);
+        let cur = base_cfg();
+        assert_eq!(cfg.repo_roots, cur.repo_roots);
+        assert_eq!(cfg.status_order, cur.status_order);
+        assert_eq!(cfg.agent_env, cur.agent_env);
+        assert_eq!(config::load_config(&path), cfg);
+    }
+
+    #[tokio::test]
+    async fn apply_jira_keeps_changes_saved_during_the_check() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("config.toml");
+        let st = state_with(base_cfg());
+        let st2 = st.clone();
+        let p2 = path.clone();
+        apply_jira(
+            &st,
+            path.clone(),
+            "https://jira.example",
+            Some("t"),
+            false,
+            || None,
+            move |_| async move {
+                // Another section saves while the check is in flight.
+                let mut g = lock(&st2.config);
+                let cfg = update_config(&p2, &g, |c| {
+                    c.repo_roots = vec![PathBuf::from("/new")];
+                    c.status_order = vec!["done".into()];
+                    Ok(())
+                })
+                .unwrap();
+                *g = cfg;
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        let cfg = lock(&st.config).clone();
+        assert_eq!(cfg.jira_url, "https://jira.example");
+        assert_eq!(cfg.repo_roots, vec![PathBuf::from("/new")]);
+        assert_eq!(cfg.status_order, vec!["done".to_string()]);
+        assert_eq!(config::load_config(&path), cfg);
+    }
+
+    #[tokio::test]
+    async fn apply_jira_without_any_token_is_not_configured() {
+        let t = tempfile::tempdir().unwrap();
+        let err = apply_jira(
+            &state_with(base_cfg()),
+            t.path().join("config.toml"),
+            "https://jira.example",
+            None,
+            false,
+            || None,
+            |_| async { panic!("check must not run") },
+            |_| panic!("token must not be set"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "not_configured");
+    }
+
+    #[tokio::test]
+    async fn apply_jira_rejects_bad_url() {
+        let t = tempfile::tempdir().unwrap();
+        let err = apply_jira(
+            &state_with(base_cfg()),
+            t.path().join("config.toml"),
+            "jira.example",
+            Some("t"),
+            false,
+            || None,
+            |_| async { Ok(()) },
+            |_| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "error");
+        assert_eq!(err.message, "Jira URL must start with http:// or https://");
+    }
+
+    #[tokio::test]
+    async fn concurrent_apply_jira_calls_run_one_after_another() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("config.toml");
+        let st = state_with(base_cfg());
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let a = {
+            let (st, path, o1, o2, started) = (
+                st.clone(),
+                path.clone(),
+                order.clone(),
+                order.clone(),
+                started.clone(),
+            );
+            tokio::spawn(async move {
+                apply_jira(
+                    &st,
+                    path,
+                    "https://a.example",
+                    Some("ta"),
+                    false,
+                    || None,
+                    move |_| async move {
+                        o1.lock().unwrap().push("check a");
+                        started.notify_one();
+                        wait.await.ok();
+                        Ok(())
+                    },
+                    move |_| {
+                        o2.lock().unwrap().push("token a");
+                        Ok(())
+                    },
+                )
+                .await
+            })
+        };
+        started.notified().await;
+        let b = {
+            let (st, path, o1, o2) = (st.clone(), path.clone(), order.clone(), order.clone());
+            tokio::spawn(async move {
+                apply_jira(
+                    &st,
+                    path,
+                    "https://b.example",
+                    None,
+                    true,
+                    move || {
+                        o1.lock().unwrap().push("read token b");
+                        Some("ta".into())
+                    },
+                    move |_| async move {
+                        o2.lock().unwrap().push("check b");
+                        Ok(())
+                    },
+                    |_| panic!("no new token"),
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(*order.lock().unwrap(), ["check a"]);
+        release.send(()).unwrap();
+        a.await.unwrap().unwrap();
+        b.await.unwrap().unwrap();
+        assert_eq!(
+            *order.lock().unwrap(),
+            ["check a", "token a", "read token b", "check b"]
+        );
+        let cfg = lock(&st.config).clone();
+        assert_eq!(cfg.jira_url, "https://b.example");
+        assert!(cfg.jira_insecure_tls);
+    }
+
+    #[tokio::test]
+    async fn apply_jira_caches_the_checked_client() {
+        let t = tempfile::tempdir().unwrap();
+        let st = state_with(base_cfg());
+        let checked = Arc::new(Mutex::new(None));
+        let c2 = checked.clone();
+        apply_jira(
+            &st,
+            t.path().join("config.toml"),
+            "https://jira.example",
+            Some("t"),
+            false,
+            || None,
+            move |c| async move {
+                *c2.lock().unwrap() = Some(c);
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        let cached = st.jira.lock().await.clone().expect("client cached");
+        let checked = checked.lock().unwrap().clone().unwrap();
+        assert!(Arc::ptr_eq(&cached, &checked));
+
+        let err = apply_jira(
+            &st,
+            t.path().join("config.toml"),
+            "https://other.example",
+            Some("t"),
+            false,
+            || None,
+            |_| async { Err(JiraError::Unauthorized) },
+            |_| panic!("token must not be set"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "auth");
+        assert!(st.jira.lock().await.is_none());
+    }
+
+    #[test]
+    fn set_field_changes_only_its_field() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("config.toml");
+        let cur = base_cfg();
+        let got = update_config(&path, &cur, |c| {
+            c.repo_roots = vec![PathBuf::from("/x")];
             Ok(())
         })
         .unwrap();
-        assert_eq!(got.borrow().as_deref(), Some("t"));
-        assert_eq!(config::load_config(&path), cfg);
+        assert_eq!(got.repo_roots, vec![PathBuf::from("/x")]);
+        assert_eq!(got.agent_env, cur.agent_env);
+        assert_eq!(got.status_order, cur.status_order);
+        assert_eq!(got.jira_url, cur.jira_url);
+        assert_eq!(config::load_config(&path), got);
+    }
 
-        for token in [None, Some("  ")] {
-            persist_settings(&path, &cfg, token, |_| panic!("token must not be set")).unwrap();
-        }
+    #[test]
+    fn update_config_without_changes_does_not_write() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("config.toml");
+        let cur = base_cfg();
+        let got = update_config(&path, &cur, |c| {
+            c.jira_url = cur.jira_url.clone();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, cur);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn check_saved_writes_nothing() {
+        let st = state_with(base_cfg());
+        let checked = Arc::new(Mutex::new(None));
+        let c2 = checked.clone();
+        check_saved(
+            &st,
+            || Some("t".into()),
+            move |c| async move {
+                *c2.lock().unwrap() = Some(c);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        // No config path or Keychain writer is even reachable from here; the
+        // shared config stays as it was and the checked client is cached.
+        assert_eq!(*lock(&st.config), base_cfg());
+        let cached = st.jira.lock().await.clone().expect("client cached");
+        assert!(Arc::ptr_eq(
+            &cached,
+            &checked.lock().unwrap().clone().unwrap()
+        ));
+
+        let err = check_saved(
+            &st,
+            || Some("t".into()),
+            |_| async { Err(JiraError::Unauthorized) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "auth");
+        assert_eq!(*lock(&st.config), base_cfg());
+        assert!(st.jira.lock().await.is_some(), "failure keeps the cache");
+    }
+
+    #[tokio::test]
+    async fn check_saved_needs_saved_url_and_token() {
+        let st = state_with(Config::default());
+        let err = check_saved(
+            &st,
+            || Some("t".into()),
+            |_| async { panic!("must not check") },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "not_configured");
+
+        let st = state_with(base_cfg());
+        let err = check_saved(&st, || None, |_| async { panic!("must not check") })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "not_configured");
+        assert!(st.jira.lock().await.is_none());
+    }
+
+    #[test]
+    fn update_config_error_does_not_write() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("config.toml");
+        let err = update_config(&path, &base_cfg(), |c| {
+            c.agent_env = env_map(vec![ev("path", "x")])?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "reserved_var");
+        assert_eq!(err.detail.as_deref(), Some("path"));
+        assert!(!path.exists());
     }
 }

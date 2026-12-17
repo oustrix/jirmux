@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { getSettings, setRepoRoots } from "../api";
 import type { Settings } from "../bindings/Settings";
 import { toApiError } from "../errors";
@@ -93,13 +93,17 @@ function ConnectStep({
   loadError: string | null;
 }) {
   const checking = d.state === "checking";
+  const tokenRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (d.authRejected) tokenRef.current?.focus();
+  }, [d.authRejected]);
   const error = d.state === "error" && d.error ? d.error.message : loadError;
   return (
     <form
       className="ob-step"
       onSubmit={(e) => {
         e.preventDefault();
-        void d.apply();
+        void d.apply({ force: true });
       }}
     >
       <h1>Connect to Jira</h1>
@@ -115,6 +119,7 @@ function ConnectStep({
       <label className="ob-field">
         <span>Personal access token</span>
         <input
+          ref={tokenRef}
           type="password"
           aria-label="Token"
           value={d.token}
@@ -141,6 +146,11 @@ function ConnectStep({
             </button>
           </div>
           <div className="ob-hint">{TLS_WARNING}</div>
+        </div>
+      )}
+      {d.authRejected && !error && (
+        <div className="ob-error err-text">
+          Jira rejected the token. Enter a valid token.
         </div>
       )}
       {error && <div className="ob-error err-text">{error}</div>}
@@ -194,7 +204,12 @@ function ReposStep({
         <button type="button" onClick={onDone}>
           Skip
         </button>
-        <button type="button" className="primary" onClick={onDone}>
+        <button
+          type="button"
+          className="primary"
+          disabled={status === "saving"}
+          onClick={onDone}
+        >
           Open board
         </button>
       </div>

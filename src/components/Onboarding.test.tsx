@@ -132,4 +132,52 @@ describe("Onboarding", () => {
       expect(api.setRepoRoots).toHaveBeenCalledWith(["/Users/me/code"]),
     );
   });
+
+  it("uses the saved token when only the URL is typed", async () => {
+    api.getSettings.mockResolvedValue({
+      ...empty,
+      jira_url: "https://old",
+      has_token: true,
+    });
+    await setup();
+    fill("https://new", "");
+    fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+    await screen.findByText("Where are your repositories?");
+    expect(api.connectJira).toHaveBeenCalledWith(
+      "https://new",
+      undefined,
+      false,
+    );
+  });
+
+  it("shows a message when the saved token is rejected", async () => {
+    api.getSettings.mockResolvedValue({
+      ...empty,
+      jira_url: "https://old",
+      has_token: true,
+    });
+    api.connectJira.mockRejectedValue({ code: "auth", message: "401" });
+    await setup();
+    fill("https://new", "");
+    fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+    await screen.findByText("Jira rejected the token. Enter a valid token.");
+    expect(document.activeElement).toBe(screen.getByLabelText("Token"));
+    expect(screen.queryByText("Where are your repositories?")).toBeNull();
+  });
+
+  it("Connect with unchanged values still checks", async () => {
+    api.getSettings.mockResolvedValue({
+      ...empty,
+      jira_url: "https://old",
+      has_token: true,
+    });
+    await setup();
+    fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+    await screen.findByText("Where are your repositories?");
+    expect(api.connectJira).toHaveBeenCalledWith(
+      "https://old",
+      undefined,
+      false,
+    );
+  });
 });

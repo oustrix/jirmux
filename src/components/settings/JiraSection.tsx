@@ -98,7 +98,7 @@ export function useJiraDraft(
     }
   };
 
-  const apply = async (over?: { insecure?: boolean }) => {
+  const apply = async (over?: { insecure?: boolean; force?: boolean }) => {
     const nextUrl = url.trim();
     const nextToken = token.trim();
     const nextInsecure = over?.insecure ?? insecure;
@@ -106,7 +106,7 @@ export function useJiraDraft(
       nextUrl !== settings.jira_url ||
       nextToken !== "" ||
       nextInsecure !== settings.jira_insecure_tls;
-    if (!dirty) return;
+    if (!dirty && !over?.force) return;
     if (!/^https?:\/\/\S+/i.test(nextUrl)) {
       setState("error");
       setError({

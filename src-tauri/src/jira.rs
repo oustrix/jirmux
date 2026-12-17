@@ -1,4 +1,5 @@
 use serde::{Serialize, Serializer};
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 use ts_rs::TS;
@@ -54,6 +55,8 @@ impl Serialize for JiraError {
 }
 
 const JQL: &str = "assignee = currentUser() AND sprint in openSprints() ORDER BY Rank ASC";
+/// Larger description images are shown as a placeholder.
+const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const SPRINT_SCHEMA: &str = "com.pyxis.greenhopper.jira:gh-sprint";
 
 fn opt_clean(s: &str) -> Option<String> {
@@ -229,6 +232,8 @@ pub struct JiraClient {
     token: String,
     http: reqwest::Client,
     sprint_field: Mutex<Option<String>>,
+    /// Inlined description images by absolute URL; only successes are kept.
+    images: Mutex<HashMap<String, String>>,
 }
 
 /// The error and all its sources, joined with ": ". reqwest's own message is
@@ -259,6 +264,7 @@ impl JiraClient {
             token,
             http,
             sprint_field: Mutex::new(None),
+            images: Mutex::new(HashMap::new()),
         }
     }
 
@@ -307,6 +313,71 @@ impl JiraClient {
         Ok(id)
     }
 
+    /// Cleaned description HTML with Jira-hosted images inlined as data
+    /// URLs; images that cannot be fetched lose their `src`.
+    pub async fn render_description(&self, html: &str) -> String {
+        let mut images = HashMap::new();
+        for url in crate::description::image_srcs(html, &self.base) {
+            if let Some(data) = self.image_data_url(&url).await {
+                images.insert(url, data);
+            }
+        }
+        crate::description::sanitize(html, &self.base, &images)
+    }
+
+    /// `data:` URL of an image on the Jira host; `None` for other hosts,
+    /// failed requests, non-images and anything over `MAX_IMAGE_BYTES`.
+    async fn image_data_url(&self, url: &str) -> Option<String> {
+        use base64::Engine;
+        if !url.starts_with(&format!("{}/", self.base)) {
+            return None;
+        }
+        if let Some(hit) = crate::config::lock(&self.images).get(url) {
+            return Some(hit.clone());
+        }
+        let mut resp = self
+            .http
+            .get(url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let mime = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)?
+            .to_str()
+            .ok()?
+            .split(';')
+            .next()?
+            .trim()
+            .to_ascii_lowercase();
+        if !mime.starts_with("image/") {
+            return None;
+        }
+        if resp
+            .content_length()
+            .is_some_and(|n| n > MAX_IMAGE_BYTES as u64)
+        {
+            return None;
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.ok()? {
+            body.extend_from_slice(&chunk);
+            if body.len() > MAX_IMAGE_BYTES {
+                return None;
+            }
+        }
+        let data = format!(
+            "data:{mime};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&body)
+        );
+        crate::config::lock(&self.images).insert(url.to_string(), data.clone());
+        Some(data)
+    }
+
     pub async fn fetch_board(&self) -> Result<Board, JiraError> {
         let sf = self.sprint_field_id().await?;
         let fields = format!("summary,status,issuetype,priority,{sf}");
@@ -346,6 +417,82 @@ mod tests {
     use serde_json::json;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn inline_images_embeds_jira_images() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/secure/attachment/1/a.png"))
+            .and(header("Authorization", "Bearer t"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(vec![1u8, 2, 3]),
+            )
+            .mount(&server)
+            .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let out = c
+            .render_description(r#"<p><img src="/secure/attachment/1/a.png"></p>"#)
+            .await;
+        assert!(out.contains(r#"src="data:image/png;base64,AQID""#), "{out}");
+    }
+
+    #[tokio::test]
+    async fn inline_images_replaces_failures_with_no_src() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/a.png"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/b.png"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/html")
+                    .set_body_string("<html/>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/c.png"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(vec![0u8; MAX_IMAGE_BYTES + 1]),
+            )
+            .mount(&server)
+            .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let out = c
+            .render_description(
+                r#"<img src="/a.png"><img src="/b.png"><img src="/c.png"><img src="https://other.example/d.png">"#,
+            )
+            .await;
+        assert_eq!(out.matches("<img").count(), 4, "{out}");
+        assert!(!out.contains("src="), "{out}");
+    }
+
+    #[tokio::test]
+    async fn inline_images_uses_cache() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/a.png"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(vec![1u8]),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        for _ in 0..2 {
+            let out = c.render_description(r#"<img src="/a.png">"#).await;
+            assert!(out.contains("data:image/png;base64,"), "{out}");
+        }
+    }
 
     #[test]
     fn parses_server_string_sprint() {

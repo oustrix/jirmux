@@ -40,14 +40,28 @@ jobs:
       # tauri-action передаёт GITHUB_SHA (64-символьный SHA-256), и API отвечает
       # "Resource not accessible by integration". Черновик держим до конца загрузки,
       # чтобы releases/latest/download/latest.json не отдавал 404.
+      # Список изменений: заголовки коммитов от прошлого опубликованного релиза
+      # (черновики releases/latest не отдаёт) до тега, без коммита "release vX.Y.Z".
+      # История берётся через compare API: локальный checkout неглубокий.
       - name: Create draft release
         id: draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          prev="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" -q .tag_name 2>/dev/null || true)"
+          if [ -n "$prev" ] && [ "$prev" != "${GITHUB_REF_NAME}" ]; then
+            changes="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${prev}...${GITHUB_REF_NAME}" \
+              -q '.commits[] | select(.commit.message | startswith("release v") | not) | "- \(.commit.message | split("\n")[0]) (\(.sha[0:8]))"')"
+            body="$(printf '## Changes\n\n%s\n\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' \
+              "${changes:-- No changes}" "${GITHUB_REPOSITORY}" "${prev}" "${GITHUB_REF_NAME}")"
+          else
+            body=""
+          fi
+          printf '%s\n' "$body"
           id="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
             -f tag_name="${GITHUB_REF_NAME}" \
             -f name="jirmux ${GITHUB_REF_NAME}" \
+            -f body="$body" \
             -F draft=true -F prerelease=false \
             -q .id)"
           echo "release id: ${id}"

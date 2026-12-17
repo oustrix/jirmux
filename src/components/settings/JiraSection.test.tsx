@@ -9,7 +9,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Settings } from "../../bindings/Settings";
 
-const api = vi.hoisted(() => ({ connectJira: vi.fn() }));
+const api = vi.hoisted(() => ({ connectJira: vi.fn(), checkJira: vi.fn() }));
 vi.mock("../../api", () => api);
 
 import JiraSection from "./JiraSection";
@@ -47,6 +47,7 @@ async function changeUrl(v: string) {
 
 beforeEach(() => {
   api.connectJira.mockReset().mockResolvedValue(undefined);
+  api.checkJira.mockReset().mockResolvedValue(undefined);
   onChanged.mockReset();
 });
 afterEach(cleanup);
@@ -145,18 +146,27 @@ describe("JiraSection", () => {
     expect(screen.getByRole("switch")).toBeTruthy();
   });
 
-  it("Test re-checks saved values", async () => {
+  it("Test re-checks saved values and saves nothing", async () => {
     setup();
     fireEvent.change(urlInput(), { target: { value: "https://draft" } });
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Test" }));
     });
-    expect(api.connectJira).toHaveBeenCalledWith(
-      "https://old",
-      undefined,
-      false,
-    );
+    expect(api.checkJira).toHaveBeenCalledTimes(1);
+    expect(api.connectJira).not.toHaveBeenCalled();
+    expect(onChanged).not.toHaveBeenCalled();
     expect(await screen.findByText("Connected")).toBeTruthy();
+    expect(urlInput().value).toBe("https://draft");
+  });
+
+  it("Test shows the check's error", async () => {
+    api.checkJira.mockRejectedValueOnce({ code: "tls", message: "bad cert" });
+    setup();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Test" }));
+    });
+    expect(screen.getByText("bad cert").className).toContain("err-text");
+    expect(screen.getByText(/Insecure: the connection to Jira/)).toBeTruthy();
   });
 
   it("Replace… reveals token field", () => {
@@ -208,6 +218,7 @@ describe("JiraSection", () => {
 
   it("Test keeps the token draft", async () => {
     api.connectJira.mockRejectedValueOnce({ code: "auth", message: "x" });
+    api.checkJira.mockRejectedValueOnce({ code: "auth", message: "x" });
     setup();
     await changeUrl("https://new");
     const token = await screen.findByLabelText("Token");
@@ -291,30 +302,28 @@ describe("JiraSection", () => {
     expect(screen.getByText("Connected")).toBeTruthy();
   });
 
-  it("an apply submitted while Test runs waits for it", async () => {
-    let resolve: () => void = () => {};
-    api.connectJira.mockReturnValueOnce(
-      new Promise<void>((r) => {
-        resolve = r;
+  it("a Test outdated by a newer apply does not set the status", async () => {
+    let reject: (e: unknown) => void = () => {};
+    api.checkJira.mockReturnValueOnce(
+      new Promise<void>((_, r) => {
+        reject = r;
       }),
     );
     setup();
     fireEvent.click(screen.getByRole("button", { name: "Test" }));
     fireEvent.change(urlInput(), { target: { value: "https://new" } });
-    fireEvent.keyDown(urlInput(), { key: "Enter" });
-    expect(api.connectJira).toHaveBeenCalledTimes(1);
-    await act(async () => resolve());
-    expect(api.connectJira).toHaveBeenCalledTimes(2);
-    expect(api.connectJira).toHaveBeenLastCalledWith(
+    await act(async () => {
+      fireEvent.keyDown(urlInput(), { key: "Enter" });
+    });
+    expect(api.connectJira).toHaveBeenCalledWith(
       "https://new",
       undefined,
       false,
     );
-    await waitFor(() =>
-      expect(onChanged).toHaveBeenCalledWith(
-        expect.objectContaining({ jira_url: "https://new" }),
-      ),
-    );
+    expect(screen.getByText("Connected")).toBeTruthy();
+    await act(async () => reject({ code: "error", message: "old failure" }));
+    expect(screen.queryByText("old failure")).toBeNull();
+    expect(screen.getByText("Connected")).toBeTruthy();
   });
 
   it("blur does not re-run a check that failed unchanged", async () => {

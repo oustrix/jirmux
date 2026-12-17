@@ -1,12 +1,11 @@
-import { useEffect, useRef, useState } from "react";
-import { getSettings, setRepoRoots } from "../api";
+import { useEffect, useState } from "react";
+import { getSettings } from "../api";
 import type { Settings } from "../bindings/Settings";
 import { toApiError } from "../errors";
-import { useSerialSave } from "../useSerialSave";
 import "./Onboarding.css";
-import { TLS_WARNING, useJiraDraft } from "./settings/JiraSection";
-import { RepoRootsList } from "./settings/ReposSection";
-import { SaveMark } from "./settings/ui";
+import { TLS_LABEL, TLS_WARNING, useJiraDraft } from "./settings/JiraSection";
+import { RepoRootsList, useRepoRootsSave } from "./settings/ReposSection";
+import { SaveMark, Toggle } from "./settings/ui";
 
 const EMPTY: Settings = {
   jira_url: "",
@@ -91,10 +90,6 @@ function ConnectStep({
   loadError: string | null;
 }) {
   const checking = d.state === "checking";
-  const tokenRef = useRef<HTMLInputElement>(null);
-  useEffect(() => {
-    if (d.authRejected) tokenRef.current?.focus();
-  }, [d.authRejected]);
   const error = d.state === "error" && d.error ? d.error.message : loadError;
   return (
     <form
@@ -117,7 +112,7 @@ function ConnectStep({
       <label className="ob-field">
         <span>Personal access token</span>
         <input
-          ref={tokenRef}
+          ref={d.tokenRef}
           type="password"
           aria-label="Token"
           value={d.token}
@@ -131,17 +126,12 @@ function ConnectStep({
       {d.tlsOffered && (
         <div className="ob-tls">
           <div className="ob-tls-head">
-            <span>Skip TLS verification</span>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={d.insecure}
-              aria-label="Skip TLS verification"
-              className={`st-toggle${d.insecure ? " on" : ""}`}
-              onClick={() => d.setInsecure(!d.insecure)}
-            >
-              <span className="st-knob" />
-            </button>
+            <span>{TLS_LABEL}</span>
+            <Toggle
+              checked={d.insecure}
+              label={TLS_LABEL}
+              onChange={d.setInsecure}
+            />
           </div>
           <div className="ob-hint">{TLS_WARNING}</div>
         </div>
@@ -170,18 +160,7 @@ function ReposStep({
   onChanged: (patch: Partial<Settings>) => void;
   onDone: () => void;
 }) {
-  const [roots, setRoots] = useState(settings.repo_roots);
-  const [pickError, setPickError] = useState<string | null>(null);
-  const { submit, status, error } = useSerialSave(async (r: string[]) => {
-    await setRepoRoots(r);
-    onChanged({ repo_roots: r });
-  });
-
-  const change = (r: string[]) => {
-    setPickError(null);
-    setRoots(r);
-    submit(r);
-  };
+  const { status, list, mark } = useRepoRootsSave(settings, onChanged);
 
   return (
     <div className="ob-step">
@@ -190,13 +169,9 @@ function ReposStep({
         jirmux searches these folders for git repositories. You can change this
         later in Settings.
       </p>
-      <RepoRootsList roots={roots} onChange={change} onError={setPickError} />
+      <RepoRootsList {...list} />
       <div className="ob-save">
-        {pickError ? (
-          <span className="st-save err-text">{pickError}</span>
-        ) : (
-          <SaveMark status={status} message={error?.message} />
-        )}
+        <SaveMark {...mark} />
       </div>
       <div className="ob-actions">
         <button type="button" onClick={onDone}>

@@ -79,6 +79,9 @@ export const connectJira = (
     jiraInsecureTls,
   });
 
+/** Re-checks the saved URL, token and TLS flag; persists nothing. */
+export const checkJira = () => call<void>("check_jira");
+
 export const setRepoRoots = (repoRoots: string[]) =>
   call<void>("set_repo_roots", { repoRoots });
 

@@ -74,13 +74,17 @@ export function Toggle({
   );
 }
 
+/** Save state of a section; `error` (e.g. a local failure) wins over it. */
 export function SaveMark({
   status,
   message,
+  error,
 }: {
   status: SaveStatus;
   message?: string;
+  error?: string | null;
 }) {
+  if (error) return <span className="st-save err-text">{error}</span>;
   if (status === "saving") return <span className="st-save">Saving…</span>;
   if (status === "saved") return <span className="st-save">Saved</span>;
   if (status === "error")

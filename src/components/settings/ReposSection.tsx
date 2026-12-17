@@ -70,11 +70,14 @@ export function RepoRootsList({
   );
 }
 
-export default function ReposSection({
-  settings,
-  onChanged,
-  highlight,
-}: SectionProps) {
+/**
+ * Repository roots saved on every change; `list` goes to `RepoRootsList`,
+ * `mark` to `SaveMark` (a folder picker failure shows there too).
+ */
+export function useRepoRootsSave(
+  settings: SectionProps["settings"],
+  onChanged: SectionProps["onChanged"],
+) {
   const [roots, setRoots] = useState(settings.repo_roots);
   const [pickError, setPickError] = useState<string | null>(null);
   const { submit, status, error } = useSerialSave(async (r: string[]) => {
@@ -82,21 +85,30 @@ export default function ReposSection({
     onChanged({ repo_roots: r });
   });
 
-  const change = (r: string[]) => {
+  const onChange = (r: string[]) => {
     setPickError(null);
     setRoots(r);
     submit(r);
   };
 
+  return {
+    status,
+    list: { roots, onChange, onError: setPickError },
+    mark: { status, message: error?.message, error: pickError },
+  };
+}
+
+export default function ReposSection({
+  settings,
+  onChanged,
+  highlight,
+}: SectionProps) {
+  const { list, mark } = useRepoRootsSave(settings, onChanged);
   return (
     <Group footer="jirmux searches these folders for git repositories.">
       <Row id="repos.roots" label="Repository roots" highlight={highlight}>
-        <RepoRootsList roots={roots} onChange={change} onError={setPickError} />
-        {pickError ? (
-          <span className="st-save err-text">{pickError}</span>
-        ) : (
-          <SaveMark status={status} message={error?.message} />
-        )}
+        <RepoRootsList {...list} />
+        <SaveMark {...mark} />
       </Row>
     </Group>
   );

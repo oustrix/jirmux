@@ -1,7 +1,6 @@
 # jirmux — заметки для агентов
 
 Десктоп-приложение для macOS (Tauri 2): канбан задач активного спринта Jira, у каждой задачи свои git worktree и сессии Claude Code в них.
-Спека: `docs/superpowers/specs/2026-12-14-jirmux-design.md`. План: `docs/superpowers/plans/2026-12-14-jirmux.md`.
 
 ## Команды
 

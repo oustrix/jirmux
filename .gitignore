@@ -30,3 +30,6 @@ src-tauri/gen/schemas
 
 # личные настройки Claude Code
 .claude/settings.local.json
+
+# спеки и планы superpowers — локальные, не в репозитории
+docs/superpowers/

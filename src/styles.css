@@ -779,3 +779,34 @@ button {
 .analysis-mark.warn {
   color: var(--warn);
 }
+.analysis-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-left: 6px;
+  border-radius: 50%;
+  vertical-align: middle;
+  background: var(--muted);
+}
+.analysis-dot.queued {
+  background: transparent;
+  border: 1px solid var(--muted);
+}
+.analysis-dot.running {
+  background: var(--accent);
+  animation: analysis-pulse 1.2s ease-in-out infinite;
+}
+.analysis-dot.done {
+  background: var(--ok);
+}
+.analysis-dot.failed {
+  background: var(--err);
+}
+.analysis-dot.outdated {
+  background: var(--warn);
+}
+@keyframes analysis-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}

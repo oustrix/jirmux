@@ -1,4 +1,9 @@
-import type { Board as BoardData, Issue, SessionSummary } from "../api";
+import type {
+  AnalysisSummary,
+  Board as BoardData,
+  Issue,
+  SessionSummary,
+} from "../api";
 import { toColumns } from "../board";
 import { updatedAt } from "../time";
 import type { useUpdater } from "../useUpdater";
@@ -10,6 +15,7 @@ interface Props {
   board: BoardData;
   error: string | null;
   summaries: Record<string, SessionSummary>;
+  analyses: Record<string, AnalysisSummary>;
   lastOk: Date | null;
   onSelect: (issue: Issue) => void;
   updater: ReturnType<typeof useUpdater>;
@@ -42,6 +48,7 @@ export default function Board(p: Props) {
                   issue={i}
                   count={p.summaries[i.key]?.count ?? 0}
                   latest={p.summaries[i.key]?.latest ?? null}
+                  analysis={p.analyses[i.key]}
                   onSelect={p.onSelect}
                 />
               ))}

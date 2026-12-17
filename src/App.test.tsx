@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const api = vi.hoisted(() => ({ getBoard: vi.fn(), connectJira: vi.fn() }));
 vi.mock("./api", () => api);
+vi.mock("./useAnalysisStates", () => ({ useAnalysisStates: () => ({}) }));
 vi.mock("./useSessionSummaries", () => ({ useSessionSummaries: () => ({}) }));
 vi.mock("./useUpdater", () => ({ useUpdater: () => ({}) }));
 vi.mock("./components/Board", () => ({

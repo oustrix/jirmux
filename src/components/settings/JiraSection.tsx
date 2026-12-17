@@ -19,12 +19,12 @@ type Job = {
   url: string;
   token: string;
   insecure: boolean;
-  key: string;
-  /** Submission number; only the latest job updates the draft's state. */
-  n: number;
   /** Edit count at submission, to tell whether the draft moved on since. */
   edits: number;
 };
+
+/** Jobs that would send the same request share a key. */
+const jobKey = (j: Job) => JSON.stringify([j.url, j.token, j.insecure]);
 
 /** One draft of URL, token and TLS flag, checked together by `connectJira`. */
 export function useJiraDraft(
@@ -39,7 +39,6 @@ export function useJiraDraft(
   const [authRejected, setAuthRejected] = useState(false);
   const [tlsSeen, setTlsSeen] = useState(false);
   const tokenRef = useRef<HTMLInputElement>(null);
-  const seq = useRef(0);
   const editSeq = useRef(0);
   const onChangedRef = useRef(onChanged);
   onChangedRef.current = onChanged;
@@ -48,10 +47,6 @@ export function useJiraDraft(
     url: settings.jira_url,
     insecure: settings.jira_insecure_tls,
   });
-  // Key of the latest job while it is queued or running.
-  const pendingKey = useRef<string | null>(null);
-  // Key of the last bundle that failed, so a blur does not re-run it.
-  const failedKey = useRef<string | null>(null);
 
   const needsToken = !settings.has_token || authRejected;
   const tlsOffered = tlsSeen || insecure;
@@ -71,12 +66,29 @@ export function useJiraDraft(
 
   // Checks run one at a time, in order; a job queued behind a running one is
   // replaced by a newer one, so the backend ends up with the latest request.
-  const { submit } = useSerialSave<Job>(async (job) => {
-    const latest = () => job.n === seq.current;
-    try {
-      await connectJira(job.url, job.token || undefined, job.insecure);
+  // Only the latest request (job or Test) updates the draft's state.
+  const { submit, supersede } = useSerialSave<Job>(
+    async (job, { isLatest }) => {
+      try {
+        await connectJira(job.url, job.token || undefined, job.insecure);
+      } catch (e) {
+        if (isLatest()) {
+          const err = toApiError(e);
+          if (
+            err.code === "auth" &&
+            job.token === "" &&
+            job.url !== saved.current.url
+          ) {
+            setAuthRejected(true);
+            setState("idle");
+          } else {
+            fail(err);
+          }
+        }
+        // Rethrown so the hook records the failure: blur skips this bundle.
+        throw e;
+      }
       saved.current = { url: job.url, insecure: job.insecure };
-      if (failedKey.current === job.key) failedKey.current = null;
       // The backend persisted this bundle, so the settings copy must follow
       // it even when the draft has moved on.
       onChangedRef.current?.({
@@ -84,35 +96,18 @@ export function useJiraDraft(
         jira_insecure_tls: job.insecure,
         has_token: true,
       });
-      if (!latest()) return;
-      pendingKey.current = null;
+      if (!isLatest()) return;
       setState(editSeq.current === job.edits ? "ok" : "idle");
       setAuthRejected(false);
       setTokenRaw((t) => (t.trim() === job.token ? "" : t));
       setUrlRaw((u) => (normalizeUrl(u) === job.url ? job.url : u));
-    } catch (e) {
-      failedKey.current = job.key;
-      if (!latest()) return;
-      pendingKey.current = null;
-      const err = toApiError(e);
-      if (
-        err.code === "auth" &&
-        job.token === "" &&
-        job.url !== saved.current.url
-      ) {
-        setAuthRejected(true);
-        setState("idle");
-      } else {
-        fail(err);
-      }
-    }
-  });
+    },
+    { key: jobKey },
+  );
 
-  /** Marks a new request as the latest; only its result updates the state. */
-  const begin = () => {
+  const checking = () => {
     setState("checking");
     setError(null);
-    return ++seq.current;
   };
 
   const edited = () => {
@@ -162,19 +157,13 @@ export function useJiraDraft(
     if (authRejected && nextToken === "" && nextUrl !== settings.jira_url) {
       return;
     }
-    const key = JSON.stringify([nextUrl, nextToken, nextInsecure]);
-    if (over?.blur && key === failedKey.current) return;
-    if (pendingKey.current === key) return;
-    pendingKey.current = key;
-    const edits = editSeq.current;
-    submit({
+    const job = {
       url: nextUrl,
       token: nextToken,
       insecure: nextInsecure,
-      key,
-      n: begin(),
-      edits,
-    });
+      edits: editSeq.current,
+    };
+    if (submit(job, { skipIfFailed: over?.blur })) checking();
   };
 
   /**
@@ -183,13 +172,13 @@ export function useJiraDraft(
    * in progress.
    */
   const test = async () => {
-    pendingKey.current = null;
-    const n = begin();
+    const isLatest = supersede();
+    checking();
     try {
       await checkJira();
-      if (n === seq.current) setState("ok");
+      if (isLatest()) setState("ok");
     } catch (e) {
-      if (n === seq.current) fail(toApiError(e));
+      if (isLatest()) fail(toApiError(e));
     }
   };
 

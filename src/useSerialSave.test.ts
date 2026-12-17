@@ -9,7 +9,7 @@ describe("useSerialSave", () => {
   it("submits latest value after in-flight one", async () => {
     const resolvers: Array<() => void> = [];
     const send = vi.fn(
-      () => new Promise<void>((resolve) => resolvers.push(resolve)),
+      (_: number) => new Promise<void>((resolve) => resolvers.push(resolve)),
     );
     const { result } = renderHook(() => useSerialSave<number>(send));
 
@@ -19,14 +19,14 @@ describe("useSerialSave", () => {
       result.current.submit(3);
     });
     expect(send).toHaveBeenCalledTimes(1);
-    expect(send).toHaveBeenLastCalledWith(1);
+    expect(send.mock.lastCall?.[0]).toBe(1);
     expect(result.current.status).toBe("saving");
 
     await act(async () => {
       resolvers[0]();
     });
     expect(send).toHaveBeenCalledTimes(2);
-    expect(send).toHaveBeenLastCalledWith(3);
+    expect(send.mock.lastCall?.[0]).toBe(3);
 
     await act(async () => {
       resolvers[1]();
@@ -58,5 +58,104 @@ describe("useSerialSave", () => {
       await vi.advanceTimersByTimeAsync(1500);
     });
     expect(result.current.status).toBe("idle");
+  });
+
+  it("tells send whether its value is still the latest", async () => {
+    const resolvers: Array<() => void> = [];
+    const seen: Array<[number, () => boolean]> = [];
+    const send = vi.fn(
+      (v: number, ctx: { isLatest: () => boolean }) =>
+        new Promise<void>((resolve) => {
+          seen.push([v, ctx.isLatest]);
+          resolvers.push(resolve);
+        }),
+    );
+    const { result } = renderHook(() => useSerialSave<number>(send));
+    act(() => result.current.submit(1));
+    expect(seen[0][1]()).toBe(true);
+    act(() => result.current.submit(2));
+    expect(seen[0][1]()).toBe(false);
+    await act(async () => resolvers[0]());
+    expect(seen[1][0]).toBe(2);
+    expect(seen[1][1]()).toBe(true);
+    await act(async () => resolvers[1]());
+  });
+
+  it("supersede makes the value in flight outdated", async () => {
+    let isLatest: () => boolean = () => true;
+    const send = vi.fn(
+      (_: number, ctx: { isLatest: () => boolean }) =>
+        new Promise<void>(() => {
+          isLatest = ctx.isLatest;
+        }),
+    );
+    const { result } = renderHook(() => useSerialSave<number>(send));
+    act(() => result.current.submit(1));
+    let outside: () => boolean = () => false;
+    act(() => {
+      outside = result.current.supersede();
+    });
+    expect(isLatest()).toBe(false);
+    expect(outside()).toBe(true);
+    act(() => result.current.submit(2));
+    expect(outside()).toBe(false);
+  });
+
+  it("with key, skips a value equal to the latest one queued or in flight", async () => {
+    const resolvers: Array<() => void> = [];
+    const send = vi.fn(
+      (_: { n: number }) =>
+        new Promise<void>((resolve) => resolvers.push(resolve)),
+    );
+    const { result } = renderHook(() =>
+      useSerialSave(send, { key: (v: { n: number }) => String(v.n) }),
+    );
+    let accepted: boolean[] = [];
+    act(() => {
+      accepted = [
+        result.current.submit({ n: 1 }),
+        result.current.submit({ n: 1 }),
+        result.current.submit({ n: 2 }),
+        result.current.submit({ n: 2 }),
+        result.current.submit({ n: 1 }),
+      ];
+    });
+    expect(accepted).toEqual([true, false, true, false, true]);
+    await act(async () => resolvers[0]());
+    // {n: 2} was replaced in the queue by {n: 1}.
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1][0]).toEqual({ n: 1 });
+    await act(async () => resolvers[1]());
+    // Once the latest has finished, the same value can be sent again.
+    act(() => {
+      expect(result.current.submit({ n: 1 })).toBe(true);
+    });
+    expect(send).toHaveBeenCalledTimes(3);
+  });
+
+  it("skipIfFailed skips only a value whose last send failed", async () => {
+    const send = vi
+      .fn<(v: number) => Promise<void>>()
+      .mockRejectedValueOnce("x")
+      .mockResolvedValue(undefined);
+    const { result } = renderHook(() =>
+      useSerialSave(send, { key: (v: number) => String(v) }),
+    );
+    await act(async () => {
+      result.current.submit(1);
+    });
+    act(() => {
+      expect(result.current.submit(1, { skipIfFailed: true })).toBe(false);
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      expect(result.current.submit(1)).toBe(true);
+    });
+    expect(send).toHaveBeenCalledTimes(2);
+    // It succeeded now, so it is no longer skipped.
+    await act(async () => {
+      expect(result.current.submit(1, { skipIfFailed: true })).toBe(true);
+    });
+    expect(send).toHaveBeenCalledTimes(3);
   });
 });

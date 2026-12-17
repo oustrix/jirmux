@@ -294,6 +294,8 @@ describe("JiraSection", () => {
       false,
     );
     expect(screen.queryByText("Connected")).toBeNull();
+    // The outdated success does not end the newer check's status.
+    expect(screen.getByText("Checking…")).toBeTruthy();
     await act(async () => resolvers[1]());
     expect(onChanged.mock.calls.map((c) => c[0].jira_url)).toEqual([
       "https://a",
@@ -371,5 +373,53 @@ describe("JiraSection", () => {
     await changeUrl("https://new");
     const token = (await screen.findByLabelText("Token")) as HTMLInputElement;
     expect(token.placeholder).toBe("Enter a new token");
+  });
+
+  it("a repeat of the request in flight is not queued again", async () => {
+    let resolve: () => void = () => {};
+    api.connectJira.mockReturnValueOnce(
+      new Promise<void>((r) => {
+        resolve = r;
+      }),
+    );
+    setup();
+    fireEvent.change(urlInput(), { target: { value: "https://new" } });
+    fireEvent.keyDown(urlInput(), { key: "Enter" });
+    await act(async () => {
+      fireEvent.blur(urlInput());
+    });
+    fireEvent.keyDown(urlInput(), { key: "Enter" });
+    await act(async () => resolve());
+    expect(api.connectJira).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Connected")).toBeTruthy();
+  });
+
+  it("a token typed while checking is kept", async () => {
+    let resolve: () => void = () => {};
+    api.connectJira.mockReturnValueOnce(
+      new Promise<void>((r) => {
+        resolve = r;
+      }),
+    );
+    setup();
+    fireEvent.click(screen.getByRole("button", { name: "Replace…" }));
+    const token = screen.getByLabelText("Token") as HTMLInputElement;
+    fireEvent.change(token, { target: { value: "first" } });
+    fireEvent.keyDown(token, { key: "Enter" });
+    expect(api.connectJira).toHaveBeenCalledWith("https://old", "first", false);
+    fireEvent.change(token, { target: { value: "second" } });
+    await act(async () => resolve());
+    expect((screen.getByLabelText("Token") as HTMLInputElement).value).toBe(
+      "second",
+    );
+    expect(screen.queryByText("Connected")).toBeNull();
+  });
+
+  it("editing after Connected resets the status", async () => {
+    setup();
+    await changeUrl("https://new");
+    expect(screen.getByText("Connected")).toBeTruthy();
+    fireEvent.change(urlInput(), { target: { value: "https://newer" } });
+    expect(screen.queryByText("Connected")).toBeNull();
   });
 });

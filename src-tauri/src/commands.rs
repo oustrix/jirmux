@@ -1,3 +1,4 @@
+use crate::code_index::{self, CodeIndexStatus};
 use crate::config::{self, Config, lock};
 use crate::jira::{Board, IssueDetails, JiraClient, JiraError};
 use crate::launch;
@@ -19,6 +20,8 @@ pub struct AppState {
     /// writes, client cache), so two connects never interleave their writes.
     pub connect: tokio::sync::Mutex<()>,
     pub watching: AtomicBool,
+    /// Set while `code_index_repos` runs: one indexing pass at a time.
+    pub indexing: AtomicBool,
     pub index: Mutex<SessionIndex>,
     /// Held across a whole scan + apply so refreshes never interleave and an
     /// older scan can never be applied over a newer one. The index lock itself
@@ -34,6 +37,7 @@ impl AppState {
             jira: tokio::sync::Mutex::new(None),
             connect: tokio::sync::Mutex::new(()),
             watching: AtomicBool::new(false),
+            indexing: AtomicBool::new(false),
             index: Mutex::new(SessionIndex::default()),
             refresh: Mutex::new(()),
             worktrees: WorktreeRoot::new(config::worktrees_root()),
@@ -47,6 +51,7 @@ impl AppState {
             jira: tokio::sync::Mutex::new(None),
             connect: tokio::sync::Mutex::new(()),
             watching: AtomicBool::new(false),
+            indexing: AtomicBool::new(false),
             index: Mutex::new(SessionIndex::default()),
             refresh: Mutex::new(()),
             worktrees: WorktreeRoot::new(worktrees),
@@ -137,6 +142,17 @@ pub struct SettingsDto {
     pub status_order: Vec<String>,
     /// What "Reset to default" in Settings puts back.
     pub default_status_order: Vec<String>,
+}
+
+/// Sent as `code-index-progress` after each repository `code_index_repos`
+/// indexed (or failed to).
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct CodeIndexProgress {
+    pub repo: String,
+    pub done: u32,
+    pub total: u32,
+    pub error: Option<String>,
 }
 
 #[derive(Serialize, Debug, TS)]
@@ -259,6 +275,43 @@ fn repos_for(cfg: &Config) -> Vec<Repo> {
         .map(|r| config::expand_tilde(r))
         .collect();
     worktree::list_repos(&roots)
+}
+
+/// Indexes, one by one, the repositories of the root named in `names`;
+/// unknown names are skipped, a failure does not stop the rest.
+fn index_repos(
+    bin: &Path,
+    repos: &[Repo],
+    names: &[String],
+    mut emit: impl FnMut(CodeIndexProgress),
+) {
+    let todo: Vec<&Repo> = repos.iter().filter(|r| names.contains(&r.name)).collect();
+    let total = todo.len() as u32;
+    for (i, repo) in todo.into_iter().enumerate() {
+        emit(CodeIndexProgress {
+            repo: repo.name.clone(),
+            done: i as u32 + 1,
+            total,
+            error: code_index::index_repo(bin, &repo.path).err(),
+        });
+    }
+}
+
+/// Clears the indexing flag when dropped, whatever way the pass ends.
+#[derive(Debug)]
+struct IndexingGuard<'a>(&'a AtomicBool);
+
+impl Drop for IndexingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn claim_indexing(flag: &AtomicBool) -> Result<IndexingGuard<'_>, CmdError> {
+    if flag.swap(true, Ordering::SeqCst) {
+        return Err("Indexing is already running".to_string().into());
+    }
+    Ok(IndexingGuard(flag))
 }
 
 /// A blank folder from the frontend clears the root.
@@ -685,6 +738,40 @@ pub async fn refresh_sessions(app: AppHandle, state: Shared<'_>) -> Result<(), C
 pub async fn list_repos(state: Shared<'_>) -> Result<Vec<Repo>, CmdError> {
     let st = state.inner().clone();
     blocking(move || Ok(repos_for(&lock(&st.config)))).await
+}
+
+#[tauri::command]
+pub async fn code_index_status(state: Shared<'_>) -> Result<CodeIndexStatus, CmdError> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let repos = repos_for(&lock(&st.config));
+        Ok(code_index::status(
+            &config::home_dir(),
+            &config::augmented_path(),
+            &repos,
+        ))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn code_index_repos(
+    app: AppHandle,
+    state: Shared<'_>,
+    names: Vec<String>,
+) -> Result<(), CmdError> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let _guard = claim_indexing(&st.indexing)?;
+        let bin = code_index::find_binary(&config::augmented_path(), &config::home_dir())
+            .ok_or_else(|| "codebase-memory-mcp is not installed".to_string())?;
+        let repos = repos_for(&lock(&st.config));
+        index_repos(&bin, &repos, &names, |p| {
+            let _ = app.emit("code-index-progress", p);
+        });
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1436,6 +1523,76 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "auth");
         assert!(st.jira.lock().await.is_none());
+    }
+
+    fn named_repos(root: &Path, names: &[&str]) -> Vec<Repo> {
+        names
+            .iter()
+            .map(|n| {
+                std::fs::create_dir_all(root.join(n)).unwrap();
+                Repo {
+                    name: n.to_string(),
+                    path: root.join(n),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn index_repos_runs_only_named_root_repos() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        let bin = crate::code_index::tests::fake_binary(&home);
+        let repos = named_repos(&t.path().join("root"), &["a", "b", "c"]);
+        let mut events = Vec::new();
+        index_repos(&bin, &repos, &["c".into(), "zzz".into()], |p| {
+            events.push(p)
+        });
+        let log = std::fs::read_to_string(home.join("indexed.log")).unwrap();
+        assert_eq!(log.trim(), t.path().join("root/c").to_string_lossy());
+        assert_eq!(
+            events,
+            vec![CodeIndexProgress {
+                repo: "c".into(),
+                done: 1,
+                total: 1,
+                error: None
+            }]
+        );
+    }
+
+    #[test]
+    fn index_repos_continues_after_failure() {
+        let t = tempfile::tempdir().unwrap();
+        let bin = crate::code_index::tests::fake_binary(&t.path().join("home"));
+        let repos = named_repos(&t.path().join("root"), &["bad", "b"]);
+        let mut events = Vec::new();
+        index_repos(&bin, &repos, &["bad".into(), "b".into()], |p| {
+            events.push(p)
+        });
+        let summary: Vec<(String, u32, u32, Option<String>)> = events
+            .into_iter()
+            .map(|p| (p.repo, p.done, p.total, p.error))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("bad".into(), 1, 2, Some("boom".into())),
+                ("b".into(), 2, 2, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn second_index_call_is_rejected_while_busy() {
+        let flag = AtomicBool::new(false);
+        let guard = claim_indexing(&flag).unwrap();
+        let err = claim_indexing(&flag).unwrap_err();
+        assert_eq!(err.message, "Indexing is already running");
+        assert!(flag.load(Ordering::SeqCst));
+        drop(guard);
+        assert!(!flag.load(Ordering::SeqCst));
+        assert!(claim_indexing(&flag).is_ok());
     }
 
     #[test]

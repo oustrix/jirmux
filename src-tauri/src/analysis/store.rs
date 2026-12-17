@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use ts_rs::TS;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default, TS)]
@@ -122,13 +123,16 @@ impl Store {
     fn write_atomic(&self, dest: &Path, bytes: &[u8]) -> io::Result<()> {
         std::fs::create_dir_all(&self.root)?;
         let name = dest.file_name().unwrap_or_default().to_string_lossy();
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = self
             .root
-            .join(format!(".{name}.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, dest).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
+            .join(format!(".{name}.{}.{n}.tmp", std::process::id()));
+        std::fs::write(&tmp, bytes)
+            .and_then(|()| std::fs::rename(&tmp, dest))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })
     }
 }
 
@@ -190,6 +194,37 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["ABC-1.md"]);
+    }
+
+    #[test]
+    fn concurrent_writes_to_same_key_do_not_collide() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(Store::new(tmp.path().to_path_buf()));
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    for j in 0..25 {
+                        let mut st = state("ABC-1");
+                        st.turns = i * 100 + j;
+                        store.save(&st).unwrap();
+                        store.write_result("ABC-1", &format!("r{i}-{j}")).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(store.load("ABC-1").is_some());
+        assert!(store.read_result("ABC-1").unwrap().starts_with('r'));
+        let mut names: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["ABC-1.json", "ABC-1.md"]);
     }
 
     #[test]

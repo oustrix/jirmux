@@ -213,7 +213,8 @@ impl Runner {
     }
 
     /// The user's Cancel: takes `key` out of the queue and cancels its run,
-    /// if any. It stays cancelled until the next manual run or task change.
+    /// if any. The board does not retry it (`schedule::retryable`); only a
+    /// manual run or a To Do edit (after the debounce) runs it again.
     pub fn cancel(&self, env: &dyn Env, key: &str) -> Result<(), String> {
         self.cancel_as(env, key, true)
     }

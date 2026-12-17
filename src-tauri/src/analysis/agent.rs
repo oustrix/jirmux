@@ -335,15 +335,29 @@ pub fn shell_cmd(bin: &Path, args: &[String]) -> String {
     s
 }
 
-/// The `zsh -lc` script: user env, then `GIT_OPTIONAL_LOCKS=0` (the agent's
-/// `git diff`/`log`/`show` neither take `index.lock` nor refresh the index of
-/// the user's checkout), then `claude`'s own directory first in PATH (MCP
-/// servers started through `node`/`npx` need nvm's bin dir, which a login
-/// shell from Finder does not have), then `exec claude …`.
+/// Keeps the agent's git from writing `.git/index` of the user's checkout:
+/// `GIT_OPTIONAL_LOCKS=0` stops `git status` from taking `index.lock` to
+/// refresh it; `diff.autoRefreshIndex=false` (passed as config through
+/// `GIT_CONFIG_*`) stops `git diff` from refreshing and rewriting it.
+const GIT_ENV: [(&str, &str); 4] = [
+    ("GIT_OPTIONAL_LOCKS", "0"),
+    ("GIT_CONFIG_COUNT", "1"),
+    ("GIT_CONFIG_KEY_0", "diff.autoRefreshIndex"),
+    ("GIT_CONFIG_VALUE_0", "false"),
+];
+
+/// The `zsh -lc` script: user env, then `GIT_ENV` (after the user's, so it
+/// wins), then `claude`'s own directory first in PATH (MCP servers started
+/// through `node`/`npx` need nvm's bin dir, which a login shell from Finder
+/// does not have), then `exec claude …`.
 fn script(bin: &Path, args: &[String], env: &BTreeMap<String, String>) -> String {
     let dir = bin.parent().unwrap_or(Path::new("/"));
+    let git: String = GIT_ENV
+        .iter()
+        .map(|(k, v)| format!("export {k}={v}; "))
+        .collect();
     format!(
-        "{}export GIT_OPTIONAL_LOCKS=0; export PATH={}:\"$PATH\"; exec {}",
+        "{}{git}export PATH={}:\"$PATH\"; exec {}",
         launch::exports(env),
         launch::shell_quote(&dir.to_string_lossy()),
         shell_cmd(bin, args),
@@ -981,9 +995,57 @@ mod tests {
         assert_eq!(
             s,
             "export A='1'; export GIT_OPTIONAL_LOCKS='1'; export GIT_OPTIONAL_LOCKS=0; \
+             export GIT_CONFIG_COUNT=1; export GIT_CONFIG_KEY_0=diff.autoRefreshIndex; \
+             export GIT_CONFIG_VALUE_0=false; \
              export PATH='/Users/me/.nvm/versions/node/v22.1.0/bin':\"$PATH\"; \
              exec '/Users/me/.nvm/versions/node/v22.1.0/bin/claude' '-p' 'it'\\''s'"
         );
+    }
+
+    /// Whether `git diff` over a file whose mtime changed since `git add`
+    /// rewrites `.git/index` (its bytes or its mtime).
+    fn diff_touches_index(git_env: &[(&str, &str)]) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .envs(git_env.iter().copied())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.path().join("f"), "x\n").unwrap();
+        git(&["add", "f"]);
+        git(&["commit", "-qm", "c"]);
+        let file = std::fs::File::options()
+            .write(true)
+            .open(dir.path().join("f"))
+            .unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+        file.set_modified(later).unwrap();
+        let index = dir.path().join(".git/index");
+        let before = std::fs::read(&index).unwrap();
+        let mtime = std::fs::metadata(&index).unwrap().modified().unwrap();
+        // Give a rewrite a different mtime.
+        std::thread::sleep(Duration::from_millis(20));
+        git(&["diff"]);
+        std::fs::read(&index).unwrap() != before
+            || std::fs::metadata(&index).unwrap().modified().unwrap() != mtime
+    }
+
+    #[test]
+    fn agent_git_diff_leaves_the_index_alone() {
+        assert!(
+            diff_touches_index(&[]),
+            "plain git diff refreshes the index"
+        );
+        assert!(diff_touches_index(&[("GIT_OPTIONAL_LOCKS", "0")]));
+        assert!(!diff_touches_index(&GIT_ENV));
     }
 
     #[test]

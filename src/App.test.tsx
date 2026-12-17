@@ -28,38 +28,48 @@ vi.mock("./components/Onboarding", () => ({
     </div>
   ),
 }));
-vi.mock("./components/settings/SettingsScreen", () => ({
-  default: ({
-    onClose,
-    jira,
-  }: {
-    onClose: (changed: boolean) => void;
-    jira: JiraStore;
-  }) => (
-    <div>
-      <h1>Settings screen</h1>
-      <button
-        type="button"
-        onClick={() =>
-          jira.apply({
-            url: "https://new",
-            token: "",
-            insecure: false,
-            savedUrl: "https://old",
-          })
-        }
-      >
-        Apply Jira
-      </button>
-      <button type="button" onClick={() => onClose(true)}>
-        Close
-      </button>
-      <button type="button" onClick={() => onClose(false)}>
-        Close unchanged
-      </button>
-    </div>
-  ),
-}));
+vi.mock("./components/settings/SettingsScreen", async () => {
+  const { useSyncExternalStore } =
+    await vi.importActual<typeof import("react")>("react");
+  const Status = ({ jira }: { jira: JiraStore }) => (
+    <span>
+      jira {useSyncExternalStore(jira.subscribe, jira.getView).status}
+    </span>
+  );
+  return {
+    default: ({
+      onClose,
+      jira,
+    }: {
+      onClose: (changed: boolean) => void;
+      jira: JiraStore;
+    }) => (
+      <div>
+        <h1>Settings screen</h1>
+        <Status jira={jira} />
+        <button
+          type="button"
+          onClick={() =>
+            jira.apply({
+              url: "https://new",
+              token: "",
+              insecure: false,
+              savedUrl: "https://old",
+            })
+          }
+        >
+          Apply Jira
+        </button>
+        <button type="button" onClick={() => onClose(true)}>
+          Close
+        </button>
+        <button type="button" onClick={() => onClose(false)}>
+          Close unchanged
+        </button>
+      </div>
+    ),
+  };
+});
 
 import App from "./App";
 import type { JiraStore } from "./jiraStore";
@@ -239,6 +249,71 @@ describe("App", () => {
         fireEvent.click(await screen.findByText("Apply Jira"));
       });
       expect(api.getBoard.mock.calls.length).toBe(before);
+    });
+  });
+
+  describe("a finished Jira check lasts one settings visit", () => {
+    const reopen = async () => {
+      fireEvent.click(screen.getByText("Close unchanged"));
+      await screen.findByText("board");
+      cmdComma();
+      await screen.findByText("Settings screen");
+    };
+
+    for (const [name, settle, status] of [
+      ["success", () => Promise.resolve(), "ok"],
+      [
+        "failure",
+        () => Promise.reject({ code: "error", message: "x" }),
+        "error",
+      ],
+    ] as const) {
+      it(`a ${name} seen in settings is gone after closing them`, async () => {
+        api.connectJira.mockImplementationOnce(settle);
+        api.getBoard.mockResolvedValue(board);
+        render(<App />);
+        await screen.findByText("board");
+        cmdComma();
+        await act(async () => {
+          fireEvent.click(await screen.findByText("Apply Jira"));
+        });
+        expect(screen.getByText(`jira ${status}`)).toBeTruthy();
+        await reopen();
+        expect(screen.getByText("jira idle")).toBeTruthy();
+      });
+
+      it(`a ${name} that ended while closed shows on the next visit only`, async () => {
+        let end: () => void = () => {};
+        api.connectJira.mockImplementationOnce(
+          () =>
+            new Promise<void>((res, rej) => {
+              end = () => settle().then(res, rej);
+            }),
+        );
+        api.getBoard.mockResolvedValue(board);
+        render(<App />);
+        await screen.findByText("board");
+        cmdComma();
+        fireEvent.click(await screen.findByText("Apply Jira"));
+        fireEvent.click(screen.getByText("Close unchanged"));
+        await screen.findByText("board");
+        await act(async () => end());
+        cmdComma();
+        expect(await screen.findByText(`jira ${status}`)).toBeTruthy();
+        await reopen();
+        expect(screen.getByText("jira idle")).toBeTruthy();
+      });
+    }
+
+    it("a check still running when settings close shows when they reopen", async () => {
+      api.connectJira.mockReturnValueOnce(new Promise<void>(() => {}));
+      api.getBoard.mockResolvedValue(board);
+      render(<App />);
+      await screen.findByText("board");
+      cmdComma();
+      fireEvent.click(await screen.findByText("Apply Jira"));
+      await reopen();
+      expect(screen.getByText("jira checking")).toBeTruthy();
     });
   });
 });

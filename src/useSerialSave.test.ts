@@ -200,4 +200,19 @@ describe("createSerialQueue", () => {
     await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
     expect(send.mock.lastCall?.[0]).toBe(2);
   });
+
+  it("forgetFailed lets skipIfFailed send the failed value again", async () => {
+    const send = vi.fn((_: number) => Promise.reject("nope"));
+    const settled = vi.fn();
+    const q = createSerialQueue<number>(send, {
+      key: String,
+      onSettled: settled,
+    });
+    q.submit(1);
+    await vi.waitFor(() => expect(settled).toHaveBeenCalledTimes(1));
+    expect(q.submit(1, { skipIfFailed: true })).toBe(false);
+    q.forgetFailed();
+    expect(q.submit(1, { skipIfFailed: true })).toBe(true);
+    expect(send).toHaveBeenCalledTimes(2);
+  });
 });

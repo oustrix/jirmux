@@ -64,6 +64,9 @@ export default function App() {
         updater={updater}
         jira={jira}
         onClose={(changed) => {
+          // Here, not in the screen's unmount: StrictMode's mock unmount
+          // would drop an outcome the screen has not shown yet.
+          jira.endVisit();
           setShowSettings(false);
           if (changed) refresh();
         }}

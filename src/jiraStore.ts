@@ -16,8 +16,10 @@ export type JiraView = {
   tlsSeen: boolean;
   /**
    * URL and TLS flag of the latest apply while it is queued, running or
-   * failed; null once it succeeded or the draft was reverted. A form mounted
-   * meanwhile shows these instead of the saved values.
+   * failed; null once it succeeded, the draft was reverted, or it failed
+   * carrying a new token (a form mounted later has no token draft, so it
+   * would re-send the URL with the saved token). A form mounted meanwhile
+   * shows these instead of the saved values.
    */
   pending: { url: string; insecure: boolean } | null;
 };
@@ -57,6 +59,12 @@ const IDLE: JiraView = {
  * a job queued behind a running one is replaced by a newer one, so the
  * backend ends up with the latest request. Only the latest request (job or
  * Test) sets the status.
+ *
+ * The outcome of a finished check lasts one visit: `revert()` and
+ * `endVisit()` drop it (status, error, auth and TLS flags, the failed
+ * draft; with the error gone, blur no longer skips the failed bundle). A
+ * check still running when the visit ends keeps its draft, and its outcome
+ * is kept for the next visit, which has not seen it yet.
  */
 export function createJiraStore() {
   let view = IDLE;
@@ -104,6 +112,7 @@ export function createJiraStore() {
           } else {
             fail(err);
           }
+          if (job.token !== "") set({ pending: null });
         }
         // Rethrown so the queue records the failure: blur skips this bundle.
         throw e;
@@ -157,7 +166,11 @@ export function createJiraStore() {
 
     /** Queues a check-and-save; false when skipped as a repeat. */
     apply(req: JiraRequest, opts?: { skipIfFailed?: boolean }) {
-      if (!queue.submit({ ...req, edits }, opts)) return false;
+      // Only a failure still on screen makes a blur skip its bundle: once it
+      // is reverted, forgotten at the end of a visit or replaced by a Test's
+      // outcome, a blur sends the draft again.
+      const skipIfFailed = opts?.skipIfFailed && view.status === "error";
+      if (!queue.submit({ ...req, edits }, { skipIfFailed })) return false;
       set({
         status: "checking",
         error: null,
@@ -173,6 +186,8 @@ export function createJiraStore() {
      */
     async test() {
       const isLatest = queue.supersede();
+      // Whatever this Test shows is not the failed bundle's outcome.
+      queue.forgetFailed();
       set({ status: "checking", error: null });
       try {
         await checkJira();
@@ -196,6 +211,19 @@ export function createJiraStore() {
     revert() {
       const base = { authRejected: false, tlsSeen: false, pending: null };
       set(view.status === "checking" ? base : { ...IDLE, ...base });
+    },
+
+    /**
+     * The screen showing this store closed: what it showed is forgotten. A
+     * check still running keeps "Checking…" and its draft, so the next
+     * visit shows it and then its outcome.
+     */
+    endVisit() {
+      set(
+        view.status === "checking"
+          ? { authRejected: false, tlsSeen: false }
+          : IDLE,
+      );
     },
   };
 }

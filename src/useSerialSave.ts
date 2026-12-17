@@ -15,6 +15,8 @@ export type SerialQueue<T> = {
   submit: (v: T, opts?: { skipIfFailed?: boolean }) => boolean;
   /** Makes everything submitted so far outdated; returns `isLatest` for the caller's own request. */
   supersede: () => () => boolean;
+  /** Forgets the last failed key: `skipIfFailed` no longer skips it. */
+  forgetFailed: () => void;
 };
 
 /**
@@ -85,6 +87,9 @@ export function createSerialQueue<T>(
       latestKey = undefined;
       return () => g === gen;
     },
+    forgetFailed() {
+      failedKey = undefined;
+    },
   };
 }
 
@@ -143,5 +148,11 @@ export function useSerialSave<T>(
     [queue],
   );
 
-  return { submit, supersede: queue.supersede, status, error };
+  return {
+    submit,
+    supersede: queue.supersede,
+    forgetFailed: queue.forgetFailed,
+    status,
+    error,
+  };
 }

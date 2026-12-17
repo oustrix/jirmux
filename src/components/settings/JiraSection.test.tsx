@@ -477,32 +477,39 @@ describe("JiraSection", () => {
     );
   });
 
-  describe("survives a remount", () => {
-    // Switching sections or reopening settings mounts a new section on the
-    // same store while a check started by the old one may still run.
-    const remount = (r: ReturnType<typeof setup>) => {
-      r.rerender(<Screen initial={saved} show={false} />);
-      r.rerender(<Screen initial={saved} show />);
+  // Closing and reopening settings mounts a new section on the same store
+  // (App ends the visit in between) while a check started by the old one may
+  // still run.
+  const close = (r: ReturnType<typeof setup>) => {
+    r.rerender(<Screen initial={saved} show={false} />);
+    act(() => store.endVisit());
+  };
+  const show = (r: ReturnType<typeof setup>) =>
+    r.rerender(<Screen initial={saved} show />);
+  const reopen = (r: ReturnType<typeof setup>) => {
+    close(r);
+    show(r);
+  };
+  const pendingConnect = () => {
+    const p: { resolve: () => void; reject: (e: unknown) => void } = {
+      resolve: () => {},
+      reject: () => {},
     };
-    const pendingConnect = () => {
-      const p: { resolve: () => void; reject: (e: unknown) => void } = {
-        resolve: () => {},
-        reject: () => {},
-      };
-      api.connectJira.mockReturnValueOnce(
-        new Promise<void>((res, rej) => {
-          p.resolve = res;
-          p.reject = rej;
-        }),
-      );
-      return p;
-    };
+    api.connectJira.mockReturnValueOnce(
+      new Promise<void>((res, rej) => {
+        p.resolve = res;
+        p.reject = rej;
+      }),
+    );
+    return p;
+  };
 
+  describe("survives closing and reopening settings", () => {
     it("shows the check in flight, then its result, and a blur keeps it", async () => {
       const job = pendingConnect();
       const r = setup();
       await changeUrl("https://new");
-      remount(r);
+      reopen(r);
       expect(screen.getByText("Checking…")).toBeTruthy();
       expect(urlInput().value).toBe("https://new");
       await act(async () => job.resolve());
@@ -516,11 +523,11 @@ describe("JiraSection", () => {
       expect(api.connectJira).toHaveBeenCalledTimes(1);
     });
 
-    it("queues an edit made after the remount behind the check in flight", async () => {
+    it("queues an edit made after reopening behind the check in flight", async () => {
       const job = pendingConnect();
       const r = setup();
       await changeUrl("https://a");
-      remount(r);
+      reopen(r);
       await changeUrl("https://b");
       expect(api.connectJira).toHaveBeenCalledTimes(1);
       await act(async () => job.resolve());
@@ -546,7 +553,7 @@ describe("JiraSection", () => {
       fireEvent.keyDown(urlInput(), { key: "Enter" });
       fireEvent.change(urlInput(), { target: { value: "https://b" } });
       fireEvent.keyDown(urlInput(), { key: "Enter" });
-      remount(r);
+      reopen(r);
       expect(urlInput().value).toBe("https://b");
       await act(async () => a.resolve());
       expect(screen.getByText("Checking…")).toBeTruthy();
@@ -563,9 +570,9 @@ describe("JiraSection", () => {
       const job = pendingConnect();
       const r = setup();
       await changeUrl("https://new");
-      r.rerender(<Screen initial={saved} show={false} />);
+      close(r);
       await act(async () => job.reject({ code: "error", message: "HTTP 500" }));
-      r.rerender(<Screen initial={saved} show />);
+      show(r);
       expect(screen.getByText("HTTP 500").className).toContain("err-text");
       expect(urlInput().value).toBe("https://new");
       // Unchanged failed bundle: a blur does not re-run it.
@@ -579,11 +586,11 @@ describe("JiraSection", () => {
       expect(onChanged).not.toHaveBeenCalled();
     });
 
-    it("an auth rejection asks for a token after the remount", async () => {
+    it("an auth rejection asks for a token after reopening", async () => {
       const job = pendingConnect();
       const r = setup();
       await changeUrl("https://new");
-      remount(r);
+      reopen(r);
       await act(async () => job.reject({ code: "auth", message: "HTTP 401" }));
       expect(
         screen.getByText(
@@ -603,17 +610,17 @@ describe("JiraSection", () => {
       );
     });
 
-    it("a TLS failure offers the toggle after the remount", async () => {
+    it("a TLS failure offers the toggle after reopening", async () => {
       const job = pendingConnect();
       const r = setup();
       await changeUrl("https://new");
-      remount(r);
+      reopen(r);
       await act(async () => job.reject({ code: "tls", message: "bad cert" }));
       expect(screen.getByText("bad cert")).toBeTruthy();
       expect(screen.getByText(/Insecure: the connection to Jira/)).toBeTruthy();
     });
 
-    it("shows the result of a Test started before the remount", async () => {
+    it("shows the result of a Test started before closing", async () => {
       let resolve: () => void = () => {};
       api.checkJira.mockReturnValueOnce(
         new Promise<void>((r) => {
@@ -622,11 +629,273 @@ describe("JiraSection", () => {
       );
       const r = setup();
       fireEvent.click(screen.getByRole("button", { name: "Test" }));
-      remount(r);
+      reopen(r);
       expect(screen.getByText("Checking…")).toBeTruthy();
       await act(async () => resolve());
       expect(screen.getByText("Connected")).toBeTruthy();
       expect(api.connectJira).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("a finished check's outcome lasts one visit", () => {
+    const AUTH = "This server rejected the saved token. Enter a token for it.";
+    const TLS = /Insecure: the connection to Jira/;
+    type Outcome = {
+      settle: (job: ReturnType<typeof pendingConnect>) => void;
+      shown: string | RegExp;
+      /** URL the field shows once the outcome is forgotten. */
+      after: string;
+    };
+    const outcomes: Record<string, Outcome> = {
+      ok: {
+        settle: (j) => j.resolve(),
+        shown: "Connected",
+        after: "https://new",
+      },
+      error: {
+        settle: (j) => j.reject({ code: "error", message: "HTTP 500" }),
+        shown: "HTTP 500",
+        after: "https://old",
+      },
+      auth: {
+        settle: (j) => j.reject({ code: "auth", message: "HTTP 401" }),
+        shown: AUTH,
+        after: "https://old",
+      },
+      tls: {
+        settle: (j) => j.reject({ code: "tls", message: "bad cert" }),
+        shown: TLS,
+        after: "https://old",
+      },
+    };
+    const expectForgotten = (o: Outcome) => {
+      expect(screen.queryByText(o.shown)).toBeNull();
+      expect(screen.queryByText("Checking…")).toBeNull();
+      expect(screen.queryByText(AUTH)).toBeNull();
+      expect(screen.queryByText(TLS)).toBeNull();
+      expect(screen.queryByLabelText("Token")).toBeNull();
+      expect(urlInput().value).toBe(o.after);
+    };
+
+    for (const [name, o] of Object.entries(outcomes)) {
+      it(`${name} seen, then settings reopened: gone`, async () => {
+        const job = pendingConnect();
+        const r = setup();
+        await changeUrl("https://new");
+        await act(async () => o.settle(job));
+        expect(screen.getByText(o.shown)).toBeTruthy();
+        reopen(r);
+        expectForgotten(o);
+      });
+
+      it(`${name} ended while settings were closed: shown on the next visit only`, async () => {
+        const job = pendingConnect();
+        const r = setup();
+        await changeUrl("https://new");
+        close(r);
+        await act(async () => o.settle(job));
+        show(r);
+        expect(screen.getByText(o.shown)).toBeTruthy();
+        reopen(r);
+        expectForgotten(o);
+      });
+
+      if (name !== "ok") {
+        it(`${name}: Revert drops it`, async () => {
+          const job = pendingConnect();
+          setup();
+          await changeUrl("https://new");
+          await act(async () => o.settle(job));
+          fireEvent.click(screen.getByRole("button", { name: "Revert" }));
+          expectForgotten(o);
+        });
+      }
+    }
+
+    it("ok: Revert is not offered, nothing to revert", async () => {
+      setup();
+      await changeUrl("https://new");
+      expect(screen.getByText("Connected")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Revert" })).toBeNull();
+    });
+
+    it("superseded: the newer request's outcome is the one kept, for one visit", async () => {
+      const a = pendingConnect();
+      const b = pendingConnect();
+      const r = setup();
+      fireEvent.change(urlInput(), { target: { value: "https://a" } });
+      fireEvent.keyDown(urlInput(), { key: "Enter" });
+      fireEvent.change(urlInput(), { target: { value: "https://b" } });
+      fireEvent.keyDown(urlInput(), { key: "Enter" });
+      close(r);
+      await act(async () => a.resolve());
+      await act(async () => b.reject({ code: "error", message: "HTTP 500" }));
+      show(r);
+      expect(screen.getByText("HTTP 500")).toBeTruthy();
+      expect(urlInput().value).toBe("https://b");
+      reopen(r);
+      expect(screen.queryByText("HTTP 500")).toBeNull();
+      // What the superseded success persisted.
+      expect(urlInput().value).toBe("https://a");
+    });
+
+    it("superseded while open: forgotten on reopen, the persisted URL stays", async () => {
+      const a = pendingConnect();
+      const b = pendingConnect();
+      const r = setup();
+      fireEvent.change(urlInput(), { target: { value: "https://a" } });
+      fireEvent.keyDown(urlInput(), { key: "Enter" });
+      fireEvent.change(urlInput(), { target: { value: "https://b" } });
+      fireEvent.keyDown(urlInput(), { key: "Enter" });
+      await act(async () => a.resolve());
+      expect(screen.getByText("Checking…")).toBeTruthy();
+      await act(async () => b.resolve());
+      expect(screen.getByText("Connected")).toBeTruthy();
+      reopen(r);
+      expect(screen.queryByText("Connected")).toBeNull();
+      expect(urlInput().value).toBe("https://b");
+    });
+
+    it("a check still running at close keeps Checking… and its draft", async () => {
+      const job = pendingConnect();
+      const r = setup();
+      await changeUrl("https://new");
+      reopen(r);
+      expect(screen.getByText("Checking…")).toBeTruthy();
+      expect(urlInput().value).toBe("https://new");
+      // A second close while it still runs keeps it as well.
+      reopen(r);
+      expect(screen.getByText("Checking…")).toBeTruthy();
+      await act(async () => job.resolve());
+      expect(screen.getByText("Connected")).toBeTruthy();
+    });
+
+    for (const [how, leave] of [
+      [
+        "Revert",
+        (_r: ReturnType<typeof setup>) => {
+          fireEvent.click(screen.getByRole("button", { name: "Revert" }));
+        },
+      ],
+      ["reopening settings", reopen],
+    ] as const) {
+      it(`a failed URL retyped after ${how} is checked again on blur`, async () => {
+        api.connectJira.mockRejectedValueOnce({ code: "error", message: "x" });
+        const r = setup();
+        await changeUrl("https://new");
+        expect(screen.getByText("x")).toBeTruthy();
+        leave(r);
+        expect(urlInput().value).toBe("https://old");
+        await changeUrl("https://new");
+        expect(api.connectJira).toHaveBeenCalledTimes(2);
+        expect(screen.getByText("Connected")).toBeTruthy();
+      });
+    }
+
+    it("a failed Test does not make blur skip an earlier failed bundle", async () => {
+      api.connectJira.mockRejectedValueOnce({ code: "error", message: "x" });
+      api.checkJira.mockRejectedValueOnce({ code: "error", message: "y" });
+      setup();
+      await changeUrl("https://new");
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Test" }));
+      });
+      expect(screen.getByText("y")).toBeTruthy();
+      await act(async () => {
+        fireEvent.blur(urlInput());
+      });
+      expect(api.connectJira).toHaveBeenCalledTimes(2);
+    });
+
+    it("a failure no longer shown does not swallow a blur", async () => {
+      api.connectJira.mockRejectedValueOnce({ code: "error", message: "x" });
+      setup();
+      await changeUrl("https://new");
+      expect(screen.getByText("x")).toBeTruthy();
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Test" }));
+      });
+      expect(screen.getByText("Connected")).toBeTruthy();
+      await act(async () => {
+        fireEvent.blur(urlInput());
+      });
+      expect(api.connectJira).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe("a failed apply that carried a token", () => {
+    const fail = async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Replace…" }));
+      fireEvent.change(urlInput(), { target: { value: "https://new" } });
+      const token = screen.getByLabelText("Token");
+      fireEvent.change(token, { target: { value: "t1" } });
+      await act(async () => {
+        fireEvent.keyDown(token, { key: "Enter" });
+      });
+    };
+
+    it("keeps the whole draft in the form that sent it", async () => {
+      api.connectJira.mockRejectedValueOnce({ code: "error", message: "x" });
+      setup();
+      await fail();
+      expect(screen.getByText("x")).toBeTruthy();
+      expect(urlInput().value).toBe("https://new");
+      expect((screen.getByLabelText("Token") as HTMLInputElement).value).toBe(
+        "t1",
+      );
+    });
+
+    it("is not restored without its token in a reopened form", async () => {
+      const job = pendingConnect();
+      const r = setup();
+      await fail();
+      close(r);
+      await act(async () => job.reject({ code: "error", message: "x" }));
+      show(r);
+      expect(screen.getByText("x")).toBeTruthy();
+      // The URL alone with the saved token is not what the user sent.
+      expect(urlInput().value).toBe("https://old");
+      await act(async () => {
+        fireEvent.blur(urlInput());
+        fireEvent.keyDown(urlInput(), { key: "Enter" });
+      });
+      expect(api.connectJira).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("a local validation error", () => {
+    it("goes once the draft changes, even if the apply is a repeat", async () => {
+      const job = pendingConnect();
+      setup();
+      await changeUrl("https://new");
+      await changeUrl("no-scheme");
+      expect(screen.getByText(/must start with http/)).toBeTruthy();
+      // Same as the request in flight: not queued again.
+      await changeUrl("https://new");
+      expect(api.connectJira).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText(/must start with http/)).toBeNull();
+      expect(screen.getByText("Checking…")).toBeTruthy();
+      await act(async () => job.resolve());
+      expect(screen.queryByText(/must start with http/)).toBeNull();
+      expect(urlInput().value).toBe("https://new");
+    });
+
+    it("stays while the rejected draft is on screen", async () => {
+      const job = pendingConnect();
+      setup();
+      await changeUrl("https://new");
+      await changeUrl("no-scheme");
+      await act(async () => job.resolve());
+      expect(urlInput().value).toBe("no-scheme");
+      expect(screen.getByText(/must start with http/)).toBeTruthy();
+    });
+
+    it("goes when the field is edited", async () => {
+      setup();
+      await changeUrl("no-scheme");
+      expect(screen.getByText(/must start with http/)).toBeTruthy();
+      fireEvent.change(urlInput(), { target: { value: "https://ne" } });
+      expect(screen.queryByText(/must start with http/)).toBeNull();
     });
   });
 });

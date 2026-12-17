@@ -93,12 +93,13 @@ const open = async () => {
 };
 const search = () => screen.getByLabelText("Search settings");
 const item = (name: string) => screen.getByRole("button", { name });
+/** Every pane stays mounted; only the current one is not hidden. */
+const hidden = (text: string | RegExp) =>
+  screen.getByText(text).closest("[hidden]") !== null;
 
 describe("SettingsScreen", () => {
   it("opens Jira first and switches sections", async () => {
     await open();
-    const hidden = (text: string | RegExp) =>
-      screen.getByText(text).closest("[hidden]") !== null;
     expect(hidden(/jira stub/)).toBe(false);
     expect(hidden("repos stub")).toBe(true);
     fireEvent.click(item("Repositories"));
@@ -147,11 +148,16 @@ describe("SettingsScreen", () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
-  it("search dims sections without hits", async () => {
+  it("search dims sections without hits and jumps to the first with some", async () => {
     await open();
     fireEvent.click(item("Repositories"));
+    expect(hidden("repos stub")).toBe(false);
     fireEvent.change(search(), { target: { value: "cert" } });
-    await waitFor(() => expect(screen.getByText(/jira stub/)).toBeTruthy());
+    // Only Jira matches: the screen moves there from Repositories.
+    await waitFor(() => expect(hidden(/jira stub/)).toBe(false));
+    expect(hidden("repos stub")).toBe(true);
+    expect(item("Jira").getAttribute("aria-current")).toBe("page");
+    expect(item("Repositories").getAttribute("aria-current")).toBeNull();
     expect(item("Agent").getAttribute("aria-disabled")).toBe("true");
     expect(item("Jira").getAttribute("aria-disabled")).toBe("false");
   });
@@ -162,7 +168,7 @@ describe("SettingsScreen", () => {
     expect(document.activeElement).toBe(search());
   });
 
-  it("a late patch from an unmounted section keeps other fields", async () => {
+  it("a patch from a hidden section keeps other fields", async () => {
     await open();
     const late = stubs.jiraChanged;
     fireEvent.click(item("Repositories"));

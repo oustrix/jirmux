@@ -34,13 +34,21 @@ export function useJiraDraft(
   const [urlEdit, setUrlEdit] = useState<string | null>(null);
   const [token, setTokenRaw] = useState("");
   const [insecureEdit, setInsecureEdit] = useState<boolean | null>(null);
-  // A draft rejected before it reached the queue; shown over the store's.
-  const [localError, setLocalError] = useState<ApiError | null>(null);
+  // A draft rejected before it reached the queue. Its error is shown over
+  // the store's only while the draft is still the one rejected.
+  const [rejected, setRejected] = useState<{
+    draft: string;
+    error: ApiError;
+  } | null>(null);
   const tokenRef = useRef<HTMLInputElement>(null);
 
   const url = urlEdit ?? view.pending?.url ?? settings.jira_url;
   const insecure =
     insecureEdit ?? view.pending?.insecure ?? settings.jira_insecure_tls;
+  const draftKey = (u: string, t: string, ins: boolean) =>
+    JSON.stringify([normalizeUrl(u), t.trim(), ins]);
+  const localError =
+    rejected?.draft === draftKey(url, token, insecure) ? rejected.error : null;
   const state = localError ? "error" : view.status;
   const error = localError ?? view.error;
   const { authRejected } = view;
@@ -93,15 +101,17 @@ export function useJiraDraft(
     const nextToken = token.trim();
     const nextInsecure = over?.insecure ?? insecure;
     if (!isDirty(nextUrl, nextToken, nextInsecure) && !over?.force) return;
-    if (!/^https?:\/\/\S+/i.test(nextUrl)) {
-      setLocalError({
-        code: "error",
-        message: "Jira URL must start with http:// or https://",
+    const reject = (message: string) =>
+      setRejected({
+        draft: draftKey(nextUrl, nextToken, nextInsecure),
+        error: { code: "error", message },
       });
+    if (!/^https?:\/\/\S+/i.test(nextUrl)) {
+      reject("Jira URL must start with http:// or https://");
       return;
     }
     if (!settings.has_token && nextToken === "") {
-      setLocalError({ code: "error", message: "Enter a token (PAT)" });
+      reject("Enter a token (PAT)");
       return;
     }
     if (authRejected && nextToken === "" && nextUrl !== settings.jira_url) {
@@ -113,11 +123,11 @@ export function useJiraDraft(
       insecure: nextInsecure,
       savedUrl: settings.jira_url,
     };
-    if (store.apply(req, { skipIfFailed: over?.blur })) setLocalError(null);
+    if (store.apply(req, { skipIfFailed: over?.blur })) setRejected(null);
   };
 
   const test = async () => {
-    setLocalError(null);
+    setRejected(null);
     await store.test();
   };
 
@@ -126,7 +136,7 @@ export function useJiraDraft(
     setUrlEdit(null);
     setTokenRaw("");
     setInsecureEdit(null);
-    setLocalError(null);
+    setRejected(null);
     store.revert();
   };
 

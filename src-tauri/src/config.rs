@@ -22,6 +22,80 @@ pub struct Config {
     /// Environment variables exported into every `claude` launch.
     #[serde(default, deserialize_with = "scalar_strings")]
     pub agent_env: BTreeMap<String, String>,
+    /// Automatic task analysis (`[analysis]`); a partial table keeps the
+    /// defaults for the keys it omits.
+    #[serde(default)]
+    pub analysis: AnalysisConfig,
+}
+
+/// Limits and switches of the headless `claude -p` task analysis.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AnalysisConfig {
+    #[serde(default = "d_true")]
+    pub enabled: bool,
+    /// Analyses running at once.
+    #[serde(default = "d_concurrency")]
+    pub concurrency: u32,
+    #[serde(default = "d_select_model")]
+    pub select_model: String,
+    #[serde(default = "d_select_max_turns")]
+    pub select_max_turns: u32,
+    #[serde(default = "d_select_timeout_min")]
+    pub select_timeout_min: u64,
+    #[serde(default = "d_deep_max_turns")]
+    pub deep_max_turns: u32,
+    #[serde(default = "d_deep_timeout_min")]
+    pub deep_timeout_min: u64,
+    /// Wait after a task changed before it is analysed again.
+    #[serde(default = "d_debounce_min")]
+    pub debounce_min: u64,
+    /// Name of the Jira MCP server in `~/.claude.json`.
+    #[serde(default = "d_jira_mcp_server")]
+    pub jira_mcp_server: String,
+}
+
+fn d_true() -> bool {
+    true
+}
+fn d_concurrency() -> u32 {
+    2
+}
+fn d_select_model() -> String {
+    "sonnet".into()
+}
+fn d_select_max_turns() -> u32 {
+    20
+}
+fn d_select_timeout_min() -> u64 {
+    5
+}
+fn d_deep_max_turns() -> u32 {
+    200
+}
+fn d_deep_timeout_min() -> u64 {
+    45
+}
+fn d_debounce_min() -> u64 {
+    10
+}
+fn d_jira_mcp_server() -> String {
+    "atlassian".into()
+}
+
+impl Default for AnalysisConfig {
+    fn default() -> Self {
+        AnalysisConfig {
+            enabled: d_true(),
+            concurrency: d_concurrency(),
+            select_model: d_select_model(),
+            select_max_turns: d_select_max_turns(),
+            select_timeout_min: d_select_timeout_min(),
+            deep_max_turns: d_deep_max_turns(),
+            deep_timeout_min: d_deep_timeout_min(),
+            debounce_min: d_debounce_min(),
+            jira_mcp_server: d_jira_mcp_server(),
+        }
+    }
 }
 
 /// In Progress before Review before Test, whatever the issues' rank.
@@ -65,6 +139,7 @@ impl Default for Config {
             jira_insecure_tls: false,
             agent_env: BTreeMap::new(),
             status_order: default_status_order(),
+            analysis: AnalysisConfig::default(),
         }
     }
 }
@@ -271,6 +346,22 @@ mod tests {
     }
 
     #[test]
+    fn analysis_defaults_when_table_missing() {
+        let cfg = load_text("jira_url = \"x\"\n");
+        assert_eq!(cfg.analysis, AnalysisConfig::default());
+        assert!(cfg.analysis.enabled);
+        assert_eq!(cfg.analysis.jira_mcp_server, "atlassian");
+    }
+
+    #[test]
+    fn analysis_partial_table_keeps_other_defaults() {
+        let cfg = load_text("jira_url = \"x\"\n[analysis]\nconcurrency = 3\n");
+        assert_eq!(cfg.analysis.concurrency, 3);
+        assert_eq!(cfg.analysis.deep_max_turns, 200);
+        assert_eq!(cfg.analysis.select_model, "sonnet");
+    }
+
+    #[test]
     fn legacy_repo_roots_takes_first() {
         let cfg = load_text("jira_url = \"x\"\nrepo_roots = [\"/a\", \"/b\"]\n");
         assert_eq!(cfg.repo_root, Some(PathBuf::from("/a")));
@@ -316,6 +407,7 @@ mod tests {
             jira_insecure_tls: false,
             status_order: vec!["progress".into(), "review".into()],
             agent_env: BTreeMap::new(),
+            analysis: AnalysisConfig::default(),
         };
         let path = tmp.path().join("a/b/config.toml");
         save_config(&path, &cfg).unwrap();
@@ -442,6 +534,7 @@ mod tests {
             jira_insecure_tls: true,
             status_order: vec![],
             agent_env: BTreeMap::new(),
+            analysis: AnalysisConfig::default(),
         };
         save_config(&path, &cfg).unwrap();
         assert!(load_config(&path).jira_insecure_tls);

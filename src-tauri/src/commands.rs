@@ -1258,6 +1258,7 @@ mod tests {
             jira_insecure_tls: false,
             status_order: vec!["review".into()],
             agent_env: BTreeMap::from([("A".into(), "1".into())]),
+            analysis: Default::default(),
         }
     }
 

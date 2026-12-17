@@ -32,6 +32,7 @@ const issue: Issue = {
   status_category: "indeterminate",
   issue_type: "Story",
   priority: "High",
+  updated: "",
   sprints: [],
 };
 const details: IssueDetails = {

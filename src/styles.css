@@ -769,7 +769,7 @@ button {
   padding: 8px 24px;
 }
 .analysis-status.failed {
-  color: var(--danger, #d33);
+  color: var(--err);
 }
 .analysis-mark {
   padding: 2px 24px;

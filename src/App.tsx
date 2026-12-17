@@ -2,7 +2,7 @@ import { useCallback, useState } from "react";
 import { getBoard, type Issue } from "./api";
 import Board from "./components/Board";
 import Settings from "./components/Settings";
-import TaskPanel from "./components/TaskPanel";
+import TaskView from "./components/TaskView";
 import { usePoll } from "./usePoll";
 import { useSessionSummaries } from "./useSessionSummaries";
 import { useSettingsShortcut } from "./useSettingsShortcut";
@@ -17,9 +17,9 @@ export default function App() {
   const summaries = useSessionSummaries(data?.issues.map((i) => i.key) ?? []);
   useSettingsShortcut(useCallback(() => setShowSettings(true), []));
 
-  const closePanel = useCallback(() => setSelectedKey(null), []);
+  const backToBoard = useCallback(() => setSelectedKey(null), []);
   const selectIssue = useCallback((i: Issue) => setSelectedKey(i.key), []);
-  // Derived: the panel disappears by itself when the issue leaves the sprint.
+  // Derived: the task view closes by itself when the issue leaves the sprint.
   const selected = data?.issues.find((i) => i.key === selectedKey) ?? null;
 
   if (showSettings || (!data && error?.code === "not_configured")) {
@@ -50,20 +50,25 @@ export default function App() {
       </div>
     );
   }
-  return (
-    <>
-      <Board
-        board={data}
-        error={error?.message ?? null}
-        summaries={summaries}
-        lastOk={lastOk}
-        selectedKey={selectedKey}
-        onSelect={selectIssue}
-        updater={updater}
+  if (selected) {
+    return (
+      <TaskView
+        key={selected.key}
+        issue={selected}
+        sessionCount={summaries[selected.key]?.count ?? 0}
+        onBack={backToBoard}
       />
-      {selected && (
-        <TaskPanel key={selected.key} issue={selected} onClose={closePanel} />
-      )}
-    </>
+    );
+  }
+  return (
+    <Board
+      board={data}
+      error={error?.message ?? null}
+      summaries={summaries}
+      lastOk={lastOk}
+      selectedKey={selectedKey}
+      onSelect={selectIssue}
+      updater={updater}
+    />
   );
 }

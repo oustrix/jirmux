@@ -1,0 +1,142 @@
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Issue, IssueDetails } from "../api";
+
+const api = vi.hoisted(() => ({
+  getIssueDetails: vi.fn(),
+  openUrl: vi.fn(),
+  getTaskSessions: vi.fn(),
+  refreshSessions: vi.fn(),
+  listRepos: vi.fn(),
+  planWorktree: vi.fn(),
+  createWorktreeAndStart: vi.fn(),
+  startSession: vi.fn(),
+  resumeSession: vi.fn(),
+  openInJira: vi.fn(),
+  onSessionsChanged: vi.fn(),
+}));
+vi.mock("../api", () => api);
+
+import TaskView from "./TaskView";
+
+const issue: Issue = {
+  key: "A-1",
+  summary: "Сделать штуку",
+  status: "In Progress",
+  status_category: "indeterminate",
+  issue_type: "Story",
+  priority: "High",
+  sprints: [],
+};
+const details: IssueDetails = {
+  key: "A-1",
+  summary: "Сделать штуку",
+  status: "In Progress",
+  status_category: "indeterminate",
+  issue_type: "Story",
+  priority: "High",
+  assignee: "Ivan",
+  reporter: "Olga",
+  story_points: 5,
+  epic: { key: "A-100", summary: "LB 2.0" },
+  labels: ["net"],
+  components: ["lb"],
+  created: "2026-12-01T10:00:00+03:00",
+  updated: "2026-12-02T11:30:00+03:00",
+  due_date: "2026-12-20",
+  description_html: "<p>hi</p>",
+};
+
+beforeEach(() => {
+  for (const f of Object.values(api)) f.mockReset();
+  api.getIssueDetails.mockResolvedValue(details);
+  api.refreshSessions.mockResolvedValue(undefined);
+  api.getTaskSessions.mockResolvedValue([]);
+  api.listRepos.mockResolvedValue([{ name: "repo", path: "/src/repo" }]);
+  api.planWorktree.mockResolvedValue({
+    kind: "AddExistingBranch",
+    path: "/wt/A-1/repo",
+    branch: "A-1",
+  });
+  api.onSessionsChanged.mockResolvedValue(() => {});
+  localStorage.clear();
+});
+afterEach(cleanup);
+
+const show = (props: Partial<{ sessionCount: number; onBack: () => void }>) =>
+  render(
+    <TaskView
+      issue={issue}
+      sessionCount={props.sessionCount ?? 0}
+      onBack={props.onBack ?? vi.fn()}
+    />,
+  );
+
+describe("TaskView", () => {
+  it("renders header, props and Description by default", async () => {
+    show({});
+    expect(screen.getByText("A-1")).toBeTruthy();
+    expect(screen.getByText("Сделать штуку")).toBeTruthy();
+    expect(screen.getByText("In Progress")).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Description" }).ariaSelected).toBe(
+      "true",
+    );
+    expect(await screen.findByText("Ivan")).toBeTruthy();
+    expect(screen.getByText("Olga")).toBeTruthy();
+    expect(screen.getByText("5")).toBeTruthy();
+    expect(screen.getByText("A-100 LB 2.0")).toBeTruthy();
+    expect(screen.getByText("net")).toBeTruthy();
+    expect(screen.getByText("20 Dec 2026")).toBeTruthy();
+    expect(api.getIssueDetails).toHaveBeenCalledWith("A-1");
+  });
+
+  it("switches to Sessions", async () => {
+    show({});
+    fireEvent.click(screen.getByRole("tab", { name: /Sessions/ }));
+    await waitFor(() =>
+      expect(api.getTaskSessions).toHaveBeenCalledWith("A-1"),
+    );
+  });
+
+  it("shows session count next to Sessions", () => {
+    show({ sessionCount: 3 });
+    expect(screen.getByRole("tab", { name: /Sessions/ }).textContent).toContain(
+      "3",
+    );
+  });
+
+  it("Escape goes back", () => {
+    const onBack = vi.fn();
+    show({ onBack });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onBack).toHaveBeenCalledTimes(1);
+  });
+
+  it("Escape closes the repo picker first", async () => {
+    const onBack = vi.fn();
+    show({ onBack });
+    fireEvent.click(screen.getByRole("tab", { name: /Sessions/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "repo" }));
+    await screen.findByRole("button", { name: "Create and start" });
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "Create and start" }),
+      ).toBeNull(),
+    );
+    expect(onBack).not.toHaveBeenCalled();
+  });
+
+  it("back button goes back", () => {
+    const onBack = vi.fn();
+    show({ onBack });
+    fireEvent.click(screen.getByRole("button", { name: "← Board" }));
+    expect(onBack).toHaveBeenCalledTimes(1);
+  });
+});

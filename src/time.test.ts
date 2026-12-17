@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { updatedAt } from "./time";
+import { shortDate, updatedAt } from "./time";
 
 describe("updatedAt", () => {
   const now = new Date(2026, 11, 17, 12, 0, 0);
@@ -18,5 +18,21 @@ describe("updatedAt", () => {
     expect(updatedAt(new Date(2025, 11, 31, 23, 0, 0), now)).toBe(
       "31 Dec 2025 23:00:00",
     );
+  });
+});
+
+describe("shortDate", () => {
+  it("formats a timestamp as day, month and year", () => {
+    expect(shortDate("2026-12-17T12:00:00+00:00")).toBe("17 Dec 2026");
+  });
+
+  it("keeps date-only values on the same day", () => {
+    expect(shortDate("2026-12-20")).toBe("20 Dec 2026");
+    expect(shortDate("2027-01-01")).toBe("1 Jan 2027");
+  });
+
+  it("is empty for missing or broken values", () => {
+    expect(shortDate(null)).toBe("");
+    expect(shortDate("x")).toBe("");
   });
 });

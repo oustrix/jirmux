@@ -68,23 +68,6 @@ export const openInJira = (key: string) => call<void>("open_in_jira", { key });
 
 export const getSettings = () => call<Settings>("get_settings");
 
-export const saveSettings = (
-  jiraUrl: string,
-  repoRoots: string[],
-  token: string | undefined,
-  jiraInsecureTls: boolean,
-  agentEnv: EnvVar[],
-  statusOrder: string[],
-) =>
-  call<void>("save_settings", {
-    jiraUrl,
-    repoRoots,
-    token: token ?? null,
-    jiraInsecureTls,
-    agentEnv,
-    statusOrder,
-  });
-
 export const connectJira = (
   jiraUrl: string,
   token: string | undefined,

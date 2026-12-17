@@ -1,7 +1,8 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { getBoard, type Issue } from "./api";
 import Board from "./components/Board";
-import Settings from "./components/Settings";
+import Onboarding from "./components/Onboarding";
+import SettingsScreen from "./components/settings/SettingsScreen";
 import TaskPanel from "./components/TaskPanel";
 import { usePoll } from "./usePoll";
 import { useSessionSummaries } from "./useSessionSummaries";
@@ -13,24 +14,47 @@ export default function App() {
   const { data, error, lastOk, refresh } = usePoll(getBoard, 10_000);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  // Set the first time `not_configured` is seen and kept until onboarding is
+  // done, so polling that already returns data cannot cut it short.
+  const [onboarding, setOnboarding] = useState(false);
   const updater = useUpdater();
   const summaries = useSessionSummaries(data?.issues.map((i) => i.key) ?? []);
-  useSettingsShortcut(useCallback(() => setShowSettings(true), []));
+  useEffect(() => {
+    if (!data && error?.code === "not_configured") setOnboarding(true);
+  }, [data, error]);
+  const needsOnboarding =
+    onboarding || (!data && error?.code === "not_configured");
+  const needsOnboardingRef = useRef(needsOnboarding);
+  needsOnboardingRef.current = needsOnboarding;
+  useSettingsShortcut(
+    useCallback(() => {
+      if (!needsOnboardingRef.current) setShowSettings(true);
+    }, []),
+  );
 
   const closePanel = useCallback(() => setSelectedKey(null), []);
   const selectIssue = useCallback((i: Issue) => setSelectedKey(i.key), []);
   // Derived: the panel disappears by itself when the issue leaves the sprint.
   const selected = data?.issues.find((i) => i.key === selectedKey) ?? null;
 
-  if (showSettings || (!data && error?.code === "not_configured")) {
+  if (needsOnboarding) {
     return (
-      <Settings
+      <Onboarding
+        onDone={() => {
+          setOnboarding(false);
+          refresh();
+        }}
+      />
+    );
+  }
+  if (showSettings) {
+    return (
+      <SettingsScreen
         updater={updater}
-        onSaved={() => {
+        onClose={() => {
           setShowSettings(false);
           refresh();
         }}
-        onClose={showSettings ? () => setShowSettings(false) : undefined}
       />
     );
   }

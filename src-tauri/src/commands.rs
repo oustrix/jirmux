@@ -338,20 +338,6 @@ fn checked_plan(
     Ok(plan)
 }
 
-/// Persists settings: the fallible Keychain write goes first, so a failure
-/// leaves `config.toml` untouched.
-fn persist_settings(
-    config_path: &Path,
-    cfg: &Config,
-    token: Option<&str>,
-    set_token: impl FnOnce(&str) -> Result<(), String>,
-) -> Result<(), String> {
-    if let Some(t) = token.map(str::trim).filter(|t| !t.is_empty()) {
-        set_token(t)?;
-    }
-    config::save_config(config_path, cfg).map_err(|e| e.to_string())
-}
-
 /// Validates the connection before persisting anything: the Jira check runs
 /// first, then the Keychain write, then `config.toml`, so a failure at any
 /// step leaves the earlier state untouched. Without a new token the saved one
@@ -484,41 +470,6 @@ pub async fn get_settings(state: Shared<'_>) -> Result<SettingsDto, CmdError> {
         ))
     })
     .await
-}
-
-#[tauri::command]
-pub async fn save_settings(
-    state: Shared<'_>,
-    jira_url: String,
-    repo_roots: Vec<String>,
-    token: Option<String>,
-    jira_insecure_tls: bool,
-    agent_env: Vec<EnvVar>,
-    status_order: Vec<String>,
-) -> Result<(), CmdError> {
-    let st = state.inner().clone();
-    let saved = blocking(move || {
-        let agent_env = env_map(agent_env)?;
-        let cfg = Config {
-            jira_url: jira_url.trim().to_string(),
-            repo_roots: repo_roots.into_iter().map(PathBuf::from).collect(),
-            jira_insecure_tls,
-            status_order: clean_status_order(status_order),
-            agent_env,
-        };
-        persist_settings(
-            &config::config_path(),
-            &cfg,
-            token.as_deref(),
-            config::set_token,
-        )?;
-        *lock(&st.config) = cfg;
-        Ok(())
-    })
-    .await;
-    // Even on a failed config write the token may already be new.
-    *state.jira.lock().await = None;
-    saved
 }
 
 #[tauri::command]
@@ -1062,36 +1013,6 @@ mod tests {
             settings_dto(&cfg, false).agent_env,
             vec![ev("A", "1"), ev("B", "2")]
         );
-    }
-
-    #[test]
-    fn persist_settings_writes_token_before_config() {
-        let t = tempfile::tempdir().unwrap();
-        let path = t.path().join("config.toml");
-        let cfg = Config {
-            jira_url: "https://jira.example".into(),
-            repo_roots: vec![],
-            jira_insecure_tls: false,
-            status_order: vec![],
-            agent_env: Default::default(),
-        };
-        let err = persist_settings(&path, &cfg, Some(" t "), |_| Err("denied".into()));
-        assert_eq!(err.unwrap_err(), "denied");
-        assert!(!path.exists());
-
-        let got = std::cell::RefCell::new(None);
-        persist_settings(&path, &cfg, Some(" t "), |t| {
-            assert!(!path.exists(), "config written before token");
-            *got.borrow_mut() = Some(t.to_string());
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(got.borrow().as_deref(), Some("t"));
-        assert_eq!(config::load_config(&path), cfg);
-
-        for token in [None, Some("  ")] {
-            persist_settings(&path, &cfg, token, |_| panic!("token must not be set")).unwrap();
-        }
     }
 
     fn base_cfg() -> Config {

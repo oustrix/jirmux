@@ -14,13 +14,11 @@ import type { WorktreePlan } from "./bindings/WorktreePlan";
 import { toApiError } from "./errors";
 
 export type { Board } from "./bindings/Board";
-export type { CodeIndexProgress } from "./bindings/CodeIndexProgress";
 export type { CodeIndexStatus } from "./bindings/CodeIndexStatus";
 export type { EnvVar } from "./bindings/EnvVar";
 export type { Issue } from "./bindings/Issue";
 export type { IssueDetails } from "./bindings/IssueDetails";
 export type { Repo } from "./bindings/Repo";
-export type { RepoIndex } from "./bindings/RepoIndex";
 export type { RepoSessions } from "./bindings/RepoSessions";
 export type { SessionMeta } from "./bindings/SessionMeta";
 export type { SessionSummary } from "./bindings/SessionSummary";
@@ -94,7 +92,7 @@ export const connectJira = (
 /** Re-checks the saved URL, token and TLS flag; persists nothing. */
 export const checkJira = () => call<void>("check_jira");
 
-export const setRepoRoot = (repoRoot: string | null) =>
+export const setRepoRoot = (repoRoot: string) =>
   call<void>("set_repo_root", { repoRoot });
 
 export const setAgentEnv = (agentEnv: EnvVar[]) =>

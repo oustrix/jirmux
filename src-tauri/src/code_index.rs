@@ -4,9 +4,10 @@
 //! `cli list_projects` and `cli index_repository`.
 
 use crate::config;
-use crate::worktree::Repo;
+use crate::worktree::{Repo, canon};
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -33,7 +34,7 @@ pub struct RepoIndex {
     pub default_branch: Option<String>,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[derive(Serialize, Clone, Debug, Default, PartialEq, TS)]
 #[ts(export)]
 pub struct CodeIndexStatus {
     /// `None`: not installed, and every other field is false or empty.
@@ -51,9 +52,9 @@ pub struct CodeIndexStatus {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Project {
-    pub root_path: PathBuf,
-    pub branch: Option<String>,
+struct Project {
+    root_path: PathBuf,
+    branch: Option<String>,
 }
 
 pub fn find_binary(path_var: &OsStr, home: &Path) -> Option<PathBuf> {
@@ -72,7 +73,7 @@ fn json(s: &str) -> Option<Value> {
     serde_json::from_str(s).ok()
 }
 
-pub fn mcp_registered(claude_json: &str) -> bool {
+fn mcp_registered(claude_json: &str) -> bool {
     json(claude_json)
         .and_then(|v| v.get("mcpServers")?.get(BIN).cloned())
         .is_some()
@@ -82,7 +83,7 @@ pub fn mcp_registered(claude_json: &str) -> bool {
 /// before Grep/Glob/Bash) and session start.
 const HOOK_EVENTS: [&str; 2] = ["PreToolUse", "SessionStart"];
 
-pub fn hooks_installed(settings_json: &str) -> bool {
+fn hooks_installed(settings_json: &str) -> bool {
     let Some(v) = json(settings_json) else {
         return false;
     };
@@ -107,7 +108,7 @@ fn is_augment_hook(hook: &Value) -> bool {
     command.contains(BIN) && (in_args || command.contains("hook-augment"))
 }
 
-pub fn skill_installed(claude_dir: &Path) -> bool {
+fn skill_installed(claude_dir: &Path) -> bool {
     claude_dir.join("skills/codebase-memory/SKILL.md").is_file()
 }
 
@@ -117,7 +118,7 @@ const AGENTS: [&str; 3] = [
     "codebase-memory-auditor.md",
 ];
 
-pub fn agents_installed(claude_dir: &Path) -> bool {
+fn agents_installed(claude_dir: &Path) -> bool {
     AGENTS
         .iter()
         .all(|a| claude_dir.join("agents").join(a).is_file())
@@ -125,7 +126,7 @@ pub fn agents_installed(claude_dir: &Path) -> bool {
 
 /// One page of `cli list_projects --format json`: the projects and, when
 /// there are more, the offset of the next page.
-pub fn parse_projects_page(json: &str) -> Result<(Vec<Project>, Option<u64>), String> {
+fn parse_projects_page(json: &str) -> Result<(Vec<Project>, Option<u64>), String> {
     let v: Value =
         serde_json::from_str(json).map_err(|e| format!("Unexpected index listing: {e}"))?;
     let list = v
@@ -148,67 +149,73 @@ pub fn parse_projects_page(json: &str) -> Result<(Vec<Project>, Option<u64>), St
     Ok((projects, next))
 }
 
-fn canon(p: &Path) -> PathBuf {
-    p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
-}
-
-pub fn match_repos(
+fn match_repos(
     repos: &[Repo],
     projects: &[Project],
-    default_branch: impl Fn(&Path) -> Option<String>,
+    default_branch: impl Fn(&Path) -> Option<String> + Sync,
 ) -> Vec<RepoIndex> {
-    repos
-        .iter()
-        .map(|r| {
-            let path = canon(&r.path);
-            let project = projects.iter().find(|p| canon(&p.root_path) == path);
-            RepoIndex {
-                name: r.name.clone(),
-                path: r.path.to_string_lossy().into_owned(),
-                indexed: project.is_some(),
-                indexed_branch: project.and_then(|p| p.branch.clone()),
-                default_branch: project.and_then(|_| default_branch(&r.path)),
-            }
-        })
-        .collect()
+    let by_path: HashMap<PathBuf, &Project> =
+        projects.iter().map(|p| (canon(&p.root_path), p)).collect();
+    // `default_branch` spawns git; one thread per repo keeps a big root quick.
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = repos
+            .iter()
+            .map(|r| {
+                let project = by_path.get(&canon(&r.path)).copied();
+                let default_branch = &default_branch;
+                scope.spawn(move || RepoIndex {
+                    name: r.name.clone(),
+                    path: r.path.to_string_lossy().into_owned(),
+                    indexed: project.is_some(),
+                    indexed_branch: project.and_then(|p| p.branch.clone()),
+                    default_branch: project.and_then(|_| default_branch(&r.path)),
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    })
 }
 
+/// `indexing` is left false: only the command knows whether a pass runs.
 pub fn status(home: &Path, path_var: &OsStr, repos: &[Repo]) -> CodeIndexStatus {
     let unindexed = || match_repos(repos, &[], |_| None);
     let Some(bin) = find_binary(path_var, home) else {
         return CodeIndexStatus {
-            binary: None,
-            mcp: false,
-            skill: false,
-            agents: false,
-            hooks: false,
-            daemon: false,
             repos: unindexed(),
-            projects_error: None,
-            indexing: false,
+            ..Default::default()
         };
     };
-    let read = |p: PathBuf| std::fs::read_to_string(p).unwrap_or_default();
-    let claude_dir = home.join(".claude");
-    let version = run(&bin, &["--version"], Some(QUICK))
-        .ok()
-        .and_then(|o| {
-            let out = String::from_utf8_lossy(&o.stdout).into_owned();
-            out.lines()
+    // The three calls are independent; `daemon status` alone takes seconds
+    // when the daemon is down, so they run side by side.
+    let (version, daemon, projects) = std::thread::scope(|scope| {
+        let version = scope.spawn(|| {
+            let out = run(&bin, &["--version"], Some(QUICK)).ok()?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            text.lines()
                 .next()?
                 .split_whitespace()
                 .last()
                 .map(String::from)
-        })
-        .unwrap_or_default();
-    let daemon = run(&bin, &["daemon", "status"], Some(QUICK)).is_ok_and(|o| o.status.success());
-    let (repos, projects_error) = match list_projects(&bin) {
+        });
+        let daemon = scope.spawn(|| {
+            run(&bin, &["daemon", "status"], Some(QUICK)).is_ok_and(|o| o.status.success())
+        });
+        let projects = list_projects(&bin);
+        (
+            version.join().unwrap().unwrap_or_default(),
+            daemon.join().unwrap(),
+            projects,
+        )
+    });
+    let (repos, projects_error) = match projects {
         Ok(projects) => (
             match_repos(repos, &projects, crate::worktree::default_branch),
             None,
         ),
         Err(e) => (unindexed(), Some(e)),
     };
+    let read = |p: PathBuf| std::fs::read_to_string(p).unwrap_or_default();
+    let claude_dir = home.join(".claude");
     CodeIndexStatus {
         binary: Some(BinaryInfo {
             path: bin.to_string_lossy().into_owned(),
@@ -296,16 +303,21 @@ fn run(bin: &Path, args: &[&str], timeout: Option<Duration>) -> Result<Output, S
         .map_err(|e| format!("Could not run {BIN}: {e}"))?;
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
-    let deadline = timeout.map(|t| Instant::now() + t);
-    let status = loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(s) => break s,
-            None if deadline.is_some_and(|d| Instant::now() >= d) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("{BIN} did not answer in time"));
+    let status = match timeout {
+        None => child.wait().map_err(|e| e.to_string())?,
+        Some(t) => {
+            let deadline = Instant::now() + t;
+            loop {
+                match child.try_wait().map_err(|e| e.to_string())? {
+                    Some(s) => break s,
+                    None if Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!("{BIN} did not answer in time"));
+                    }
+                    None => std::thread::sleep(Duration::from_millis(20)),
+                }
             }
-            None => std::thread::sleep(Duration::from_millis(20)),
         }
     };
     Ok(Output {

@@ -20,8 +20,8 @@ pub struct AppState {
     /// writes, client cache), so two connects never interleave their writes.
     pub connect: tokio::sync::Mutex<()>,
     pub watching: AtomicBool,
-    /// Set while `code_index_repos` runs: one indexing pass at a time.
-    pub indexing: AtomicBool,
+    /// Held while `code_index_repos` runs: one indexing pass at a time.
+    pub indexing: Mutex<()>,
     pub index: Mutex<SessionIndex>,
     /// Held across a whole scan + apply so refreshes never interleave and an
     /// older scan can never be applied over a newer one. The index lock itself
@@ -37,7 +37,7 @@ impl AppState {
             jira: tokio::sync::Mutex::new(None),
             connect: tokio::sync::Mutex::new(()),
             watching: AtomicBool::new(false),
-            indexing: AtomicBool::new(false),
+            indexing: Mutex::new(()),
             index: Mutex::new(SessionIndex::default()),
             refresh: Mutex::new(()),
             worktrees: WorktreeRoot::new(config::worktrees_root()),
@@ -51,7 +51,7 @@ impl AppState {
             jira: tokio::sync::Mutex::new(None),
             connect: tokio::sync::Mutex::new(()),
             watching: AtomicBool::new(false),
-            indexing: AtomicBool::new(false),
+            indexing: Mutex::new(()),
             index: Mutex::new(SessionIndex::default()),
             refresh: Mutex::new(()),
             worktrees: WorktreeRoot::new(worktrees),
@@ -269,12 +269,10 @@ fn env_map(vars: Vec<EnvVar>) -> Result<BTreeMap<String, String>, CmdError> {
 }
 
 fn repos_for(cfg: &Config) -> Vec<Repo> {
-    let roots: Vec<PathBuf> = cfg
-        .repo_root
-        .iter()
-        .map(|r| config::expand_tilde(r))
-        .collect();
-    worktree::list_repos(&roots)
+    cfg.repo_root
+        .as_deref()
+        .map(|r| worktree::list_repos(&config::expand_tilde(r)))
+        .unwrap_or_default()
 }
 
 /// Indexes, one by one, the repositories of the root named in `names`;
@@ -297,28 +295,19 @@ fn index_repos(
     }
 }
 
-/// Clears the indexing flag when dropped, whatever way the pass ends.
-#[derive(Debug)]
-struct IndexingGuard<'a>(&'a AtomicBool);
-
-impl Drop for IndexingGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+/// The guard of the running indexing pass, or the error a second one gets.
+fn claim_indexing(lock: &Mutex<()>) -> Result<std::sync::MutexGuard<'_, ()>, CmdError> {
+    match lock.try_lock() {
+        Ok(g) => Ok(g),
+        Err(std::sync::TryLockError::Poisoned(p)) => Ok(p.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            Err("Indexing is already running".to_string().into())
+        }
     }
 }
 
-fn claim_indexing(flag: &AtomicBool) -> Result<IndexingGuard<'_>, CmdError> {
-    if flag.swap(true, Ordering::SeqCst) {
-        return Err("Indexing is already running".to_string().into());
-    }
-    Ok(IndexingGuard(flag))
-}
-
-/// A blank folder from the frontend clears the root.
-fn repo_root_arg(repo_root: Option<String>) -> Option<PathBuf> {
-    repo_root
-        .filter(|r| !r.trim().is_empty())
-        .map(PathBuf::from)
+fn indexing_now(lock: &Mutex<()>) -> bool {
+    matches!(lock.try_lock(), Err(std::sync::TryLockError::WouldBlock))
 }
 
 fn repo_from_path(repo_path: &str) -> Result<Repo, String> {
@@ -659,9 +648,9 @@ pub async fn check_jira(state: Shared<'_>) -> Result<(), CmdError> {
 }
 
 #[tauri::command]
-pub async fn set_repo_root(state: Shared<'_>, repo_root: Option<String>) -> Result<(), CmdError> {
+pub async fn set_repo_root(state: Shared<'_>, repo_root: String) -> Result<(), CmdError> {
     update_shared(state.inner().clone(), move |c| {
-        c.repo_root = repo_root_arg(repo_root);
+        c.repo_root = Some(PathBuf::from(repo_root));
         Ok(())
     })
     .await
@@ -744,22 +733,13 @@ pub async fn list_repos(state: Shared<'_>) -> Result<Vec<Repo>, CmdError> {
 pub async fn code_index_status(state: Shared<'_>) -> Result<CodeIndexStatus, CmdError> {
     let st = state.inner().clone();
     blocking(move || {
-        Ok(code_index_status_of(&st, |repos| {
-            code_index::status(&config::home_dir(), &config::augmented_path(), repos)
-        }))
+        let repos = repos_for(&lock(&st.config));
+        Ok(CodeIndexStatus {
+            indexing: indexing_now(&st.indexing),
+            ..code_index::status(&config::home_dir(), &config::augmented_path(), &repos)
+        })
     })
     .await
-}
-
-fn code_index_status_of(
-    st: &AppState,
-    status: impl FnOnce(&[Repo]) -> CodeIndexStatus,
-) -> CodeIndexStatus {
-    let repos = repos_for(&lock(&st.config));
-    CodeIndexStatus {
-        indexing: st.indexing.load(Ordering::SeqCst),
-        ..status(&repos)
-    }
 }
 
 #[tauri::command]
@@ -929,7 +909,6 @@ pub fn on_focus(app: AppHandle, state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsStr;
     use std::fs;
 
     #[test]
@@ -1579,45 +1558,26 @@ mod tests {
         index_repos(&bin, &repos, &["bad".into(), "b".into()], |p| {
             events.push(p)
         });
-        let summary: Vec<(String, u32, u32, Option<String>)> = events
-            .into_iter()
-            .map(|p| (p.repo, p.done, p.total, p.error))
-            .collect();
-        assert_eq!(
-            summary,
-            vec![
-                ("bad".into(), 1, 2, Some("boom".into())),
-                ("b".into(), 2, 2, None),
-            ]
-        );
-    }
-
-    #[test]
-    fn status_reports_a_running_pass() {
-        let st = state_with(Config::default());
-        let none = |_: &[Repo]| code_index::status(Path::new("/nonexistent"), OsStr::new(""), &[]);
-        assert!(!code_index_status_of(&st, none).indexing);
-        let _guard = claim_indexing(&st.indexing).unwrap();
-        assert!(code_index_status_of(&st, none).indexing);
+        let p = |repo: &str, done, error: Option<&str>| CodeIndexProgress {
+            repo: repo.into(),
+            done,
+            total: 2,
+            error: error.map(String::from),
+        };
+        assert_eq!(events, vec![p("bad", 1, Some("boom")), p("b", 2, None)]);
     }
 
     #[test]
     fn second_index_call_is_rejected_while_busy() {
-        let flag = AtomicBool::new(false);
-        let guard = claim_indexing(&flag).unwrap();
-        let err = claim_indexing(&flag).unwrap_err();
+        let lock = Mutex::new(());
+        assert!(!indexing_now(&lock));
+        let guard = claim_indexing(&lock).unwrap();
+        assert!(indexing_now(&lock));
+        let err = claim_indexing(&lock).unwrap_err();
         assert_eq!(err.message, "Indexing is already running");
-        assert!(flag.load(Ordering::SeqCst));
         drop(guard);
-        assert!(!flag.load(Ordering::SeqCst));
-        assert!(claim_indexing(&flag).is_ok());
-    }
-
-    #[test]
-    fn repo_root_arg_blank_means_none() {
-        assert_eq!(repo_root_arg(None), None);
-        assert_eq!(repo_root_arg(Some("  ".into())), None);
-        assert_eq!(repo_root_arg(Some("/x".into())), Some(PathBuf::from("/x")));
+        assert!(!indexing_now(&lock));
+        assert!(claim_indexing(&lock).is_ok());
     }
 
     #[test]

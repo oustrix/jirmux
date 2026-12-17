@@ -86,7 +86,6 @@ export function useRepoRootSave(
 
   return {
     status,
-    root,
     picker: { root, onChange, onError: setPickError },
     mark: { status, message: error?.message, error: pickError },
   };

@@ -8,7 +8,7 @@
 .rr-path {
   flex: 1;
   min-width: 0;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono);
   font-size: 12px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -39,10 +39,10 @@
   font-weight: 600;
 }
 .ci-ok {
-  color: var(--ok, #2e9e5b);
+  color: var(--ok);
 }
 .ci-warn {
-  color: var(--warn, #c98a00);
+  color: var(--warn);
 }
 .ci-info,
 .ci-muted {
@@ -53,7 +53,7 @@
   padding-left: 18px;
 }
 .ci-cmd {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono);
   user-select: all;
   -webkit-user-select: all;
 }
@@ -62,12 +62,4 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-}
-.ci-link {
-  background: none;
-  border: 0;
-  color: var(--accent);
-  cursor: pointer;
-  padding: 0;
-  font: inherit;
 }

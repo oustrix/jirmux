@@ -138,6 +138,7 @@ describe("CodeIndexPanel", () => {
     await waitFor(() =>
       expect(api.indexCodeRepos).toHaveBeenCalledWith(["b", "c"]),
     );
+    act(() => progress?.({ repo: "c", done: 2, total: 2, error: null }));
     expect(await screen.findByText("All 3 repositories indexed")).toBeTruthy();
     expect(api.getCodeIndexStatus).toHaveBeenCalledTimes(2);
   });

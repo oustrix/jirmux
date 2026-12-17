@@ -7,28 +7,24 @@ import {
   openUrl,
 } from "../../api";
 import { toApiError } from "../../errors";
+import { useTauriEvent } from "../../useTauriEvent";
 
 const INSTALL_URL = "https://github.com/DeusData/codebase-memory-mcp";
 
 type Indexing = { done: number; total: number };
 
-function Check({
-  ok,
-  info,
-  children,
-}: {
-  ok: boolean;
-  info?: boolean;
-  children: React.ReactNode;
-}) {
-  const mark = ok ? "✓" : info ? "ⓘ" : "⚠";
-  const cls = ok ? "ci-ok" : info ? "ci-info" : "ci-warn";
+type Kind = "ok" | "warn" | "info";
+const MARK: Record<Kind, string> = { ok: "✓", warn: "⚠", info: "ⓘ" };
+
+function Check({ kind, children }: { kind: Kind; children: React.ReactNode }) {
   return (
-    <div className="ci-check">
-      <span className={cls}>{mark}</span> {children}
+    <div>
+      <span className={`ci-${kind}`}>{MARK[kind]}</span> {children}
     </div>
   );
 }
+
+const okOrWarn = (ok: boolean): Kind => (ok ? "ok" : "warn");
 
 function Cmd({ children }: { children: string }) {
   return <code className="ci-cmd">{children}</code>;
@@ -44,8 +40,6 @@ export default function CodeIndexPanel({ root }: { root: string | null }) {
   const [indexing, setIndexing] = useState<Indexing | null>(null);
   const [failed, setFailed] = useState<string[]>([]);
   const loadSeq = useRef(0);
-  /** This panel started the running pass and reloads when its call returns. */
-  const ownPass = useRef(false);
 
   const load = async () => {
     const seq = ++loadSeq.current;
@@ -60,33 +54,16 @@ export default function CodeIndexPanel({ root }: { root: string | null }) {
     }
   };
 
-  // Progress of any pass, including one started before this panel mounted:
-  // a pass that ends while nobody awaits it still refreshes the status.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: subscribe once
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    let cancelled = false;
-    onCodeIndexProgress((p) => {
-      setIndexing({ done: p.done, total: p.total });
-      if (p.error) {
-        const line = `Failed: ${p.repo} — ${p.error}`;
-        setFailed((f) => [...f, line]);
-      }
-      if (p.done >= p.total && !ownPass.current) {
-        setIndexing(null);
-        void load();
-      }
-    })
-      .then((u) => {
-        if (cancelled) u();
-        else unlisten = u;
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-      unlisten?.();
-    };
-  }, []);
+  // Progress of any pass, including one started before this panel mounted;
+  // the last event of a pass refreshes the status.
+  useTauriEvent(onCodeIndexProgress, (p) => {
+    setIndexing(p.done >= p.total ? null : { done: p.done, total: p.total });
+    if (p.error) {
+      const line = `Failed: ${p.repo} — ${p.error}`;
+      setFailed((f) => [...f, line]);
+    }
+    if (p.done >= p.total) void load();
+  });
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reload on root change only
   useEffect(() => {
@@ -118,12 +95,12 @@ export default function CodeIndexPanel({ root }: { root: string | null }) {
   if (!status.binary)
     return (
       <div className="ci-panel">
-        <Check ok={false}>codebase-memory-mcp is not installed</Check>
+        <Check kind="warn">codebase-memory-mcp is not installed</Check>
         <div className="ci-hint">
           Install it, then run <Cmd>codebase-memory-mcp install</Cmd> ·{" "}
           <button
             type="button"
-            className="ci-link"
+            className="rr-pick"
             onClick={() => void openUrl(INSTALL_URL).catch(() => {})}
           >
             Installation guide
@@ -148,14 +125,11 @@ export default function CodeIndexPanel({ root }: { root: string | null }) {
     setFailed([]);
     setError(null);
     setIndexing({ done: 0, total: missing.length });
-    ownPass.current = true;
     try {
       await indexCodeRepos(missing);
-      await load();
     } catch (e) {
       setError(toApiError(e).message);
     } finally {
-      ownPass.current = false;
       setIndexing(null);
     }
   };
@@ -165,43 +139,45 @@ export default function CodeIndexPanel({ root }: { root: string | null }) {
       {status.projects_error === null && (
         <div className="ci-summary">
           {missing.length === 0 ? (
-            <Check ok>{`All ${repos.length} repositories indexed`}</Check>
+            <Check kind="ok">{`All ${repos.length} repositories indexed`}</Check>
           ) : (
-            <Check ok={false}>
+            <Check kind="warn">
               {`${repos.length - missing.length} of ${repos.length} repositories indexed`}
             </Check>
           )}
         </div>
       )}
-      <Check ok>{`codebase-memory-mcp ${status.binary.version}`}</Check>
-      <Check ok={status.mcp}>MCP server registered in Claude Code</Check>
-      <Check ok={status.skill && status.agents}>Skill and agents</Check>
-      <Check ok={status.hooks}>Hooks</Check>
+      <Check kind="ok">{`codebase-memory-mcp ${status.binary.version}`}</Check>
+      <Check kind={okOrWarn(status.mcp)}>
+        MCP server registered in Claude Code
+      </Check>
+      <Check kind={okOrWarn(status.skill && status.agents)}>
+        Skill and agents
+      </Check>
+      <Check kind={okOrWarn(status.hooks)}>Hooks</Check>
       {!wired && (
         <div className="ci-hint">
           Run <Cmd>codebase-memory-mcp install</Cmd>
         </div>
       )}
       {status.daemon ? (
-        <Check ok>Daemon running</Check>
+        <Check kind="ok">Daemon running</Check>
       ) : (
         <>
-          <Check ok={false} info>
-            Daemon not running
-          </Check>
+          <Check kind="info">Daemon not running</Check>
           <div className="ci-hint">
             Start it with <Cmd>codebase-memory-mcp daemon start</Cmd>
           </div>
         </>
       )}
       {status.projects_error !== null ? (
-        <Check ok={false}>
+        <Check kind="warn">
           {`Could not read the index: ${status.projects_error}`}
         </Check>
       ) : (
         missing.length > 0 && (
           <div className="ci-missing">
-            <Check ok={false}>{`Not indexed: ${missing.join(", ")}`}</Check>
+            <Check kind="warn">{`Not indexed: ${missing.join(", ")}`}</Check>
             <button
               type="button"
               disabled={busy}
@@ -212,14 +188,13 @@ export default function CodeIndexPanel({ root }: { root: string | null }) {
           </div>
         )
       )}
-      {indexing === null && status.indexing && (
-        <div className="ci-muted">Indexing in progress…</div>
-      )}
-      {indexing && (
+      {busy && (
         <div className="ci-muted">
-          {indexing.done === 0
-            ? `Indexing ${indexing.total} repositories…`
-            : `Indexed ${indexing.done} of ${indexing.total}…`}
+          {indexing === null
+            ? "Indexing in progress…"
+            : indexing.done === 0
+              ? `Indexing ${indexing.total} repositories…`
+              : `Indexed ${indexing.done} of ${indexing.total}…`}
         </div>
       )}
       {failed.map((f) => (
@@ -233,7 +208,7 @@ export default function CodeIndexPanel({ root }: { root: string | null }) {
             .map((r) => `${r.name}: ${r.indexed_branch}`)
             .join("\n")}
         >
-          <Check ok={false} info>
+          <Check kind="info">
             {`${onFeature.length} indexed on a feature branch, not the default one`}
           </Check>
         </div>

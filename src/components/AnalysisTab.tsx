@@ -54,7 +54,13 @@ function marks(s: AnalysisState): { warn: boolean; text: string }[] {
   return out;
 }
 
+const NO_ROOT = "Choose a repository root in Settings to analyse tasks";
+
+/** Other tasks' runs starting or ending move this one up the queue. */
+const MOVES_QUEUE = new Set(["running", "done", "failed", "cancelled"]);
+
 function statusLine(view: AnalysisView, done: boolean, now: number): string {
+  if (!view.repo_root_set) return NO_ROOT;
   const s = view.state;
   if (!s) return done ? "Not analysed: the task is done" : "Not analysed yet";
   switch (s.status) {
@@ -107,7 +113,10 @@ export default function AnalysisTab({ issue }: { issue: Issue }) {
   }, [load]);
 
   useTauriEvent(onAnalysisProgress, (s) => {
-    if (s.key !== key) return;
+    if (s.key !== key) {
+      if (view?.state?.status === "queued" && MOVES_QUEUE.has(s.status)) load();
+      return;
+    }
     // Progress ticks only change the counters; anything else needs the full view.
     if (s.status === "running" && view?.state?.status === "running")
       setView({ ...view, state: s });
@@ -147,11 +156,14 @@ export default function AnalysisTab({ issue }: { issue: Issue }) {
     <>
       <div className="analysis-head">
         <span className="analysis-title">Analysis</span>
-        {!active && (
-          <button type="button" onClick={() => act(runAnalysis)}>
-            {rerun ? "Re-run" : "Run"}
-          </button>
-        )}
+        {/* Always there: during a run it cancels it and queues a new one. */}
+        <button
+          type="button"
+          disabled={!view.repo_root_set}
+          onClick={() => act(runAnalysis)}
+        >
+          {rerun ? "Re-run" : "Run"}
+        </button>
       </div>
       {error && (
         <ErrorBanner message={error} onDismiss={() => setError(null)} />
@@ -167,6 +179,9 @@ export default function AnalysisTab({ issue }: { issue: Issue }) {
           </button>
         )}
       </div>
+      {!view.auto_enabled && (
+        <div className="analysis-mark muted">Automatic analysis is off</div>
+      )}
       {view.state &&
         marks(view.state).map((m) => (
           <div

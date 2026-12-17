@@ -15,18 +15,41 @@ export function useJiraDraft(
   settings: SectionProps["settings"],
   onChanged?: SectionProps["onChanged"],
 ) {
-  const [url, setUrl] = useState(settings.jira_url);
-  const [token, setToken] = useState("");
-  const [insecure, setInsecure] = useState(settings.jira_insecure_tls);
+  const [url, setUrlRaw] = useState(settings.jira_url);
+  const [token, setTokenRaw] = useState("");
+  const [insecure, setInsecureRaw] = useState(settings.jira_insecure_tls);
   const [state, setState] = useState<DraftState>("idle");
   const [error, setError] = useState<ApiError | null>(null);
   const [authRejected, setAuthRejected] = useState(false);
   const [tlsSeen, setTlsSeen] = useState(false);
   const seq = useRef(0);
+  const editSeq = useRef(0);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const onChangedRef = useRef(onChanged);
+  onChangedRef.current = onChanged;
   const inflight = useRef<string | null>(null);
 
   const needsToken = !settings.has_token || authRejected;
   const tlsOffered = tlsSeen || insecure;
+
+  const edited = () => {
+    editSeq.current++;
+    setState((s) => (s === "ok" ? "idle" : s));
+  };
+  const setUrl = (v: string) => {
+    edited();
+    setAuthRejected(false);
+    setUrlRaw(v);
+  };
+  const setToken = (v: string) => {
+    edited();
+    setTokenRaw(v);
+  };
+  const setInsecure = (v: boolean) => {
+    edited();
+    setInsecureRaw(v);
+  };
 
   const run = async (
     nextUrl: string,
@@ -37,20 +60,24 @@ export function useJiraDraft(
     if (inflight.current === key) return;
     inflight.current = key;
     const mine = ++seq.current;
+    const editsAtStart = editSeq.current;
     setState("checking");
     setError(null);
     try {
       await connectJira(nextUrl, nextToken || undefined, nextInsecure);
-      if (mine !== seq.current) return;
-      setState("ok");
-      setAuthRejected(false);
-      setToken("");
-      onChanged?.({
-        ...settings,
+      // The backend persisted this bundle, so the settings copy must follow
+      // it even when the draft has moved on.
+      onChangedRef.current?.({
+        ...settingsRef.current,
         jira_url: nextUrl,
         jira_insecure_tls: nextInsecure,
         has_token: true,
       });
+      if (mine !== seq.current) return;
+      const unchanged = editSeq.current === editsAtStart;
+      setState(unchanged ? "ok" : "idle");
+      setAuthRejected(false);
+      setTokenRaw((t) => (t.trim() === nextToken ? "" : t));
     } catch (e) {
       if (mine !== seq.current) return;
       const err = toApiError(e);
@@ -67,7 +94,7 @@ export function useJiraDraft(
         setError(err);
       }
     } finally {
-      if (mine === seq.current) inflight.current = null;
+      if (inflight.current === key) inflight.current = null;
     }
   };
 
@@ -100,14 +127,31 @@ export function useJiraDraft(
   };
 
   /** Re-checks the saved values, ignoring the draft. */
-  const test = () => run(settings.jira_url, "", settings.jira_insecure_tls);
+  const test = async () => {
+    const mine = ++seq.current;
+    setState("checking");
+    setError(null);
+    try {
+      await connectJira(
+        settings.jira_url,
+        undefined,
+        settings.jira_insecure_tls,
+      );
+      if (mine === seq.current) setState("ok");
+    } catch (e) {
+      if (mine !== seq.current) return;
+      const err = toApiError(e);
+      if (err.code === "tls") setTlsSeen(true);
+      setState("error");
+      setError(err);
+    }
+  };
 
   const revert = () => {
-    seq.current++;
-    inflight.current = null;
-    setUrl(settings.jira_url);
-    setToken("");
-    setInsecure(settings.jira_insecure_tls);
+    if (state === "checking") return;
+    setUrlRaw(settings.jira_url);
+    setTokenRaw("");
+    setInsecureRaw(settings.jira_insecure_tls);
     setState("idle");
     setError(null);
     setAuthRejected(false);
@@ -229,8 +273,15 @@ export default function JiraSection({
         </Row>
         <Row id="jira.status" label="Connection" highlight={highlight}>
           {status}
-          {(d.state === "error" || dirty) && (
-            <button type="button" onClick={d.revert}>
+          {(d.state === "error" || dirty || replacing) && (
+            <button
+              type="button"
+              disabled={d.state === "checking"}
+              onClick={() => {
+                d.revert();
+                setReplacing(false);
+              }}
+            >
               Revert
             </button>
           )}

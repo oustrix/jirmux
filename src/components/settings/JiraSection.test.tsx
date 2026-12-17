@@ -183,4 +183,61 @@ describe("JiraSection", () => {
       await screen.findByText("Jira URL must start with http:// or https://"),
     ).toBeTruthy();
   });
+
+  it("reports a success that finished after the draft moved on", async () => {
+    let resolve: () => void = () => {};
+    api.connectJira.mockReturnValueOnce(
+      new Promise<void>((r) => {
+        resolve = r;
+      }),
+    );
+    setup();
+    await changeUrl("https://new");
+    expect(
+      screen.getByRole("button", { name: "Revert" }).hasAttribute("disabled"),
+    ).toBe(true);
+    fireEvent.change(urlInput(), { target: { value: "https://newer" } });
+    await act(async () => {
+      resolve();
+    });
+    expect(onChanged).toHaveBeenCalledWith(
+      expect.objectContaining({ jira_url: "https://new" }),
+    );
+    expect(urlInput().value).toBe("https://newer");
+    expect(screen.queryByText("Connected")).toBeNull();
+  });
+
+  it("Test keeps the token draft", async () => {
+    api.connectJira.mockRejectedValueOnce({ code: "auth", message: "x" });
+    setup();
+    await changeUrl("https://new");
+    const token = await screen.findByLabelText("Token");
+    fireEvent.change(token, { target: { value: "typed" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Test" }));
+    });
+    expect((screen.getByLabelText("Token") as HTMLInputElement).value).toBe(
+      "typed",
+    );
+  });
+
+  it("Revert cancels Replace…", () => {
+    setup();
+    fireEvent.click(screen.getByRole("button", { name: "Replace…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Revert" }));
+    expect(screen.queryByLabelText("Token")).toBeNull();
+  });
+
+  it("editing the url after an auth rejection tries again", async () => {
+    api.connectJira.mockRejectedValueOnce({ code: "auth", message: "x" });
+    setup();
+    await changeUrl("https://new");
+    await screen.findByLabelText("Token");
+    await changeUrl("https://newer");
+    expect(api.connectJira).toHaveBeenLastCalledWith(
+      "https://newer",
+      undefined,
+      false,
+    );
+  });
 });

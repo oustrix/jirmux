@@ -88,8 +88,9 @@ describe("AgentSection", () => {
 
   it("backend reserved name marks the row", async () => {
     api.setAgentEnv.mockRejectedValueOnce({
-      code: "error",
+      code: "reserved_var",
       message: "Reserved shell variable: PATH",
+      detail: "PATH",
     });
     mount();
     fireEvent.click(screen.getByText("+ Add variable"));
@@ -101,6 +102,38 @@ describe("AgentSection", () => {
     expect(api.setAgentEnv).toHaveBeenLastCalledWith([
       { name: "FOO", value: "1" },
     ]);
+  });
+
+  it("reserved-name retry follows the code, not the message text", async () => {
+    api.setAgentEnv.mockRejectedValueOnce({
+      code: "reserved_var",
+      message: "PATH is taken by zsh",
+      detail: "PATH",
+    });
+    mount();
+    fireEvent.click(screen.getByText("+ Add variable"));
+    const name = screen.getByLabelText("Variable name 2");
+    fireEvent.change(name, { target: { value: "PATH" } });
+    fireEvent.blur(name);
+    await screen.findByText("PATH is taken by zsh");
+    expect(api.setAgentEnv).toHaveBeenCalledTimes(2);
+    expect(api.setAgentEnv).toHaveBeenLastCalledWith([
+      { name: "FOO", value: "1" },
+    ]);
+  });
+
+  it("a generic error with reserved-like text is not retried", async () => {
+    api.setAgentEnv.mockRejectedValueOnce({
+      code: "error",
+      message: "Reserved shell variable: PATH",
+    });
+    mount();
+    fireEvent.click(screen.getByText("+ Add variable"));
+    const name = screen.getByLabelText("Variable name 2");
+    fireEvent.change(name, { target: { value: "PATH" } });
+    fireEvent.blur(name);
+    await screen.findByText("Reserved shell variable: PATH");
+    expect(api.setAgentEnv).toHaveBeenCalledTimes(1);
   });
 });
 

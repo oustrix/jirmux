@@ -7,7 +7,6 @@ import "./AgentSection.css";
 import { Group, Row, SaveMark, type SectionProps } from "./ui";
 
 const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const RESERVED_RE = /^Reserved shell variable: (.+)$/;
 
 type DraftRow = { key: number; name: string; value: string };
 type Entry = { row: number; v: EnvVar };
@@ -111,10 +110,12 @@ export default function AgentSection({
         await setAgentEnv(entries.map((e) => e.v));
         break;
       } catch (e) {
-        const m = RESERVED_RE.exec(toApiError(e).message);
-        const hit = m && entries.find((x) => x.v.name === m[1]);
-        if (!m || !hit) throw e;
-        errs = new Map(errs).set(hit.row, m[0]);
+        const err = toApiError(e);
+        const hit =
+          err.code === "reserved_var" &&
+          entries.find((x) => x.v.name === err.detail);
+        if (!hit) throw e;
+        errs = new Map(errs).set(hit.row, err.message);
         const prev = savedRef.current.find(
           (s) => s.name === origRef.current.get(draft[hit.row].key),
         );

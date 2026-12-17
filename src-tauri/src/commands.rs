@@ -57,12 +57,17 @@ impl AppState {
 type Shared<'a> = State<'a, Arc<AppState>>;
 
 /// Error returned by every command. `code` is stable and branched on by the
-/// frontend: `not_configured`, `plan_changed`, `auth`, `tls` or `error`.
+/// frontend: `not_configured`, `plan_changed`, `auth`, `tls`, `reserved_var`
+/// or `error`. `message` is for display; `detail` carries machine-readable
+/// data for codes that need it (`reserved_var`: the variable name).
 #[derive(Serialize, Debug, Clone, PartialEq, TS)]
 #[ts(export, rename = "ApiError")]
 pub struct CmdError {
     pub code: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub detail: Option<String>,
 }
 
 impl CmdError {
@@ -70,6 +75,13 @@ impl CmdError {
         CmdError {
             code: code.into(),
             message: message.into(),
+            detail: None,
+        }
+    }
+    fn reserved_var(name: &str) -> Self {
+        CmdError {
+            detail: Some(name.into()),
+            ..Self::new("reserved_var", format!("Reserved shell variable: {name}"))
         }
     }
     fn not_configured() -> Self {
@@ -221,7 +233,7 @@ fn clean_status_order(rows: Vec<String>) -> Vec<String> {
 
 /// Settings rows to a validated map: names are trimmed (values are not),
 /// rows with an empty name are dropped, duplicates and bad names are errors.
-fn env_map(vars: Vec<EnvVar>) -> Result<BTreeMap<String, String>, String> {
+fn env_map(vars: Vec<EnvVar>) -> Result<BTreeMap<String, String>, CmdError> {
     let mut map = BTreeMap::new();
     for v in vars {
         let name = v.name.trim();
@@ -229,13 +241,13 @@ fn env_map(vars: Vec<EnvVar>) -> Result<BTreeMap<String, String>, String> {
             continue;
         }
         if config::zsh_reserved(name) {
-            return Err(format!("Reserved shell variable: {name}"));
+            return Err(CmdError::reserved_var(name));
         }
         if !config::valid_env_name(name) {
-            return Err(format!("Invalid environment variable name: {name}"));
+            return Err(format!("Invalid environment variable name: {name}").into());
         }
         if map.insert(name.to_string(), v.value).is_some() {
-            return Err(format!("Duplicate environment variable: {name}"));
+            return Err(format!("Duplicate environment variable: {name}").into());
         }
     }
     Ok(map)
@@ -441,12 +453,12 @@ where
 fn update_config(
     config_path: &Path,
     current: &Config,
-    f: impl FnOnce(&mut Config) -> Result<(), String>,
-) -> Result<Config, String> {
+    f: impl FnOnce(&mut Config) -> Result<(), CmdError>,
+) -> Result<Config, CmdError> {
     let mut cfg = current.clone();
     f(&mut cfg)?;
     if cfg != *current {
-        config::save_config(config_path, &cfg).map_err(|e| e.to_string())?;
+        config::save_config(config_path, &cfg).map_err(|e| CmdError::from(e.to_string()))?;
     }
     Ok(cfg)
 }
@@ -485,7 +497,7 @@ where
 /// Runs `update_config` on the shared config and stores the result.
 async fn update_shared(
     st: Arc<AppState>,
-    f: impl FnOnce(&mut Config) -> Result<(), String> + Send + 'static,
+    f: impl FnOnce(&mut Config) -> Result<(), CmdError> + Send + 'static,
 ) -> Result<(), CmdError> {
     blocking(move || {
         let mut guard = lock(&st.config);
@@ -1041,7 +1053,9 @@ mod tests {
     #[test]
     fn rejects_duplicate_env_names() {
         assert_eq!(
-            env_map(vec![ev("A", "1"), ev("A", "2")]).unwrap_err(),
+            env_map(vec![ev("A", "1"), ev("A", "2")])
+                .unwrap_err()
+                .message,
             "Duplicate environment variable: A"
         );
     }
@@ -1049,16 +1063,34 @@ mod tests {
     #[test]
     fn rejects_invalid_env_names() {
         assert_eq!(
-            env_map(vec![ev("1X", "v")]).unwrap_err(),
+            env_map(vec![ev("1X", "v")]).unwrap_err().message,
             "Invalid environment variable name: 1X"
         );
     }
 
     #[test]
     fn rejects_zsh_reserved_env_names() {
+        let err = env_map(vec![ev(" status ", "v")]).unwrap_err();
+        assert_eq!(err.code, "reserved_var");
+        assert_eq!(err.detail.as_deref(), Some("status"));
+        assert_eq!(err.message, "Reserved shell variable: status");
+    }
+
+    #[test]
+    fn cmd_error_serializes_detail_only_when_set() {
+        let plain = serde_json::to_value(CmdError::from("boom".to_string())).unwrap();
         assert_eq!(
-            env_map(vec![ev(" status ", "v")]).unwrap_err(),
-            "Reserved shell variable: status"
+            plain,
+            serde_json::json!({"code": "error", "message": "boom"})
+        );
+        let reserved = serde_json::to_value(CmdError::reserved_var("PATH")).unwrap();
+        assert_eq!(
+            reserved,
+            serde_json::json!({
+                "code": "reserved_var",
+                "message": "Reserved shell variable: PATH",
+                "detail": "PATH"
+            })
         );
     }
 
@@ -1456,7 +1488,8 @@ mod tests {
             Ok(())
         })
         .unwrap_err();
-        assert_eq!(err, "Reserved shell variable: path");
+        assert_eq!(err.code, "reserved_var");
+        assert_eq!(err.detail.as_deref(), Some("path"));
         assert!(!path.exists());
     }
 }

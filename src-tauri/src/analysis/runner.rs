@@ -2,11 +2,15 @@
 //! context to the result file.
 //!
 //! Locks, always taken in this order and never held across a `claude` run or
-//! a Jira call:
+//! a Jira call (the one exception is the `observing` guard, see below):
 //! 1. the store's state lock — every read-modify-write of a `<KEY>.json`
 //!    (`Store::update`) and the emit that reports it, so events leave in the
 //!    order the states were saved;
 //! 2. `inner` — the queue and the running set.
+//!
+//! `observing` is a `try_lock` re-entrancy guard held across `observe`'s
+//! per-task `summary_description` Jira calls; nothing ever blocks on it (a
+//! concurrent `observe` is skipped).
 //!
 //! A running task's state file is written only by its run: `update_idle`
 //! (enqueue, cancel) leaves it to the run's finish, and observe leaves any
@@ -129,11 +133,19 @@ struct Inner {
     retry_at_start: HashSet<String>,
 }
 
+/// What `update_idle` does to a running task's `cancelled_by_user`.
+#[derive(Clone, Copy)]
+enum WhileRunning {
+    Leave,
+    SetCancelledByUser(bool),
+}
+
 pub struct Runner {
     store: Store,
     worktrees_root: PathBuf,
     inner: Mutex<Inner>,
-    /// Held by the one `observe` in progress; another one is skipped.
+    /// Held by the one `observe` in progress, Jira calls included; another
+    /// one is skipped, nothing waits for it.
     observing: Mutex<()>,
     stopped: AtomicBool,
 }
@@ -232,14 +244,14 @@ impl Runner {
     /// (told whether `key` runs) and returns whether it changed it; then,
     /// unless `key` runs, `write` may change its state (told whether the
     /// queue changed). A running task's state is left to its run's finish,
-    /// but for `cancelled_by_user`, set to `running_by_user` if given.
+    /// but for `cancelled_by_user`, set as `while_running` says.
     fn update_idle(
         &self,
         env: &dyn Env,
         key: &str,
         queue: impl FnOnce(&mut Inner, bool) -> bool,
         write: impl FnOnce(&mut Option<AnalysisState>, bool) -> bool,
-        running_by_user: Option<bool>,
+        while_running: WhileRunning,
     ) {
         let mut moved = false;
         self.update(env, key, |slot| {
@@ -252,8 +264,10 @@ impl Runner {
             if !running {
                 return write(slot, moved);
             }
-            match (slot.as_mut(), running_by_user) {
-                (Some(st), Some(by_user)) if st.cancelled_by_user != by_user => {
+            match (slot.as_mut(), while_running) {
+                (Some(st), WhileRunning::SetCancelledByUser(by_user))
+                    if st.cancelled_by_user != by_user =>
+                {
                     st.cancelled_by_user = by_user;
                     true
                 }
@@ -316,7 +330,11 @@ impl Runner {
                 }
                 true
             },
-            manual.then_some(false),
+            if manual {
+                WhileRunning::SetCancelledByUser(false)
+            } else {
+                WhileRunning::Leave
+            },
         );
         Ok(())
     }
@@ -352,7 +370,11 @@ impl Runner {
                 st.stage = None;
                 true
             },
-            (reason == CancelReason::User).then_some(true),
+            if reason == CancelReason::User {
+                WhileRunning::SetCancelledByUser(true)
+            } else {
+                WhileRunning::Leave
+            },
         );
         Ok(())
     }
@@ -452,7 +474,9 @@ impl Runner {
     }
 
     /// Stops starting runs, cancels the running ones and waits a little for
-    /// them to kill their process groups. Their states are left `Queued`.
+    /// them to kill their process groups. Runs nobody else cancelled are left
+    /// `Queued`; runs the user or the board cancelled end `Cancelled`
+    /// (`CancelReason` precedence: Shutdown < Rerun < Board < User).
     pub fn shutdown(&self) {
         {
             let inner = lock(&self.inner);

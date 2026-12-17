@@ -9,12 +9,7 @@ import { Group, Row, SaveMark, type SectionProps } from "./ui";
 const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const RESERVED_RE = /^Reserved shell variable: (.+)$/;
 
-type DraftRow = {
-  key: number;
-  name: string;
-  value: string;
-  orig: string | null;
-};
+type DraftRow = { key: number; name: string; value: string };
 type Entry = { row: number; v: EnvVar };
 
 function plan(
@@ -24,6 +19,12 @@ function plan(
   const entries: Entry[] = [];
   const errors = new Map<number, string>();
   const used = new Set<string>();
+  // Names held by rows that keep their saved name: other rows cannot take them.
+  const stable = new Set(
+    rows
+      .filter((r) => r.orig !== null && r.name.trim() === r.orig)
+      .map((r) => r.orig),
+  );
   rows.forEach((r, i) => {
     const name = r.name.trim();
     const prev =
@@ -46,7 +47,7 @@ function plan(
       fallback();
       return;
     }
-    if (used.has(name)) {
+    if (used.has(name) || (stable.has(name) && r.orig !== name)) {
       errors.set(i, `Duplicate environment variable: ${name}`);
       fallback();
       return;
@@ -83,15 +84,23 @@ export default function AgentSection({
 }: SectionProps) {
   const nextKey = useRef(settings.agent_env.length);
   const [rows, setRows] = useState<DraftRow[]>(() =>
-    settings.agent_env.map((v, i) => ({ key: i, ...v, orig: v.name })),
+    settings.agent_env.map((v, i) => ({ key: i, ...v })),
   );
   const [errors, setErrors] = useState<Map<number, string>>(new Map());
   const savedRef = useRef(settings.agent_env);
+  // Saved name of each row, by key; read when a save runs, not when submitted.
+  const origRef = useRef(
+    new Map<number, string | null>(
+      settings.agent_env.map((v, i) => [i, v.name]),
+    ),
+  );
+  const withOrig = (ds: DraftRow[]) =>
+    ds.map((d) => ({ ...d, orig: origRef.current.get(d.key) ?? null }));
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
 
   const { submit, status, error } = useSerialSave<DraftRow[]>(async (draft) => {
-    let { entries, errors: errs } = plan(savedRef.current, draft);
+    let { entries, errors: errs } = plan(savedRef.current, withOrig(draft));
     for (;;) {
       try {
         await setAgentEnv(entries.map((e) => e.v));
@@ -102,36 +111,33 @@ export default function AgentSection({
         if (!m || !hit) throw e;
         errs = new Map(errs).set(hit.row, m[0]);
         const prev = savedRef.current.find(
-          (s) => s.name === draft[hit.row].orig,
+          (s) => s.name === origRef.current.get(draft[hit.row].key),
         );
+        const at = entries.indexOf(hit);
         entries = entries.filter((x) => x !== hit);
         if (
           prev &&
           prev.name !== hit.v.name &&
           !entries.some((x) => x.v.name === prev.name)
         ) {
-          entries.splice(hit.row, 0, { row: hit.row, v: prev });
+          entries.splice(at, 0, { row: hit.row, v: prev });
         }
       }
     }
     const sent = entries.map((e) => e.v);
     savedRef.current = sent;
-    const own = new Map(
-      entries
-        .filter((e) => draft[e.row].name.trim() === e.v.name)
-        .map((e) => [draft[e.row].key, e.v.name]),
-    );
-    setRows((rs) =>
-      rs.map((r) =>
-        own.has(r.key) ? { ...r, orig: own.get(r.key) ?? null } : r,
-      ),
-    );
+    for (const e of entries) {
+      const row = draft[e.row];
+      if (row.name.trim() === e.v.name) {
+        origRef.current.set(row.key, e.v.name);
+      }
+    }
     setErrors(new Map([...errs].map(([i, msg]) => [draft[i].key, msg])));
     onChanged({ ...settingsRef.current, agent_env: sent });
   });
 
   const commit = (next: DraftRow[]) => {
-    const { entries, errors: errs } = plan(savedRef.current, next);
+    const { entries, errors: errs } = plan(savedRef.current, withOrig(next));
     if (
       sameEnv(
         entries.map((e) => e.v),
@@ -207,7 +213,7 @@ export default function AgentSection({
             onClick={() =>
               setRows((rs) => [
                 ...rs,
-                { key: nextKey.current++, name: "", value: "", orig: null },
+                { key: nextKey.current++, name: "", value: "" },
               ])
             }
           >

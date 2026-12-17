@@ -104,3 +104,82 @@ describe("AgentSection", () => {
     ]);
   });
 });
+
+describe("AgentSection saving rules", () => {
+  it("saves a renamed saved row", async () => {
+    mount();
+    const name = screen.getByLabelText("Variable name 1");
+    fireEvent.change(name, { target: { value: "BAR" } });
+    fireEvent.blur(name);
+    await waitFor(() =>
+      expect(api.setAgentEnv).toHaveBeenCalledWith([
+        { name: "BAR", value: "1" },
+      ]),
+    );
+  });
+
+  it("saves immediately when a row is removed", async () => {
+    mount();
+    fireEvent.click(screen.getByLabelText("Remove variable 1"));
+    await waitFor(() => expect(api.setAgentEnv).toHaveBeenCalledWith([]));
+  });
+
+  it("keeps the saved variable when a saved row is edited invalid", async () => {
+    mount();
+    const name = screen.getByLabelText("Variable name 1");
+    fireEvent.change(name, { target: { value: "1BAD" } });
+    fireEvent.blur(name);
+    await screen.findByText("Invalid environment variable name: 1BAD");
+    expect(api.setAgentEnv).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("+ Add variable"));
+    const n2 = screen.getByLabelText("Variable name 2");
+    fireEvent.change(n2, { target: { value: "NEW" } });
+    fireEvent.blur(n2);
+    await waitFor(() =>
+      expect(api.setAgentEnv).toHaveBeenCalledWith([
+        { name: "FOO", value: "1" },
+        { name: "NEW", value: "" },
+      ]),
+    );
+  });
+
+  it("does not delete a variable when an invalid edit queues behind a rename", async () => {
+    let release: () => void = () => {};
+    api.setAgentEnv.mockImplementationOnce(
+      () => new Promise<void>((r) => (release = r)),
+    );
+    mount();
+    const name = screen.getByLabelText("Variable name 1");
+    fireEvent.change(name, { target: { value: "BAR" } });
+    fireEvent.blur(name);
+    await waitFor(() => expect(api.setAgentEnv).toHaveBeenCalledTimes(1));
+    fireEvent.change(name, { target: { value: "1BAD" } });
+    fireEvent.blur(name);
+    // a second change forces a send while the first is still in flight
+    fireEvent.click(screen.getByText("+ Add variable"));
+    const n2 = screen.getByLabelText("Variable name 2");
+    fireEvent.change(n2, { target: { value: "NEW" } });
+    fireEvent.blur(n2);
+    release();
+    await waitFor(() => expect(api.setAgentEnv).toHaveBeenCalledTimes(2));
+    expect(api.setAgentEnv).toHaveBeenLastCalledWith([
+      { name: "BAR", value: "1" },
+      { name: "NEW", value: "" },
+    ]);
+  });
+
+  it("marks a rename onto another saved row's name as duplicate", async () => {
+    mount({
+      ...base,
+      agent_env: [
+        { name: "A", value: "1" },
+        { name: "B", value: "2" },
+      ],
+    });
+    const name = screen.getByLabelText("Variable name 1");
+    fireEvent.change(name, { target: { value: "B" } });
+    fireEvent.blur(name);
+    await screen.findByText("Duplicate environment variable: B");
+    expect(api.setAgentEnv).not.toHaveBeenCalled();
+  });
+});

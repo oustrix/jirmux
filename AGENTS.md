@@ -18,7 +18,7 @@
 
 ## Устройство
 
-- `src-tauri/src`: `config` (конфиг, Keychain, `home_dir`, `augmented_path`, `lock`), `jira` (только чтение, доска и детали задачи), `description` (очистка HTML описания из Jira через `ammonia`), `sessions` (индекс `~/.claude/projects`), `code_index` (проверка codebase-memory-mcp и индекса репозиториев корня), `worktree`, `launch` (запуск через `rex run`), `commands` (тонкие Tauri-команды, логика вынесена в обычные функции)
+- `src-tauri/src`: `config` (конфиг, Keychain, `home_dir`, `augmented_path`, `lock`), `jira` (только чтение, доска и детали задачи), `description` (очистка HTML описания из Jira через `ammonia`), `sessions` (индекс `~/.claude/projects`), `code_index` (проверка codebase-memory-mcp и индекса репозиториев корня), `worktree`, `launch` (запуск через `rex run`), `analysis` (анализ задачи через headless `claude -p`, файлы `~/.jirmux/analysis/<KEY>.{md,json,log}`; вкладка Analysis и событие `analysis-progress`), `commands` (тонкие Tauri-команды, логика вынесена в обычные функции)
 - `src`: `api.ts` — единственное место, где вызывается `invoke`; ошибки приходят как `ApiError {code, message, detail?}`, коды: `not_configured`, `plan_changed`, `auth`, `tls`, `reserved_var` (в `detail` имя переменной), `error`
 - DTO сериализуются в snake_case; TS-типы для них генерирует ts-rs (`#[derive(TS)] #[ts(export)]`) в `src/bindings` при `cargo test`, руками их не писать и не править; новые DTO тоже помечать `TS`, `i64`/`u64` — через `#[ts(type = "number")]`; аргументы команд в JS пишутся в camelCase
 - Корень репозиториев один (`Config.repo_root`), значения по умолчанию нет
@@ -28,7 +28,9 @@
 
 - Jira только на чтение: `GET /rest/api/2/search`, `/rest/api/2/field` и картинки из описания задачи с хоста Jira (`JiraClient::render_description`)
 - В продакшен-коде из git только `worktree list --porcelain`, `worktree add`, `rev-parse`, `show-ref`, `symbolic-ref`; в тестовых фикстурах можно любые команды
-- Конфиги Claude Code (`~/.claude.json`, `~/.claude/settings.json`, `~/.claude/skills`, `~/.claude/agents`) только читаются; из `codebase-memory-mcp` только `--version`, `daemon status`, `cli list_projects`, `cli index_repository`, всегда с `CBM_DISABLE_UPDATE_CHECK=1`; `install` jirmux не запускает
+- Конфиги Claude Code (`~/.claude.json`, `~/.claude/settings.json`, `~/.claude/skills`, `~/.claude/agents`) только читаются (из `~/.claude.json` собирается `--mcp-config` для анализа: временный файл `0600`, удаляется после запуска); из `codebase-memory-mcp` только `--version`, `daemon status`, `cli list_projects`, `cli index_repository`, всегда с `CBM_DISABLE_UPDATE_CHECK=1`; `install` jirmux не запускает
+- Анализ (headless `claude -p`) только читает: флаги `--no-session-persistence --strict-mcp-config --permission-mode dontAsk --setting-sources project --settings '{"disableAllHooks":true}'`, `--tools` и `--allowedTools` без Write/Edit; Bash только `git -C <repo> {log,show,blame,diff,ls-files,rev-parse} *`; MCP (codebase-memory, Jira) только чтение, остальное и `Bash(git * --output*)` в `--disallowedTools`
+- Результат анализа пишет только jirmux (`~/.jirmux/analysis`), агент файлы не создаёт; Jira по-прежнему только на чтение
 - Токен хранится только в Keychain (service `jirmux`, account `jira-token`), никогда в файле
 - Worktree создаётся только после подтверждения пользователя; бэкенд перепланирует и отказывает (`plan_changed`), если план не совпадает с подтверждённым
 - Для git-подпроцессов и поиска `rex` использовать `config::augmented_path()`: при запуске из Finder PATH минимальный

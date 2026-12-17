@@ -57,18 +57,20 @@ export default function CodeIndexPanel({ root }: { root: string | null }) {
   // Progress of any pass, including one started before this panel mounted;
   // the last event of a pass refreshes the status.
   useTauriEvent(onCodeIndexProgress, (p) => {
-    setIndexing(p.done >= p.total ? null : { done: p.done, total: p.total });
+    setIndexing({ done: p.done, total: p.total });
     if (p.error) {
       const line = `Failed: ${p.repo} — ${p.error}`;
       setFailed((f) => [...f, line]);
     }
-    if (p.done >= p.total) void load();
+    // Busy until the fresh status lands, so the stale list cannot be resent.
+    if (p.done >= p.total) void load().finally(() => setIndexing(null));
   });
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reload on root change only
   useEffect(() => {
     setStatus(null);
     setError(null);
+    setIndexing(null);
     if (root !== null) void load();
     return () => {
       loadSeq.current++;
@@ -101,11 +103,16 @@ export default function CodeIndexPanel({ root }: { root: string | null }) {
           <button
             type="button"
             className="rr-pick"
-            onClick={() => void openUrl(INSTALL_URL).catch(() => {})}
+            onClick={() =>
+              void openUrl(INSTALL_URL).catch((e) =>
+                setError(toApiError(e).message),
+              )
+            }
           >
             Installation guide
           </button>
         </div>
+        {error && <div className="err-text">{error}</div>}
       </div>
     );
 
@@ -126,10 +133,10 @@ export default function CodeIndexPanel({ root }: { root: string | null }) {
     setError(null);
     setIndexing({ done: 0, total: missing.length });
     try {
+      // The pass's last progress event reloads the status and clears `indexing`.
       await indexCodeRepos(missing);
     } catch (e) {
       setError(toApiError(e).message);
-    } finally {
       setIndexing(null);
     }
   };

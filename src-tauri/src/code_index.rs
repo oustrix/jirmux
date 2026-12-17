@@ -37,7 +37,8 @@ pub struct RepoIndex {
 #[derive(Serialize, Clone, Debug, Default, PartialEq, TS)]
 #[ts(export)]
 pub struct CodeIndexStatus {
-    /// `None`: not installed, and every other field is false or empty.
+    /// `None`: not installed; then every check is false and `repos` lists the
+    /// root's repositories, none of them indexed.
     pub binary: Option<BinaryInfo>,
     pub mcp: bool,
     pub skill: bool,

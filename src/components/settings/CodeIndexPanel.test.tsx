@@ -193,6 +193,37 @@ describe("CodeIndexPanel", () => {
     ).toBe(true);
   });
 
+  it("keeps Index missing disabled until the fresh status arrives", async () => {
+    let fresh: (s: CodeIndexStatus) => void = () => {};
+    api.getCodeIndexStatus
+      .mockResolvedValueOnce(ok({ repos: [repo("b", { indexed: false })] }))
+      .mockReturnValueOnce(
+        new Promise<CodeIndexStatus>((r) => {
+          fresh = r;
+        }),
+      );
+    render(<CodeIndexPanel root="/root" />);
+    fireEvent.click(await screen.findByText("Index missing"));
+    await waitFor(() => expect(progress).not.toBeNull());
+    act(() => progress?.({ repo: "b", done: 1, total: 1, error: null }));
+    await waitFor(() =>
+      expect(api.getCodeIndexStatus).toHaveBeenCalledTimes(2),
+    );
+    expect(
+      (screen.getByText("Index missing") as HTMLButtonElement).disabled,
+    ).toBe(true);
+    await act(async () => fresh(ok()));
+    expect(await screen.findByText("All 3 repositories indexed")).toBeTruthy();
+  });
+
+  it("shows a failure to open the installation guide", async () => {
+    api.getCodeIndexStatus.mockResolvedValue(ok({ binary: null }));
+    api.openUrl.mockRejectedValue({ code: "error", message: "no browser" });
+    render(<CodeIndexPanel root="/root" />);
+    fireEvent.click(await screen.findByText("Installation guide"));
+    expect(await screen.findByText("no browser")).toBeTruthy();
+  });
+
   it("reloads status when a background pass finishes", async () => {
     api.getCodeIndexStatus.mockResolvedValueOnce(
       ok({ indexing: true, repos: [repo("b", { indexed: false })] }),

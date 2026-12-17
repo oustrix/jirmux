@@ -4,7 +4,8 @@ import type { RepoIndex } from "./RepoIndex";
 
 export type CodeIndexStatus = { 
 /**
- * `None`: not installed, and every other field is false or empty.
+ * `None`: not installed; then every check is false and `repos` lists the
+ * root's repositories, none of them indexed.
  */
 binary: BinaryInfo | null, mcp: boolean, skill: boolean, agents: boolean, hooks: boolean, daemon: boolean, repos: Array<RepoIndex>, 
 /**

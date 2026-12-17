@@ -126,6 +126,47 @@ describe("AnalysisTab", () => {
     expect(screen.getByText("result")).toBeTruthy();
   });
 
+  it("keeps_previous_result_during_new_run", async () => {
+    api.getAnalysis.mockResolvedValue(
+      view({
+        state: state({ status: "running", stage: "deep", turns: 3 }),
+        html: "<p>old</p>",
+      }),
+    );
+    render(<AnalysisTab issue={issue} />);
+    expect(await screen.findByText(/Running · deep analysis/)).toBeTruthy();
+    expect(screen.getByText("old")).toBeTruthy();
+    cleanup();
+    api.getAnalysis.mockResolvedValue(
+      view({
+        state: state({ status: "queued" }),
+        queue_position: 1,
+        html: "<p>old</p>",
+      }),
+    );
+    render(<AnalysisTab issue={issue} />);
+    expect(await screen.findByText("Queued (1 ahead)")).toBeTruthy();
+    expect(screen.getByText("old")).toBeTruthy();
+  });
+
+  it("newest_load_wins_over_out_of_order_response", async () => {
+    let slow!: (v: AnalysisView) => void;
+    api.getAnalysis
+      .mockResolvedValueOnce(view({ state: state({ status: "running" }) }))
+      .mockReturnValueOnce(new Promise((r) => (slow = r)))
+      .mockResolvedValueOnce(view({ state: state({ status: "done" }) }));
+    render(<AnalysisTab issue={issue} />);
+    await screen.findByText(/Running/);
+    act(() => emit(state({ status: "queued" })));
+    act(() => emit(state({ status: "done" })));
+    await screen.findByRole("button", { name: "Re-run" });
+    await act(async () =>
+      slow(view({ state: state({ status: "queued" }), queue_position: 1 })),
+    );
+    expect(screen.queryByText(/Queued/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Re-run" })).toBeTruthy();
+  });
+
   it("cancel_visible_while_running", async () => {
     api.getAnalysis.mockResolvedValue(
       view({ state: state({ status: "running", stage: "select" }) }),
@@ -142,7 +183,7 @@ describe("AnalysisTab", () => {
     );
     render(<AnalysisTab issue={issue} />);
     expect(await screen.findByText("Failed: boom")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Re-run" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Run" })).toBeTruthy();
   });
 
   it("renders_marks_for_outdated_index_and_branch", async () => {

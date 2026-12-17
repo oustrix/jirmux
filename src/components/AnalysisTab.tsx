@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type AnalysisState,
   type AnalysisView,
@@ -87,20 +87,23 @@ export default function AnalysisTab({ issue }: { issue: Issue }) {
   const [error, setError] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
 
+  // Only the newest request may set the view; older ones and unmounted
+  // components are ignored.
+  const seq = useRef(0);
   const load = useCallback(() => {
-    let stale = false;
+    const id = ++seq.current;
     getAnalysis(key)
-      .then((v) => !stale && setView(v))
-      .catch((e) => !stale && setError(toApiError(e).message));
-    return () => {
-      stale = true;
-    };
+      .then((v) => id === seq.current && setView(v))
+      .catch((e) => id === seq.current && setError(toApiError(e).message));
   }, [key]);
 
   useEffect(() => {
     setView(null);
     setError(null);
-    return load();
+    load();
+    return () => {
+      seq.current++;
+    };
   }, [load]);
 
   useTauriEvent(onAnalysisProgress, (s) => {
@@ -139,7 +142,7 @@ export default function AnalysisTab({ issue }: { issue: Issue }) {
       <div className="tab-pad muted">Loading…</div>
     );
 
-  const rerun = view.html !== null || (!!status && status !== "queued");
+  const rerun = view.html !== null;
   return (
     <>
       <div className="analysis-head">

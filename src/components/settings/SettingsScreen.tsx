@@ -71,6 +71,7 @@ export default function SettingsScreen({
   const [query, setQuery] = useState("");
   const [section, setSection] = useState<SectionId>("jira");
   const searchRef = useRef<HTMLInputElement>(null);
+  const mainRef = useRef<HTMLElement>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
 
@@ -102,7 +103,7 @@ export default function SettingsScreen({
         searchRef.current?.select();
         return;
       }
-      if (e.key !== "Escape") return;
+      if (e.key !== "Escape" || e.defaultPrevented) return;
       const el = document.activeElement as HTMLElement | null;
       if (el === searchRef.current) {
         if (query) {
@@ -112,11 +113,14 @@ export default function SettingsScreen({
         closeRef.current();
         return;
       }
+      // Focus inside the pane (a field, toggle, button or board row) is
+      // dropped first; only Esc with nothing focused there leaves the screen.
       if (
         el &&
         (el.tagName === "INPUT" ||
           el.tagName === "TEXTAREA" ||
-          el.tagName === "SELECT")
+          el.tagName === "SELECT" ||
+          (el !== mainRef.current && mainRef.current?.contains(el)))
       ) {
         el.blur();
         return;
@@ -181,7 +185,7 @@ export default function SettingsScreen({
         <div className="st-spacer" />
         {item(SECTIONS[SECTIONS.length - 1])}
       </nav>
-      <main className="st-main">
+      <main className="st-main" ref={mainRef}>
         {noResults ? (
           <div className="st-empty">No results</div>
         ) : (

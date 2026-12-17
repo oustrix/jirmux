@@ -4,6 +4,7 @@ import Board from "./components/Board";
 import Onboarding from "./components/Onboarding";
 import SettingsScreen from "./components/settings/SettingsScreen";
 import TaskPanel from "./components/TaskPanel";
+import type { ApiError } from "./errors";
 import { usePoll } from "./usePoll";
 import { useSessionSummaries } from "./useSessionSummaries";
 import { useSettingsShortcut } from "./useSettingsShortcut";
@@ -17,13 +18,17 @@ export default function App() {
   // Set the first time `not_configured` is seen and kept until onboarding is
   // done, so polling that already returns data cannot cut it short.
   const [onboarding, setOnboarding] = useState(false);
+  // The poll error seen when onboarding finished: it is stale until the
+  // refresh started then answers, so the board shows Loading meanwhile.
+  const [doneWith, setDoneWith] = useState<ApiError | null>(null);
   const updater = useUpdater();
   const summaries = useSessionSummaries(data?.issues.map((i) => i.key) ?? []);
+  const stale = error !== null && error === doneWith;
+  const notConfigured = !data && error?.code === "not_configured" && !stale;
   useEffect(() => {
-    if (!data && error?.code === "not_configured") setOnboarding(true);
-  }, [data, error]);
-  const needsOnboarding =
-    onboarding || (!data && error?.code === "not_configured");
+    if (notConfigured) setOnboarding(true);
+  }, [notConfigured]);
+  const needsOnboarding = onboarding || notConfigured;
   const needsOnboardingRef = useRef(needsOnboarding);
   needsOnboardingRef.current = needsOnboarding;
   useSettingsShortcut(
@@ -41,6 +46,7 @@ export default function App() {
     return (
       <Onboarding
         onDone={() => {
+          setDoneWith(error);
           setOnboarding(false);
           refresh();
         }}
@@ -61,7 +67,7 @@ export default function App() {
   if (!data) {
     return (
       <div className="placeholder">
-        {error ? (
+        {error && !stale ? (
           <>
             <span className="err-text">{error.message}</span>
             <button type="button" onClick={() => setShowSettings(true)}>

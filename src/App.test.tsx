@@ -43,7 +43,10 @@ const board = { issues: [], columns: [] };
 const notConfigured = { code: "not_configured", message: "not configured" };
 const cmdComma = () => fireEvent.keyDown(window, { key: ",", metaKey: true });
 
-beforeEach(() => api.getBoard.mockReset());
+// Braces matter: a function returned from beforeEach runs as its teardown.
+beforeEach(() => {
+  api.getBoard.mockReset();
+});
 afterEach(cleanup);
 
 describe("App", () => {
@@ -112,5 +115,30 @@ describe("App", () => {
       expect(api.getBoard.mock.calls.length).toBeGreaterThan(before),
     );
     await screen.findByText("board");
+  });
+
+  it("onboarding done shows Loading until the board arrives", async () => {
+    let resolve: (b: typeof board) => void = () => {};
+    api.getBoard.mockRejectedValueOnce(notConfigured);
+    api.getBoard.mockReturnValueOnce(
+      new Promise((r) => {
+        resolve = r;
+      }),
+    );
+    render(<App />);
+    fireEvent.click(await screen.findByText("Open board"));
+    expect(screen.queryByText("Connect to Jira")).toBeNull();
+    expect(screen.getByText("Loading…")).toBeTruthy();
+    expect(screen.queryByText("not configured")).toBeNull();
+    await act(async () => resolve(board));
+    expect(await screen.findByText("board")).toBeTruthy();
+  });
+
+  it("onboarding comes back if the board is still not configured", async () => {
+    api.getBoard.mockRejectedValue(notConfigured);
+    render(<App />);
+    fireEvent.click(await screen.findByText("Open board"));
+    await waitFor(() => expect(api.getBoard).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText("Connect to Jira")).toBeTruthy();
   });
 });

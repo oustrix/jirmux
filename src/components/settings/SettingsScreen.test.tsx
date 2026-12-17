@@ -141,6 +141,29 @@ describe("SettingsScreen", () => {
     expect(screen.getByText("repos stub /a")).toBeTruthy();
   });
 
+  it("Esc on a focused button in the pane only blurs it", async () => {
+    await open();
+    fireEvent.click(item("Repositories"));
+    const btn = await screen.findByText("stub add");
+    btn.focus();
+    expect(document.activeElement).toBe(btn);
+    fireEvent.keyDown(btn, { key: "Escape" });
+    expect(document.activeElement).not.toBe(btn);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("Esc already handled by a control does not close", async () => {
+    await open();
+    const stop = (e: KeyboardEvent) => e.preventDefault();
+    window.addEventListener("keydown", stop, { capture: true });
+    try {
+      fireEvent.keyDown(window, { key: "Escape" });
+    } finally {
+      window.removeEventListener("keydown", stop, { capture: true });
+    }
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
   it("shows No results for zzz", async () => {
     await open();
     fireEvent.change(search(), { target: { value: "zzz" } });

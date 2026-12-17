@@ -464,3 +464,156 @@ button {
   font-size: 12px;
   min-height: 18px;
 }
+
+.st-root {
+  height: 100%;
+  display: flex;
+  background: var(--bg);
+}
+.st-side {
+  width: 190px;
+  flex: none;
+  background: var(--col);
+  border-right: 1px solid var(--border);
+  padding: 12px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.st-back {
+  background: none;
+  border: 0;
+  text-align: left;
+  color: var(--muted);
+  padding: 4px 10px 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.st-search {
+  font: inherit;
+  margin: 0 2px 8px;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--text);
+}
+.st-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.st-item.act {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.st-item[aria-disabled="true"] {
+  opacity: 0.35;
+  cursor: default;
+}
+.st-glyph {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  display: grid;
+  place-items: center;
+  font-size: 10px;
+  color: #fff;
+}
+.st-ver {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 11px;
+}
+.st-spacer {
+  flex: 1;
+}
+.st-main {
+  flex: 1;
+  padding: 22px 28px;
+  overflow-y: auto;
+}
+.st-title {
+  margin: 0 0 4px;
+  font-size: 18px;
+  font-weight: 600;
+}
+.st-desc {
+  margin: 0;
+  color: var(--muted);
+}
+.st-empty {
+  color: var(--muted);
+  padding-top: 40px;
+  text-align: center;
+}
+.st-group {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  margin-top: 14px;
+}
+.st-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+}
+.st-row:first-child {
+  border-top: 0;
+}
+.st-row.st-hit {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.st-lbl {
+  width: 150px;
+  flex: none;
+}
+.st-hint {
+  color: var(--muted);
+  font-size: 11px;
+}
+.st-ctl {
+  flex: 1;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+}
+.st-foot {
+  margin-top: 6px;
+  padding: 0 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.st-save {
+  color: var(--muted);
+  font-size: 12px;
+}
+.st-toggle {
+  width: 34px;
+  height: 20px;
+  border-radius: 10px;
+  border: 0;
+  padding: 2px;
+  background: var(--border);
+  cursor: pointer;
+  display: flex;
+}
+.st-toggle.on {
+  background: var(--accent);
+  justify-content: flex-end;
+}
+.st-knob {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+}

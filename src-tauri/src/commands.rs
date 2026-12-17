@@ -355,44 +355,54 @@ fn persist_settings(
 /// Validates the connection before persisting anything: the Jira check runs
 /// first, then the Keychain write, then `config.toml`, so a failure at any
 /// step leaves the earlier state untouched. Without a new token the saved one
-/// is checked and kept.
+/// is checked and kept. Only the Jira fields are applied, to the config as it
+/// is when the check finishes, so changes saved meanwhile by other sections
+/// survive.
 #[allow(clippy::too_many_arguments)]
 async fn apply_jira<F, Fut>(
-    config_path: &Path,
-    current: &Config,
+    st: &Arc<AppState>,
+    config_path: PathBuf,
     url: &str,
     token: Option<&str>,
     insecure: bool,
     saved_token: Option<String>,
     check: F,
-    set_token: impl FnOnce(&str) -> Result<(), String>,
-) -> Result<Config, CmdError>
+    set_token: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
+) -> Result<(), CmdError>
 where
     F: FnOnce(JiraClient) -> Fut,
     Fut: std::future::Future<Output = Result<(), JiraError>>,
 {
-    let url = url.trim().trim_end_matches('/');
+    let url = url.trim().trim_end_matches('/').to_string();
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("Jira URL must start with http:// or https://"
             .to_string()
             .into());
     }
-    let new_token = token.map(str::trim).filter(|t| !t.is_empty());
+    let new_token = token
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string);
     let effective = new_token
-        .map(str::to_string)
+        .clone()
         .or_else(|| saved_token.filter(|t| !t.is_empty()))
         .ok_or_else(CmdError::not_configured)?;
-    check(JiraClient::new(url.to_string(), effective, insecure)).await?;
-    if let Some(t) = new_token {
-        set_token(t)?;
-    }
-    let cfg = Config {
-        jira_url: url.to_string(),
-        jira_insecure_tls: insecure,
-        ..current.clone()
-    };
-    config::save_config(config_path, &cfg).map_err(|e| e.to_string())?;
-    Ok(cfg)
+    check(JiraClient::new(url.clone(), effective, insecure)).await?;
+    let st = st.clone();
+    blocking(move || {
+        if let Some(t) = new_token {
+            set_token(&t)?;
+        }
+        let mut guard = lock(&st.config);
+        let cfg = update_config(&config_path, &guard, |c| {
+            c.jira_url = url;
+            c.jira_insecure_tls = insecure;
+            Ok(())
+        })?;
+        *guard = cfg;
+        Ok(())
+    })
+    .await
 }
 
 /// Applies `f` to a copy of the config and saves it; nothing is written when
@@ -520,10 +530,9 @@ pub async fn connect_jira(
 ) -> Result<(), CmdError> {
     let st = state.inner().clone();
     let saved_token = blocking(|| Ok(config::get_token())).await?;
-    let current = lock(&st.config).clone();
     let result = apply_jira(
-        &config::config_path(),
-        &current,
+        &st,
+        config::config_path(),
         &jira_url,
         token.as_deref(),
         jira_insecure_tls,
@@ -534,8 +543,7 @@ pub async fn connect_jira(
     .await;
     // Even on a failed config write the token may already be new.
     *state.jira.lock().await = None;
-    *lock(&st.config) = result?;
-    Ok(())
+    result
 }
 
 #[tauri::command]
@@ -1096,13 +1104,20 @@ mod tests {
         }
     }
 
+    fn state_with(cfg: Config) -> Arc<AppState> {
+        let st = AppState::for_tests(PathBuf::from("/nonexistent"));
+        *lock(&st.config) = cfg;
+        Arc::new(st)
+    }
+
     #[tokio::test]
     async fn apply_jira_failure_changes_nothing() {
         let t = tempfile::tempdir().unwrap();
         let path = t.path().join("config.toml");
+        let st = state_with(base_cfg());
         let err = apply_jira(
-            &path,
-            &base_cfg(),
+            &st,
+            path.clone(),
             "https://jira.example",
             Some("t"),
             false,
@@ -1114,33 +1129,37 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "auth");
         assert!(!path.exists());
+        assert_eq!(*lock(&st.config), base_cfg());
     }
 
     #[tokio::test]
     async fn apply_jira_success_persists_all() {
         let t = tempfile::tempdir().unwrap();
         let path = t.path().join("config.toml");
-        let got = std::cell::RefCell::new(None);
-        let cur = base_cfg();
-        let cfg = apply_jira(
-            &path,
-            &cur,
+        let got = Arc::new(Mutex::new(None));
+        let st = state_with(base_cfg());
+        let (p2, got2) = (path.clone(), got.clone());
+        apply_jira(
+            &st,
+            path.clone(),
             " https://jira.example/ ",
             Some(" t "),
             true,
             None,
             |_| async { Ok(()) },
-            |t| {
-                assert!(!path.exists(), "config written before token");
-                *got.borrow_mut() = Some(t.to_string());
+            move |t| {
+                assert!(!p2.exists(), "config written before token");
+                *got2.lock().unwrap() = Some(t.to_string());
                 Ok(())
             },
         )
         .await
         .unwrap();
-        assert_eq!(got.borrow().as_deref(), Some("t"));
-        assert_eq!(cfg.jira_url, "https://jira.example/".trim_end_matches('/'));
+        assert_eq!(got.lock().unwrap().as_deref(), Some("t"));
+        let cfg = lock(&st.config).clone();
+        assert_eq!(cfg.jira_url, "https://jira.example");
         assert!(cfg.jira_insecure_tls);
+        let cur = base_cfg();
         assert_eq!(cfg.repo_roots, cur.repo_roots);
         assert_eq!(cfg.status_order, cur.status_order);
         assert_eq!(cfg.agent_env, cur.agent_env);
@@ -1148,12 +1167,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_jira_without_any_token_is_not_configured() {
+    async fn apply_jira_keeps_changes_saved_during_the_check() {
         let t = tempfile::tempdir().unwrap();
         let path = t.path().join("config.toml");
+        let st = state_with(base_cfg());
+        let st2 = st.clone();
+        let p2 = path.clone();
+        apply_jira(
+            &st,
+            path.clone(),
+            "https://jira.example",
+            Some("t"),
+            false,
+            None,
+            move |_| async move {
+                // Another section saves while the check is in flight.
+                let mut g = lock(&st2.config);
+                let cfg = update_config(&p2, &g, |c| {
+                    c.repo_roots = vec![PathBuf::from("/new")];
+                    c.status_order = vec!["done".into()];
+                    Ok(())
+                })
+                .unwrap();
+                *g = cfg;
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        let cfg = lock(&st.config).clone();
+        assert_eq!(cfg.jira_url, "https://jira.example");
+        assert_eq!(cfg.repo_roots, vec![PathBuf::from("/new")]);
+        assert_eq!(cfg.status_order, vec!["done".to_string()]);
+        assert_eq!(config::load_config(&path), cfg);
+    }
+
+    #[tokio::test]
+    async fn apply_jira_without_any_token_is_not_configured() {
+        let t = tempfile::tempdir().unwrap();
         let err = apply_jira(
-            &path,
-            &base_cfg(),
+            &state_with(base_cfg()),
+            t.path().join("config.toml"),
             "https://jira.example",
             None,
             false,
@@ -1169,10 +1224,9 @@ mod tests {
     #[tokio::test]
     async fn apply_jira_rejects_bad_url() {
         let t = tempfile::tempdir().unwrap();
-        let path = t.path().join("config.toml");
         let err = apply_jira(
-            &path,
-            &base_cfg(),
+            &state_with(base_cfg()),
+            t.path().join("config.toml"),
             "jira.example",
             Some("t"),
             false,

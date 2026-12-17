@@ -36,6 +36,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,
             commands::save_settings,
+            commands::connect_jira,
+            commands::set_repo_roots,
+            commands::set_agent_env,
+            commands::set_status_order,
             commands::get_board,
             commands::get_task_sessions,
             commands::get_session_summaries,

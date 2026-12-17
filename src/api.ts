@@ -85,5 +85,25 @@ export const saveSettings = (
     statusOrder,
   });
 
+export const connectJira = (
+  jiraUrl: string,
+  token: string | undefined,
+  jiraInsecureTls: boolean,
+) =>
+  call<void>("connect_jira", {
+    jiraUrl,
+    token: token ?? null,
+    jiraInsecureTls,
+  });
+
+export const setRepoRoots = (repoRoots: string[]) =>
+  call<void>("set_repo_roots", { repoRoots });
+
+export const setAgentEnv = (agentEnv: EnvVar[]) =>
+  call<void>("set_agent_env", { agentEnv });
+
+export const setStatusOrder = (statusOrder: string[]) =>
+  call<void>("set_status_order", { statusOrder });
+
 export const onSessionsChanged = (cb: () => void): Promise<UnlistenFn> =>
   listen("sessions-changed", () => cb());

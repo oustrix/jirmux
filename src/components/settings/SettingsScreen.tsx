@@ -1,8 +1,19 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ComponentType,
+  type ReactNode,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { getSettings } from "../../api";
 import type { Settings } from "../../bindings/Settings";
 import { type ApiError, toApiError } from "../../errors";
-import { type SectionId, searchSettings } from "../../settingsSearch";
+import {
+  SECTION_IDS,
+  type SectionId,
+  searchSettings,
+} from "../../settingsSearch";
 import { formatVersion } from "../../updater";
 import type { useUpdater } from "../../useUpdater";
 import AboutSection from "./AboutSection";
@@ -10,60 +21,73 @@ import AgentSection from "./AgentSection";
 import BoardSection from "./BoardSection";
 import JiraSection from "./JiraSection";
 import ReposSection from "./ReposSection";
+import type { SectionProps } from "./ui";
 
 type Updater = ReturnType<typeof useUpdater>;
 
-const SECTIONS: {
-  id: SectionId;
-  title: string;
-  desc: string;
-  glyph: string;
-  color: string;
-}[] = [
-  {
-    id: "jira",
+const META: Record<
+  SectionId,
+  { title: string; desc: string; glyph: string; color: string }
+> = {
+  jira: {
     title: "Jira",
     desc: "Server address and access token.",
     glyph: "J",
     color: "#3b82f6",
   },
-  {
-    id: "repos",
+  repos: {
     title: "Repositories",
     desc: "Folders where jirmux looks for git repositories.",
     glyph: "R",
     color: "#22a06b",
   },
-  {
-    id: "agent",
+  agent: {
     title: "Agent",
     desc: "Environment passed to Claude Code sessions.",
     glyph: "A",
     color: "#a855f7",
   },
-  {
-    id: "board",
+  board: {
     title: "Board",
     desc: "How the board columns are ordered.",
     glyph: "B",
     color: "#f59e0b",
   },
-  {
-    id: "about",
+  about: {
     title: "About",
     desc: "Version and updates.",
     glyph: "i",
     color: "#6b7280",
   },
-];
+};
 
-const ORDER = SECTIONS.map((s) => s.id);
+const PANES: Record<
+  Exclude<SectionId, "about">,
+  ComponentType<SectionProps>
+> = {
+  jira: JiraSection,
+  repos: ReposSection,
+  agent: AgentSection,
+  board: BoardSection,
+};
+
+/** Sidebar sections above the spacer; About sits alone at the bottom. */
+const MAIN = SECTION_IDS.filter((id) => id !== "about");
+
+/** Fields whose change makes the board worth reloading. */
+const BOARD_FIELDS: (keyof Settings)[] = [
+  "jira_url",
+  "jira_insecure_tls",
+  "has_token",
+  "status_order",
+];
 
 export default function SettingsScreen({
   onClose,
   updater,
 }: {
-  onClose: () => void;
+  /** `changed`: a save touched something the board depends on. */
+  onClose: (changed: boolean) => void;
   updater: Updater;
 }) {
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -72,8 +96,13 @@ export default function SettingsScreen({
   const [section, setSection] = useState<SectionId>("jira");
   const searchRef = useRef<HTMLInputElement>(null);
   const mainRef = useRef<HTMLElement>(null);
-  const closeRef = useRef(onClose);
-  closeRef.current = onClose;
+  // Set once a save touches a field in BOARD_FIELDS.
+  const boardChanged = useRef(false);
+  const close = () => onClose(boardChanged.current);
+  const closeRef = useRef(close);
+  closeRef.current = close;
+  const queryRef = useRef(query);
+  queryRef.current = query;
 
   useEffect(() => {
     let alive = true;
@@ -90,7 +119,7 @@ export default function SettingsScreen({
 
   useEffect(() => {
     if (!result.sections.has(section)) {
-      const first = ORDER.find((id) => result.sections.has(id));
+      const first = SECTION_IDS.find((id) => result.sections.has(id));
       if (first) setSection(first);
     }
   }, [result, section]);
@@ -105,23 +134,13 @@ export default function SettingsScreen({
       }
       if (e.key !== "Escape" || e.defaultPrevented) return;
       const el = document.activeElement as HTMLElement | null;
-      if (el === searchRef.current) {
-        if (query) {
-          setQuery("");
-          return;
-        }
-        closeRef.current();
+      if (el === searchRef.current && queryRef.current) {
+        setQuery("");
         return;
       }
       // Focus inside the pane (a field, toggle, button or board row) is
       // dropped first; only Esc with nothing focused there leaves the screen.
-      if (
-        el &&
-        (el.tagName === "INPUT" ||
-          el.tagName === "TEXTAREA" ||
-          el.tagName === "SELECT" ||
-          (el !== mainRef.current && mainRef.current?.contains(el)))
-      ) {
+      if (el && el !== mainRef.current && mainRef.current?.contains(el)) {
         el.blur();
         return;
       }
@@ -129,27 +148,43 @@ export default function SettingsScreen({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [query]);
+  }, []);
 
-  const current = SECTIONS.find((s) => s.id === section) ?? SECTIONS[0];
+  const current = META[section];
   const noResults = result.sections.size === 0;
-  const props = settings && {
-    settings,
-    onChanged: (patch: Partial<Settings>) =>
-      setSettings((s) => s && { ...s, ...patch }),
-    highlight: result.rows,
-  };
 
-  const item = (s: (typeof SECTIONS)[number]) => {
-    const enabled = result.sections.has(s.id);
+  let pane: ReactNode;
+  if (section === "about") {
+    pane = <AboutSection updater={updater} highlight={result.rows} />;
+  } else if (loadError) {
+    pane = <div className="err-text">{loadError.message}</div>;
+  } else if (!settings) {
+    pane = <div className="st-desc">Loading…</div>;
+  } else {
+    const Pane = PANES[section];
+    pane = (
+      <Pane
+        settings={settings}
+        onChanged={(patch) => {
+          if (BOARD_FIELDS.some((f) => f in patch)) boardChanged.current = true;
+          setSettings((s) => s && { ...s, ...patch });
+        }}
+        highlight={result.rows}
+      />
+    );
+  }
+
+  const item = (id: SectionId) => {
+    const s = META[id];
+    const enabled = result.sections.has(id);
     return (
       <button
         type="button"
-        key={s.id}
-        className={`st-item${s.id === section ? " act" : ""}`}
+        key={id}
+        className={`st-item${id === section ? " act" : ""}`}
         aria-disabled={!enabled}
-        aria-current={s.id === section ? "page" : undefined}
-        onClick={() => enabled && setSection(s.id)}
+        aria-current={id === section ? "page" : undefined}
+        onClick={() => enabled && setSection(id)}
       >
         <span
           className="st-glyph"
@@ -159,7 +194,7 @@ export default function SettingsScreen({
           {s.glyph}
         </span>
         <span>{s.title}</span>
-        {s.id === "about" && updater.version && (
+        {id === "about" && updater.version && (
           <span className="st-ver">{formatVersion(updater.version)}</span>
         )}
       </button>
@@ -169,7 +204,7 @@ export default function SettingsScreen({
   return (
     <div className="st-root">
       <nav className="st-side">
-        <button type="button" className="st-back" onClick={onClose}>
+        <button type="button" className="st-back" onClick={close}>
           ‹ Back to board
         </button>
         <input
@@ -181,9 +216,9 @@ export default function SettingsScreen({
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
-        {SECTIONS.filter((s) => s.id !== "about").map(item)}
+        {MAIN.map(item)}
         <div className="st-spacer" />
-        {item(SECTIONS[SECTIONS.length - 1])}
+        {item("about")}
       </nav>
       <main className="st-main" ref={mainRef}>
         {noResults ? (
@@ -192,21 +227,7 @@ export default function SettingsScreen({
           <>
             <h2 className="st-title">{current.title}</h2>
             <p className="st-desc">{current.desc}</p>
-            {section === "about" ? (
-              <AboutSection updater={updater} highlight={result.rows} />
-            ) : loadError ? (
-              <div className="err-text">{loadError.message}</div>
-            ) : !props ? (
-              <div className="st-desc">Loading…</div>
-            ) : section === "jira" ? (
-              <JiraSection {...props} />
-            ) : section === "repos" ? (
-              <ReposSection {...props} />
-            ) : section === "agent" ? (
-              <AgentSection {...props} />
-            ) : (
-              <BoardSection {...props} />
-            )}
+            {pane}
           </>
         )}
       </main>

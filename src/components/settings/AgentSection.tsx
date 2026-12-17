@@ -73,6 +73,10 @@ export function envToSend(
   return { send: entries.map((e) => e.v), errors };
 }
 
+/** Re-keys per-row errors from draft index to the row's stable key. */
+const byKey = (errs: Map<number, string>, draft: DraftRow[]) =>
+  new Map([...errs].map(([i, msg]) => [draft[i].key, msg]));
+
 const sameEnv = (a: EnvVar[], b: EnvVar[]) =>
   a.length === b.length &&
   a.every((x, i) => x.name === b[i].name && x.value === b[i].value);
@@ -94,11 +98,14 @@ export default function AgentSection({
       settings.agent_env.map((v, i) => [i, v.name]),
     ),
   );
-  const withOrig = (ds: DraftRow[]) =>
-    ds.map((d) => ({ ...d, orig: origRef.current.get(d.key) ?? null }));
+  const planDraft = (ds: DraftRow[]) =>
+    plan(
+      savedRef.current,
+      ds.map((d) => ({ ...d, orig: origRef.current.get(d.key) ?? null })),
+    );
 
   const { submit, status, error } = useSerialSave<DraftRow[]>(async (draft) => {
-    let { entries, errors: errs } = plan(savedRef.current, withOrig(draft));
+    let { entries, errors: errs } = planDraft(draft);
     for (;;) {
       try {
         await setAgentEnv(entries.map((e) => e.v));
@@ -130,19 +137,19 @@ export default function AgentSection({
         origRef.current.set(row.key, e.v.name);
       }
     }
-    setErrors(new Map([...errs].map(([i, msg]) => [draft[i].key, msg])));
+    setErrors(byKey(errs, draft));
     onChanged({ agent_env: sent });
   });
 
   const commit = (next: DraftRow[]) => {
-    const { entries, errors: errs } = plan(savedRef.current, withOrig(next));
+    const { entries, errors: errs } = planDraft(next);
     if (
       sameEnv(
         entries.map((e) => e.v),
         savedRef.current,
       )
     ) {
-      setErrors(new Map([...errs].map(([i, msg]) => [next[i].key, msg])));
+      setErrors(byKey(errs, next));
       return;
     }
     submit(next);

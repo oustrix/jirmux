@@ -1,7 +1,14 @@
-import { homeDir } from "@tauri-apps/api/path";
+import { homeDir as pathHomeDir } from "@tauri-apps/api/path";
 import { open } from "@tauri-apps/plugin-dialog";
 
-export { homeDir };
+let home: Promise<string> | undefined;
+
+/** The home directory, asked for once: it does not change while running. */
+export const homeDir = () =>
+  (home ??= pathHomeDir().catch((e) => {
+    home = undefined;
+    throw e;
+  }));
 
 export async function pickFolder(): Promise<string | null> {
   return open({ directory: true, multiple: false });

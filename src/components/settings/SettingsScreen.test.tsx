@@ -92,6 +92,18 @@ describe("SettingsScreen", () => {
     expect(onClose).toHaveBeenCalledTimes(2);
   });
 
+  it("reports whether a save touched what the board depends on", async () => {
+    await open();
+    fireEvent.click(item("Repositories"));
+    fireEvent.click(await screen.findByText("stub add"));
+    fireEvent.click(screen.getByText("‹ Back to board"));
+    expect(onClose).toHaveBeenLastCalledWith(false);
+    fireEvent.click(item("Jira"));
+    act(() => stubs.jiraChanged?.({ jira_url: "https://new" }));
+    fireEvent.click(screen.getByText("‹ Back to board"));
+    expect(onClose).toHaveBeenLastCalledWith(true);
+  });
+
   it("Esc in a non-empty search clears it first", async () => {
     await open();
     search().focus();

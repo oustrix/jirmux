@@ -1,6 +1,14 @@
-export type SectionId = "jira" | "repos" | "agent" | "board" | "about";
+/** Settings sections in sidebar order. */
+export const SECTION_IDS = [
+  "jira",
+  "repos",
+  "agent",
+  "board",
+  "about",
+] as const;
+export type SectionId = (typeof SECTION_IDS)[number];
 
-export interface SearchEntry {
+interface SearchEntry {
   /** Row id, also used as `data-row` in the section markup. */
   id: string;
   section: SectionId;
@@ -8,7 +16,7 @@ export interface SearchEntry {
   keywords: string[];
 }
 
-export const SETTINGS_INDEX: SearchEntry[] = [
+const SETTINGS_INDEX: SearchEntry[] = [
   {
     id: "jira.url",
     section: "jira",
@@ -59,15 +67,13 @@ export const SETTINGS_INDEX: SearchEntry[] = [
   },
 ];
 
-const ALL_SECTIONS: SectionId[] = ["jira", "repos", "agent", "board", "about"];
-
 /** Empty query matches every section and no particular rows. */
 export function searchSettings(q: string): {
   sections: Set<SectionId>;
   rows: Set<string>;
 } {
   const needle = q.trim().toLowerCase();
-  if (!needle) return { sections: new Set(ALL_SECTIONS), rows: new Set() };
+  if (!needle) return { sections: new Set(SECTION_IDS), rows: new Set() };
   const sections = new Set<SectionId>();
   const rows = new Set<string>();
   for (const e of SETTINGS_INDEX) {

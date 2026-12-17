@@ -7,6 +7,8 @@ import { Group, Row, SaveMark, type SectionProps } from "./ui";
 const LONG_HINT =
   "Statuses are case-insensitive; a line also matches statuses that contain it (progress matches In Progress). Columns stay grouped as To Do, In Progress and Done in Jira; inside a group listed statuses come first, in this order.";
 
+const KEY_DELTA: Record<string, number> = { ArrowUp: -1, ArrowDown: 1 };
+
 export function move<T>(list: T[], from: number, to: number): T[] {
   if (
     from === to ||
@@ -30,8 +32,8 @@ export default function BoardSection({
 }: SectionProps) {
   const [list, setList] = useState(settings.status_order);
   const [draft, setDraft] = useState("");
-  const [drag, setDrag] = useState<number | null>(null);
-  const [over, setOver] = useState<number | null>(null);
+  // Row being dragged and the row it is over, set and cleared together.
+  const [drag, setDrag] = useState<{ from: number; over: number } | null>(null);
   const focusIdx = useRef<number | null>(null);
   const rows = useRef<(HTMLLIElement | null)[]>([]);
 
@@ -65,6 +67,13 @@ export default function BoardSection({
     if (next !== list) commit(next);
   };
 
+  const itemClass = (i: number) => {
+    if (!drag) return "bd-item";
+    if (drag.from === i) return "bd-item dragging";
+    if (drag.over !== i) return "bd-item";
+    return drag.from < i ? "bd-item over-below" : "bd-item over-above";
+  };
+
   return (
     <Group footer="Statuses stay grouped as To Do, In Progress and Done. Partial, case-insensitive match.">
       <Row id="board.order" label="Column order" highlight={highlight}>
@@ -94,42 +103,33 @@ export default function BoardSection({
               ref={(el) => {
                 rows.current[i] = el;
               }}
-              className={`bd-item${drag === i ? " dragging" : ""}${over === i && drag !== null && drag !== i ? (drag < i ? " over-below" : " over-above") : ""}`}
+              className={itemClass(i)}
               draggable
               // biome-ignore lint/a11y/noNoninteractiveTabindex: focusable row for Alt+Arrow keyboard reordering
               tabIndex={0}
               onDragStart={(e) => {
-                setDrag(i);
+                setDrag({ from: i, over: i });
                 e.dataTransfer?.setData("text/plain", s);
               }}
               onDragOver={(e) => {
                 e.preventDefault();
-                setOver(i);
+                setDrag((d) => d && { ...d, over: i });
               }}
               onDrop={(e) => {
                 e.preventDefault();
-                if (drag !== null) reorder(drag, i);
+                if (drag) reorder(drag.from, i);
                 setDrag(null);
-                setOver(null);
               }}
-              onDragEnd={() => {
-                setDrag(null);
-                setOver(null);
-              }}
+              onDragEnd={() => setDrag(null)}
               onKeyDown={(e) => {
                 if (!e.altKey) return;
-                const to =
-                  e.key === "ArrowUp"
-                    ? i - 1
-                    : e.key === "ArrowDown"
-                      ? i + 1
-                      : null;
-                if (to === null) return;
+                const delta = KEY_DELTA[e.key];
+                if (delta === undefined) return;
                 e.preventDefault();
-                if (to >= 0 && to < list.length) {
-                  focusIdx.current = to;
-                  reorder(i, to);
-                }
+                const next = move(list, i, i + delta);
+                if (next === list) return;
+                focusIdx.current = i + delta;
+                commit(next);
               }}
             >
               <span className="bd-grip" aria-hidden="true">

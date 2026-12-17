@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod config;
+pub mod description;
 pub mod jira;
 pub mod launch;
 pub mod sessions;

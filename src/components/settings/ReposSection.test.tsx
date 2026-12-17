@@ -17,6 +17,9 @@ const dialog = vi.hoisted(() => ({
 }));
 vi.mock("../../api", () => api);
 vi.mock("../../dialog", () => dialog);
+vi.mock("./CodeIndexPanel", () => ({
+  default: ({ root }: { root: string | null }) => <div>index panel {root}</div>,
+}));
 
 import ReposSection from "./ReposSection";
 
@@ -82,6 +85,11 @@ describe("ReposSection", () => {
     fireEvent.click(screen.getByText("Change…"));
     await waitFor(() => expect(dialog.pickFolder).toHaveBeenCalled());
     expect(api.setRepoRoot).not.toHaveBeenCalled();
+  });
+
+  it("shows the code index panel for the saved root", () => {
+    renderSection("/r");
+    expect(screen.getByText("index panel /r")).toBeTruthy();
   });
 
   it("picker failure shows in the save mark", async () => {

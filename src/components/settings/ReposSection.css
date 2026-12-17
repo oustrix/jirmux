@@ -27,3 +27,47 @@
   color: var(--muted);
   font-size: 12px;
 }
+.ci-panel {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+.ci-summary {
+  font-weight: 600;
+}
+.ci-ok {
+  color: var(--ok, #2e9e5b);
+}
+.ci-warn {
+  color: var(--warn, #c98a00);
+}
+.ci-info,
+.ci-muted {
+  color: var(--muted);
+}
+.ci-hint {
+  color: var(--muted);
+  padding-left: 18px;
+}
+.ci-cmd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  user-select: all;
+  -webkit-user-select: all;
+}
+.ci-missing {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ci-link {
+  background: none;
+  border: 0;
+  color: var(--accent);
+  cursor: pointer;
+  padding: 0;
+  font: inherit;
+}

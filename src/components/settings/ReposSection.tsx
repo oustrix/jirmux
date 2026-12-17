@@ -3,6 +3,7 @@ import { setRepoRoot } from "../../api";
 import { homeDir, pickFolder, tildify } from "../../dialog";
 import { toApiError } from "../../errors";
 import { useSerialSave } from "../../useSerialSave";
+import CodeIndexPanel from "./CodeIndexPanel";
 import "./ReposSection.css";
 import { Group, Row, SaveMark, type SectionProps } from "./ui";
 
@@ -102,6 +103,9 @@ export default function ReposSection({
       <Row id="repos.root" label="Repository root" highlight={highlight}>
         <RepoRootPicker {...picker} />
         <SaveMark {...mark} />
+      </Row>
+      <Row id="repos.index" label="Code index" highlight={highlight}>
+        <CodeIndexPanel root={settings.repo_root} />
       </Row>
     </Group>
   );

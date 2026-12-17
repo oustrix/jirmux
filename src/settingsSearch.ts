@@ -48,6 +48,12 @@ const SETTINGS_INDEX: SearchEntry[] = [
     keywords: ["repo", "git", "folder", "root", "worktree"],
   },
   {
+    id: "repos.index",
+    section: "repos",
+    title: "Code index",
+    keywords: ["codebase", "memory", "mcp", "index", "graph", "analysis"],
+  },
+  {
     id: "agent.env",
     section: "agent",
     title: "Environment variables",

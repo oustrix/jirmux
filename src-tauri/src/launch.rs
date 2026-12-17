@@ -5,7 +5,7 @@ use std::process::Command;
 
 const SESSION_NAME_MAX_CHARS: usize = 80;
 
-pub fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
@@ -20,7 +20,7 @@ fn guard(cwd: &Path) -> String {
 
 /// `export NAME='value'; ` for each env var. Invalid or zsh-reserved names
 /// (e.g. from a hand-edited config) are skipped, never inserted.
-fn exports(env: &BTreeMap<String, String>) -> String {
+pub(crate) fn exports(env: &BTreeMap<String, String>) -> String {
     env.iter()
         .filter(|(k, _)| config::valid_env_name(k))
         .map(|(k, v)| format!("export {k}={}; ", shell_quote(v)))

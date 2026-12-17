@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { getBoard, type Issue } from "./api";
 import Board from "./components/Board";
 import Onboarding from "./components/Onboarding";
@@ -22,13 +22,34 @@ export default function App() {
   });
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const showSettingsRef = useRef(showSettings);
+  showSettingsRef.current = showSettings;
   // Lives as long as the app: a Jira check outlives the settings screen.
   const [jira] = useState(createJiraStore);
+  // A Jira check that ended after settings closed: the board must follow
+  // what it persisted, and a failure is shown on the board until the next
+  // check or until settings open (where the Jira section shows it as well).
+  const [jiraFailure, setJiraFailure] = useState<string | null>(null);
+  useEffect(
+    () =>
+      jira.onSettled(({ persisted, error }) => {
+        if (showSettingsRef.current) return;
+        setJiraFailure(
+          error ? `Jira settings not saved: ${error.message}` : null,
+        );
+        if (persisted) refresh();
+      }),
+    [jira, refresh],
+  );
+  const openSettings = () => {
+    setJiraFailure(null);
+    setShowSettings(true);
+  };
   const updater = useUpdater();
   const summaries = useSessionSummaries(data?.issues.map((i) => i.key) ?? []);
   const onboarding = !data && error !== null && notConfigured(error);
   useSettingsShortcut(() => {
-    if (!onboarding) setShowSettings(true);
+    if (!onboarding) openSettings();
   });
 
   const closePanel = useCallback(() => setSelectedKey(null), []);
@@ -50,12 +71,13 @@ export default function App() {
     );
   }
   if (!data) {
+    const message = jiraFailure ?? error?.message;
     return (
       <div className="placeholder">
-        {error ? (
+        {message ? (
           <>
-            <span className="err-text">{error.message}</span>
-            <button type="button" onClick={() => setShowSettings(true)}>
+            <span className="err-text">{message}</span>
+            <button type="button" onClick={openSettings}>
               Settings
             </button>
           </>
@@ -69,7 +91,7 @@ export default function App() {
     <>
       <Board
         board={data}
-        error={error?.message ?? null}
+        error={jiraFailure ?? error?.message ?? null}
         summaries={summaries}
         lastOk={lastOk}
         selectedKey={selectedKey}

@@ -112,6 +112,10 @@ impl Store {
         std::fs::read_to_string(self.path(key, "md")).ok()
     }
 
+    pub fn result_path(&self, key: &str) -> PathBuf {
+        self.path(key, "md")
+    }
+
     pub fn has_result(&self, key: &str) -> bool {
         self.path(key, "md").is_file()
     }

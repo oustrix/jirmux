@@ -131,6 +131,10 @@ impl Runner {
     /// it `Queued`; the previous result's repositories and metrics stay
     /// until the run starts. A running key is only queued: its run's finish
     /// writes the state.
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
     pub fn enqueue(&self, env: &dyn Env, key: &str, front: bool) -> Result<(), String> {
         self.enqueue_seen(env, key, front, None)
     }

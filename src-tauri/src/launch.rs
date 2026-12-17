@@ -41,13 +41,18 @@ pub fn new_command(
     session_id: &str,
     name: &str,
     env: &BTreeMap<String, String>,
+    analysis_note: Option<&str>,
 ) -> String {
+    let note = analysis_note
+        .map(|n| format!(" --append-system-prompt {}", shell_quote(n)))
+        .unwrap_or_default();
     format!(
-        "{}{}exec claude --session-id {} -n {}",
+        "{}{}exec claude --session-id {} -n {}{}",
         exports(env),
         guard(cwd),
         shell_quote(session_id),
-        shell_quote(name)
+        shell_quote(name),
+        note
     )
 }
 
@@ -165,7 +170,8 @@ mod tests {
                 Path::new("/w"),
                 "u-1",
                 "ALFAIAAS-1 Удаление",
-                &BTreeMap::new()
+                &BTreeMap::new(),
+                None
             ),
             "command -v claude >/dev/null || { echo 'claude not found in PATH'; read; exit 1; }; cd '/w' || { echo 'Cannot cd into ''/w'; read; exit 1; }; exec claude --session-id 'u-1' -n 'ALFAIAAS-1 Удаление'"
         );
@@ -185,15 +191,46 @@ mod tests {
                 Path::new("/w"),
                 "u-1",
                 "n",
-                &env(&[("A", "1"), ("B", "x y")])
+                &env(&[("A", "1"), ("B", "x y")]),
+                None
             ),
             "export A='1'; export B='x y'; command -v claude >/dev/null || { echo 'claude not found in PATH'; read; exit 1; }; cd '/w' || { echo 'Cannot cd into ''/w'; read; exit 1; }; exec claude --session-id 'u-1' -n 'n'"
         );
     }
 
     #[test]
+    fn new_command_appends_analysis_note_quoted() {
+        let cmd = new_command(
+            Path::new("/w"),
+            "u",
+            "n",
+            &BTreeMap::new(),
+            Some("read /a/K's.md"),
+        );
+        assert!(
+            cmd.ends_with("-n 'n' --append-system-prompt 'read /a/K'\\''s.md'"),
+            "{cmd}"
+        );
+    }
+
+    #[test]
+    fn new_command_without_note_unchanged() {
+        let cmd = new_command(Path::new("/w"), "u", "n", &BTreeMap::new(), None);
+        assert!(
+            cmd.ends_with("exec claude --session-id 'u' -n 'n'"),
+            "{cmd}"
+        );
+    }
+
+    #[test]
     fn env_values_are_quoted() {
-        let cmd = new_command(Path::new("/w"), "u", "n", &env(&[("V", "it's $HOME\n")]));
+        let cmd = new_command(
+            Path::new("/w"),
+            "u",
+            "n",
+            &env(&[("V", "it's $HOME\n")]),
+            None,
+        );
         assert!(cmd.contains("export V='it'\\''s $HOME\n'; "), "{cmd}");
     }
 
@@ -204,6 +241,7 @@ mod tests {
             "u",
             "n",
             &env(&[("A B", "1"), ("OK", "2"), ("X;rm", "3"), ("status", "4")]),
+            None,
         );
         assert!(cmd.starts_with("export OK='2'; command -v claude"), "{cmd}");
     }

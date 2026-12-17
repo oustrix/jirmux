@@ -852,9 +852,16 @@ pub async fn create_worktree_and_start(
         let path = worktree::create(&repo, &plan, base.as_deref())?;
         let id = uuid::Uuid::new_v4().to_string();
         let env = lock(&st.config).agent_env.clone();
+        let note = crate::analysis::analysis_note(st.analysis.store(), &key);
         launch::launch(
             &key,
-            &launch::new_command(&path, &id, &launch::session_name(&key, &summary), &env),
+            &launch::new_command(
+                &path,
+                &id,
+                &launch::session_name(&key, &summary),
+                &env,
+                note.as_deref(),
+            ),
         )?;
         Ok(path.to_string_lossy().into_owned())
     })
@@ -873,9 +880,16 @@ pub async fn start_session(
         let dir = existing_worktree(&config::worktrees_root(), &key, &repo)?;
         let id = uuid::Uuid::new_v4().to_string();
         let env = lock(&st.config).agent_env.clone();
+        let note = crate::analysis::analysis_note(st.analysis.store(), &key);
         Ok(launch::launch(
             &key,
-            &launch::new_command(&dir, &id, &launch::session_name(&key, &summary), &env),
+            &launch::new_command(
+                &dir,
+                &id,
+                &launch::session_name(&key, &summary),
+                &env,
+                note.as_deref(),
+            ),
         )?)
     })
     .await

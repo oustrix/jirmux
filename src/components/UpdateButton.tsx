@@ -1,13 +1,13 @@
 import { formatVersion } from "../updater";
 import type { useUpdater } from "../useUpdater";
+import ErrorDot from "./ErrorDot";
 
 type Updater = ReturnType<typeof useUpdater>;
 
 export default function UpdateButton({ updater }: { updater: Updater }) {
-  const { version, state } = updater;
+  const { state } = updater;
   return (
     <>
-      {version && <span className="version">{formatVersion(version)}</span>}
       {state.kind === "available" && (
         <button type="button" className="update" onClick={updater.install}>
           Update to {formatVersion(state.version)}
@@ -20,7 +20,7 @@ export default function UpdateButton({ updater }: { updater: Updater }) {
       )}
       {state.kind === "error" && (
         <>
-          <span className="dot error" title={state.message} />
+          <ErrorDot message={state.message} />
           <button type="button" onClick={updater.check}>
             Retry
           </button>

@@ -99,6 +99,33 @@ button {
 .dot.error {
   background: var(--err);
 }
+.error-dot {
+  position: relative;
+  display: inline-flex;
+  padding: 4px;
+  cursor: help;
+}
+.error-tip {
+  display: none;
+  position: absolute;
+  top: 100%;
+  right: -8px;
+  z-index: 20;
+  width: max-content;
+  max-width: 360px;
+  padding: 6px 8px;
+  background: var(--card);
+  border: 1px solid var(--err);
+  border-radius: 6px;
+  box-shadow: 0 4px 12px rgb(0 0 0 / 0.25);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  cursor: text;
+}
+.error-dot:hover .error-tip {
+  display: block;
+}
 .columns {
   flex: 1;
   display: flex;

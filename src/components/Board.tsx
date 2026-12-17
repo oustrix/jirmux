@@ -1,7 +1,8 @@
 import type { Board as BoardData, Issue, SessionSummary } from "../api";
 import { toColumns } from "../board";
-import { hhmmss } from "../time";
+import { updatedAt } from "../time";
 import type { useUpdater } from "../useUpdater";
+import ErrorDot from "./ErrorDot";
 import TaskCard from "./TaskCard";
 import UpdateButton from "./UpdateButton";
 
@@ -22,9 +23,9 @@ export default function Board(p: Props) {
       <header className="topbar">
         <h1>{p.board.sprint?.name ?? "No active sprint"}</h1>
         <div className="topbar-right">
-          {p.error && <span className="dot error" title={p.error} />}
+          {p.error && <ErrorDot message={p.error} />}
           {p.lastOk && (
-            <span className="updated">updated {hhmmss(p.lastOk)}</span>
+            <span className="updated">updated {updatedAt(p.lastOk)}</span>
           )}
           <UpdateButton updater={p.updater} />
         </div>

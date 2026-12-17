@@ -1,7 +1,17 @@
 const LOCALE = "en-GB";
 
-export const hhmmss = (d: Date) =>
-  d.toLocaleTimeString(LOCALE, { hour12: false });
+const hhmmss = (d: Date) => d.toLocaleTimeString(LOCALE, { hour12: false });
+
+/** Time of day, prefixed with the date when it is not today. */
+export function updatedAt(d: Date, now: Date = new Date()): string {
+  if (d.toDateString() === now.toDateString()) return hhmmss(d);
+  const date = d.toLocaleDateString(LOCALE, {
+    day: "numeric",
+    month: "short",
+    ...(d.getFullYear() !== now.getFullYear() && { year: "numeric" }),
+  });
+  return `${date} ${hhmmss(d)}`;
+}
 
 export function relativeTime(
   iso: string | null,

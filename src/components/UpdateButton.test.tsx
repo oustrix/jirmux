@@ -15,9 +15,9 @@ describe("UpdateButton", () => {
       restart: vi.fn(),
     } as unknown as Parameters<typeof UpdateButton>[0]["updater"];
     const { container } = render(<UpdateButton updater={updater} />);
-    const dot = container.querySelector(".dot.error");
-    expect(dot).not.toBeNull();
-    expect(dot?.getAttribute("title")).toBe("network unreachable");
+    expect(container.querySelector(".dot.error")).not.toBeNull();
+    expect(screen.getByRole("tooltip").textContent).toBe("network unreachable");
+    expect(container.querySelector(".version")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(check).toHaveBeenCalledTimes(1);
   });

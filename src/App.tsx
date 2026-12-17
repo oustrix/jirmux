@@ -6,6 +6,7 @@ import SettingsScreen from "./components/settings/SettingsScreen";
 import TaskView from "./components/TaskView";
 import type { ApiError } from "./errors";
 import { createJiraStore } from "./jiraStore";
+import { useAnalysisStates } from "./useAnalysisStates";
 import { usePoll } from "./usePoll";
 import { useSessionSummaries } from "./useSessionSummaries";
 import { useSettingsShortcut } from "./useSettingsShortcut";
@@ -46,7 +47,9 @@ export default function App() {
     setShowSettings(true);
   };
   const updater = useUpdater();
-  const summaries = useSessionSummaries(data?.issues.map((i) => i.key) ?? []);
+  const keys = data?.issues.map((i) => i.key) ?? [];
+  const summaries = useSessionSummaries(keys);
+  const analyses = useAnalysisStates(keys);
   const onboarding = !data && error !== null && notConfigured(error);
   useSettingsShortcut(() => {
     if (!onboarding) openSettings();
@@ -107,6 +110,7 @@ export default function App() {
       board={data}
       error={boardError}
       summaries={summaries}
+      analyses={analyses}
       lastOk={lastOk}
       onSelect={selectIssue}
       updater={updater}

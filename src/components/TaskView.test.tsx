@@ -20,6 +20,9 @@ const api = vi.hoisted(() => ({
   resumeSession: vi.fn(),
   openInJira: vi.fn(),
   onSessionsChanged: vi.fn(),
+  getAnalysis: vi.fn(),
+  onAnalysisProgress: vi.fn(),
+  onAnalysisQueue: vi.fn(),
 }));
 vi.mock("../api", () => api);
 
@@ -32,6 +35,7 @@ const issue: Issue = {
   status_category: "indeterminate",
   issue_type: "Story",
   priority: "High",
+  updated: "",
   sprints: [],
 };
 const details: IssueDetails = {
@@ -96,6 +100,21 @@ describe("TaskView", () => {
     expect(screen.queryByText("Updated")).toBeNull();
     expect(screen.getByText("hi")).toBeTruthy();
     expect(api.getIssueDetails).toHaveBeenCalledWith("A-1");
+  });
+
+  it("has_analysis_tab", async () => {
+    api.getAnalysis.mockResolvedValue({
+      state: null,
+      html: null,
+      queue_position: null,
+      repo_root_set: true,
+      auto_enabled: true,
+    });
+    api.onAnalysisProgress.mockResolvedValue(() => {});
+    api.onAnalysisQueue.mockResolvedValue(() => {});
+    show({});
+    fireEvent.click(screen.getByRole("tab", { name: "Analysis" }));
+    expect(await screen.findByText("Not analysed yet")).toBeTruthy();
   });
 
   it("switches to Sessions", async () => {

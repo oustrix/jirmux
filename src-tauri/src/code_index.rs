@@ -52,10 +52,13 @@ pub struct CodeIndexStatus {
     pub indexing: bool,
 }
 
+/// One project of the code index.
 #[derive(Clone, Debug, PartialEq)]
-struct Project {
-    root_path: PathBuf,
-    branch: Option<String>,
+pub struct IndexedProject {
+    /// The name graph tools take as their `project` argument.
+    pub name: String,
+    pub root_path: PathBuf,
+    pub branch: Option<String>,
 }
 
 pub fn find_binary(path_var: &OsStr, home: &Path) -> Option<PathBuf> {
@@ -63,6 +66,16 @@ pub fn find_binary(path_var: &OsStr, home: &Path) -> Option<PathBuf> {
         .map(|d| d.join(BIN))
         .chain(std::iter::once(home.join(".local/bin").join(BIN)))
         .find(|p| is_executable(p))
+}
+
+/// `find_binary` with the app's PATH and home.
+pub fn find_binary_default() -> Option<PathBuf> {
+    find_binary(&config::augmented_path(), &config::home_dir())
+}
+
+/// Contents of `~/.claude.json`, empty when absent.
+pub fn read_claude_json(home: &Path) -> String {
+    std::fs::read_to_string(home.join(".claude.json")).unwrap_or_default()
 }
 
 fn is_executable(p: &Path) -> bool {
@@ -127,7 +140,7 @@ fn agents_installed(claude_dir: &Path) -> bool {
 
 /// One page of `cli list_projects --format json`: the projects and, when
 /// there are more, the offset of the next page.
-fn parse_projects_page(json: &str) -> Result<(Vec<Project>, Option<u64>), String> {
+fn parse_projects_page(json: &str) -> Result<(Vec<IndexedProject>, Option<u64>), String> {
     let v: Value =
         serde_json::from_str(json).map_err(|e| format!("Unexpected index listing: {e}"))?;
     let list = v
@@ -137,7 +150,8 @@ fn parse_projects_page(json: &str) -> Result<(Vec<Project>, Option<u64>), String
     let projects = list
         .iter()
         .filter_map(|p| {
-            Some(Project {
+            Some(IndexedProject {
+                name: p.get("name")?.as_str()?.to_string(),
                 root_path: PathBuf::from(p.get("root_path")?.as_str()?),
                 branch: p.get("branch").and_then(Value::as_str).map(String::from),
             })
@@ -152,10 +166,10 @@ fn parse_projects_page(json: &str) -> Result<(Vec<Project>, Option<u64>), String
 
 fn match_repos(
     repos: &[Repo],
-    projects: &[Project],
+    projects: &[IndexedProject],
     default_branch: impl Fn(&Path) -> Option<String> + Sync,
 ) -> Vec<RepoIndex> {
-    let by_path: HashMap<PathBuf, &Project> =
+    let by_path: HashMap<PathBuf, &IndexedProject> =
         projects.iter().map(|p| (canon(&p.root_path), p)).collect();
     // `default_branch` spawns git; one thread per repo keeps a big root quick.
     std::thread::scope(|scope| {
@@ -201,7 +215,7 @@ pub fn status(home: &Path, path_var: &OsStr, repos: &[Repo]) -> CodeIndexStatus 
         let daemon = scope.spawn(|| {
             run(&bin, &["daemon", "status"], Some(QUICK)).is_ok_and(|o| o.status.success())
         });
-        let projects = list_projects(&bin);
+        let projects = indexed_projects(&bin);
         (
             version.join().unwrap().unwrap_or_default(),
             daemon.join().unwrap(),
@@ -222,7 +236,7 @@ pub fn status(home: &Path, path_var: &OsStr, repos: &[Repo]) -> CodeIndexStatus 
             path: bin.to_string_lossy().into_owned(),
             version,
         }),
-        mcp: mcp_registered(&read(home.join(".claude.json"))),
+        mcp: mcp_registered(&read_claude_json(home)),
         skill: skill_installed(&claude_dir),
         agents: agents_installed(&claude_dir),
         hooks: hooks_installed(&read(claude_dir.join("settings.json"))),
@@ -236,7 +250,8 @@ pub fn status(home: &Path, path_var: &OsStr, repos: &[Repo]) -> CodeIndexStatus 
 const QUICK: Duration = Duration::from_secs(10);
 const PAGE: u64 = 500;
 
-fn list_projects(bin: &Path) -> Result<Vec<Project>, String> {
+/// Every project of the index, all pages.
+pub fn indexed_projects(bin: &Path) -> Result<Vec<IndexedProject>, String> {
     let mut all = Vec::new();
     let mut offset = 0;
     loop {
@@ -281,13 +296,17 @@ pub fn index_repo(bin: &Path, repo: &Path) -> Result<(), String> {
 
 /// The last non-empty line of stderr, or `fallback`.
 fn failure(out: &Output, fallback: &str) -> String {
-    String::from_utf8_lossy(&out.stderr)
+    last_line(&out.stderr).unwrap_or_else(|| fallback.to_string())
+}
+
+/// The last non-empty line of a process's output, trimmed.
+pub(crate) fn last_line(output: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(output)
         .lines()
         .rev()
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .unwrap_or(fallback)
-        .to_string()
+        .map(String::from)
 }
 
 /// Runs the tool with update checks off and the augmented PATH; kills it
@@ -438,11 +457,13 @@ pub(crate) mod tests {
         assert_eq!(
             ps,
             vec![
-                Project {
+                IndexedProject {
+                    name: "n".into(),
                     root_path: "/r/a".into(),
                     branch: Some("master".into())
                 },
-                Project {
+                IndexedProject {
+                    name: "m".into(),
                     root_path: "/r/b".into(),
                     branch: None
                 },
@@ -474,7 +495,8 @@ pub(crate) mod tests {
         let link = t.path().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         // The index stores the canonical path, the root is given via the link.
-        let projects = vec![Project {
+        let projects = vec![IndexedProject {
+            name: "a".into(),
             root_path: real.join("a").canonicalize().unwrap(),
             branch: Some("feature/X".into()),
         }];

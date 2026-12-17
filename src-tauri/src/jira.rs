@@ -23,6 +23,8 @@ pub struct Issue {
     pub status_category: String,
     pub issue_type: String,
     pub priority: Option<String>,
+    /// Jira's `updated` timestamp as is.
+    pub updated: String,
     pub sprints: Vec<Sprint>,
 }
 
@@ -41,6 +43,35 @@ pub struct Board {
 pub struct EpicRef {
     pub key: String,
     pub summary: Option<String>,
+}
+
+/// A task as the analysis agent sees it. Internal: never sent to the UI.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskContext {
+    pub key: String,
+    pub summary: String,
+    /// Jira wiki markup as written; empty when there is none.
+    pub description: String,
+    pub issue_type: String,
+    pub status: String,
+    pub status_category: String,
+    pub epic: Option<EpicRef>,
+    pub links: Vec<LinkedIssue>,
+    pub epic_siblings: Vec<IssueRef>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkedIssue {
+    /// The link type's name seen from this task ("blocks", "is blocked by").
+    pub relation: String,
+    pub key: String,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct IssueRef {
+    pub key: String,
+    pub summary: String,
 }
 
 /// What the task view shows beyond the board's `Issue`; `due_date` is
@@ -106,6 +137,30 @@ struct FieldIds {
     sprint: String,
     epic_link: Option<String>,
     story_points: Option<String>,
+}
+
+fn check_key(key: &str) -> Result<(), JiraError> {
+    if key.is_empty()
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(JiraError::Parse(format!("invalid issue key: {key}")));
+    }
+    Ok(())
+}
+
+/// A string field's text; empty when absent.
+fn text(v: &serde_json::Value) -> String {
+    v.as_str().unwrap_or("").to_string()
+}
+
+/// The key in the task's Epic Link field, when the field exists and is set.
+fn epic_key(ids: &FieldIds, fields: &serde_json::Value) -> Option<String> {
+    ids.epic_link
+        .as_deref()
+        .and_then(|id| fields[id].as_str())
+        .and_then(opt_clean)
 }
 
 fn opt_clean(s: &str) -> Option<String> {
@@ -520,14 +575,15 @@ impl JiraClient {
         Some(summary)
     }
 
-    pub async fn fetch_issue_details(&self, key: &str) -> Result<IssueDetails, JiraError> {
-        if key.is_empty()
-            || !key
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            return Err(JiraError::Parse(format!("invalid issue key: {key}")));
+    async fn epic_ref(&self, key: String) -> EpicRef {
+        EpicRef {
+            summary: self.epic_summary(&key).await,
+            key,
         }
+    }
+
+    pub async fn fetch_issue_details(&self, key: &str) -> Result<IssueDetails, JiraError> {
+        check_key(key)?;
         let ids = self.field_ids().await?;
         let mut fields = String::from("assignee,reporter,labels,components,duedate,description");
         for id in [&ids.story_points, &ids.epic_link].into_iter().flatten() {
@@ -549,17 +605,9 @@ impl JiraClient {
                 .filter_map(|x| x.as_str().map(String::from))
                 .collect()
         };
-        let epic_key = ids
-            .epic_link
-            .as_deref()
-            .and_then(|id| f[id].as_str())
-            .and_then(opt_clean);
-        let epic = match epic_key {
+        let epic = match epic_key(&ids, f) {
             None => None,
-            Some(k) => Some(EpicRef {
-                summary: self.epic_summary(&k).await,
-                key: k,
-            }),
+            Some(k) => Some(self.epic_ref(k).await),
         };
         let description_html = match it["renderedFields"]["description"].as_str() {
             Some(h) if !h.trim().is_empty() => Some(self.render_description(h).await),
@@ -582,24 +630,111 @@ impl JiraClient {
         })
     }
 
+    /// Everything the analysis needs from Jira: the task's own fields, its
+    /// links, its epic and the epic's other tasks. The siblings are a
+    /// nice-to-have: a failed search leaves them empty.
+    pub async fn fetch_task_context(&self, key: &str) -> Result<TaskContext, JiraError> {
+        check_key(key)?;
+        let ids = self.field_ids().await?;
+        let mut fields = String::from("summary,description,issuetype,status,issuelinks");
+        if let Some(id) = &ids.epic_link {
+            fields.push(',');
+            fields.push_str(id);
+        }
+        let issues = self
+            .search(&format!("key = \"{key}\""), &fields, None)
+            .await?;
+        let it = issues
+            .first()
+            .ok_or_else(|| JiraError::Parse("issue not found".into()))?;
+        let f = &it["fields"];
+        let links = f["issuelinks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| {
+                let (relation, other) =
+                    match (l["outwardIssue"].is_object(), l["inwardIssue"].is_object()) {
+                        (true, _) => (&l["type"]["outward"], &l["outwardIssue"]),
+                        (_, true) => (&l["type"]["inward"], &l["inwardIssue"]),
+                        _ => return None,
+                    };
+                Some(LinkedIssue {
+                    relation: text(relation),
+                    key: other["key"].as_str()?.to_string(),
+                    summary: text(&other["fields"]["summary"]),
+                })
+            })
+            .collect();
+        let (epic, epic_siblings) = match epic_key(&ids, f) {
+            None => (None, Vec::new()),
+            Some(k) => {
+                let siblings_jql = format!("\"Epic Link\" = {k} AND key != {key}");
+                let (siblings, epic) = futures_util::future::join(
+                    self.search(&siblings_jql, "summary", None),
+                    self.epic_ref(k),
+                )
+                .await;
+                let siblings = siblings
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|i| {
+                        Some(IssueRef {
+                            key: i["key"].as_str()?.to_string(),
+                            summary: text(&i["fields"]["summary"]),
+                        })
+                    })
+                    .collect();
+                (Some(epic), siblings)
+            }
+        };
+        Ok(TaskContext {
+            key: key.to_string(),
+            summary: text(&f["summary"]),
+            description: text(&f["description"]),
+            issue_type: text(&f["issuetype"]["name"]),
+            status: text(&f["status"]["name"]),
+            status_category: text(&f["status"]["statusCategory"]["key"]),
+            epic,
+            links,
+            epic_siblings,
+        })
+    }
+
+    /// The task's summary and description (wiki markup as written), the
+    /// text its analysis hash covers.
+    pub async fn fetch_summary_description(
+        &self,
+        key: &str,
+    ) -> Result<(String, String), JiraError> {
+        check_key(key)?;
+        let issues = self
+            .search(&format!("key = \"{key}\""), "summary,description", None)
+            .await?;
+        let f = &issues
+            .first()
+            .ok_or_else(|| JiraError::Parse("issue not found".into()))?["fields"];
+        Ok((text(&f["summary"]), text(&f["description"])))
+    }
+
     pub async fn fetch_board(&self) -> Result<Board, JiraError> {
         let sf = self.field_ids().await?.sprint;
-        let fields = format!("summary,status,issuetype,priority,{sf}");
+        let fields = format!("summary,status,issuetype,priority,updated,{sf}");
         let raw = self.search(JQL, &fields, None).await?;
         let mut issues = Vec::with_capacity(raw.len());
         for it in &raw {
             let f = &it["fields"];
-            let s = |p: &serde_json::Value| p.as_str().unwrap_or("").to_string();
             issues.push(Issue {
                 key: it["key"]
                     .as_str()
                     .ok_or_else(|| JiraError::Parse("missing key".into()))?
                     .to_string(),
-                summary: s(&f["summary"]),
-                status: s(&f["status"]["name"]),
-                status_category: s(&f["status"]["statusCategory"]["key"]),
-                issue_type: s(&f["issuetype"]["name"]),
+                summary: text(&f["summary"]),
+                status: text(&f["status"]["name"]),
+                status_category: text(&f["status"]["statusCategory"]["key"]),
+                issue_type: text(&f["issuetype"]["name"]),
                 priority: f["priority"]["name"].as_str().and_then(opt_clean),
+                updated: text(&f["updated"]),
                 sprints: parse_sprint_value(&f[sf.as_str()]),
             });
         }
@@ -996,6 +1131,7 @@ mod tests {
             status_category: "new".into(),
             issue_type: "Task".into(),
             priority: None,
+            updated: String::new(),
             sprints,
         }
     }
@@ -1112,6 +1248,185 @@ mod tests {
             error_chain(&e),
             "error sending request: invalid peer certificate: UnknownIssuer"
         );
+    }
+
+    #[tokio::test]
+    async fn board_carries_updated() {
+        let server = MockServer::start().await;
+        mock_field(&server).await;
+        Mock::given(method("GET")).and(path("/rest/api/2/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"issues":[{
+                "key":"A-1",
+                "fields":{
+                    "summary":"s",
+                    "updated":"2026-12-17T10:00:00.000+0300",
+                    "status":{"name":"Open","statusCategory":{"key":"new"}},
+                    "issuetype":{"name":"Task"},
+                    "customfield_10020":["x.Sprint@1[id=12,rapidViewId=3,state=ACTIVE,name=Sprint 42,startDate=2026-12-01T10:00:00.000+03:00,endDate=<null>]"]
+                }}]})))
+            .mount(&server).await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let b = c.fetch_board().await.unwrap();
+        assert_eq!(b.issues[0].updated, "2026-12-17T10:00:00.000+0300");
+        let reqs = server.received_requests().await.unwrap();
+        let search = reqs
+            .iter()
+            .find(|r| r.url.path() == "/rest/api/2/search")
+            .unwrap();
+        let fields = search
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "fields")
+            .unwrap()
+            .1
+            .to_string();
+        assert!(fields.split(',').any(|f| f == "updated"), "{fields}");
+    }
+
+    fn ctx_issue(extra: serde_json::Value) -> serde_json::Value {
+        let mut fields = json!({
+            "summary":"Do it",
+            "description":"h1. Goal\nwiki",
+            "status":{"name":"In Progress","statusCategory":{"key":"indeterminate"}},
+            "issuetype":{"name":"Story"},
+            "issuelinks":[
+                {"type":{"outward":"blocks","inward":"is blocked by"},
+                 "outwardIssue":{"key":"A-2","fields":{"summary":"S2"}}},
+                {"type":{"outward":"blocks","inward":"is blocked by"},
+                 "inwardIssue":{"key":"A-3","fields":{"summary":"S3"}}}
+            ]
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            fields[k] = v.clone();
+        }
+        json!({"issues":[{"key":"A-1","fields":fields}]})
+    }
+
+    async fn mock_search(server: &MockServer, jql: &str, body: serde_json::Value) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/search"))
+            .and(query_param("jql", jql))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn task_context_reads_links_epic_and_siblings() {
+        let server = MockServer::start().await;
+        mock_fields_full(&server).await;
+        mock_search(
+            &server,
+            "key = \"A-1\"",
+            ctx_issue(json!({"customfield_10008":"E-1"})),
+        )
+        .await;
+        mock_search(
+            &server,
+            "key = \"E-1\"",
+            json!({"issues":[{"key":"E-1","fields":{"summary":"Epic"}}]}),
+        )
+        .await;
+        mock_search(
+            &server,
+            "\"Epic Link\" = E-1 AND key != A-1",
+            json!({"issues":[{"key":"A-5","fields":{"summary":"S5"}}]}),
+        )
+        .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let t = c.fetch_task_context("A-1").await.unwrap();
+        assert_eq!(t.key, "A-1");
+        assert_eq!(t.summary, "Do it");
+        assert_eq!(t.description, "h1. Goal\nwiki");
+        assert_eq!(t.issue_type, "Story");
+        assert_eq!(t.status, "In Progress");
+        assert_eq!(t.status_category, "indeterminate");
+        let link = |r: &str, k: &str, s: &str| LinkedIssue {
+            relation: r.into(),
+            key: k.into(),
+            summary: s.into(),
+        };
+        assert_eq!(
+            t.links,
+            vec![
+                link("blocks", "A-2", "S2"),
+                link("is blocked by", "A-3", "S3")
+            ]
+        );
+        assert_eq!(
+            t.epic,
+            Some(EpicRef {
+                key: "E-1".into(),
+                summary: Some("Epic".into())
+            })
+        );
+        assert_eq!(
+            t.epic_siblings,
+            vec![IssueRef {
+                key: "A-5".into(),
+                summary: "S5".into()
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn task_context_without_epic_skips_siblings_search() {
+        let server = MockServer::start().await;
+        mock_fields_full(&server).await;
+        mock_search(
+            &server,
+            "key = \"A-1\"",
+            ctx_issue(json!({"description":null})),
+        )
+        .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let t = c.fetch_task_context("A-1").await.unwrap();
+        assert_eq!(t.epic, None);
+        assert!(t.epic_siblings.is_empty());
+        assert_eq!(t.description, "");
+        // Field list and one search only.
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn task_context_survives_a_failed_siblings_search() {
+        let server = MockServer::start().await;
+        mock_fields_full(&server).await;
+        mock_search(
+            &server,
+            "key = \"A-1\"",
+            ctx_issue(json!({"customfield_10008":"E-1"})),
+        )
+        .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let t = c.fetch_task_context("A-1").await.unwrap();
+        assert!(t.epic_siblings.is_empty());
+        assert_eq!(t.epic.unwrap().key, "E-1");
+    }
+
+    #[tokio::test]
+    async fn summary_description_asks_only_for_the_hashed_text() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/search"))
+            .and(query_param("jql", "key = \"A-1\""))
+            .and(query_param("fields", "summary,description"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ctx_issue(json!({}))))
+            .mount(&server)
+            .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let (summary, description) = c.fetch_summary_description("A-1").await.unwrap();
+        assert_eq!(summary, "Do it");
+        assert_eq!(description, "h1. Goal\nwiki");
+        assert!(c.fetch_summary_description("A-1\" OR x").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn task_context_rejects_bad_key() {
+        let server = MockServer::start().await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        assert!(c.fetch_task_context("A-1\" OR x").await.is_err());
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

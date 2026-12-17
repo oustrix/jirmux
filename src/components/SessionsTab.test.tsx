@@ -30,6 +30,7 @@ const issue: Issue = {
   status_category: "indeterminate",
   issue_type: "Task",
   priority: null,
+  updated: "",
   sprints: [],
 };
 const repo = { name: "repo", path: "/src/repo" };

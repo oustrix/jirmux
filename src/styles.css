@@ -750,3 +750,63 @@ button {
 .tab-pad .error-banner {
   margin: 0;
 }
+
+/* Analysis tab */
+.analysis-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 16px 24px 0;
+}
+.analysis-title {
+  font-weight: 600;
+}
+.analysis-status {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 24px;
+}
+.analysis-status.failed {
+  color: var(--err);
+}
+.analysis-mark {
+  padding: 2px 24px;
+  font-size: 13px;
+  color: var(--muted, inherit);
+}
+.analysis-mark.warn {
+  color: var(--warn);
+}
+.analysis-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-left: 6px;
+  border-radius: 50%;
+  vertical-align: middle;
+  background: var(--muted);
+}
+.analysis-dot.queued {
+  background: transparent;
+  border: 1px solid var(--muted);
+}
+.analysis-dot.running {
+  background: var(--accent);
+  animation: analysis-pulse 1.2s ease-in-out infinite;
+}
+.analysis-dot.done {
+  background: var(--ok);
+}
+.analysis-dot.failed {
+  background: var(--err);
+}
+.analysis-dot.outdated {
+  background: var(--warn);
+}
+@keyframes analysis-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}

@@ -19,6 +19,11 @@ pub enum Seen {
     NeedHash,
 }
 
+/// The user's Cancel: nothing but a manual run starts the task again.
+fn user_cancelled(s: &AnalysisState) -> bool {
+    s.status == Status::Cancelled && s.cancelled_by_user
+}
+
 /// A run that ended without ever producing a result, for a reason other
 /// than the user's Cancel: it failed, or its task left the board.
 pub fn retryable(s: &AnalysisState) -> bool {
@@ -70,13 +75,14 @@ pub fn on_hash(
         state.outdated = false;
         state.pending_hash = None;
         state.pending_since = None;
-    } else if status_category == "new" {
+    } else if status_category == "new" && !user_cancelled(state) {
         if state.pending_hash.as_deref() != Some(hash) {
             state.pending_hash = Some(hash.to_string());
             state.pending_since = Some(now);
         }
     } else {
-        // Without an analysis there is nothing to be out of date.
+        // Not re-run on its own (in progress, or cancelled by the user): an
+        // earlier result is out of date; without one there is nothing to be.
         state.outdated = state.task_hash.is_some();
         state.pending_hash = None;
         state.pending_since = None;
@@ -87,7 +93,9 @@ pub fn due(state: &AnalysisState, now: i64, debounce_min: u64) -> bool {
     let Some(since) = state.pending_since else {
         return false;
     };
-    !state.is_active() && since.saturating_add((debounce_min as i64).saturating_mul(60)) <= now
+    !state.is_active()
+        && !user_cancelled(state)
+        && since.saturating_add((debounce_min as i64).saturating_mul(60)) <= now
 }
 
 #[cfg(test)]
@@ -229,6 +237,37 @@ mod tests {
         on_hash(&mut s, "indeterminate", "u2", "h2", 1000);
         assert!(!s.outdated);
         assert_eq!(s.seen_updated.as_deref(), Some("u2"));
+    }
+
+    #[test]
+    fn user_cancel_waits_for_a_manual_run() {
+        let by_board = |hash: Option<&str>| AnalysisState {
+            task_hash: hash.map(String::from),
+            ..st(Status::Cancelled)
+        };
+        let by_user = |hash| AnalysisState {
+            cancelled_by_user: true,
+            ..by_board(hash)
+        };
+        // A To Do edit starts the debounce only after the board's cancel.
+        for hash in [None, Some("old")] {
+            let mut s = by_board(hash);
+            on_hash(&mut s, "new", "u2", "h2", 1000);
+            assert_eq!(s.pending_since, Some(1000), "{hash:?}");
+            assert!(due(&s, 1600, 10), "{hash:?}");
+
+            let mut s = by_user(hash);
+            on_hash(&mut s, "new", "u2", "h2", 1000);
+            assert_eq!(s.seen_updated.as_deref(), Some("u2"));
+            assert_eq!((s.pending_hash, s.pending_since), (None, None), "{hash:?}");
+            // An earlier result is only out of date.
+            assert_eq!(s.outdated, hash.is_some(), "{hash:?}");
+        }
+        // A debounce started before the user's Cancel never comes due.
+        let mut s = by_user(None);
+        s.pending_hash = Some("h2".into());
+        s.pending_since = Some(1000);
+        assert!(!due(&s, 5000, 10));
     }
 
     #[test]

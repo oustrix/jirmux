@@ -301,8 +301,8 @@ impl Runner {
     }
 
     /// The user's Cancel: takes `key` out of the queue and cancels its run,
-    /// if any. The board does not retry it (`schedule::retryable`); only a
-    /// manual run or a To Do edit (after the debounce) runs it again.
+    /// if any. Only a manual run starts it again: neither the board's retry
+    /// (`schedule::retryable`) nor a To Do edit (`schedule::on_hash`, `due`).
     pub fn cancel(&self, env: &dyn Env, key: &str) -> Result<(), String> {
         self.cancel_as(env, key, CancelReason::User)
     }
@@ -1383,6 +1383,40 @@ mod tests {
         w.runner.observe(&board, w.deps());
         assert!(w.idle());
         assert_eq!(w.fake.calls().len(), 2);
+    }
+
+    #[test]
+    fn user_cancelled_todo_waits_for_a_manual_run() {
+        let w = world(true);
+        w.save(AnalysisState {
+            key: "K-1".into(),
+            status: Status::Cancelled,
+            cancelled_by_user: true,
+            seen_updated: Some("u1".into()),
+            ..Default::default()
+        });
+        // No edit: neither the boards nor a restart queue it.
+        let board = [issue("K-1", "new", "u1")];
+        w.runner.observe(&board, w.deps());
+        w.runner.startup(w.deps());
+        w.runner.observe(&board, w.deps());
+        assert!(w.idle());
+        // A Jira edit, then the debounce passes: still not queued.
+        let board = [issue("K-1", "new", "u2")];
+        w.runner.observe(&board, w.deps());
+        let mut st = w.state("K-1").unwrap();
+        assert_eq!(st.seen_updated.as_deref(), Some("u2"));
+        st.pending_hash = Some("h".into());
+        st.pending_since = Some(now() - 3600);
+        w.save(st);
+        w.runner.observe(&board, w.deps());
+        w.runner.observe(&[issue("K-1", "new", "u3")], w.deps());
+        assert!(w.idle());
+        assert_eq!(w.status("K-1"), Some(Status::Cancelled));
+        assert!(w.fake.calls().is_empty());
+        // The user's Run does.
+        w.runner.run_now(w.deps(), "K-1").unwrap();
+        wait_until("done", || w.status("K-1") == Some(Status::Done) && w.idle());
     }
 
     #[test]

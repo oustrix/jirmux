@@ -82,7 +82,8 @@ describe("App", () => {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(10_500);
       });
-      expect(api.getBoard.mock.calls.length).toBeGreaterThan(1);
+      // Polling pauses on not_configured: the board cannot cut it short.
+      expect(api.getBoard).toHaveBeenCalledTimes(1);
       expect(screen.getByText("Connect to Jira")).toBeTruthy();
     } finally {
       vi.useRealTimers();

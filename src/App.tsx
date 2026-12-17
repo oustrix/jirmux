@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useState } from "react";
 import { getBoard, type Issue } from "./api";
 import Board from "./components/Board";
 import Onboarding from "./components/Onboarding";
@@ -11,48 +11,29 @@ import { useSettingsShortcut } from "./useSettingsShortcut";
 import { useUpdater } from "./useUpdater";
 import "./styles.css";
 
+const notConfigured = (e: ApiError) => e.code === "not_configured";
+
 export default function App() {
-  const { data, error, lastOk, refresh } = usePoll(getBoard, 10_000);
+  // Polling pauses on `not_configured`: only onboarding's refresh can end it,
+  // so the wizard stays up until onDone even after Connect.
+  const { data, error, lastOk, refresh } = usePoll(getBoard, 10_000, {
+    pauseOn: notConfigured,
+  });
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
-  // Set the first time `not_configured` is seen and kept until onboarding is
-  // done, so polling that already returns data cannot cut it short.
-  const [onboarding, setOnboarding] = useState(false);
-  // The poll error seen when onboarding finished: it is stale until the
-  // refresh started then answers, so the board shows Loading meanwhile.
-  const [doneWith, setDoneWith] = useState<ApiError | null>(null);
   const updater = useUpdater();
   const summaries = useSessionSummaries(data?.issues.map((i) => i.key) ?? []);
-  const stale = error !== null && error === doneWith;
-  const notConfigured = !data && error?.code === "not_configured" && !stale;
-  useEffect(() => {
-    if (notConfigured) setOnboarding(true);
-  }, [notConfigured]);
-  const needsOnboarding = onboarding || notConfigured;
-  const needsOnboardingRef = useRef(needsOnboarding);
-  needsOnboardingRef.current = needsOnboarding;
-  useSettingsShortcut(
-    useCallback(() => {
-      if (!needsOnboardingRef.current) setShowSettings(true);
-    }, []),
-  );
+  const onboarding = !data && error !== null && notConfigured(error);
+  useSettingsShortcut(() => {
+    if (!onboarding) setShowSettings(true);
+  });
 
   const closePanel = useCallback(() => setSelectedKey(null), []);
   const selectIssue = useCallback((i: Issue) => setSelectedKey(i.key), []);
   // Derived: the panel disappears by itself when the issue leaves the sprint.
   const selected = data?.issues.find((i) => i.key === selectedKey) ?? null;
 
-  if (needsOnboarding) {
-    return (
-      <Onboarding
-        onDone={() => {
-          setDoneWith(error);
-          setOnboarding(false);
-          refresh();
-        }}
-      />
-    );
-  }
+  if (onboarding) return <Onboarding onDone={refresh} />;
   if (showSettings) {
     return (
       <SettingsScreen
@@ -67,7 +48,7 @@ export default function App() {
   if (!data) {
     return (
       <div className="placeholder">
-        {error && !stale ? (
+        {error ? (
           <>
             <span className="err-text">{error.message}</span>
             <button type="button" onClick={() => setShowSettings(true)}>

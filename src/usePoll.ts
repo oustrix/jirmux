@@ -1,9 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { type ApiError, toApiError } from "./errors";
 
+/**
+ * Calls `fn` now and every `intervalMs`, one request at a time; a failure
+ * keeps the last data. While the current error matches `pauseOn`, interval
+ * requests are skipped: such an error only goes away through `refresh()`.
+ * `refresh()` clears the current error and makes sure the next answer applied
+ * comes from a request started after the call: an answer already in flight is
+ * dropped and a new request follows it.
+ */
 export function usePoll<T>(
   fn: () => Promise<T>,
   intervalMs: number,
+  { pauseOn }: { pauseOn?: (e: ApiError) => boolean } = {},
 ): {
   data: T | null;
   error: ApiError | null;
@@ -11,39 +20,74 @@ export function usePoll<T>(
   refresh: () => void;
 } {
   const [data, setData] = useState<T | null>(null);
-  const [error, setError] = useState<ApiError | null>(null);
+  const [error, setErrorState] = useState<ApiError | null>(null);
+  const errorRef = useRef<ApiError | null>(null);
+  const setError = useCallback((e: ApiError | null) => {
+    errorRef.current = e;
+    setErrorState(e);
+  }, []);
+  const pauseOnRef = useRef(pauseOn);
+  pauseOnRef.current = pauseOn;
   const [lastOk, setLastOk] = useState<Date | null>(null);
   const fnRef = useRef(fn);
   fnRef.current = fn;
   const inFlight = useRef(false);
+  // Bumped by refresh(): answers to requests started earlier are dropped.
+  const gen = useRef(0);
+  const again = useRef(false);
   const alive = useRef(true);
 
   const run = useCallback(async () => {
     if (inFlight.current) return;
     inFlight.current = true;
     try {
-      const result = await fnRef.current();
-      if (!alive.current) return;
-      setData(result);
-      setError(null);
-      setLastOk(new Date());
-    } catch (e) {
-      if (!alive.current) return;
-      setError(toApiError(e));
+      do {
+        again.current = false;
+        const g = gen.current;
+        let result: { ok: true; v: T } | { ok: false; e: ApiError };
+        try {
+          result = { ok: true, v: await fnRef.current() };
+        } catch (e) {
+          result = { ok: false, e: toApiError(e) };
+        }
+        if (!alive.current) return;
+        if (g !== gen.current) continue;
+        if (result.ok) {
+          setData(result.v);
+          setError(null);
+          setLastOk(new Date());
+        } else {
+          setError(result.e);
+        }
+      } while (again.current);
     } finally {
       inFlight.current = false;
     }
-  }, []);
+  }, [setError]);
 
   useEffect(() => {
     alive.current = true;
-    void run();
-    const id = setInterval(() => void run(), intervalMs);
     return () => {
       alive.current = false;
-      clearInterval(id);
     };
+  }, []);
+
+  useEffect(() => {
+    void run();
+    const id = setInterval(() => {
+      const e = errorRef.current;
+      if (e && pauseOnRef.current?.(e)) return;
+      void run();
+    }, intervalMs);
+    return () => clearInterval(id);
   }, [run, intervalMs]);
 
-  return { data, error, lastOk, refresh: () => void run() };
+  const refresh = useCallback(() => {
+    gen.current++;
+    again.current = true;
+    setError(null);
+    void run();
+  }, [run, setError]);
+
+  return { data, error, lastOk, refresh };
 }

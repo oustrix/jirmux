@@ -4,7 +4,7 @@ import type { EpicRef } from "./EpicRef";
 /**
  * Everything the task view shows; `due_date` is `YYYY-MM-DD`.
  */
-export type IssueDetails = { key: string, summary: string, status: string, status_category: string, issue_type: string, priority: string | null, assignee: string | null, reporter: string | null, story_points: number | null, epic: EpicRef | null, labels: Array<string>, components: Array<string>, due_date: string | null, 
+export type IssueDetails = { summary: string, status: string, issue_type: string, priority: string | null, assignee: string | null, reporter: string | null, story_points: number | null, epic: EpicRef | null, labels: Array<string>, components: Array<string>, due_date: string | null, 
 /**
  * Cleaned HTML; `None` when the issue has no description.
  */

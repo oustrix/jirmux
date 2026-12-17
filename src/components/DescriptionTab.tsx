@@ -1,14 +1,13 @@
 import { type MouseEvent, useLayoutEffect, useRef, useState } from "react";
 import { type IssueDetails, openUrl } from "../api";
 import { type ApiError, toApiError } from "../errors";
+import ErrorBanner from "./ErrorBanner";
 
 interface Props {
   details: IssueDetails | null;
   error: ApiError | null;
   onRetry: () => void;
 }
-
-const EXTERNAL = /^(https?:|mailto:)/i;
 
 /** The issue description as Jira renders it; the backend has cleaned the HTML. */
 export default function DescriptionTab({ details, error, onRetry }: Props) {
@@ -31,8 +30,9 @@ export default function DescriptionTab({ details, error, onRetry }: Props) {
     const a = (e.target as Element).closest("a");
     if (!a) return;
     e.preventDefault();
-    const href = a.getAttribute("href") ?? "";
-    if (!EXTERNAL.test(href)) return;
+    // The backend allows only http(s)/mailto links and checks again on open.
+    const href = a.getAttribute("href");
+    if (!href || href.startsWith("#")) return;
     setLinkError(null);
     openUrl(href).catch((err) => setLinkError(toApiError(err).message));
   };
@@ -41,10 +41,8 @@ export default function DescriptionTab({ details, error, onRetry }: Props) {
     if (!error) return <div className="tab-pad muted">Loading…</div>;
     return (
       <div className="tab-pad">
-        <div className="task-error" role="alert">
-          <span>{error.message}</span>
-        </div>
-        <button type="button" className="retry" onClick={onRetry}>
+        <ErrorBanner message={error.message} />
+        <button type="button" onClick={onRetry}>
           Retry
         </button>
       </div>
@@ -54,9 +52,7 @@ export default function DescriptionTab({ details, error, onRetry }: Props) {
   return (
     <>
       {linkError && (
-        <div className="task-error" role="alert">
-          <span>{linkError}</span>
-        </div>
+        <ErrorBanner message={linkError} onDismiss={() => setLinkError(null)} />
       )}
       {/* biome-ignore lint/a11y/useKeyWithClickEvents lint/a11y/noStaticElementInteractions: delegated clicks on links inside the HTML */}
       <div

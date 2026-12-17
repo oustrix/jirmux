@@ -573,10 +573,7 @@ pub async fn resume_session(
 #[tauri::command]
 pub async fn open_in_jira(app: AppHandle, state: Shared<'_>, key: String) -> Result<(), CmdError> {
     let url = jira_browse_url(&lock(&state.config).jira_url, &key)?;
-    Ok(app
-        .opener()
-        .open_url(url, None::<&str>)
-        .map_err(|e| e.to_string())?)
+    open_external(&app, url)
 }
 
 #[tauri::command]
@@ -584,6 +581,10 @@ pub async fn open_url(app: AppHandle, url: String) -> Result<(), CmdError> {
     if !open_url_scheme_allowed(&url) {
         return Err("Unsupported link".to_string().into());
     }
+    open_external(&app, url)
+}
+
+fn open_external(app: &AppHandle, url: String) -> Result<(), CmdError> {
     Ok(app
         .opener()
         .open_url(url, None::<&str>)

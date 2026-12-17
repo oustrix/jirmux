@@ -6,7 +6,6 @@ import {
   planWorktree,
   type Repo,
   type RepoSessions,
-  refreshSessions,
   resumeSession,
   startSession,
   type WorktreePlan,
@@ -16,6 +15,7 @@ import { pushRecent } from "../recentRepos";
 import { relativeTime } from "../time";
 import { useSessionsChanged } from "../useSessionsChanged";
 import ConfirmWorktree from "./ConfirmWorktree";
+import ErrorBanner from "./ErrorBanner";
 import RepoPicker from "./RepoPicker";
 
 interface Props {
@@ -59,12 +59,7 @@ export default function SessionsTab({ issue }: Props) {
       );
   }, [key]);
 
-  useEffect(() => {
-    // Explicit rescan on open; the watcher keeps the index fresh afterwards.
-    refreshSessions()
-      .catch(() => {})
-      .finally(load);
-  }, [load]);
+  useEffect(load, [load]);
   useSessionsChanged(load);
 
   // Escape closes an open dialog here; otherwise it is left to TaskView
@@ -140,18 +135,9 @@ export default function SessionsTab({ issue }: Props) {
   const showPicker = groups !== null && (groups.length === 0 || picking);
 
   return (
-    <div className="sessions-tab">
+    <>
       {error && (
-        <div className="task-error" role="alert">
-          <span>{error}</span>
-          <button
-            type="button"
-            aria-label="Dismiss"
-            onClick={() => setError(null)}
-          >
-            ✕
-          </button>
-        </div>
+        <ErrorBanner message={error} onDismiss={() => setError(null)} />
       )}
 
       <div className="sessions-body">
@@ -238,6 +224,6 @@ export default function SessionsTab({ issue }: Props) {
           </button>
         )}
       </div>
-    </div>
+    </>
   );
 }

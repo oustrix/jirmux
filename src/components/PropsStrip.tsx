@@ -13,12 +13,6 @@ export default function PropsStrip({ issue, details: d }: Props) {
   const epic = d?.epic
     ? [d.epic.key, d.epic.summary].filter(Boolean).join(" ")
     : null;
-  const date = (label: string, v: string | null | undefined) =>
-    v && shortDate(v) ? (
-      <Prop label={label} title={v}>
-        {shortDate(v)}
-      </Prop>
-    ) : null;
   return (
     <div className="props-strip">
       {status && <span className="status-pill">{status}</span>}
@@ -30,7 +24,9 @@ export default function PropsStrip({ issue, details: d }: Props) {
       <Prop label="Epic">{epic}</Prop>
       <Tags label="Labels" items={d?.labels} />
       <Tags label="Components" items={d?.components} />
-      {date("Due", d?.due_date)}
+      <Prop label="Due" title={d?.due_date ?? undefined}>
+        {shortDate(d?.due_date ?? null)}
+      </Prop>
     </div>
   );
 }

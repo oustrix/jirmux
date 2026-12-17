@@ -35,10 +35,8 @@ const issue: Issue = {
   sprints: [],
 };
 const details: IssueDetails = {
-  key: "A-1",
   summary: "Сделать штуку",
   status: "In Progress",
-  status_category: "indeterminate",
   issue_type: "Story",
   priority: "High",
   assignee: "Ivan",

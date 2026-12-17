@@ -8,6 +8,7 @@
   --muted: #6b7280;
   --accent: #5b6cf0;
   --err: #e5484d;
+  --mono: ui-monospace, "SF Mono", Menlo, monospace;
   font:
     13px / 1.4 -apple-system,
     BlinkMacSystemFont,
@@ -174,10 +175,6 @@ button {
 .card:hover {
   border-color: var(--accent);
 }
-.card.selected {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 1px var(--accent);
-}
 .card-key {
   font-size: 11px;
   color: var(--muted);
@@ -257,7 +254,7 @@ button {
   border-radius: 4px;
   background: var(--col);
 }
-.task-error {
+.error-banner {
   display: flex;
   justify-content: space-between;
   gap: 8px;
@@ -268,7 +265,7 @@ button {
   color: var(--err);
   word-break: break-word;
 }
-.task-view .task-error button {
+.error-banner button {
   background: none;
   border: none;
   cursor: pointer;
@@ -315,10 +312,6 @@ button {
   min-width: 0;
   overflow-y: auto;
 }
-.sessions-tab {
-  display: flex;
-  flex-direction: column;
-}
 .sessions-body {
   padding: 12px 16px;
   display: flex;
@@ -327,7 +320,7 @@ button {
   max-width: 760px;
 }
 .task-head button:not(.link),
-.tab-content button:not(.icon):not(.link) {
+.tab-content button:not(.link) {
   background: var(--card);
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -335,7 +328,7 @@ button {
   cursor: pointer;
 }
 .task-head button:not(.link):not(:disabled):hover,
-.tab-content button:not(.icon):not(.link):not(:disabled):hover {
+.tab-content button:not(.link):not(:disabled):hover {
   border-color: var(--accent);
 }
 .tab-content button:disabled {
@@ -525,9 +518,6 @@ button {
   align-items: flex-start;
   gap: 10px;
 }
-.tab-pad .task-error {
-  margin: 0;
-}
 /* Jira-rendered description (renderedFields.description). */
 .jira-content {
   max-width: 760px;
@@ -609,11 +599,7 @@ button {
 .jira-content pre {
   padding: 8px 10px;
   overflow-x: auto;
-  font:
-    12px / 1.45 ui-monospace,
-    "SF Mono",
-    Menlo,
-    monospace;
+  font: 12px / 1.45 var(--mono);
   white-space: pre;
 }
 .jira-content .code pre,
@@ -625,11 +611,7 @@ button {
   background: var(--col);
   border-radius: 3px;
   padding: 0 3px;
-  font:
-    12px ui-monospace,
-    "SF Mono",
-    Menlo,
-    monospace;
+  font: 12px var(--mono);
 }
 .jira-content pre code {
   background: none;
@@ -688,4 +670,7 @@ button {
   border-radius: 4px;
   padding: 2px 6px;
   font-size: 12px;
+}
+.tab-pad .error-banner {
+  margin: 0;
 }

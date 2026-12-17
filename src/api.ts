@@ -13,7 +13,6 @@ import { toApiError } from "./errors";
 
 export type { Board } from "./bindings/Board";
 export type { EnvVar } from "./bindings/EnvVar";
-export type { EpicRef } from "./bindings/EpicRef";
 export type { Issue } from "./bindings/Issue";
 export type { IssueDetails } from "./bindings/IssueDetails";
 export type { Repo } from "./bindings/Repo";

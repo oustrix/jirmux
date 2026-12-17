@@ -33,11 +33,10 @@ pub fn image_srcs(html: &str, base: &str) -> Vec<String> {
 
 /// Cleaned HTML. An image's `src` becomes `images[absolute src]`; images not
 /// in the map lose `src` (the frontend shows a placeholder for them).
-pub fn sanitize(html: &str, base: &str, images: &HashMap<String, String>) -> String {
+pub fn sanitize(html: &str, base: &str, images: HashMap<String, String>) -> String {
     let Ok(base) = Url::parse(base) else {
         return String::new();
     };
-    let images = images.clone();
     let resolve = base.clone();
     let mut b = Builder::default();
     b.add_tags(["font"])
@@ -69,7 +68,7 @@ mod tests {
         let out = sanitize(
             r#"<p onclick="x()">hi<script>alert(1)</script></p><iframe src="https://e"></iframe>"#,
             BASE,
-            &HashMap::new(),
+            HashMap::new(),
         );
         assert_eq!(out, "<p>hi</p>");
     }
@@ -77,7 +76,7 @@ mod tests {
     #[test]
     fn sanitize_keeps_jira_markup() {
         let html = r#"<div class="code panel"><div class="codeContent panelContent"><pre class="code-java">x</pre></div></div><table class="confluenceTable"><tr><th class="confluenceTh" colspan="2">h</th></tr></table>"#;
-        let out = sanitize(html, BASE, &HashMap::new());
+        let out = sanitize(html, BASE, HashMap::new());
         assert!(out.contains(r#"class="code panel""#), "{out}");
         assert!(out.contains(r#"<pre class="code-java">x</pre>"#), "{out}");
         assert!(out.contains(r#"colspan="2""#), "{out}");
@@ -88,7 +87,7 @@ mod tests {
         let out = sanitize(
             r#"<a href="javascript:alert(1)">a</a><a href="/browse/X-1">b</a><a href="mailto:a@b.c">c</a><a href="data:text/html,x">d</a>"#,
             BASE,
-            &HashMap::new(),
+            HashMap::new(),
         );
         assert!(!out.contains("javascript"), "{out}");
         assert!(!out.contains("data:"), "{out}");
@@ -104,7 +103,7 @@ mod tests {
         let out = sanitize(
             r#"<a href="da&#10;ta:text/html,x">a</a><a href="&#1;data:text/html,x">b</a><span title="data: ok">c</span>"#,
             BASE,
-            &HashMap::new(),
+            HashMap::new(),
         );
         assert!(!out.contains("href"), "{out}");
         assert!(out.contains(r#"title="data: ok""#), "{out}");
@@ -132,7 +131,7 @@ mod tests {
         let out = sanitize(
             r#"<img src="/secure/attachment/1/a.png" alt="a"><img src="https://evil.example/x.png" alt="b"><img src="data:image/svg+xml,<svg/>">"#,
             BASE,
-            &m,
+            m,
         );
         assert!(out.contains(r#"src="data:image/png;base64,AAAA""#), "{out}");
         assert!(!out.contains("evil.example"), "{out}");

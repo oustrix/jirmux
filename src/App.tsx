@@ -66,7 +66,6 @@ export default function App() {
       error={error?.message ?? null}
       summaries={summaries}
       lastOk={lastOk}
-      selectedKey={selectedKey}
       onSelect={selectIssue}
       updater={updater}
     />

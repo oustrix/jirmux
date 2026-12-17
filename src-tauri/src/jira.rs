@@ -1,7 +1,7 @@
 use serde::{Serialize, Serializer};
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ts_rs::TS;
 
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
@@ -47,10 +47,8 @@ pub struct EpicRef {
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
 pub struct IssueDetails {
-    pub key: String,
     pub summary: String,
     pub status: String,
-    pub status_category: String,
     pub issue_type: String,
     pub priority: Option<String>,
     pub assignee: Option<String>,
@@ -270,13 +268,16 @@ pub fn select_board(issues: Vec<Issue>) -> Board {
 
 pub struct JiraClient {
     base: String,
+    /// `base` parsed once: description images must share its origin.
+    base_url: Option<ammonia::Url>,
     token: String,
     http: reqwest::Client,
     fields: Mutex<Option<FieldIds>>,
-    /// Inlined description images by absolute URL; only successes are kept.
-    images: Mutex<HashMap<String, String>>,
-    /// Images that could not be inlined, with the time of the attempt.
-    failed_images: Mutex<HashMap<String, std::time::Instant>>,
+    /// Description images by absolute URL: the inlined `data:` URL, or the
+    /// time of a failed attempt.
+    images: Mutex<HashMap<String, Result<String, Instant>>>,
+    /// Epic summaries by key; an epic's summary rarely changes.
+    epics: Mutex<HashMap<String, String>>,
 }
 
 /// The error and all its sources, joined with ": ". reqwest's own message is
@@ -302,13 +303,15 @@ impl JiraClient {
             .danger_accept_invalid_certs(insecure_tls)
             .build()
             .expect("reqwest client");
+        let base = base.trim_end_matches('/').to_string();
         Self {
-            base: base.trim_end_matches('/').to_string(),
+            base_url: ammonia::Url::parse(&base).ok(),
+            base,
             token,
             http,
             fields: Mutex::new(None),
             images: Mutex::new(HashMap::new()),
-            failed_images: Mutex::new(HashMap::new()),
+            epics: Mutex::new(HashMap::new()),
         }
     }
 
@@ -350,20 +353,20 @@ impl JiraClient {
         let all = v
             .as_array()
             .ok_or_else(|| JiraError::Parse("field: expected an array".into()))?;
-        let id_where = |pred: &dyn Fn(&serde_json::Value) -> bool| {
-            all.iter()
-                .find(|f| pred(f))
-                .and_then(|f| f["id"].as_str())
-                .map(String::from)
+        let id = |f: Option<&serde_json::Value>| f.and_then(|f| f["id"].as_str()).map(String::from);
+        let by_schema = |schema: &str| {
+            id(all
+                .iter()
+                .find(|f| f["schema"]["custom"].as_str() == Some(schema)))
         };
         let ids = FieldIds {
-            sprint: id_where(&|f| f["schema"]["custom"].as_str() == Some(SPRINT_SCHEMA))
+            sprint: by_schema(SPRINT_SCHEMA)
                 .ok_or_else(|| JiraError::Parse("Sprint field not found".into()))?,
-            epic_link: id_where(&|f| f["schema"]["custom"].as_str() == Some(EPIC_LINK_SCHEMA)),
-            story_points: id_where(&|f| {
+            epic_link: by_schema(EPIC_LINK_SCHEMA),
+            story_points: id(all.iter().find(|f| {
                 f["name"].as_str() == Some(STORY_POINTS_NAME)
                     && f["schema"]["type"].as_str() == Some("number")
-            }),
+            })),
         };
         *crate::config::lock(&self.fields) = Some(ids.clone());
         Ok(ids)
@@ -402,32 +405,21 @@ impl JiraClient {
                 .filter_map(|x| async move { x })
                 .collect()
                 .await;
-        crate::description::sanitize(html, &self.base, &images)
+        crate::description::sanitize(html, &self.base, images)
     }
 
-    /// `image_data_url` behind two caches: successes for the client's
+    /// `image_data_url` behind a cache: successes are kept for the client's
     /// lifetime, failures for `FAILED_IMAGE_RETRY` (the details poll would
     /// otherwise retry them every minute).
     async fn cached_image(&self, url: &str) -> Option<String> {
-        if let Some(hit) = crate::config::lock(&self.images).get(url) {
-            return Some(hit.clone());
-        }
-        if crate::config::lock(&self.failed_images)
-            .get(url)
-            .is_some_and(|t| t.elapsed() < FAILED_IMAGE_RETRY)
-        {
-            return None;
+        match crate::config::lock(&self.images).get(url) {
+            Some(Ok(data)) => return Some(data.clone()),
+            Some(Err(at)) if at.elapsed() < FAILED_IMAGE_RETRY => return None,
+            _ => {}
         }
         let data = self.image_data_url(url).await;
-        match &data {
-            Some(d) => {
-                crate::config::lock(&self.images).insert(url.to_string(), d.clone());
-            }
-            None => {
-                crate::config::lock(&self.failed_images)
-                    .insert(url.to_string(), std::time::Instant::now());
-            }
-        }
+        let entry = data.clone().ok_or_else(Instant::now);
+        crate::config::lock(&self.images).insert(url.to_string(), entry);
         data
     }
 
@@ -435,8 +427,8 @@ impl JiraClient {
     /// failed requests, non-images and anything over `MAX_IMAGE_BYTES`.
     async fn image_data_url(&self, url: &str) -> Option<String> {
         use base64::Engine;
-        let same_origin = match (ammonia::Url::parse(url), ammonia::Url::parse(&self.base)) {
-            (Ok(u), Ok(b)) => u.origin() == b.origin(),
+        let same_origin = match (ammonia::Url::parse(url), &self.base_url) {
+            (Ok(u), Some(b)) => u.origin() == b.origin(),
             _ => false,
         };
         if !same_origin {
@@ -483,6 +475,23 @@ impl JiraClient {
         ))
     }
 
+    /// Cached summary of an epic. It is a nice-to-have: a failed lookup
+    /// leaves it out and keeps the details.
+    async fn epic_summary(&self, key: &str) -> Option<String> {
+        if let Some(hit) = crate::config::lock(&self.epics).get(key) {
+            return Some(hit.clone());
+        }
+        let summary = self
+            .search(&format!("key = \"{key}\""), "summary", None)
+            .await
+            .ok()?
+            .first()?["fields"]["summary"]
+            .as_str()
+            .and_then(opt_clean)?;
+        crate::config::lock(&self.epics).insert(key.to_string(), summary.clone());
+        Some(summary)
+    }
+
     pub async fn fetch_issue_details(&self, key: &str) -> Result<IssueDetails, JiraError> {
         if key.is_empty()
             || !key
@@ -508,18 +517,12 @@ impl JiraClient {
         let f = &it["fields"];
         let s = |p: &serde_json::Value| p.as_str().unwrap_or("").to_string();
         let opt = |p: &serde_json::Value| p.as_str().and_then(opt_clean);
-        let names = |p: &serde_json::Value, by: Option<&str>| -> Vec<String> {
+        let strings = |p: &serde_json::Value| -> Vec<String> {
             p.as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| match by {
-                            Some(k) => x[k].as_str(),
-                            None => x.as_str(),
-                        })
-                        .map(String::from)
-                        .collect()
-                })
-                .unwrap_or_default()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
         };
         let epic_key = ids
             .epic_link
@@ -528,13 +531,8 @@ impl JiraClient {
             .and_then(opt_clean);
         let epic = match epic_key {
             None => None,
-            // The epic's own summary is a nice-to-have: its failure keeps the details.
             Some(k) => Some(EpicRef {
-                summary: self
-                    .search(&format!("key = \"{k}\""), "summary", None)
-                    .await
-                    .ok()
-                    .and_then(|v| v.first().and_then(|e| opt(&e["fields"]["summary"]))),
+                summary: self.epic_summary(&k).await,
                 key: k,
             }),
         };
@@ -543,18 +541,21 @@ impl JiraClient {
             _ => None,
         };
         Ok(IssueDetails {
-            key: it["key"].as_str().unwrap_or(key).to_string(),
             summary: s(&f["summary"]),
             status: s(&f["status"]["name"]),
-            status_category: s(&f["status"]["statusCategory"]["key"]),
             issue_type: s(&f["issuetype"]["name"]),
             priority: opt(&f["priority"]["name"]),
             assignee: opt(&f["assignee"]["displayName"]),
             reporter: opt(&f["reporter"]["displayName"]),
             story_points: ids.story_points.as_deref().and_then(|id| f[id].as_f64()),
             epic,
-            labels: names(&f["labels"], None),
-            components: names(&f["components"], Some("name")),
+            labels: strings(&f["labels"]),
+            components: f["components"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c["name"].as_str().map(String::from))
+                .collect(),
             due_date: opt(&f["duedate"]),
             description_html,
         })
@@ -577,7 +578,7 @@ impl JiraClient {
                 status: s(&f["status"]["name"]),
                 status_category: s(&f["status"]["statusCategory"]["key"]),
                 issue_type: s(&f["issuetype"]["name"]),
-                priority: f["priority"]["name"].as_str().map(String::from),
+                priority: f["priority"]["name"].as_str().and_then(opt_clean),
                 sprints: parse_sprint_value(&f[sf.as_str()]),
             });
         }
@@ -796,10 +797,8 @@ mod tests {
             .await;
         let c = JiraClient::new(server.uri(), "t".into(), false);
         let d = c.fetch_issue_details("A-1").await.unwrap();
-        assert_eq!(d.key, "A-1");
         assert_eq!(d.summary, "Do it");
         assert_eq!(d.status, "In Progress");
-        assert_eq!(d.status_category, "indeterminate");
         assert_eq!(d.issue_type, "Story");
         assert_eq!(d.priority.as_deref(), Some("High"));
         assert_eq!(d.assignee.as_deref(), Some("Ivan"));

@@ -1,8 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
-import { getIssueDetails, type Issue, openInJira } from "../api";
+import {
+  getIssueDetails,
+  type Issue,
+  openInJira,
+  refreshSessions,
+} from "../api";
 import { toApiError } from "../errors";
 import { usePoll } from "../usePoll";
 import DescriptionTab from "./DescriptionTab";
+import ErrorBanner from "./ErrorBanner";
 import PropsStrip from "./PropsStrip";
 import SessionsTab from "./SessionsTab";
 
@@ -28,6 +34,12 @@ export default function TaskView({ issue, sessionCount, onBack }: Props) {
     useCallback(() => getIssueDetails(key), [key]),
     DETAILS_POLL_MS,
   );
+
+  // Rescan once per opened task (not per switch to Sessions); the watcher
+  // keeps the index fresh afterwards.
+  useEffect(() => {
+    refreshSessions().catch(() => {});
+  }, []);
 
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
@@ -58,16 +70,7 @@ export default function TaskView({ issue, sessionCount, onBack }: Props) {
       </div>
       <PropsStrip issue={issue} details={details.data} />
       {error && (
-        <div className="task-error" role="alert">
-          <span>{error}</span>
-          <button
-            type="button"
-            aria-label="Dismiss"
-            onClick={() => setError(null)}
-          >
-            ✕
-          </button>
-        </div>
+        <ErrorBanner message={error} onDismiss={() => setError(null)} />
       )}
       <div className="task-body">
         <div className="tab-rail" role="tablist" aria-orientation="vertical">

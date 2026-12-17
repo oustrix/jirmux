@@ -11,7 +11,6 @@ interface Props {
   error: string | null;
   summaries: Record<string, SessionSummary>;
   lastOk: Date | null;
-  selectedKey: string | null;
   onSelect: (issue: Issue) => void;
   updater: ReturnType<typeof useUpdater>;
 }
@@ -41,7 +40,6 @@ export default function Board(p: Props) {
                 <TaskCard
                   key={i.key}
                   issue={i}
-                  selected={p.selectedKey === i.key}
                   count={p.summaries[i.key]?.count ?? 0}
                   latest={p.summaries[i.key]?.latest ?? null}
                   onSelect={p.onSelect}

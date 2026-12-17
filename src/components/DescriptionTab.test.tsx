@@ -14,10 +14,8 @@ vi.mock("../api", () => api);
 import DescriptionTab from "./DescriptionTab";
 
 const details = (description_html: string | null): IssueDetails => ({
-  key: "A-1",
   summary: "s",
   status: "Open",
-  status_category: "new",
   issue_type: "Task",
   priority: null,
   assignee: null,

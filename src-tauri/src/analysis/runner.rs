@@ -26,7 +26,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 use ts_rs::TS;
 
@@ -132,10 +132,26 @@ impl Runner {
     /// until the run starts. A running key is only queued: its run's finish
     /// writes the state.
     pub fn enqueue(&self, env: &dyn Env, key: &str, front: bool) -> Result<(), String> {
+        self.enqueue_seen(env, key, front, None)
+    }
+
+    /// `enqueue`, also recording the board's `updated` the run will answer.
+    /// Only a front (manual) enqueue may wait behind a run of the same key.
+    fn enqueue_seen(
+        &self,
+        env: &dyn Env,
+        key: &str,
+        front: bool,
+        seen_updated: Option<&str>,
+    ) -> Result<(), String> {
         safe_component(key)?;
         let _files = lock(&self.files);
         let running = {
             let mut inner = lock(&self.inner);
+            let running = inner.running.contains_key(key);
+            if running && !front {
+                return Ok(());
+            }
             if let Some(i) = inner.queue.iter().position(|k| k == key) {
                 if front {
                     inner.queue.remove(i);
@@ -146,13 +162,15 @@ impl Runner {
             } else {
                 inner.queue.push_back(key.to_string());
             }
-            inner.running.contains_key(key)
+            running
         };
         if !running {
             // A new task has no state yet: the default status is `Queued`
             // too, but the file must exist for the UI and the next start.
             let saved = self.store.load(key);
-            if saved.as_ref().is_none_or(|s| s.status != Status::Queued) {
+            let seen_changes = seen_updated
+                .is_some_and(|u| saved.as_ref().and_then(|s| s.seen_updated.as_deref()) != Some(u));
+            if seen_changes || saved.as_ref().is_none_or(|s| s.status != Status::Queued) {
                 let mut st = saved.unwrap_or_else(|| AnalysisState {
                     key: key.to_string(),
                     ..Default::default()
@@ -160,6 +178,9 @@ impl Runner {
                 st.status = Status::Queued;
                 st.stage = None;
                 st.error = None;
+                if let Some(u) = seen_updated {
+                    st.seen_updated = Some(u.to_string());
+                }
                 self.save(env, &st);
             }
         }
@@ -216,11 +237,13 @@ impl Runner {
 
     /// Starts queued tasks while fewer than `concurrency` run.
     pub fn pump(self: &Arc<Self>, deps: Deps) {
+        let limit = deps.config().analysis.concurrency.max(1) as usize;
+        let mut inner = lock(&self.inner);
+        // Read under `inner`, where `shutdown` sets it: no run starts after
+        // `shutdown` has cancelled the running ones.
         if self.stopped.load(Ordering::SeqCst) {
             return;
         }
-        let limit = deps.config().analysis.concurrency.max(1) as usize;
-        let mut inner = lock(&self.inner);
         while inner.running.len() < limit {
             let Some(i) = inner
                 .queue
@@ -249,9 +272,12 @@ impl Runner {
     /// Stops starting runs, cancels the running ones and waits a little for
     /// them to kill their process groups. Their states are left `Queued`.
     pub fn shutdown(&self) {
-        self.stopped.store(true, Ordering::SeqCst);
-        for c in lock(&self.inner).running.values() {
-            c.cancel();
+        {
+            let inner = lock(&self.inner);
+            self.stopped.store(true, Ordering::SeqCst);
+            for c in inner.running.values() {
+                c.cancel();
+            }
         }
         let until = Instant::now() + SHUTDOWN_WAIT;
         while !lock(&self.inner).running.is_empty() && Instant::now() < until {
@@ -262,14 +288,18 @@ impl Runner {
     /// Reacts to a fresh board: new tasks, edited tasks, tasks that left it.
     /// One at a time; a concurrent call returns at once.
     pub fn observe(self: &Arc<Self>, issues: &[Issue], deps: Deps) {
-        let Ok(_one) = self.observing.try_lock() else {
-            return;
+        let _one = match self.observing.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
         };
         let cfg = deps.config();
         let env = deps.as_ref();
         let keys: HashSet<String> = issues.iter().map(|i| i.key.clone()).collect();
         self.retain(env, &keys);
-        if cfg.analysis.enabled {
+        // Without a repository root every run would fail and leave a state
+        // that keeps the task from being analysed once the root is set.
+        if cfg.analysis.enabled && cfg.repo_root.is_some() {
             let t = now();
             for issue in issues.iter().filter(|i| safe_component(&i.key).is_ok()) {
                 self.observe_one(env, issue, t, cfg.analysis.debounce_min);
@@ -288,7 +318,7 @@ impl Runner {
         match seen {
             Seen::Nothing => {}
             Seen::Enqueue => {
-                let _ = self.enqueue(env, key, false);
+                let _ = self.enqueue_seen(env, key, false, Some(&issue.updated));
                 return;
             }
             Seen::NeedHash => {
@@ -425,6 +455,8 @@ impl Runner {
             .map_err(|e| format!("Cannot write the MCP config: {e}"))?;
         let jira_server = has_jira.then_some(cfg.analysis.jira_mcp_server.as_str());
         let log = self.store.log_path(&key);
+        // Both steps append to the log: it holds this whole run, nothing older.
+        std::fs::write(&log, b"").map_err(|e| format!("Cannot write log: {e}"))?;
 
         self.set_stage(env, st, Stage::Select);
         let with_index: Vec<(Repo, bool)> = repos
@@ -660,11 +692,22 @@ mod tests {
             args: &[String],
             cwd: &Path,
             _timeout: Duration,
-            _log: &Path,
+            log: &Path,
             cancel: &Cancel,
             on_event: &mut dyn FnMut(&Event),
         ) -> Result<RunResult, String> {
             lock(&self.calls).push((args.to_vec(), cwd.to_path_buf()));
+            let step = if args.iter().any(|a| a == "--json-schema") {
+                "select\n"
+            } else {
+                "deep\n"
+            };
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(log)
+                .unwrap();
+            std::io::Write::write_all(&mut f, step.as_bytes()).unwrap();
             let n = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight.fetch_max(n, Ordering::SeqCst);
             while self.blocked.load(Ordering::SeqCst) && !cancel.is_cancelled() {
@@ -1121,5 +1164,97 @@ mod tests {
         assert_eq!(v.state, None);
         assert_eq!(v.queue_position, None);
         assert!(w.runner.view("..").is_err());
+    }
+
+    #[test]
+    fn observe_without_root_writes_nothing_then_queues_after_root_set() {
+        let w = world(false);
+        let board = [
+            issue("K-1", "new", "u1"),
+            issue("K-2", "indeterminate", "u1"),
+        ];
+        w.runner.observe(&board, w.deps());
+        assert!(w.runner.store.load_all().is_empty());
+        assert!(w.idle());
+        lock(&w.fake.cfg).repo_root = Some(w.root.clone());
+        w.runner.observe(&board, w.deps());
+        wait_until("done", || {
+            w.status("K-1") == Some(Status::Done)
+                && w.status("K-2") == Some(Status::Done)
+                && w.idle()
+        });
+    }
+
+    #[test]
+    fn observe_due_while_running_does_not_queue_duplicate() {
+        let w = world(true);
+        w.runner
+            .store
+            .save(&AnalysisState {
+                key: "K-1".into(),
+                status: Status::Done,
+                seen_updated: Some("u1".into()),
+                pending_hash: Some("h".into()),
+                pending_since: Some(0),
+                ..Default::default()
+            })
+            .unwrap();
+        // Popped by `pump`, its run not yet marked `Running` on disk.
+        lock(&w.runner.inner)
+            .running
+            .insert("K-1".into(), Cancel::default());
+        w.runner.observe(&[issue("K-1", "new", "u1")], w.deps());
+        assert!(lock(&w.runner.inner).queue.is_empty());
+        assert_eq!(w.status("K-1"), Some(Status::Done));
+        // A manual re-run may still wait behind it.
+        w.runner.rerun(w.fake.as_ref(), "K-1").unwrap();
+        assert_eq!(lock(&w.runner.inner).queue.len(), 1);
+    }
+
+    #[test]
+    fn new_task_run_records_board_updated() {
+        let w = world(true);
+        w.runner
+            .observe(&[issue("K-1", "new", "2026-12-17T10:00")], w.deps());
+        wait_until("done", || w.status("K-1") == Some(Status::Done) && w.idle());
+        let st = w.state("K-1").unwrap();
+        assert_eq!(st.task_updated.as_deref(), Some("2026-12-17T10:00"));
+        assert_eq!(st.seen_updated.as_deref(), Some("2026-12-17T10:00"));
+    }
+
+    #[test]
+    fn log_holds_the_whole_last_run() {
+        let w = world(true);
+        let log = w.runner.store.log_path("K-1");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "older run\n").unwrap();
+        w.start("K-1");
+        wait_until("done", || w.status("K-1") == Some(Status::Done) && w.idle());
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(text, "select\ndeep\n");
+    }
+
+    #[test]
+    fn observe_recovers_from_poisoned_lock() {
+        let w = world(true);
+        let r = w.runner.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = r.observing.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        w.runner.observe(&[issue("K-1", "new", "u")], w.deps());
+        assert!(w.state("K-1").is_some());
+        w.runner.shutdown();
+    }
+
+    #[test]
+    fn pump_after_shutdown_starts_nothing() {
+        let w = world(true);
+        w.runner.enqueue(w.fake.as_ref(), "K-1", false).unwrap();
+        w.runner.shutdown();
+        w.runner.pump(w.deps());
+        assert!(lock(&w.runner.inner).running.is_empty());
+        assert!(w.fake.calls().is_empty());
     }
 }

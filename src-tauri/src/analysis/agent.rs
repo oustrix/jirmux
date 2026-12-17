@@ -357,7 +357,13 @@ pub(crate) fn run_checking(
         launch::exports(env),
         launch::shell_quote(bin),
     );
-    let mut log_file = std::fs::File::create(log).map_err(|e| format!("Cannot write log: {e}"))?;
+    // Appended: one analysis runs two steps into the same log, which the
+    // caller truncates when the analysis starts.
+    let mut log_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .map_err(|e| format!("Cannot write log: {e}"))?;
     let mut child = Command::new("zsh")
         .arg("-lc")
         .arg(script)

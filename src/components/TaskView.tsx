@@ -7,6 +7,7 @@ import {
 } from "../api";
 import { toApiError } from "../errors";
 import { usePoll } from "../usePoll";
+import AnalysisTab from "./AnalysisTab";
 import DescriptionTab from "./DescriptionTab";
 import ErrorBanner from "./ErrorBanner";
 import ErrorDot from "./ErrorDot";
@@ -23,6 +24,7 @@ interface Props {
 
 const TABS = [
   { id: "description", label: "Description" },
+  { id: "analysis", label: "Analysis" },
   { id: "sessions", label: "Sessions" },
 ] as const;
 type TabId = (typeof TABS)[number]["id"];
@@ -107,6 +109,7 @@ export default function TaskView({
               onRetry={details.refresh}
             />
           )}
+          {tab === "analysis" && <AnalysisTab issue={issue} />}
           {tab === "sessions" && <SessionsTab issue={issue} />}
         </div>
       </div>

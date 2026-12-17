@@ -1,0 +1,205 @@
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AnalysisState, AnalysisView, Issue } from "../api";
+
+const api = vi.hoisted(() => ({
+  getAnalysis: vi.fn(),
+  runAnalysis: vi.fn(),
+  cancelAnalysis: vi.fn(),
+  onAnalysisProgress: vi.fn(),
+  openUrl: vi.fn(),
+}));
+vi.mock("../api", () => api);
+
+import AnalysisTab from "./AnalysisTab";
+
+const issue: Issue = {
+  key: "A-1",
+  summary: "s",
+  status: "In Progress",
+  status_category: "indeterminate",
+  issue_type: "Story",
+  priority: null,
+  updated: "",
+  sprints: [],
+};
+
+const state = (p: Partial<AnalysisState> = {}): AnalysisState => ({
+  key: "A-1",
+  status: "done",
+  stage: null,
+  task_hash: null,
+  task_updated: null,
+  seen_updated: null,
+  outdated: false,
+  pending_hash: null,
+  pending_since: null,
+  started_at: null,
+  finished_at: null,
+  turns: 0,
+  tokens_in: 0,
+  tokens_out: 0,
+  error: null,
+  repos: [],
+  without_index: [],
+  select_notes: null,
+  ...p,
+});
+const view = (p: Partial<AnalysisView> = {}): AnalysisView => ({
+  state: state(),
+  html: "<p>result</p>",
+  queue_position: null,
+  ...p,
+});
+
+let emit: (s: AnalysisState) => void;
+
+beforeEach(() => {
+  for (const f of Object.values(api)) f.mockReset();
+  api.runAnalysis.mockResolvedValue(undefined);
+  api.cancelAnalysis.mockResolvedValue(undefined);
+  api.onAnalysisProgress.mockImplementation((cb) => {
+    emit = cb;
+    return Promise.resolve(() => {});
+  });
+});
+afterEach(cleanup);
+
+describe("AnalysisTab", () => {
+  it("shows_not_analysed_with_run", async () => {
+    api.getAnalysis.mockResolvedValue(view({ state: null, html: null }));
+    render(<AnalysisTab issue={issue} />);
+    expect(await screen.findByText("Not analysed yet")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Run" }));
+    await waitFor(() => expect(api.runAnalysis).toHaveBeenCalledWith("A-1"));
+  });
+
+  it("shows_done_task_note", async () => {
+    api.getAnalysis.mockResolvedValue(view({ state: null, html: null }));
+    render(<AnalysisTab issue={{ ...issue, status_category: "done" }} />);
+    expect(
+      await screen.findByText("Not analysed: the task is done"),
+    ).toBeTruthy();
+  });
+
+  it("shows_running_progress_line", async () => {
+    api.getAnalysis.mockResolvedValue(
+      view({
+        state: state({
+          status: "running",
+          stage: "deep",
+          turns: 23,
+          tokens_in: 600_000,
+          tokens_out: 40_000,
+          started_at: Date.now() / 1000 - 372,
+        }),
+      }),
+    );
+    render(<AnalysisTab issue={issue} />);
+    expect(
+      await screen.findByText(
+        /Running · deep analysis · 23 turns · 6m 1\ds · 640k tokens/,
+      ),
+    ).toBeTruthy();
+  });
+
+  it("shows_queue_position", async () => {
+    api.getAnalysis.mockResolvedValue(
+      view({ state: state({ status: "queued" }), queue_position: 2 }),
+    );
+    render(<AnalysisTab issue={issue} />);
+    expect(await screen.findByText("Queued (2 ahead)")).toBeTruthy();
+  });
+
+  it("rerun_calls_api", async () => {
+    api.getAnalysis.mockResolvedValue(view());
+    render(<AnalysisTab issue={issue} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Re-run" }));
+    await waitFor(() => expect(api.runAnalysis).toHaveBeenCalledWith("A-1"));
+    expect(screen.getByText("result")).toBeTruthy();
+  });
+
+  it("cancel_visible_while_running", async () => {
+    api.getAnalysis.mockResolvedValue(
+      view({ state: state({ status: "running", stage: "select" }) }),
+    );
+    render(<AnalysisTab issue={issue} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(api.cancelAnalysis).toHaveBeenCalledWith("A-1"));
+    expect(screen.queryByRole("button", { name: "Re-run" })).toBeNull();
+  });
+
+  it("shows_failed_error", async () => {
+    api.getAnalysis.mockResolvedValue(
+      view({ state: state({ status: "failed", error: "boom" }), html: null }),
+    );
+    render(<AnalysisTab issue={issue} />);
+    expect(await screen.findByText("Failed: boom")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Re-run" })).toBeTruthy();
+  });
+
+  it("renders_marks_for_outdated_index_and_branch", async () => {
+    api.getAnalysis.mockResolvedValue(
+      view({
+        state: state({
+          outdated: true,
+          without_index: ["a", "b"],
+          repos: [
+            {
+              name: "api",
+              branch: "feature/A-1",
+              head: "x",
+              default_branch: "master",
+              indexed: true,
+              index_project: "p",
+              indexed_branch: "master",
+            },
+          ],
+        }),
+      }),
+    );
+    render(<AnalysisTab issue={issue} />);
+    expect(
+      await screen.findByText(/Task changed since this analysis/),
+    ).toBeTruthy();
+    expect(screen.getByText(/Analysed without code index: a, b/)).toBeTruthy();
+    expect(
+      screen.getByText(/api analysed on feature\/A-1, not master/),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(/api: index built on master, checkout on feature\/A-1/),
+    ).toBeTruthy();
+  });
+
+  it("updates_on_progress_event", async () => {
+    api.getAnalysis.mockResolvedValue(
+      view({ state: state({ status: "running", stage: "select", turns: 1 }) }),
+    );
+    render(<AnalysisTab issue={issue} />);
+    await screen.findByText(/1 turns/);
+    act(() => emit(state({ status: "running", stage: "deep", turns: 5 })));
+    expect(await screen.findByText(/deep analysis · 5 turns/)).toBeTruthy();
+    expect(api.getAnalysis).toHaveBeenCalledTimes(1);
+  });
+
+  it("reloads_when_status_changes_and_ignores_other_keys", async () => {
+    api.getAnalysis.mockResolvedValue(
+      view({ state: state({ status: "running" }) }),
+    );
+    render(<AnalysisTab issue={issue} />);
+    await screen.findByText(/Running/);
+    act(() => emit(state({ key: "B-2", status: "done" })));
+    expect(api.getAnalysis).toHaveBeenCalledTimes(1);
+    api.getAnalysis.mockResolvedValue(view());
+    act(() => emit(state({ status: "done" })));
+    expect(await screen.findByRole("button", { name: "Re-run" })).toBeTruthy();
+    expect(api.getAnalysis).toHaveBeenCalledTimes(2);
+  });
+});

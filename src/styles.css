@@ -750,3 +750,32 @@ button {
 .tab-pad .error-banner {
   margin: 0;
 }
+
+/* Analysis tab */
+.analysis-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 16px 24px 0;
+}
+.analysis-title {
+  font-weight: 600;
+}
+.analysis-status {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 24px;
+}
+.analysis-status.failed {
+  color: var(--danger, #d33);
+}
+.analysis-mark {
+  padding: 2px 24px;
+  font-size: 13px;
+  color: var(--muted, inherit);
+}
+.analysis-mark.warn {
+  color: var(--warn);
+}

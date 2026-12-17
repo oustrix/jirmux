@@ -20,6 +20,8 @@ const api = vi.hoisted(() => ({
   resumeSession: vi.fn(),
   openInJira: vi.fn(),
   onSessionsChanged: vi.fn(),
+  getAnalysis: vi.fn(),
+  onAnalysisProgress: vi.fn(),
 }));
 vi.mock("../api", () => api);
 
@@ -97,6 +99,18 @@ describe("TaskView", () => {
     expect(screen.queryByText("Updated")).toBeNull();
     expect(screen.getByText("hi")).toBeTruthy();
     expect(api.getIssueDetails).toHaveBeenCalledWith("A-1");
+  });
+
+  it("has_analysis_tab", async () => {
+    api.getAnalysis.mockResolvedValue({
+      state: null,
+      html: null,
+      queue_position: null,
+    });
+    api.onAnalysisProgress.mockResolvedValue(() => {});
+    show({});
+    fireEvent.click(screen.getByRole("tab", { name: "Analysis" }));
+    expect(await screen.findByText("Not analysed yet")).toBeTruthy();
   });
 
   it("switches to Sessions", async () => {

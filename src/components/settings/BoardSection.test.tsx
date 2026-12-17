@@ -86,7 +86,7 @@ describe("BoardSection", () => {
     fireEvent.keyDown(rows[0], { key: "ArrowDown", altKey: true });
     expect(api.setStatusOrder).toHaveBeenLastCalledWith(["b", "a", "c"]);
     const after = screen.getAllByRole("listitem");
-    console.log(api.setStatusOrder.mock.calls);
+    expect(document.activeElement).toBe(after[1]);
     fireEvent.keyDown(after[2], { key: "ArrowUp", altKey: true });
     await waitFor(() =>
       expect(api.setStatusOrder).toHaveBeenLastCalledWith(["b", "c", "a"]),

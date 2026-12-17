@@ -94,7 +94,7 @@ export default function BoardSection({
               ref={(el) => {
                 rows.current[i] = el;
               }}
-              className={`bd-item${drag === i ? " dragging" : ""}${over === i && drag !== i ? " over" : ""}`}
+              className={`bd-item${drag === i ? " dragging" : ""}${over === i && drag !== null && drag !== i ? (drag < i ? " over-below" : " over-above") : ""}`}
               draggable
               // biome-ignore lint/a11y/noNoninteractiveTabindex: focusable row for Alt+Arrow keyboard reordering
               tabIndex={0}

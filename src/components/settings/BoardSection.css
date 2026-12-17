@@ -21,8 +21,11 @@
 .bd-item.dragging {
   opacity: 0.4;
 }
-.bd-item.over {
+.bd-item.over-above {
   box-shadow: inset 0 2px 0 var(--accent);
+}
+.bd-item.over-below {
+  box-shadow: inset 0 -2px 0 var(--accent);
 }
 .bd-grip {
   color: var(--muted);

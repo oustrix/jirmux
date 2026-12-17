@@ -299,6 +299,10 @@ pub fn worktrees_root() -> PathBuf {
     home_dir().join(".jirmux/worktrees")
 }
 
+pub fn analysis_root() -> PathBuf {
+    home_dir().join(".jirmux/analysis")
+}
+
 pub fn expand_tilde(p: &Path) -> PathBuf {
     if p == Path::new("~") {
         return home_dir();

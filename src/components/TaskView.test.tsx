@@ -35,10 +35,6 @@ const issue: Issue = {
   sprints: [],
 };
 const details: IssueDetails = {
-  summary: "Сделать штуку",
-  status: "In Progress",
-  issue_type: "Story",
-  priority: "High",
   assignee: "Ivan",
   reporter: "Olga",
   story_points: 5,
@@ -130,6 +126,26 @@ describe("TaskView", () => {
       ).toBeNull(),
     );
     expect(onBack).not.toHaveBeenCalled();
+  });
+
+  it("marks a failing details poll in the header", async () => {
+    api.getIssueDetails.mockRejectedValue({
+      code: "error",
+      message: "Jira: HTTP 503",
+    });
+    show({});
+    expect((await screen.findByRole("tooltip")).textContent).toBe(
+      "Jira: HTTP 503",
+    );
+  });
+
+  it("takes status, type, priority and summary from the board", async () => {
+    show({});
+    await screen.findByText("Ivan");
+    expect(screen.getByText("Сделать штуку")).toBeTruthy();
+    expect(screen.getByText("In Progress")).toBeTruthy();
+    expect(screen.getByText("Story")).toBeTruthy();
+    expect(screen.getByText("High")).toBeTruthy();
   });
 
   it("back button goes back", () => {

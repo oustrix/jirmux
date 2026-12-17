@@ -7,17 +7,17 @@ interface Props {
   details: IssueDetails | null;
 }
 
-/** Issue properties in one wrapping row; empty ones are left out. */
+/** Issue properties in one wrapping row; empty ones are left out. Fields
+ * the board also has come from the board, which is polled more often. */
 export default function PropsStrip({ issue, details: d }: Props) {
-  const status = d?.status ?? issue.status;
   const epic = d?.epic
     ? [d.epic.key, d.epic.summary].filter(Boolean).join(" ")
     : null;
   return (
     <div className="props-strip">
-      {status && <span className="status-pill">{status}</span>}
-      <Prop label="Type">{d?.issue_type ?? issue.issue_type}</Prop>
-      <Prop label="Priority">{d?.priority ?? issue.priority}</Prop>
+      {issue.status && <span className="status-pill">{issue.status}</span>}
+      <Prop label="Type">{issue.issue_type}</Prop>
+      <Prop label="Priority">{issue.priority}</Prop>
       <Prop label="Assignee">{d?.assignee}</Prop>
       <Prop label="Reporter">{d?.reporter}</Prop>
       <Prop label="Points">{d?.story_points?.toString()}</Prop>

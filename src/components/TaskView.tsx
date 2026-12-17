@@ -9,6 +9,7 @@ import { toApiError } from "../errors";
 import { usePoll } from "../usePoll";
 import DescriptionTab from "./DescriptionTab";
 import ErrorBanner from "./ErrorBanner";
+import ErrorDot from "./ErrorDot";
 import PropsStrip from "./PropsStrip";
 import SessionsTab from "./SessionsTab";
 
@@ -61,13 +62,12 @@ export default function TaskView({ issue, sessionCount, onBack }: Props) {
           ← Board
         </button>
         <span className="task-key">{key}</span>
+        {details.error && <ErrorDot message={details.error.message} />}
         <button type="button" className="link" onClick={jira}>
           ↗ Jira
         </button>
       </header>
-      <div className="task-summary">
-        {details.data?.summary ?? issue.summary}
-      </div>
+      <div className="task-summary">{issue.summary}</div>
       <PropsStrip issue={issue} details={details.data} />
       {error && (
         <ErrorBanner message={error} onDismiss={() => setError(null)} />

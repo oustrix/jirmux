@@ -2,7 +2,7 @@
 //! is cleaned before it reaches the WebView, and images are only kept when
 //! the backend could inline them as `data:` URLs.
 
-use ammonia::{Builder, Url, UrlRelative};
+use ammonia::{Builder, Url, UrlRelative, UrlRelativeEvaluate};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -45,7 +45,7 @@ pub fn sanitize(html: &str, base: &str, images: HashMap<String, String>) -> Stri
         // No "data": the scheme check runs on the original value, and the
         // filter's data: URLs for images are not checked again.
         .url_schemes(HashSet::from(["http", "https", "mailto"]))
-        .url_relative(UrlRelative::RewriteWithBase(base))
+        .url_relative(UrlRelative::Custom(Box::new(Relative(base))))
         .attribute_filter(move |element, attribute, value| {
             if element == "img" && attribute == "src" {
                 // Only data URLs the backend produced itself.
@@ -55,6 +55,19 @@ pub fn sanitize(html: &str, base: &str, images: HashMap<String, String>) -> Stri
             Some(value.into())
         });
     b.clean(html).to_string()
+}
+
+/// Relative links become absolute against the Jira base; in-page anchors
+/// (`#section`) stay as they are.
+struct Relative(Url);
+
+impl UrlRelativeEvaluate<'_> for Relative {
+    fn evaluate<'url>(&self, url: &'url str) -> Option<Cow<'url, str>> {
+        if url.starts_with('#') {
+            return Some(Cow::Borrowed(url));
+        }
+        self.0.join(url).ok().map(|u| Cow::Owned(u.to_string()))
+    }
 }
 
 #[cfg(test)]
@@ -107,6 +120,12 @@ mod tests {
         );
         assert!(!out.contains("href"), "{out}");
         assert!(out.contains(r#"title="data: ok""#), "{out}");
+    }
+
+    #[test]
+    fn sanitize_keeps_in_page_anchors() {
+        let out = sanitize(r##"<a href="#section-2">s</a>"##, BASE, HashMap::new());
+        assert!(out.contains(r##"href="#section-2""##), "{out}");
     }
 
     #[test]

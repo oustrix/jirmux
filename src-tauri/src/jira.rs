@@ -43,14 +43,11 @@ pub struct EpicRef {
     pub summary: Option<String>,
 }
 
-/// Everything the task view shows; `due_date` is `YYYY-MM-DD`.
+/// What the task view shows beyond the board's `Issue`; `due_date` is
+/// `YYYY-MM-DD`.
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
 pub struct IssueDetails {
-    pub summary: String,
-    pub status: String,
-    pub issue_type: String,
-    pub priority: Option<String>,
     pub assignee: Option<String>,
     pub reporter: Option<String>,
     pub story_points: Option<f64>,
@@ -301,6 +298,19 @@ impl JiraClient {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(8))
             .danger_accept_invalid_certs(insecure_tls)
+            // Redirects stay on the origin they started from: description
+            // images must come from the Jira host only.
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let same = attempt
+                    .previous()
+                    .first()
+                    .is_some_and(|first| first.origin() == attempt.url().origin());
+                if !same || attempt.previous().len() > 10 {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            }))
             .build()
             .expect("reqwest client");
         let base = base.trim_end_matches('/').to_string();
@@ -501,9 +511,7 @@ impl JiraClient {
             return Err(JiraError::Parse(format!("invalid issue key: {key}")));
         }
         let ids = self.field_ids().await?;
-        let mut fields = String::from(
-            "summary,status,issuetype,priority,assignee,reporter,labels,components,duedate,description",
-        );
+        let mut fields = String::from("assignee,reporter,labels,components,duedate,description");
         for id in [&ids.story_points, &ids.epic_link].into_iter().flatten() {
             fields.push(',');
             fields.push_str(id);
@@ -515,7 +523,6 @@ impl JiraClient {
             .first()
             .ok_or_else(|| JiraError::Parse("issue not found".into()))?;
         let f = &it["fields"];
-        let s = |p: &serde_json::Value| p.as_str().unwrap_or("").to_string();
         let opt = |p: &serde_json::Value| p.as_str().and_then(opt_clean);
         let strings = |p: &serde_json::Value| -> Vec<String> {
             p.as_array()
@@ -541,10 +548,6 @@ impl JiraClient {
             _ => None,
         };
         Ok(IssueDetails {
-            summary: s(&f["summary"]),
-            status: s(&f["status"]["name"]),
-            issue_type: s(&f["issuetype"]["name"]),
-            priority: opt(&f["priority"]["name"]),
             assignee: opt(&f["assignee"]["displayName"]),
             reporter: opt(&f["reporter"]["displayName"]),
             story_points: ids.story_points.as_deref().and_then(|id| f[id].as_f64()),
@@ -713,6 +716,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inline_images_do_not_follow_redirects_off_the_jira_origin() {
+        let other = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/x.png"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(vec![1u8]),
+            )
+            .expect(0)
+            .mount(&other)
+            .await;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/a.png"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/x.png", other.uri()).as_str()),
+            )
+            .mount(&server)
+            .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let out = c.render_description(r#"<img src="/a.png">"#).await;
+        assert!(!out.contains("src="), "{out}");
+    }
+
+    #[tokio::test]
+    async fn inline_images_follow_redirects_within_the_jira_origin() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/a.png"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/b.png"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/b.png"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(vec![1u8]),
+            )
+            .mount(&server)
+            .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let out = c.render_description(r#"<img src="/a.png">"#).await;
+        assert!(out.contains("data:image/png"), "{out}");
+    }
+
+    #[tokio::test]
     async fn inline_images_uses_cache() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -797,10 +849,6 @@ mod tests {
             .await;
         let c = JiraClient::new(server.uri(), "t".into(), false);
         let d = c.fetch_issue_details("A-1").await.unwrap();
-        assert_eq!(d.summary, "Do it");
-        assert_eq!(d.status, "In Progress");
-        assert_eq!(d.issue_type, "Story");
-        assert_eq!(d.priority.as_deref(), Some("High"));
         assert_eq!(d.assignee.as_deref(), Some("Ivan"));
         assert_eq!(d.reporter.as_deref(), Some("Olga"));
         assert_eq!(d.story_points, Some(5.0));

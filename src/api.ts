@@ -89,8 +89,8 @@ export const connectJira = (
 /** Re-checks the saved URL, token and TLS flag; persists nothing. */
 export const checkJira = () => call<void>("check_jira");
 
-export const setRepoRoots = (repoRoots: string[]) =>
-  call<void>("set_repo_roots", { repoRoots });
+export const setRepoRoot = (repoRoot: string | null) =>
+  call<void>("set_repo_root", { repoRoot });
 
 export const setAgentEnv = (agentEnv: EnvVar[]) =>
   call<void>("set_agent_env", { agentEnv });

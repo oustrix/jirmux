@@ -6,7 +6,11 @@ use std::path::{Path, PathBuf};
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Config {
     pub jira_url: String,
-    pub repo_roots: Vec<PathBuf>,
+    /// The one folder jirmux searches for git repositories. No default: until
+    /// the user picks one, there are no repositories. Configs written before
+    /// it existed carry `repo_roots = [...]`; `load_config` takes its first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_root: Option<PathBuf>,
     /// Do not verify Jira's TLS certificate (e.g. a corporate CA the system
     /// does not trust). Off unless the user turns it on in Settings.
     #[serde(default)]
@@ -57,7 +61,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             jira_url: String::new(),
-            repo_roots: vec![home_dir().join("go/alfa/iaas")],
+            repo_root: None,
             jira_insecure_tls: false,
             agent_env: BTreeMap::new(),
             status_order: default_status_order(),
@@ -187,8 +191,21 @@ pub fn augmented_path() -> std::ffi::OsString {
 pub fn load_config(path: &Path) -> Config {
     std::fs::read_to_string(path)
         .ok()
-        .and_then(|s| toml::from_str(&s).ok())
+        .and_then(|s| toml::from_str::<toml::Table>(&s).ok())
+        .and_then(|t| migrate_repo_roots(t).try_into().ok())
         .unwrap_or_default()
+}
+
+/// `repo_roots = [...]` (several folders) became `repo_root`: keep the first
+/// folder unless `repo_root` is already set, and drop the old key.
+fn migrate_repo_roots(mut t: toml::Table) -> toml::Table {
+    if let Some(old) = t.remove("repo_roots") {
+        let first = old.as_array().and_then(|a| a.first()).cloned();
+        if let (false, Some(first)) = (t.contains_key("repo_root"), first) {
+            t.insert("repo_root".into(), first);
+        }
+    }
+    t
 }
 
 pub fn save_config(path: &Path, cfg: &Config) -> io::Result<()> {
@@ -243,7 +260,51 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = load_config(&tmp.path().join("nope.toml"));
         assert_eq!(cfg, Config::default());
-        assert!(cfg.repo_roots[0].ends_with("go/alfa/iaas"));
+        assert_eq!(cfg.repo_root, None);
+    }
+
+    fn load_text(text: &str) -> Config {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        load_config(&path)
+    }
+
+    #[test]
+    fn legacy_repo_roots_takes_first() {
+        let cfg = load_text("jira_url = \"x\"\nrepo_roots = [\"/a\", \"/b\"]\n");
+        assert_eq!(cfg.repo_root, Some(PathBuf::from("/a")));
+        assert_eq!(cfg.jira_url, "x");
+    }
+
+    #[test]
+    fn legacy_empty_repo_roots_is_none() {
+        let cfg = load_text("jira_url = \"x\"\nrepo_roots = []\n");
+        assert_eq!(cfg.repo_root, None);
+        assert_eq!(cfg.jira_url, "x");
+    }
+
+    #[test]
+    fn repo_root_wins_over_legacy() {
+        let cfg = load_text("jira_url = \"x\"\nrepo_root = \"/n\"\nrepo_roots = [\"/o\"]\n");
+        assert_eq!(cfg.repo_root, Some(PathBuf::from("/n")));
+    }
+
+    #[test]
+    fn save_writes_only_repo_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let mut cfg = load_text("jira_url = \"x\"\nrepo_roots = [\"/a\"]\n");
+        save_config(&path, &cfg).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("repo_root = \"/a\""), "{text}");
+        assert!(!text.contains("repo_roots"), "{text}");
+
+        cfg.repo_root = None;
+        save_config(&path, &cfg).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("repo_root"), "{text}");
+        assert_eq!(load_config(&path).repo_root, None);
     }
 
     #[test]
@@ -251,7 +312,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = Config {
             jira_url: "https://jira.example".into(),
-            repo_roots: vec![tmp.path().to_path_buf()],
+            repo_root: Some(tmp.path().to_path_buf()),
             jira_insecure_tls: false,
             status_order: vec!["progress".into(), "review".into()],
             agent_env: BTreeMap::new(),
@@ -317,7 +378,7 @@ mod tests {
         .unwrap();
         let cfg = load_config(&path);
         assert_eq!(cfg.jira_url, "https://jira.example");
-        assert_eq!(cfg.repo_roots, vec![PathBuf::from("/r")]);
+        assert_eq!(cfg.repo_root, Some(PathBuf::from("/r")));
         assert_eq!(
             cfg.agent_env,
             BTreeMap::from([
@@ -377,7 +438,7 @@ mod tests {
         let path = tmp.path().join("config.toml");
         let cfg = Config {
             jira_url: "https://jira.example".into(),
-            repo_roots: vec![],
+            repo_root: None,
             jira_insecure_tls: true,
             status_order: vec![],
             agent_env: BTreeMap::new(),

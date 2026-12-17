@@ -42,9 +42,9 @@ const SETTINGS_INDEX: SearchEntry[] = [
     keywords: ["test", "connected"],
   },
   {
-    id: "repos.roots",
+    id: "repos.root",
     section: "repos",
-    title: "Repository folders",
+    title: "Repository folder",
     keywords: ["repo", "git", "folder", "root", "worktree"],
   },
   {

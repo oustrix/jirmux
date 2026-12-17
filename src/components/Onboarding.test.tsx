@@ -11,7 +11,7 @@ import type { Settings } from "../bindings/Settings";
 const api = vi.hoisted(() => ({
   getSettings: vi.fn(),
   connectJira: vi.fn(),
-  setRepoRoots: vi.fn(),
+  setRepoRoot: vi.fn(),
 }));
 const dialog = vi.hoisted(() => ({
   pickFolder: vi.fn(),
@@ -25,7 +25,7 @@ import Onboarding from "./Onboarding";
 
 const empty: Settings = {
   jira_url: "",
-  repo_roots: [],
+  repo_root: null,
   has_token: false,
   jira_insecure_tls: false,
   agent_env: [],
@@ -53,7 +53,7 @@ function fill(url: string, token: string) {
 beforeEach(() => {
   api.getSettings.mockReset().mockResolvedValue(empty);
   api.connectJira.mockReset().mockResolvedValue(undefined);
-  api.setRepoRoots.mockReset().mockResolvedValue(undefined);
+  api.setRepoRoot.mockReset().mockResolvedValue(undefined);
   dialog.pickFolder.mockReset();
   dialog.homeDir.mockReset().mockResolvedValue("/Users/me");
   onDone.mockReset();
@@ -117,19 +117,20 @@ describe("Onboarding", () => {
     await screen.findByText("Where are your repositories?");
     fireEvent.click(screen.getByRole("button", { name: "Skip" }));
     expect(onDone).toHaveBeenCalledTimes(1);
+    expect(api.setRepoRoot).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Open board" }));
     expect(onDone).toHaveBeenCalledTimes(2);
   });
 
-  it("added folder is saved immediately", async () => {
+  it("chosen folder is saved immediately", async () => {
     dialog.pickFolder.mockResolvedValue("/Users/me/code");
     await setup();
     fill("https://jira.example", "tok");
     fireEvent.click(screen.getByRole("button", { name: "Connect" }));
     await screen.findByText("Where are your repositories?");
-    fireEvent.click(screen.getByRole("button", { name: "+ Add folder…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Choose…" }));
     await waitFor(() =>
-      expect(api.setRepoRoots).toHaveBeenCalledWith(["/Users/me/code"]),
+      expect(api.setRepoRoot).toHaveBeenCalledWith("/Users/me/code"),
     );
   });
 

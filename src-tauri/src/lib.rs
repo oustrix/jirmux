@@ -39,7 +39,7 @@ pub fn run() {
             commands::get_settings,
             commands::connect_jira,
             commands::check_jira,
-            commands::set_repo_roots,
+            commands::set_repo_root,
             commands::set_agent_env,
             commands::set_status_order,
             commands::get_board,

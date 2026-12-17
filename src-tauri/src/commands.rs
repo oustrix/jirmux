@@ -130,7 +130,7 @@ pub struct EnvVar {
 #[ts(export, rename = "Settings")]
 pub struct SettingsDto {
     pub jira_url: String,
-    pub repo_roots: Vec<String>,
+    pub repo_root: Option<String>,
     pub has_token: bool,
     pub jira_insecure_tls: bool,
     pub agent_env: Vec<EnvVar>,
@@ -203,11 +203,10 @@ fn session_summaries(
 fn settings_dto(cfg: &Config, has_token: bool) -> SettingsDto {
     SettingsDto {
         jira_url: cfg.jira_url.clone(),
-        repo_roots: cfg
-            .repo_roots
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect(),
+        repo_root: cfg
+            .repo_root
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
         has_token,
         jira_insecure_tls: cfg.jira_insecure_tls,
         agent_env: cfg
@@ -255,11 +254,18 @@ fn env_map(vars: Vec<EnvVar>) -> Result<BTreeMap<String, String>, CmdError> {
 
 fn repos_for(cfg: &Config) -> Vec<Repo> {
     let roots: Vec<PathBuf> = cfg
-        .repo_roots
+        .repo_root
         .iter()
         .map(|r| config::expand_tilde(r))
         .collect();
     worktree::list_repos(&roots)
+}
+
+/// A blank folder from the frontend clears the root.
+fn repo_root_arg(repo_root: Option<String>) -> Option<PathBuf> {
+    repo_root
+        .filter(|r| !r.trim().is_empty())
+        .map(PathBuf::from)
 }
 
 fn repo_from_path(repo_path: &str) -> Result<Repo, String> {
@@ -600,9 +606,9 @@ pub async fn check_jira(state: Shared<'_>) -> Result<(), CmdError> {
 }
 
 #[tauri::command]
-pub async fn set_repo_roots(state: Shared<'_>, repo_roots: Vec<String>) -> Result<(), CmdError> {
+pub async fn set_repo_root(state: Shared<'_>, repo_root: Option<String>) -> Result<(), CmdError> {
     update_shared(state.inner().clone(), move |c| {
-        c.repo_roots = repo_roots.into_iter().map(PathBuf::from).collect();
+        c.repo_root = repo_root_arg(repo_root);
         Ok(())
     })
     .await
@@ -1173,7 +1179,7 @@ mod tests {
     fn base_cfg() -> Config {
         Config {
             jira_url: "https://old.example".into(),
-            repo_roots: vec![PathBuf::from("/r")],
+            repo_root: Some(PathBuf::from("/r")),
             jira_insecure_tls: false,
             status_order: vec!["review".into()],
             agent_env: BTreeMap::from([("A".into(), "1".into())]),
@@ -1236,7 +1242,7 @@ mod tests {
         assert_eq!(cfg.jira_url, "https://jira.example");
         assert!(cfg.jira_insecure_tls);
         let cur = base_cfg();
-        assert_eq!(cfg.repo_roots, cur.repo_roots);
+        assert_eq!(cfg.repo_root, cur.repo_root);
         assert_eq!(cfg.status_order, cur.status_order);
         assert_eq!(cfg.agent_env, cur.agent_env);
         assert_eq!(config::load_config(&path), cfg);
@@ -1260,7 +1266,7 @@ mod tests {
                 // Another section saves while the check is in flight.
                 let mut g = lock(&st2.config);
                 let cfg = update_config(&p2, &g, |c| {
-                    c.repo_roots = vec![PathBuf::from("/new")];
+                    c.repo_root = Some(PathBuf::from("/new"));
                     c.status_order = vec!["done".into()];
                     Ok(())
                 })
@@ -1274,7 +1280,7 @@ mod tests {
         .unwrap();
         let cfg = lock(&st.config).clone();
         assert_eq!(cfg.jira_url, "https://jira.example");
-        assert_eq!(cfg.repo_roots, vec![PathBuf::from("/new")]);
+        assert_eq!(cfg.repo_root, Some(PathBuf::from("/new")));
         assert_eq!(cfg.status_order, vec!["done".to_string()]);
         assert_eq!(config::load_config(&path), cfg);
     }
@@ -1433,16 +1439,50 @@ mod tests {
     }
 
     #[test]
+    fn repo_root_arg_blank_means_none() {
+        assert_eq!(repo_root_arg(None), None);
+        assert_eq!(repo_root_arg(Some("  ".into())), None);
+        assert_eq!(repo_root_arg(Some("/x".into())), Some(PathBuf::from("/x")));
+    }
+
+    #[test]
+    fn no_repo_root_means_no_repos() {
+        assert!(repos_for(&Config::default()).is_empty());
+    }
+
+    #[test]
+    fn repos_come_from_the_one_root() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("a/.git")).unwrap();
+        std::fs::create_dir_all(t.path().join("plain")).unwrap();
+        let cfg = Config {
+            repo_root: Some(t.path().to_path_buf()),
+            ..Default::default()
+        };
+        let names: Vec<String> = repos_for(&cfg).into_iter().map(|r| r.name).collect();
+        assert_eq!(names, vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn settings_dto_carries_repo_root() {
+        assert_eq!(settings_dto(&Config::default(), false).repo_root, None);
+        assert_eq!(
+            settings_dto(&base_cfg(), false).repo_root.as_deref(),
+            Some("/r")
+        );
+    }
+
+    #[test]
     fn set_field_changes_only_its_field() {
         let t = tempfile::tempdir().unwrap();
         let path = t.path().join("config.toml");
         let cur = base_cfg();
         let got = update_config(&path, &cur, |c| {
-            c.repo_roots = vec![PathBuf::from("/x")];
+            c.repo_root = Some(PathBuf::from("/x"));
             Ok(())
         })
         .unwrap();
-        assert_eq!(got.repo_roots, vec![PathBuf::from("/x")]);
+        assert_eq!(got.repo_root, Some(PathBuf::from("/x")));
         assert_eq!(got.agent_env, cur.agent_env);
         assert_eq!(got.status_order, cur.status_order);
         assert_eq!(got.jira_url, cur.jira_url);

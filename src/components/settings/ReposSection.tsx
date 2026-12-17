@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { setRepoRoots } from "../../api";
+import { setRepoRoot } from "../../api";
 import { homeDir, pickFolder, tildify } from "../../dialog";
 import { toApiError } from "../../errors";
 import { useSerialSave } from "../../useSerialSave";
@@ -8,17 +8,17 @@ import { Group, Row, SaveMark, type SectionProps } from "./ui";
 
 const trimSlash = (p: string) => (p.length > 1 ? p.replace(/\/+$/, "") : p);
 
-export function RepoRootsList({
-  roots,
+export function RepoRootPicker({
+  root,
   onChange,
   onError,
 }: {
-  roots: string[];
-  onChange: (r: string[]) => void;
+  root: string | null;
+  onChange: (r: string) => void;
   onError?: (message: string) => void;
 }) {
-  const latest = useRef(roots);
-  latest.current = roots;
+  const latest = useRef(root);
+  latest.current = root;
   const [home, setHome] = useState<string | null>(null);
   useEffect(() => {
     let alive = true;
@@ -30,7 +30,7 @@ export function RepoRootsList({
     };
   }, []);
 
-  const add = async () => {
+  const pick = async () => {
     let picked: string | null;
     try {
       picked = await pickFolder();
@@ -41,59 +41,52 @@ export function RepoRootsList({
     if (!picked) return;
     const path = trimSlash(picked);
     const current = latest.current;
-    if (current.some((r) => trimSlash(r) === path)) return;
-    onChange([...current, path]);
+    if (current !== null && trimSlash(current) === path) return;
+    onChange(path);
   };
 
   return (
-    <div className="rr-list">
-      {roots.length === 0 && <div className="rr-empty">No folders added</div>}
-      {roots.map((r) => (
-        <div className="rr-item" key={r}>
-          <span className="rr-path" title={r}>
-            {home ? tildify(r, home) : r}
-          </span>
-          <button
-            type="button"
-            className="rr-remove"
-            aria-label={`Remove ${r}`}
-            onClick={() => onChange(roots.filter((x) => x !== r))}
-          >
-            ✕
-          </button>
-        </div>
-      ))}
-      <button type="button" className="rr-add" onClick={() => void add()}>
-        + Add folder…
+    <div className="rr-item">
+      {root === null ? (
+        <span className="rr-empty">No folder selected</span>
+      ) : (
+        <span className="rr-path" title={root}>
+          {home ? tildify(root, home) : root}
+        </span>
+      )}
+      <button type="button" className="rr-pick" onClick={() => void pick()}>
+        {root === null ? "Choose…" : "Change…"}
       </button>
     </div>
   );
 }
 
 /**
- * Repository roots saved on every change; `list` goes to `RepoRootsList`,
- * `mark` to `SaveMark` (a folder picker failure shows there too).
+ * The repository root, saved on every change; `picker` goes to
+ * `RepoRootPicker`, `mark` to `SaveMark` (a folder picker failure shows there
+ * too).
  */
-export function useRepoRootsSave(
+export function useRepoRootSave(
   settings: SectionProps["settings"],
   onChanged: SectionProps["onChanged"],
 ) {
-  const [roots, setRoots] = useState(settings.repo_roots);
+  const [root, setRoot] = useState(settings.repo_root);
   const [pickError, setPickError] = useState<string | null>(null);
-  const { submit, status, error } = useSerialSave(async (r: string[]) => {
-    await setRepoRoots(r);
-    onChanged({ repo_roots: r });
+  const { submit, status, error } = useSerialSave(async (r: string) => {
+    await setRepoRoot(r);
+    onChanged({ repo_root: r });
   });
 
-  const onChange = (r: string[]) => {
+  const onChange = (r: string) => {
     setPickError(null);
-    setRoots(r);
+    setRoot(r);
     submit(r);
   };
 
   return {
     status,
-    list: { roots, onChange, onError: setPickError },
+    root,
+    picker: { root, onChange, onError: setPickError },
     mark: { status, message: error?.message, error: pickError },
   };
 }
@@ -103,11 +96,11 @@ export default function ReposSection({
   onChanged,
   highlight,
 }: SectionProps) {
-  const { list, mark } = useRepoRootsSave(settings, onChanged);
+  const { picker, mark } = useRepoRootSave(settings, onChanged);
   return (
-    <Group footer="jirmux searches these folders for git repositories.">
-      <Row id="repos.roots" label="Repository roots" highlight={highlight}>
-        <RepoRootsList {...list} />
+    <Group footer="jirmux finds git repositories in this folder. Task analysis uses the code index to find the right repos and code.">
+      <Row id="repos.root" label="Repository root" highlight={highlight}>
+        <RepoRootPicker {...picker} />
         <SaveMark {...mark} />
       </Row>
     </Group>

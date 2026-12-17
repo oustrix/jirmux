@@ -5,12 +5,12 @@ import { toApiError } from "../errors";
 import { createJiraStore } from "../jiraStore";
 import "./Onboarding.css";
 import { TLS_LABEL, TLS_WARNING, useJiraDraft } from "./settings/JiraSection";
-import { RepoRootsList, useRepoRootsSave } from "./settings/ReposSection";
+import { RepoRootPicker, useRepoRootSave } from "./settings/ReposSection";
 import { SaveMark, Toggle } from "./settings/ui";
 
 const EMPTY: Settings = {
   jira_url: "",
-  repo_roots: [],
+  repo_root: null,
   has_token: false,
   jira_insecure_tls: false,
   agent_env: [],
@@ -167,16 +167,16 @@ function ReposStep({
   onChanged: (patch: Partial<Settings>) => void;
   onDone: () => void;
 }) {
-  const { status, list, mark } = useRepoRootsSave(settings, onChanged);
+  const { status, picker, mark } = useRepoRootSave(settings, onChanged);
 
   return (
     <div className="ob-step">
       <h1>Where are your repositories?</h1>
       <p className="ob-hint">
-        jirmux searches these folders for git repositories. You can change this
-        later in Settings.
+        jirmux finds git repositories in this folder. You can change it later in
+        Settings.
       </p>
-      <RepoRootsList {...list} />
+      <RepoRootPicker {...picker} />
       <div className="ob-save">
         <SaveMark {...mark} />
       </div>

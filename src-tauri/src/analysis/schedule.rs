@@ -75,15 +75,18 @@ pub fn on_hash(
         state.outdated = false;
         state.pending_hash = None;
         state.pending_since = None;
-    } else if status_category == "new" && !user_cancelled(state) {
+        return;
+    }
+    // The stored result no longer matches the task; without one there is
+    // nothing to be out of date.
+    state.outdated = state.task_hash.is_some();
+    if status_category == "new" && !user_cancelled(state) {
         if state.pending_hash.as_deref() != Some(hash) {
             state.pending_hash = Some(hash.to_string());
             state.pending_since = Some(now);
         }
     } else {
-        // Not re-run on its own (in progress, or cancelled by the user): an
-        // earlier result is out of date; without one there is nothing to be.
-        state.outdated = state.task_hash.is_some();
+        // Not re-run on its own: in progress, or cancelled by the user.
         state.pending_hash = None;
         state.pending_since = None;
     }
@@ -145,7 +148,14 @@ mod tests {
         assert_eq!(s.seen_updated.as_deref(), Some("u2"));
         assert_eq!(s.pending_hash.as_deref(), Some("new-hash"));
         assert_eq!(s.pending_since, Some(1000));
-        assert!(!s.outdated);
+        // The result no longer matches the task, until the debounced run.
+        assert!(s.outdated);
+        // The user's Cancel stops the run, not the mark.
+        s.status = Status::Cancelled;
+        s.cancelled_by_user = true;
+        on_hash(&mut s, "new", "u3", "new-hash", 1100);
+        assert!(s.outdated);
+        assert_eq!(s.pending_since, None);
     }
 
     #[test]

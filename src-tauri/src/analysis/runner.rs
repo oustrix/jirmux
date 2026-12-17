@@ -1533,13 +1533,14 @@ mod tests {
         w.runner.observe(&[issue("K-1", "new", "u2")], w.deps());
         assert!(w.idle());
         let mut st = w.state("K-1").unwrap();
-        assert!(st.pending_since.is_some());
+        assert!(st.pending_since.is_some() && st.outdated);
         st.pending_since = Some(now() - 601);
         w.runner.store.save(&st).unwrap();
         w.runner.observe(&[issue("K-1", "new", "u2")], w.deps());
         wait_until("done", || w.status("K-1") == Some(Status::Done) && w.idle());
         let st = w.state("K-1").unwrap();
         assert_eq!(st.pending_since, None);
+        assert!(!st.outdated);
         assert_ne!(st.task_hash.as_deref(), Some("old"));
     }
 

@@ -53,6 +53,7 @@ pub fn on_hash(
 ) {
     state.seen_updated = Some(updated.to_string());
     if state.task_hash.as_deref() == Some(hash) {
+        state.outdated = false;
         state.pending_hash = None;
         state.pending_since = None;
     } else if status_category == "new" {
@@ -141,6 +142,16 @@ mod tests {
         let mut s = st(Status::Done);
         on_hash(&mut s, "new", "u2", "h2", 1000);
         on_hash(&mut s, "new", "u3", "old", 1100);
+        assert_eq!(s.pending_hash, None);
+        assert_eq!(s.pending_since, None);
+    }
+
+    #[test]
+    fn change_back_to_analysed_hash_clears_outdated() {
+        let mut s = st(Status::Done);
+        s.outdated = true;
+        on_hash(&mut s, "indeterminate", "u2", "old", 1000);
+        assert!(!s.outdated);
         assert_eq!(s.pending_hash, None);
         assert_eq!(s.pending_since, None);
     }

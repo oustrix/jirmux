@@ -459,9 +459,11 @@ impl Runner {
         let mcp = agent::write_temp_mcp_config(&mcp_json)
             .map_err(|e| format!("Cannot write the MCP config: {e}"))?;
         let jira_server = has_jira.then_some(cfg.analysis.jira_mcp_server.as_str());
-        let log = self.store.log_path(&key);
         // Both steps append to the log: it holds this whole run, nothing older.
-        std::fs::write(&log, b"").map_err(|e| format!("Cannot write log: {e}"))?;
+        let log = self
+            .store
+            .clear_log(&key)
+            .map_err(|e| format!("Cannot write log: {e}"))?;
 
         self.set_stage(env, st, Stage::Select);
         let with_index: Vec<(Repo, bool)> = repos

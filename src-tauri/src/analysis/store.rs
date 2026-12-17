@@ -1,7 +1,9 @@
 //! On-disk storage for task analysis: `<KEY>.json` (state), `<KEY>.md` (result), `<KEY>.log`.
 
 use serde::{Deserialize, Serialize};
-use std::io;
+use std::fs::{DirBuilder, OpenOptions, Permissions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use ts_rs::TS;
@@ -124,21 +126,50 @@ impl Store {
         self.path(key, "log")
     }
 
+    /// Empties `<KEY>.log` (created `0600`) and returns its path.
+    pub fn clear_log(&self, key: &str) -> io::Result<PathBuf> {
+        self.ensure_dir()?;
+        let path = self.log_path(key);
+        private_file(&path, true)?;
+        Ok(path)
+    }
+
+    /// The directory, `0700`: results and logs quote task text and code.
+    fn ensure_dir(&self) -> io::Result<()> {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.root)?;
+        std::fs::set_permissions(&self.root, Permissions::from_mode(0o700))
+    }
+
     /// Temp file in the same directory, then `rename`.
     fn write_atomic(&self, dest: &Path, bytes: &[u8]) -> io::Result<()> {
-        std::fs::create_dir_all(&self.root)?;
+        self.ensure_dir()?;
         let name = dest.file_name().unwrap_or_default().to_string_lossy();
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = self
             .root
             .join(format!(".{name}.{}.{n}.tmp", std::process::id()));
-        std::fs::write(&tmp, bytes)
+        private_file(&tmp, true)
+            .and_then(|mut f| f.write_all(bytes))
             .and_then(|()| std::fs::rename(&tmp, dest))
             .inspect_err(|_| {
                 let _ = std::fs::remove_file(&tmp);
             })
     }
+}
+
+/// Opens `path` for writing, created `0600`.
+pub fn private_file(path: &Path, truncate: bool) -> io::Result<std::fs::File> {
+    OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(truncate)
+        .append(!truncate)
+        .mode(0o600)
+        .open(path)
 }
 
 #[cfg(test)]
@@ -230,6 +261,30 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["ABC-1.json", "ABC-1.md"]);
+    }
+
+    #[test]
+    fn dir_and_files_are_private() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("analysis");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, Permissions::from_mode(0o755)).unwrap();
+        let store = Store::new(root.clone());
+        store.save(&state("ABC-1")).unwrap();
+        store.write_result("ABC-1", "r").unwrap();
+        let log = store.clear_log("ABC-1").unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&root), 0o700);
+        for p in [root.join("ABC-1.json"), root.join("ABC-1.md"), log.clone()] {
+            assert_eq!(mode(&p), 0o600, "{}", p.display());
+        }
+        std::fs::write(&log, "old").unwrap();
+        store.clear_log("ABC-1").unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
+
+        let fresh = Store::new(tmp.path().join("new/analysis"));
+        fresh.clear_log("ABC-1").unwrap();
+        assert_eq!(mode(&tmp.path().join("new/analysis")), 0o700);
     }
 
     #[test]

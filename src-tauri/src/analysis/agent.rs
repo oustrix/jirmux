@@ -374,12 +374,8 @@ fn run_checking(
     }
     // Appended: one analysis runs two steps into the same log, which the
     // caller truncates when the analysis starts.
-    let mut log_file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(log)
-        .map_err(|e| format!("Cannot write log: {e}"))?;
+    let mut log_file =
+        super::store::private_file(log, false).map_err(|e| format!("Cannot write log: {e}"))?;
     let mut child = Command::new("zsh")
         .arg("-lc")
         .arg(script(bin, args, env))

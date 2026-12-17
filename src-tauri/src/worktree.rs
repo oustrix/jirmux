@@ -137,6 +137,41 @@ pub fn default_branch(repo: &Path) -> Option<String> {
         .map(String::from)
 }
 
+/// The checked-out branch (`detached` on a detached HEAD) and the HEAD commit.
+/// The commit is empty when the repository has none.
+pub fn head_info(repo: &Path) -> (String, String) {
+    let branch = git_stdout(repo, &["symbolic-ref", "--short", "HEAD"])
+        .unwrap_or_else(|| "detached".to_string());
+    let head = git_stdout(repo, &["rev-parse", "HEAD"]).unwrap_or_default();
+    (branch, head)
+}
+
+/// Which of `keys` exist as local branches, in the order of `keys`: one
+/// `show-ref` for all of them.
+pub fn branches_present(repo: &Path, keys: &[String]) -> Vec<String> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let refs: Vec<String> = keys.iter().map(|k| format!("refs/heads/{k}")).collect();
+    let mut args = vec!["show-ref"];
+    args.extend(refs.iter().map(String::as_str));
+    // Exit code 1 means some (or all) refs are missing; stdout still lists
+    // the ones found.
+    let Ok(out) = git(repo, &args) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let found: std::collections::HashSet<&str> = text
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(1))
+        .collect();
+    keys.iter()
+        .zip(&refs)
+        .filter(|(_, r)| found.contains(r.as_str()))
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
 pub fn plan(repo: &Repo, key: &str, worktrees_root: &Path) -> Result<WorktreePlan, String> {
     let path = worktrees_root.join(key).join(&repo.name);
     let branch_ref = format!("refs/heads/{key}");
@@ -480,5 +515,26 @@ mod tests {
             git(&path, &["symbolic-ref", "HEAD"]),
             "refs/heads/ALFAIAAS-1"
         );
+    }
+
+    #[test]
+    fn head_info_on_branch_and_detached() {
+        let t = TempDir::new().unwrap();
+        let repo = init_repo(t.path(), "a", "master");
+        let sha = git(&repo.path, &["rev-parse", "HEAD"]);
+        assert_eq!(head_info(&repo.path), ("master".to_string(), sha.clone()));
+        git(&repo.path, &["checkout", "--detach"]);
+        assert_eq!(head_info(&repo.path), ("detached".to_string(), sha));
+    }
+
+    #[test]
+    fn branches_present_returns_found_keys() {
+        let t = TempDir::new().unwrap();
+        let repo = init_repo(t.path(), "a", "master");
+        git(&repo.path, &["branch", "A-2"]);
+        git(&repo.path, &["branch", "feature/A-1"]);
+        let keys = ["A-1".to_string(), "A-2".to_string()];
+        assert_eq!(branches_present(&repo.path, &keys), vec!["A-2"]);
+        assert!(branches_present(&repo.path, &[]).is_empty());
     }
 }

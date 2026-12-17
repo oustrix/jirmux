@@ -52,10 +52,13 @@ pub struct CodeIndexStatus {
     pub indexing: bool,
 }
 
+/// One project of the code index.
 #[derive(Clone, Debug, PartialEq)]
-struct Project {
-    root_path: PathBuf,
-    branch: Option<String>,
+pub struct IndexedProject {
+    /// The name graph tools take as their `project` argument.
+    pub name: String,
+    pub root_path: PathBuf,
+    pub branch: Option<String>,
 }
 
 pub fn find_binary(path_var: &OsStr, home: &Path) -> Option<PathBuf> {
@@ -127,7 +130,7 @@ fn agents_installed(claude_dir: &Path) -> bool {
 
 /// One page of `cli list_projects --format json`: the projects and, when
 /// there are more, the offset of the next page.
-fn parse_projects_page(json: &str) -> Result<(Vec<Project>, Option<u64>), String> {
+fn parse_projects_page(json: &str) -> Result<(Vec<IndexedProject>, Option<u64>), String> {
     let v: Value =
         serde_json::from_str(json).map_err(|e| format!("Unexpected index listing: {e}"))?;
     let list = v
@@ -137,7 +140,8 @@ fn parse_projects_page(json: &str) -> Result<(Vec<Project>, Option<u64>), String
     let projects = list
         .iter()
         .filter_map(|p| {
-            Some(Project {
+            Some(IndexedProject {
+                name: p.get("name")?.as_str()?.to_string(),
                 root_path: PathBuf::from(p.get("root_path")?.as_str()?),
                 branch: p.get("branch").and_then(Value::as_str).map(String::from),
             })
@@ -152,10 +156,10 @@ fn parse_projects_page(json: &str) -> Result<(Vec<Project>, Option<u64>), String
 
 fn match_repos(
     repos: &[Repo],
-    projects: &[Project],
+    projects: &[IndexedProject],
     default_branch: impl Fn(&Path) -> Option<String> + Sync,
 ) -> Vec<RepoIndex> {
-    let by_path: HashMap<PathBuf, &Project> =
+    let by_path: HashMap<PathBuf, &IndexedProject> =
         projects.iter().map(|p| (canon(&p.root_path), p)).collect();
     // `default_branch` spawns git; one thread per repo keeps a big root quick.
     std::thread::scope(|scope| {
@@ -201,7 +205,7 @@ pub fn status(home: &Path, path_var: &OsStr, repos: &[Repo]) -> CodeIndexStatus 
         let daemon = scope.spawn(|| {
             run(&bin, &["daemon", "status"], Some(QUICK)).is_ok_and(|o| o.status.success())
         });
-        let projects = list_projects(&bin);
+        let projects = indexed_projects(&bin);
         (
             version.join().unwrap().unwrap_or_default(),
             daemon.join().unwrap(),
@@ -236,7 +240,8 @@ pub fn status(home: &Path, path_var: &OsStr, repos: &[Repo]) -> CodeIndexStatus 
 const QUICK: Duration = Duration::from_secs(10);
 const PAGE: u64 = 500;
 
-fn list_projects(bin: &Path) -> Result<Vec<Project>, String> {
+/// Every project of the index, all pages.
+pub fn indexed_projects(bin: &Path) -> Result<Vec<IndexedProject>, String> {
     let mut all = Vec::new();
     let mut offset = 0;
     loop {
@@ -438,11 +443,13 @@ pub(crate) mod tests {
         assert_eq!(
             ps,
             vec![
-                Project {
+                IndexedProject {
+                    name: "n".into(),
                     root_path: "/r/a".into(),
                     branch: Some("master".into())
                 },
-                Project {
+                IndexedProject {
+                    name: "m".into(),
                     root_path: "/r/b".into(),
                     branch: None
                 },
@@ -474,7 +481,8 @@ pub(crate) mod tests {
         let link = t.path().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         // The index stores the canonical path, the root is given via the link.
-        let projects = vec![Project {
+        let projects = vec![IndexedProject {
+            name: "a".into(),
             root_path: real.join("a").canonicalize().unwrap(),
             branch: Some("feature/X".into()),
         }];

@@ -16,16 +16,8 @@ use std::time::{Duration, Instant};
 use crate::{config, launch};
 
 const CBM_SERVER: &str = "codebase-memory-mcp";
-const GIT_READ: [&str; 8] = [
-    "log",
-    "show",
-    "grep",
-    "blame",
-    "diff",
-    "branch",
-    "ls-files",
-    "rev-parse",
-];
+// No `grep` (`-O<cmd>` runs commands) and no `branch` (creates and deletes branches).
+const GIT_READ: [&str; 6] = ["log", "show", "blame", "diff", "ls-files", "rev-parse"];
 const CBM_READ: [&str; 9] = [
     "search_graph",
     "trace_path",
@@ -104,13 +96,14 @@ pub enum Step {
     Deep { repos: Vec<String> },
 }
 
-/// A repository name is safe inside a `Bash(...)` rule only without
-/// whitespace, wildcards and quoting or list-separator characters.
+/// Names that go into rule lists, `Bash(...)` rules and the MCP config:
+/// a strict allowlist, so no wildcard, quote or separator gets through.
 fn safe_rule_name(name: &str) -> bool {
     !name.is_empty()
-        && !name
+        && !name.starts_with('-')
+        && name
             .chars()
-            .any(|c| c.is_whitespace() || "*'\"(),\\".contains(c))
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
 fn mcp_rules(server: &str, tools: &[&str]) -> impl Iterator<Item = String> {
@@ -133,6 +126,7 @@ pub fn claude_args(
     jira_server: Option<&str>,
     prompt: &str,
 ) -> Vec<String> {
+    let jira_server = jira_server.filter(|j| safe_rule_name(j));
     let mut allowed: Vec<String> = ["Read", "Grep", "Glob"].map(String::from).to_vec();
     allowed.extend(mcp_rules(CBM_SERVER, &CBM_READ));
     let mut denied: Vec<String> = mcp_rules(CBM_SERVER, &CBM_DENY).collect();
@@ -153,6 +147,8 @@ pub fn claude_args(
     .to_vec();
     args.push(mcp_config.to_string_lossy().into_owned());
     args.extend(["--settings".into(), "{\"disableAllHooks\":true}".into()]);
+    args.extend(["--permission-mode".into(), "dontAsk".into()]);
+    args.extend(["--setting-sources".into(), "project".into()]);
     args.extend(["--max-turns".into(), max_turns.to_string()]);
     args.extend([
         "--output-format".into(),
@@ -203,7 +199,10 @@ pub fn mcp_config_json(claude_json: &str, jira_server: &str) -> (String, bool, b
         }
         out.insert(CBM_SERVER.into(), cbm);
     }
-    let jira = servers.and_then(|s| s.get(jira_server)).cloned();
+    let jira = servers
+        .filter(|_| safe_rule_name(jira_server))
+        .and_then(|s| s.get(jira_server))
+        .cloned();
     let has_jira = jira.is_some();
     if let Some(j) = jira {
         out.insert(jira_server.into(), j);
@@ -385,9 +384,17 @@ pub(crate) fn run_checking(
 
     let stdout = child.stdout.take().ok_or("No stdout")?;
     let (tx, rx) = mpsc::channel::<Event>();
-    let reader = std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let _ = writeln!(log_file, "{line}");
+    // Readers are never joined: a surviving grandchild may hold the pipes open.
+    std::thread::spawn(move || {
+        let mut r = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            if !matches!(r.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
+                break;
+            }
+            let line = String::from_utf8_lossy(&buf);
+            let _ = log_file.write_all(line.as_bytes());
             if let Some(ev) = parse_line(&line)
                 && tx.send(ev).is_err()
             {
@@ -396,22 +403,24 @@ pub(crate) fn run_checking(
         }
     });
     let stderr = child.stderr.take();
-    let err_reader = std::thread::spawn(move || {
+    let (err_tx, err_rx) = mpsc::channel::<Option<String>>();
+    std::thread::spawn(move || {
         let mut buf = String::new();
         if let Some(mut s) = stderr {
             let _ = s.read_to_string(&mut buf);
         }
-        buf.lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .map(|l| l.trim().to_string())
+        let _ = err_tx.send(
+            buf.lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| l.trim().to_string()),
+        );
     });
 
     let deadline = Instant::now() + timeout;
     let mut result: Option<RunResult> = None;
     let mut result_at: Option<Instant> = None;
     let mut failure: Option<String> = None;
-    let mut exited = false;
     loop {
         match rx.recv_timeout(Duration::from_millis(25)) {
             Ok(ev) => {
@@ -422,9 +431,11 @@ pub(crate) fn run_checking(
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(Duration::from_millis(25))
+            }
         }
-        if cancel.is_cancelled() {
+        if result.is_none() && cancel.is_cancelled() {
             failure = Some("Cancelled".into());
         } else if result.is_none() && Instant::now() >= deadline {
             failure = Some(format!(
@@ -434,25 +445,25 @@ pub(crate) fn run_checking(
         } else if result_at.is_some_and(|t| t.elapsed() >= grace) {
             // Result is in hand; the lingering process is only cleaned up.
         } else if matches!(child.try_wait(), Ok(Some(_))) {
-            exited = true;
-            break;
         } else {
             continue;
         }
         break;
     }
-    if !exited {
-        kill_group(pgid);
-        let _ = child.wait();
-    }
-    let _ = reader.join();
-    while let Ok(ev) = rx.try_recv() {
+    // Whatever the exit path, nothing from the group may outlive the run.
+    kill_group(pgid);
+    let _ = child.wait();
+    let drain_until = Instant::now() + Duration::from_millis(500);
+    while let Ok(ev) = rx.recv_timeout(drain_until.saturating_duration_since(Instant::now())) {
         on_event(&ev);
         if let Event::Result(r) = ev {
             result = Some(r);
         }
     }
-    let last_err = err_reader.join().ok().flatten();
+    let last_err = err_rx
+        .recv_timeout(Duration::from_millis(200))
+        .ok()
+        .flatten();
     if let Some(f) = failure {
         return Err(f);
     }
@@ -522,6 +533,8 @@ mod tests {
             assert!(a.contains(&"--no-session-persistence".to_string()));
             assert_eq!(arg_after(&a, "--settings"), "{\"disableAllHooks\":true}");
             assert_eq!(arg_after(&a, "--mcp-config"), "/tmp/mcp.json");
+            assert_eq!(arg_after(&a, "--permission-mode"), "dontAsk");
+            assert_eq!(arg_after(&a, "--setting-sources"), "project");
             let denied = arg_after(&a, "--disallowedTools");
             assert!(denied.contains("mcp__atlassian__jira_create_issue"));
             assert!(denied.contains("mcp__atlassian__confluence_update_page"));
@@ -530,6 +543,43 @@ mod tests {
             for tok in a.join(",").split(',') {
                 assert!(!matches!(tok, "Write" | "Edit" | "NotebookEdit"), "{tok}");
             }
+        }
+    }
+
+    #[test]
+    fn no_git_rule_allows_grep_or_branch() {
+        let a = claude_args(&deep(&["a"]), 5, &p(), None, "P");
+        let allowed = arg_after(&a, "--allowedTools");
+        assert!(!allowed.contains(" grep ") && !allowed.contains(" branch "));
+    }
+
+    #[test]
+    fn unsafe_names_are_dropped_from_rules() {
+        let a = claude_args(
+            &deep(&["ok-1.x", "-x", "a'b", "a)b", "a,b", "é"]),
+            5,
+            &p(),
+            None,
+            "P",
+        );
+        let allowed = arg_after(&a, "--allowedTools");
+        assert!(allowed.contains("Bash(git -C ok-1.x log *)"));
+        assert_eq!(allowed.matches("git -C ").count(), 6);
+        for bad in ["-x", "a'b", "a)b", "a,b", "é"] {
+            assert!(!allowed.contains(&format!("-C {bad} ")), "{bad}");
+        }
+        for bad in ["a,evil", "a b", "x*", "-j", ""] {
+            let a = claude_args(&select(), 5, &p(), Some(bad), "P");
+            assert!(!a.join(" ").contains("jira_"), "{bad}");
+            let (json, _, jira) = mcp_config_json(
+                &format!(
+                    r#"{{"mcpServers":{{"{}":{{"command":"x"}}}}}}"#,
+                    bad.replace('"', "")
+                ),
+                bad,
+            );
+            assert!(!jira, "{bad}");
+            assert!(!json.contains("\"command\":\"x\""));
         }
     }
 
@@ -730,6 +780,71 @@ mod tests {
             .parse()
             .unwrap();
         assert!(group_gone(pgid));
+    }
+
+    #[test]
+    fn run_returns_when_child_exits_leaving_background_holder() {
+        let f = Fixture::new();
+        let pidfile = f.dir.path().join("pid");
+        let cmd = f.script(&format!(
+            "echo $$ > '{}'\necho '{RESULT}'\nsleep 600 &\nexit 0",
+            pidfile.display()
+        ));
+        let start = Instant::now();
+        let r = f
+            .go(
+                &cmd,
+                Duration::from_secs(60),
+                &Cancel::default(),
+                &mut vec![],
+            )
+            .unwrap();
+        assert!(r.ok);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let pgid: i32 = std::fs::read_to_string(pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(group_gone(pgid));
+    }
+
+    #[test]
+    fn cancel_during_grace_keeps_result() {
+        let f = Fixture::new();
+        let cmd = f.script(&format!("echo '{RESULT}'\nsleep 600"));
+        let cancel = Cancel::default();
+        let r = run_checking(
+            "sh",
+            &cmd,
+            f.dir.path(),
+            &BTreeMap::new(),
+            Duration::from_secs(60),
+            Duration::from_millis(600),
+            &f.log(),
+            &cancel,
+            |e| {
+                if matches!(e, Event::Result(_)) {
+                    cancel.cancel();
+                }
+            },
+        );
+        assert!(r.unwrap().ok);
+    }
+
+    #[test]
+    fn invalid_utf8_line_does_not_stop_parsing() {
+        let f = Fixture::new();
+        let cmd = f.script(&format!("printf 'bad \\377\\376 line\\n'\necho '{RESULT}'"));
+        let r = f
+            .go(
+                &cmd,
+                Duration::from_secs(20),
+                &Cancel::default(),
+                &mut vec![],
+            )
+            .unwrap();
+        assert!(r.ok);
     }
 
     #[test]

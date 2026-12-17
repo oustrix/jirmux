@@ -146,4 +146,27 @@ describe("usePoll", () => {
     });
     expect(fn).toHaveBeenCalledTimes(3);
   });
+
+  it("pauseOn does not pause a poll that already has data", async () => {
+    const fn = vi
+      .fn<() => Promise<number>>()
+      .mockResolvedValueOnce(1)
+      .mockRejectedValueOnce({ code: "not_configured", message: "nc" })
+      .mockResolvedValue(2);
+    const { result } = renderHook(() =>
+      usePoll(fn, 1000, { pauseOn: (e) => e.code === "not_configured" }),
+    );
+    await act(async () => {});
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(result.current.data).toBe(1);
+    expect(result.current.error?.code).toBe("not_configured");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(fn).toHaveBeenCalledTimes(3);
+    expect(result.current.data).toBe(2);
+    expect(result.current.error).toBeNull();
+  });
 });

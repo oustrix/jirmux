@@ -422,4 +422,26 @@ describe("JiraSection", () => {
     fireEvent.change(urlInput(), { target: { value: "https://newer" } });
     expect(screen.queryByText("Connected")).toBeNull();
   });
+
+  it("toggling back to a bundle that failed re-runs the check", async () => {
+    api.connectJira.mockRejectedValue({ code: "error", message: "HTTP 500" });
+    setup();
+    const toggle = () =>
+      act(async () => {
+        fireEvent.click(screen.getByRole("switch"));
+      });
+    await toggle();
+    expect(await screen.findByText("HTTP 500")).toBeTruthy();
+    // Off matches the saved values: nothing to send.
+    await toggle();
+    expect(api.connectJira).toHaveBeenCalledTimes(1);
+    // On again is exactly the bundle that failed: a toggle still re-runs it.
+    await toggle();
+    expect(api.connectJira).toHaveBeenCalledTimes(2);
+    expect(api.connectJira).toHaveBeenLastCalledWith(
+      "https://old",
+      undefined,
+      true,
+    );
+  });
 });

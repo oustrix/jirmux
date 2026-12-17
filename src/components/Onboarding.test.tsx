@@ -180,4 +180,20 @@ describe("Onboarding", () => {
       false,
     );
   });
+
+  it("Connect re-runs a check that failed with the same values", async () => {
+    api.connectJira.mockRejectedValueOnce({ code: "error", message: "nope" });
+    await setup();
+    fill("https://jira.example", "tok");
+    fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+    await screen.findByText("nope");
+    fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+    await screen.findByText("Where are your repositories?");
+    expect(api.connectJira).toHaveBeenCalledTimes(2);
+    expect(api.connectJira).toHaveBeenLastCalledWith(
+      "https://jira.example",
+      "tok",
+      false,
+    );
+  });
 });

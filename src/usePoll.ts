@@ -3,8 +3,9 @@ import { type ApiError, toApiError } from "./errors";
 
 /**
  * Calls `fn` now and every `intervalMs`, one request at a time; a failure
- * keeps the last data. While the current error matches `pauseOn`, interval
- * requests are skipped: such an error only goes away through `refresh()`.
+ * keeps the last data. While there is no data and the current error matches
+ * `pauseOn`, interval requests are skipped: such an error only goes away
+ * through `refresh()`. A poll that has data keeps polling regardless.
  * `refresh()` clears the current error and makes sure the next answer applied
  * comes from a request started after the call: an answer already in flight is
  * dropped and a new request follows it.
@@ -19,7 +20,12 @@ export function usePoll<T>(
   lastOk: Date | null;
   refresh: () => void;
 } {
-  const [data, setData] = useState<T | null>(null);
+  const [data, setDataState] = useState<T | null>(null);
+  const hasData = useRef(false);
+  const setData = useCallback((v: T) => {
+    hasData.current = true;
+    setDataState(v);
+  }, []);
   const [error, setErrorState] = useState<ApiError | null>(null);
   const errorRef = useRef<ApiError | null>(null);
   const setError = useCallback((e: ApiError | null) => {
@@ -51,6 +57,8 @@ export function usePoll<T>(
           result = { ok: false, e: toApiError(e) };
         }
         if (!alive.current) return;
+        // Stale answer (refresh() ran meanwhile): drop it. The loop goes on
+        // only because refresh() set `again`, so a fresh request follows.
         if (g !== gen.current) continue;
         if (result.ok) {
           setData(result.v);
@@ -63,7 +71,7 @@ export function usePoll<T>(
     } finally {
       inFlight.current = false;
     }
-  }, [setError]);
+  }, [setData, setError]);
 
   useEffect(() => {
     alive.current = true;
@@ -76,7 +84,7 @@ export function usePoll<T>(
     void run();
     const id = setInterval(() => {
       const e = errorRef.current;
-      if (e && pauseOnRef.current?.(e)) return;
+      if (!hasData.current && e && pauseOnRef.current?.(e)) return;
       void run();
     }, intervalMs);
     return () => clearInterval(id);

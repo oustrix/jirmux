@@ -101,7 +101,7 @@ function ConnectStep({
       className="ob-step"
       onSubmit={(e) => {
         e.preventDefault();
-        void d.apply({ force: true });
+        d.apply({ force: true });
       }}
     >
       <h1>Connect to Jira</h1>

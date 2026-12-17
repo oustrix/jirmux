@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { connectJira } from "../../api";
 import { type ApiError, toApiError } from "../../errors";
+import { useSerialSave } from "../../useSerialSave";
 import { Group, Row, type SectionProps, Toggle } from "./ui";
 import "./JiraSection.css";
 
@@ -9,6 +10,22 @@ export const TLS_WARNING =
 const AUTH_HINT = "This server rejected the saved token. Enter a token for it.";
 
 type DraftState = "idle" | "checking" | "ok" | "error";
+
+/** The URL as the backend stores it: trimmed, without trailing slashes. */
+export const normalizeUrl = (u: string) => u.trim().replace(/\/+$/, "");
+
+type Job = {
+  /** `test` re-checks the saved values as they are when it runs. */
+  kind: "apply" | "test";
+  url: string;
+  token: string;
+  insecure: boolean;
+  key: string;
+  /** Submission number; only the latest job updates the draft's state. */
+  n: number;
+  /** Edit count at submission, to tell whether the draft moved on since. */
+  edits: number;
+};
 
 /** One draft of URL, token and TLS flag, checked together by `connectJira`. */
 export function useJiraDraft(
@@ -26,10 +43,76 @@ export function useJiraDraft(
   const editSeq = useRef(0);
   const onChangedRef = useRef(onChanged);
   onChangedRef.current = onChanged;
-  const inflight = useRef<string | null>(null);
+  // What the backend holds after the last successful check.
+  const saved = useRef({
+    url: settings.jira_url,
+    insecure: settings.jira_insecure_tls,
+  });
+  // Key of the latest job while it is queued or running.
+  const pendingKey = useRef<string | null>(null);
+  // Key of the last bundle that failed, so a blur does not re-run it.
+  const failedKey = useRef<string | null>(null);
 
   const needsToken = !settings.has_token || authRejected;
   const tlsOffered = tlsSeen || insecure;
+
+  // Checks run one at a time, in order; a job queued behind a running one is
+  // replaced by a newer one, so the backend ends up with the latest request.
+  const { submit } = useSerialSave<Job>(async (job) => {
+    const isApply = job.kind === "apply";
+    const target = isApply ? job : { ...saved.current, token: "" };
+    const latest = () => job.n === seq.current;
+    try {
+      await connectJira(target.url, target.token || undefined, target.insecure);
+      saved.current = { url: target.url, insecure: target.insecure };
+      if (isApply) {
+        if (failedKey.current === job.key) failedKey.current = null;
+        // The backend persisted this bundle, so the settings copy must
+        // follow it even when the draft has moved on.
+        onChangedRef.current?.({
+          jira_url: target.url,
+          jira_insecure_tls: target.insecure,
+          has_token: true,
+        });
+      }
+      if (!latest()) return;
+      pendingKey.current = null;
+      if (!isApply) {
+        setState("ok");
+        return;
+      }
+      setState(editSeq.current === job.edits ? "ok" : "idle");
+      setAuthRejected(false);
+      setTokenRaw((t) => (t.trim() === target.token ? "" : t));
+      setUrlRaw((u) => (normalizeUrl(u) === target.url ? target.url : u));
+    } catch (e) {
+      if (isApply) failedKey.current = job.key;
+      if (!latest()) return;
+      pendingKey.current = null;
+      const err = toApiError(e);
+      if (err.code === "tls") setTlsSeen(true);
+      if (
+        isApply &&
+        err.code === "auth" &&
+        target.token === "" &&
+        target.url !== saved.current.url
+      ) {
+        setAuthRejected(true);
+        setState("idle");
+      } else {
+        setState("error");
+        setError(err);
+      }
+    }
+  });
+
+  const enqueue = (job: Omit<Job, "n" | "edits">) => {
+    if (pendingKey.current === job.key) return;
+    pendingKey.current = job.key;
+    setState("checking");
+    setError(null);
+    submit({ ...job, n: ++seq.current, edits: editSeq.current });
+  };
 
   const edited = () => {
     editSeq.current++;
@@ -49,54 +132,16 @@ export function useJiraDraft(
     setInsecureRaw(v);
   };
 
-  const run = async (
-    nextUrl: string,
-    nextToken: string,
-    nextInsecure: boolean,
-  ) => {
-    const key = JSON.stringify([nextUrl, nextToken, nextInsecure]);
-    if (inflight.current === key) return;
-    inflight.current = key;
-    const mine = ++seq.current;
-    const editsAtStart = editSeq.current;
-    setState("checking");
-    setError(null);
-    try {
-      await connectJira(nextUrl, nextToken || undefined, nextInsecure);
-      // The backend persisted this bundle, so the settings copy must follow
-      // it even when the draft has moved on.
-      onChangedRef.current?.({
-        jira_url: nextUrl,
-        jira_insecure_tls: nextInsecure,
-        has_token: true,
-      });
-      if (mine !== seq.current) return;
-      const unchanged = editSeq.current === editsAtStart;
-      setState(unchanged ? "ok" : "idle");
-      setAuthRejected(false);
-      setTokenRaw((t) => (t.trim() === nextToken ? "" : t));
-    } catch (e) {
-      if (mine !== seq.current) return;
-      const err = toApiError(e);
-      if (err.code === "tls") setTlsSeen(true);
-      if (
-        err.code === "auth" &&
-        nextToken === "" &&
-        nextUrl !== settings.jira_url
-      ) {
-        setAuthRejected(true);
-        setState("idle");
-      } else {
-        setState("error");
-        setError(err);
-      }
-    } finally {
-      if (inflight.current === key) inflight.current = null;
-    }
-  };
-
-  const apply = async (over?: { insecure?: boolean; force?: boolean }) => {
-    const nextUrl = url.trim();
+  /**
+   * Checks and saves the draft. `blur` skips a bundle that already failed
+   * unchanged; `force` checks even when nothing changed.
+   */
+  const apply = (over?: {
+    insecure?: boolean;
+    force?: boolean;
+    blur?: boolean;
+  }) => {
+    const nextUrl = normalizeUrl(url);
     const nextToken = token.trim();
     const nextInsecure = over?.insecure ?? insecure;
     const dirty =
@@ -120,29 +165,20 @@ export function useJiraDraft(
     if (authRejected && nextToken === "" && nextUrl !== settings.jira_url) {
       return;
     }
-    await run(nextUrl, nextToken, nextInsecure);
+    const key = JSON.stringify([nextUrl, nextToken, nextInsecure]);
+    if (over?.blur && key === failedKey.current) return;
+    enqueue({
+      kind: "apply",
+      url: nextUrl,
+      token: nextToken,
+      insecure: nextInsecure,
+      key,
+    });
   };
 
   /** Re-checks the saved values, ignoring the draft. */
-  const test = async () => {
-    const mine = ++seq.current;
-    setState("checking");
-    setError(null);
-    try {
-      await connectJira(
-        settings.jira_url,
-        undefined,
-        settings.jira_insecure_tls,
-      );
-      if (mine === seq.current) setState("ok");
-    } catch (e) {
-      if (mine !== seq.current) return;
-      const err = toApiError(e);
-      if (err.code === "tls") setTlsSeen(true);
-      setState("error");
-      setError(err);
-    }
-  };
+  const test = () =>
+    enqueue({ kind: "test", url: "", token: "", insecure: false, key: "test" });
 
   const revert = () => {
     if (state === "checking") return;
@@ -192,11 +228,11 @@ export default function JiraSection({
   }, [d.state]);
 
   const onEnter = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter") void d.apply();
+    if (e.key === "Enter") d.apply();
   };
 
   const dirty =
-    d.url.trim() !== settings.jira_url ||
+    normalizeUrl(d.url) !== settings.jira_url ||
     d.insecure !== settings.jira_insecure_tls ||
     d.token !== "";
 
@@ -221,7 +257,7 @@ export default function JiraSection({
             value={d.url}
             placeholder="https://jira.example.com"
             onChange={(e) => d.setUrl(e.target.value)}
-            onBlur={() => void d.apply()}
+            onBlur={() => d.apply({ blur: true })}
             onKeyDown={onEnter}
           />
         </Row>
@@ -238,10 +274,14 @@ export default function JiraSection({
               aria-label="Token"
               value={d.token}
               placeholder={
-                settings.has_token ? "Stored in Keychain" : "Paste your token"
+                d.authRejected
+                  ? "Enter a new token"
+                  : settings.has_token
+                    ? "Stored in Keychain"
+                    : "Paste your token"
               }
               onChange={(e) => d.setToken(e.target.value)}
-              onBlur={() => void d.apply()}
+              onBlur={() => d.apply({ blur: true })}
               onKeyDown={onEnter}
             />
           ) : (
@@ -264,7 +304,7 @@ export default function JiraSection({
             label="Skip TLS verification"
             onChange={(v) => {
               d.setInsecure(v);
-              void d.apply({ insecure: v });
+              d.apply({ insecure: v });
             }}
           />
         </Row>
@@ -274,6 +314,8 @@ export default function JiraSection({
             <button
               type="button"
               disabled={d.state === "checking"}
+              // Keep focus in the field: its blur would re-run the check.
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => {
                 d.revert();
                 setReplacing(false);
@@ -285,7 +327,8 @@ export default function JiraSection({
           <button
             type="button"
             disabled={d.state === "checking"}
-            onClick={() => void d.test()}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => d.test()}
           >
             Test
           </button>

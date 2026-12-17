@@ -15,6 +15,9 @@ use ts_rs::TS;
 pub struct AppState {
     pub config: Mutex<Config>,
     pub jira: tokio::sync::Mutex<Option<Arc<JiraClient>>>,
+    /// Held for a whole Jira connect (token read, check, Keychain and config
+    /// writes, client cache), so two connects never interleave their writes.
+    pub connect: tokio::sync::Mutex<()>,
     pub watching: AtomicBool,
     pub index: Mutex<SessionIndex>,
     /// Held across a whole scan + apply so refreshes never interleave and an
@@ -29,6 +32,7 @@ impl AppState {
         AppState {
             config: Mutex::new(config::load_config(&config::config_path())),
             jira: tokio::sync::Mutex::new(None),
+            connect: tokio::sync::Mutex::new(()),
             watching: AtomicBool::new(false),
             index: Mutex::new(SessionIndex::default()),
             refresh: Mutex::new(()),
@@ -41,6 +45,7 @@ impl AppState {
         AppState {
             config: Mutex::new(Config::default()),
             jira: tokio::sync::Mutex::new(None),
+            connect: tokio::sync::Mutex::new(()),
             watching: AtomicBool::new(false),
             index: Mutex::new(SessionIndex::default()),
             refresh: Mutex::new(()),
@@ -343,7 +348,9 @@ fn checked_plan(
 /// step leaves the earlier state untouched. Without a new token the saved one
 /// is checked and kept. Only the Jira fields are applied, to the config as it
 /// is when the check finishes, so changes saved meanwhile by other sections
-/// survive.
+/// survive. The whole run holds `st.connect`, so concurrent connects apply
+/// one after another and never pair one call's URL with another's token. On
+/// success the checked client becomes the shared one.
 #[allow(clippy::too_many_arguments)]
 async fn apply_jira<F, Fut>(
     st: &Arc<AppState>,
@@ -351,12 +358,45 @@ async fn apply_jira<F, Fut>(
     url: &str,
     token: Option<&str>,
     insecure: bool,
-    saved_token: Option<String>,
+    saved_token: impl FnOnce() -> Option<String> + Send + 'static,
     check: F,
     set_token: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
 ) -> Result<(), CmdError>
 where
-    F: FnOnce(JiraClient) -> Fut,
+    F: FnOnce(Arc<JiraClient>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), JiraError>>,
+{
+    let _connect = st.connect.lock().await;
+    let result = check_and_save(
+        st,
+        config_path,
+        url,
+        token,
+        insecure,
+        saved_token,
+        check,
+        set_token,
+    )
+    .await;
+    // On failure drop the cached client anyway: even a failed config write
+    // may come after the token was replaced.
+    *st.jira.lock().await = result.as_ref().ok().cloned();
+    result.map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check_and_save<F, Fut>(
+    st: &Arc<AppState>,
+    config_path: PathBuf,
+    url: &str,
+    token: Option<&str>,
+    insecure: bool,
+    saved_token: impl FnOnce() -> Option<String> + Send + 'static,
+    check: F,
+    set_token: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
+) -> Result<Arc<JiraClient>, CmdError>
+where
+    F: FnOnce(Arc<JiraClient>) -> Fut,
     Fut: std::future::Future<Output = Result<(), JiraError>>,
 {
     let url = url.trim().trim_end_matches('/').to_string();
@@ -369,11 +409,15 @@ where
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .map(str::to_string);
-    let effective = new_token
-        .clone()
-        .or_else(|| saved_token.filter(|t| !t.is_empty()))
-        .ok_or_else(CmdError::not_configured)?;
-    check(JiraClient::new(url.clone(), effective, insecure)).await?;
+    let effective = match new_token.clone() {
+        Some(t) => t,
+        None => blocking(move || Ok(saved_token()))
+            .await?
+            .filter(|t| !t.is_empty())
+            .ok_or_else(CmdError::not_configured)?,
+    };
+    let client = Arc::new(JiraClient::new(url.clone(), effective, insecure));
+    check(client.clone()).await?;
     let st = st.clone();
     blocking(move || {
         if let Some(t) = new_token {
@@ -388,7 +432,8 @@ where
         *guard = cfg;
         Ok(())
     })
-    .await
+    .await?;
+    Ok(client)
 }
 
 /// Applies `f` to a copy of the config and saves it; nothing is written when
@@ -479,22 +524,17 @@ pub async fn connect_jira(
     token: Option<String>,
     jira_insecure_tls: bool,
 ) -> Result<(), CmdError> {
-    let st = state.inner().clone();
-    let saved_token = blocking(|| Ok(config::get_token())).await?;
-    let result = apply_jira(
-        &st,
+    apply_jira(
+        state.inner(),
         config::config_path(),
         &jira_url,
         token.as_deref(),
         jira_insecure_tls,
-        saved_token,
+        config::get_token,
         |client| async move { client.sprint_field_id().await.map(|_| ()) },
         config::set_token,
     )
-    .await;
-    // Even on a failed config write the token may already be new.
-    *state.jira.lock().await = None;
-    result
+    .await
 }
 
 #[tauri::command]
@@ -1042,7 +1082,7 @@ mod tests {
             "https://jira.example",
             Some("t"),
             false,
-            None,
+            || None,
             |_| async { Err(JiraError::Unauthorized) },
             |_| panic!("token must not be set"),
         )
@@ -1066,7 +1106,7 @@ mod tests {
             " https://jira.example/ ",
             Some(" t "),
             true,
-            None,
+            || None,
             |_| async { Ok(()) },
             move |t| {
                 assert!(!p2.exists(), "config written before token");
@@ -1100,7 +1140,7 @@ mod tests {
             "https://jira.example",
             Some("t"),
             false,
-            None,
+            || None,
             move |_| async move {
                 // Another section saves while the check is in flight.
                 let mut g = lock(&st2.config);
@@ -1133,7 +1173,7 @@ mod tests {
             "https://jira.example",
             None,
             false,
-            None,
+            || None,
             |_| async { panic!("check must not run") },
             |_| panic!("token must not be set"),
         )
@@ -1151,7 +1191,7 @@ mod tests {
             "jira.example",
             Some("t"),
             false,
-            None,
+            || None,
             |_| async { Ok(()) },
             |_| Ok(()),
         )
@@ -1159,6 +1199,122 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "error");
         assert_eq!(err.message, "Jira URL must start with http:// or https://");
+    }
+
+    #[tokio::test]
+    async fn concurrent_apply_jira_calls_run_one_after_another() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("config.toml");
+        let st = state_with(base_cfg());
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let a = {
+            let (st, path, o1, o2, started) = (
+                st.clone(),
+                path.clone(),
+                order.clone(),
+                order.clone(),
+                started.clone(),
+            );
+            tokio::spawn(async move {
+                apply_jira(
+                    &st,
+                    path,
+                    "https://a.example",
+                    Some("ta"),
+                    false,
+                    || None,
+                    move |_| async move {
+                        o1.lock().unwrap().push("check a");
+                        started.notify_one();
+                        wait.await.ok();
+                        Ok(())
+                    },
+                    move |_| {
+                        o2.lock().unwrap().push("token a");
+                        Ok(())
+                    },
+                )
+                .await
+            })
+        };
+        started.notified().await;
+        let b = {
+            let (st, path, o1, o2) = (st.clone(), path.clone(), order.clone(), order.clone());
+            tokio::spawn(async move {
+                apply_jira(
+                    &st,
+                    path,
+                    "https://b.example",
+                    None,
+                    true,
+                    move || {
+                        o1.lock().unwrap().push("read token b");
+                        Some("ta".into())
+                    },
+                    move |_| async move {
+                        o2.lock().unwrap().push("check b");
+                        Ok(())
+                    },
+                    |_| panic!("no new token"),
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(*order.lock().unwrap(), ["check a"]);
+        release.send(()).unwrap();
+        a.await.unwrap().unwrap();
+        b.await.unwrap().unwrap();
+        assert_eq!(
+            *order.lock().unwrap(),
+            ["check a", "token a", "read token b", "check b"]
+        );
+        let cfg = lock(&st.config).clone();
+        assert_eq!(cfg.jira_url, "https://b.example");
+        assert!(cfg.jira_insecure_tls);
+    }
+
+    #[tokio::test]
+    async fn apply_jira_caches_the_checked_client() {
+        let t = tempfile::tempdir().unwrap();
+        let st = state_with(base_cfg());
+        let checked = Arc::new(Mutex::new(None));
+        let c2 = checked.clone();
+        apply_jira(
+            &st,
+            t.path().join("config.toml"),
+            "https://jira.example",
+            Some("t"),
+            false,
+            || None,
+            move |c| async move {
+                *c2.lock().unwrap() = Some(c);
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        let cached = st.jira.lock().await.clone().expect("client cached");
+        let checked = checked.lock().unwrap().clone().unwrap();
+        assert!(Arc::ptr_eq(&cached, &checked));
+
+        let err = apply_jira(
+            &st,
+            t.path().join("config.toml"),
+            "https://other.example",
+            Some("t"),
+            false,
+            || None,
+            |_| async { Err(JiraError::Unauthorized) },
+            |_| panic!("token must not be set"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "auth");
+        assert!(st.jira.lock().await.is_none());
     }
 
     #[test]

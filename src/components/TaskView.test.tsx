@@ -93,6 +93,7 @@ describe("TaskView", () => {
     expect(screen.getByText("A-100 LB 2.0")).toBeTruthy();
     expect(screen.getByText("net")).toBeTruthy();
     expect(screen.getByText("20 Dec 2026")).toBeTruthy();
+    expect(screen.getByText("hi")).toBeTruthy();
     expect(api.getIssueDetails).toHaveBeenCalledWith("A-1");
   });
 

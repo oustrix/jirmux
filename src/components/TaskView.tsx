@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { getIssueDetails, type Issue, openInJira } from "../api";
 import { toApiError } from "../errors";
 import { usePoll } from "../usePoll";
+import DescriptionTab from "./DescriptionTab";
 import PropsStrip from "./PropsStrip";
 import SessionsTab from "./SessionsTab";
 
@@ -88,13 +89,11 @@ export default function TaskView({ issue, sessionCount, onBack }: Props) {
         </div>
         <div className="tab-content" role="tabpanel">
           {tab === "description" && (
-            <div className="muted">
-              {details.data
-                ? ""
-                : details.error
-                  ? details.error.message
-                  : "Loading…"}
-            </div>
+            <DescriptionTab
+              details={details.data}
+              error={details.error}
+              onRetry={details.refresh}
+            />
           )}
           {tab === "sessions" && <SessionsTab issue={issue} />}
         </div>

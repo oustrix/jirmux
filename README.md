@@ -38,6 +38,7 @@ security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keych
 ## Где что лежит
 
 - Конфиг: `~/Library/Application Support/jirmux/config.toml` (`jira_url`, `repo_roots`; по умолчанию `repo_roots = ["~/go/alfa/iaas"]`)
+- `status_order` в том же конфиге: порядок колонок доски внутри одной категории статусов Jira (To Do / In Progress / Done). Строки сравниваются с именем статуса без учёта регистра и как подстрока (`progress` подходит к `In Progress`); по умолчанию `["backlog", "to do", "open", "progress", "review", "test", "done"]`. Задаётся в Settings → Column order
 - Таблица `[agent_env]` в том же конфиге: переменные окружения для запусков агента (новые и возобновлённые сессии), задаются в Settings; значения хранятся открытым текстом
 - Worktree: `~/.jirmux/worktrees/<KEY>/<repo>`, ветка называется ровно `<KEY>`
 

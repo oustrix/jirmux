@@ -121,6 +121,8 @@ pub fn claude_args(
     let mut allowed: Vec<String> = ["Read", "Grep", "Glob"].map(String::from).to_vec();
     allowed.extend(mcp_rules(CBM_SERVER, &CBM_READ));
     let mut denied: Vec<String> = mcp_rules(CBM_SERVER, &CBM_DENY).collect();
+    // Verified live on claude 2.1.352: quoted and split spellings
+    // (`'--output=…'`, `--out"put"=…`) are denied too.
     denied.push("Bash(git * --output*)".into());
     if let Some(j) = jira_server {
         allowed.extend(mcp_rules(j, &JIRA_READ));
@@ -333,13 +335,15 @@ pub fn shell_cmd(bin: &Path, args: &[String]) -> String {
     s
 }
 
-/// The `zsh -lc` script: user env, then `claude`'s own directory first in
-/// PATH (MCP servers started through `node`/`npx` need nvm's bin dir, which
-/// a login shell from Finder does not have), then `exec claude …`.
+/// The `zsh -lc` script: user env, then `GIT_OPTIONAL_LOCKS=0` (the agent's
+/// `git diff`/`log`/`show` neither take `index.lock` nor refresh the index of
+/// the user's checkout), then `claude`'s own directory first in PATH (MCP
+/// servers started through `node`/`npx` need nvm's bin dir, which a login
+/// shell from Finder does not have), then `exec claude …`.
 fn script(bin: &Path, args: &[String], env: &BTreeMap<String, String>) -> String {
     let dir = bin.parent().unwrap_or(Path::new("/"));
     format!(
-        "{}export PATH={}:\"$PATH\"; exec {}",
+        "{}export GIT_OPTIONAL_LOCKS=0; export PATH={}:\"$PATH\"; exec {}",
         launch::exports(env),
         launch::shell_quote(&dir.to_string_lossy()),
         shell_cmd(bin, args),
@@ -968,11 +972,16 @@ mod tests {
         let s = script(
             Path::new("/Users/me/.nvm/versions/node/v22.1.0/bin/claude"),
             &["-p".into(), "it's".into()],
-            &BTreeMap::from([("A".to_string(), "1".to_string())]),
+            &BTreeMap::from([
+                ("A".to_string(), "1".to_string()),
+                // The user's value does not win: it comes before ours.
+                ("GIT_OPTIONAL_LOCKS".to_string(), "1".to_string()),
+            ]),
         );
         assert_eq!(
             s,
-            "export A='1'; export PATH='/Users/me/.nvm/versions/node/v22.1.0/bin':\"$PATH\"; \
+            "export A='1'; export GIT_OPTIONAL_LOCKS='1'; export GIT_OPTIONAL_LOCKS=0; \
+             export PATH='/Users/me/.nvm/versions/node/v22.1.0/bin':\"$PATH\"; \
              exec '/Users/me/.nvm/versions/node/v22.1.0/bin/claude' '-p' 'it'\\''s'"
         );
     }

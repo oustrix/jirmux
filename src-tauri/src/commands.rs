@@ -94,7 +94,7 @@ impl From<JiraError> for CmdError {
         let code = match e {
             JiraError::Unauthorized => "auth",
             JiraError::Tls(_) => "tls",
-            _ => "error",
+            JiraError::Http(_) | JiraError::Network(_) | JiraError::Parse(_) => "error",
         };
         CmdError::new(code, e.to_string())
     }
@@ -437,7 +437,7 @@ where
 }
 
 /// Applies `f` to a copy of the config and saves it; nothing is written when
-/// `f` fails.
+/// `f` fails or changes nothing.
 fn update_config(
     config_path: &Path,
     current: &Config,
@@ -445,8 +445,41 @@ fn update_config(
 ) -> Result<Config, String> {
     let mut cfg = current.clone();
     f(&mut cfg)?;
-    config::save_config(config_path, &cfg).map_err(|e| e.to_string())?;
+    if cfg != *current {
+        config::save_config(config_path, &cfg).map_err(|e| e.to_string())?;
+    }
     Ok(cfg)
+}
+
+/// Checks the saved URL, token and TLS flag and persists nothing. Holds
+/// `st.connect`, so it runs after a connect in progress and checks what that
+/// connect saved. On success the checked client becomes the shared one; on
+/// failure the cached client is left as it is.
+async fn check_saved<F, Fut>(
+    st: &Arc<AppState>,
+    saved_token: impl FnOnce() -> Option<String> + Send + 'static,
+    check: F,
+) -> Result<(), CmdError>
+where
+    F: FnOnce(Arc<JiraClient>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), JiraError>>,
+{
+    let _connect = st.connect.lock().await;
+    let (url, insecure) = {
+        let cfg = lock(&st.config);
+        (cfg.jira_url.trim().to_string(), cfg.jira_insecure_tls)
+    };
+    if url.is_empty() {
+        return Err(CmdError::not_configured());
+    }
+    let token = blocking(move || Ok(saved_token()))
+        .await?
+        .filter(|t| !t.is_empty())
+        .ok_or_else(CmdError::not_configured)?;
+    let client = Arc::new(JiraClient::new(url, token, insecure));
+    check(client.clone()).await?;
+    *st.jira.lock().await = Some(client);
+    Ok(())
 }
 
 /// Runs `update_config` on the shared config and stores the result.
@@ -534,6 +567,14 @@ pub async fn connect_jira(
         |client| async move { client.sprint_field_id().await.map(|_| ()) },
         config::set_token,
     )
+    .await
+}
+
+#[tauri::command]
+pub async fn check_jira(state: Shared<'_>) -> Result<(), CmdError> {
+    check_saved(state.inner(), config::get_token, |client| async move {
+        client.sprint_field_id().await.map(|_| ())
+    })
     .await
 }
 
@@ -769,6 +810,8 @@ mod tests {
         assert_eq!(CmdError::from(JiraError::Unauthorized).code, "auth");
         assert_eq!(CmdError::from(JiraError::Tls("x".into())).code, "tls");
         assert_eq!(CmdError::from(JiraError::Http(500)).code, "error");
+        assert_eq!(CmdError::from(JiraError::Network("x".into())).code, "error");
+        assert_eq!(CmdError::from(JiraError::Parse("x".into())).code, "error");
     }
 
     #[test]
@@ -1332,6 +1375,76 @@ mod tests {
         assert_eq!(got.status_order, cur.status_order);
         assert_eq!(got.jira_url, cur.jira_url);
         assert_eq!(config::load_config(&path), got);
+    }
+
+    #[test]
+    fn update_config_without_changes_does_not_write() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("config.toml");
+        let cur = base_cfg();
+        let got = update_config(&path, &cur, |c| {
+            c.jira_url = cur.jira_url.clone();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, cur);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn check_saved_writes_nothing() {
+        let st = state_with(base_cfg());
+        let checked = Arc::new(Mutex::new(None));
+        let c2 = checked.clone();
+        check_saved(
+            &st,
+            || Some("t".into()),
+            move |c| async move {
+                *c2.lock().unwrap() = Some(c);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        // No config path or Keychain writer is even reachable from here; the
+        // shared config stays as it was and the checked client is cached.
+        assert_eq!(*lock(&st.config), base_cfg());
+        let cached = st.jira.lock().await.clone().expect("client cached");
+        assert!(Arc::ptr_eq(
+            &cached,
+            &checked.lock().unwrap().clone().unwrap()
+        ));
+
+        let err = check_saved(
+            &st,
+            || Some("t".into()),
+            |_| async { Err(JiraError::Unauthorized) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "auth");
+        assert_eq!(*lock(&st.config), base_cfg());
+        assert!(st.jira.lock().await.is_some(), "failure keeps the cache");
+    }
+
+    #[tokio::test]
+    async fn check_saved_needs_saved_url_and_token() {
+        let st = state_with(Config::default());
+        let err = check_saved(
+            &st,
+            || Some("t".into()),
+            |_| async { panic!("must not check") },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "not_configured");
+
+        let st = state_with(base_cfg());
+        let err = check_saved(&st, || None, |_| async { panic!("must not check") })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "not_configured");
+        assert!(st.jira.lock().await.is_none());
     }
 
     #[test]

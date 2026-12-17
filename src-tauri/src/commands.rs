@@ -356,11 +356,12 @@ fn checked_plan(
 }
 
 /// Validates the connection before persisting anything: the Jira check runs
-/// first, then the Keychain write, then `config.toml`, so a failure at any
-/// step leaves the earlier state untouched. Without a new token the saved one
-/// is checked and kept. Only the Jira fields are applied, to the config as it
-/// is when the check finishes, so changes saved meanwhile by other sections
-/// survive. The whole run holds `st.connect`, so concurrent connects apply
+/// first, then the Keychain write, then `config.toml`. A failed check writes
+/// nothing and a failed Keychain write leaves `config.toml` untouched, but a
+/// failed config write leaves the new token in Keychain while the config keeps
+/// the old URL and TLS flag. Without a new token the saved one is checked and
+/// kept. Only the Jira fields are applied, to the config as it is when the
+/// check finishes, so changes saved meanwhile by other sections survive. The whole run holds `st.connect`, so concurrent connects apply
 /// one after another and never pair one call's URL with another's token. On
 /// success the checked client becomes the shared one.
 #[allow(clippy::too_many_arguments)]

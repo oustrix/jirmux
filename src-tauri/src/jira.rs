@@ -150,6 +150,19 @@ fn check_key(key: &str) -> Result<(), JiraError> {
     Ok(())
 }
 
+/// A string field's text; empty when absent.
+fn text(v: &serde_json::Value) -> String {
+    v.as_str().unwrap_or("").to_string()
+}
+
+/// The key in the task's Epic Link field, when the field exists and is set.
+fn epic_key(ids: &FieldIds, fields: &serde_json::Value) -> Option<String> {
+    ids.epic_link
+        .as_deref()
+        .and_then(|id| fields[id].as_str())
+        .and_then(opt_clean)
+}
+
 fn opt_clean(s: &str) -> Option<String> {
     let s = s.trim();
     if s.is_empty() || s == "<null>" {
@@ -562,6 +575,13 @@ impl JiraClient {
         Some(summary)
     }
 
+    async fn epic_ref(&self, key: String) -> EpicRef {
+        EpicRef {
+            summary: self.epic_summary(&key).await,
+            key,
+        }
+    }
+
     pub async fn fetch_issue_details(&self, key: &str) -> Result<IssueDetails, JiraError> {
         check_key(key)?;
         let ids = self.field_ids().await?;
@@ -585,17 +605,9 @@ impl JiraClient {
                 .filter_map(|x| x.as_str().map(String::from))
                 .collect()
         };
-        let epic_key = ids
-            .epic_link
-            .as_deref()
-            .and_then(|id| f[id].as_str())
-            .and_then(opt_clean);
-        let epic = match epic_key {
+        let epic = match epic_key(&ids, f) {
             None => None,
-            Some(k) => Some(EpicRef {
-                summary: self.epic_summary(&k).await,
-                key: k,
-            }),
+            Some(k) => Some(self.epic_ref(k).await),
         };
         let description_html = match it["renderedFields"]["description"].as_str() {
             Some(h) if !h.trim().is_empty() => Some(self.render_description(h).await),
@@ -636,7 +648,6 @@ impl JiraClient {
             .first()
             .ok_or_else(|| JiraError::Parse("issue not found".into()))?;
         let f = &it["fields"];
-        let s = |p: &serde_json::Value| p.as_str().unwrap_or("").to_string();
         let links = f["issuelinks"]
             .as_array()
             .into_iter()
@@ -649,54 +660,61 @@ impl JiraClient {
                         _ => return None,
                     };
                 Some(LinkedIssue {
-                    relation: s(relation),
+                    relation: text(relation),
                     key: other["key"].as_str()?.to_string(),
-                    summary: s(&other["fields"]["summary"]),
+                    summary: text(&other["fields"]["summary"]),
                 })
             })
             .collect();
-        let epic_key = ids
-            .epic_link
-            .as_deref()
-            .and_then(|id| f[id].as_str())
-            .and_then(opt_clean);
-        let (epic, epic_siblings) = match epic_key {
+        let (epic, epic_siblings) = match epic_key(&ids, f) {
             None => (None, Vec::new()),
             Some(k) => {
-                let siblings = self
-                    .search(
-                        &format!("\"Epic Link\" = {k} AND key != {key}"),
-                        "summary",
-                        None,
-                    )
-                    .await
+                let siblings_jql = format!("\"Epic Link\" = {k} AND key != {key}");
+                let (siblings, epic) = futures_util::future::join(
+                    self.search(&siblings_jql, "summary", None),
+                    self.epic_ref(k),
+                )
+                .await;
+                let siblings = siblings
                     .unwrap_or_default()
                     .iter()
                     .filter_map(|i| {
                         Some(IssueRef {
                             key: i["key"].as_str()?.to_string(),
-                            summary: s(&i["fields"]["summary"]),
+                            summary: text(&i["fields"]["summary"]),
                         })
                     })
                     .collect();
-                let epic = EpicRef {
-                    summary: self.epic_summary(&k).await,
-                    key: k,
-                };
                 (Some(epic), siblings)
             }
         };
         Ok(TaskContext {
             key: key.to_string(),
-            summary: s(&f["summary"]),
-            description: s(&f["description"]),
-            issue_type: s(&f["issuetype"]["name"]),
-            status: s(&f["status"]["name"]),
-            status_category: s(&f["status"]["statusCategory"]["key"]),
+            summary: text(&f["summary"]),
+            description: text(&f["description"]),
+            issue_type: text(&f["issuetype"]["name"]),
+            status: text(&f["status"]["name"]),
+            status_category: text(&f["status"]["statusCategory"]["key"]),
             epic,
             links,
             epic_siblings,
         })
+    }
+
+    /// The task's summary and description (wiki markup as written), the
+    /// text its analysis hash covers.
+    pub async fn fetch_summary_description(
+        &self,
+        key: &str,
+    ) -> Result<(String, String), JiraError> {
+        check_key(key)?;
+        let issues = self
+            .search(&format!("key = \"{key}\""), "summary,description", None)
+            .await?;
+        let f = &issues
+            .first()
+            .ok_or_else(|| JiraError::Parse("issue not found".into()))?["fields"];
+        Ok((text(&f["summary"]), text(&f["description"])))
     }
 
     pub async fn fetch_board(&self) -> Result<Board, JiraError> {
@@ -706,18 +724,17 @@ impl JiraClient {
         let mut issues = Vec::with_capacity(raw.len());
         for it in &raw {
             let f = &it["fields"];
-            let s = |p: &serde_json::Value| p.as_str().unwrap_or("").to_string();
             issues.push(Issue {
                 key: it["key"]
                     .as_str()
                     .ok_or_else(|| JiraError::Parse("missing key".into()))?
                     .to_string(),
-                summary: s(&f["summary"]),
-                status: s(&f["status"]["name"]),
-                status_category: s(&f["status"]["statusCategory"]["key"]),
-                issue_type: s(&f["issuetype"]["name"]),
+                summary: text(&f["summary"]),
+                status: text(&f["status"]["name"]),
+                status_category: text(&f["status"]["statusCategory"]["key"]),
+                issue_type: text(&f["issuetype"]["name"]),
                 priority: f["priority"]["name"].as_str().and_then(opt_clean),
-                updated: s(&f["updated"]),
+                updated: text(&f["updated"]),
                 sprints: parse_sprint_value(&f[sf.as_str()]),
             });
         }
@@ -1385,6 +1402,23 @@ mod tests {
         let t = c.fetch_task_context("A-1").await.unwrap();
         assert!(t.epic_siblings.is_empty());
         assert_eq!(t.epic.unwrap().key, "E-1");
+    }
+
+    #[tokio::test]
+    async fn summary_description_asks_only_for_the_hashed_text() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/search"))
+            .and(query_param("jql", "key = \"A-1\""))
+            .and(query_param("fields", "summary,description"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ctx_issue(json!({}))))
+            .mount(&server)
+            .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let (summary, description) = c.fetch_summary_description("A-1").await.unwrap();
+        assert_eq!(summary, "Do it");
+        assert_eq!(description, "h1. Goal\nwiki");
+        assert!(c.fetch_summary_description("A-1\" OR x").await.is_err());
     }
 
     #[tokio::test]

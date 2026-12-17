@@ -68,6 +68,16 @@ pub fn find_binary(path_var: &OsStr, home: &Path) -> Option<PathBuf> {
         .find(|p| is_executable(p))
 }
 
+/// `find_binary` with the app's PATH and home.
+pub fn find_binary_default() -> Option<PathBuf> {
+    find_binary(&config::augmented_path(), &config::home_dir())
+}
+
+/// Contents of `~/.claude.json`, empty when absent.
+pub fn read_claude_json(home: &Path) -> String {
+    std::fs::read_to_string(home.join(".claude.json")).unwrap_or_default()
+}
+
 fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
@@ -226,7 +236,7 @@ pub fn status(home: &Path, path_var: &OsStr, repos: &[Repo]) -> CodeIndexStatus 
             path: bin.to_string_lossy().into_owned(),
             version,
         }),
-        mcp: mcp_registered(&read(home.join(".claude.json"))),
+        mcp: mcp_registered(&read_claude_json(home)),
         skill: skill_installed(&claude_dir),
         agents: agents_installed(&claude_dir),
         hooks: hooks_installed(&read(claude_dir.join("settings.json"))),
@@ -286,13 +296,17 @@ pub fn index_repo(bin: &Path, repo: &Path) -> Result<(), String> {
 
 /// The last non-empty line of stderr, or `fallback`.
 fn failure(out: &Output, fallback: &str) -> String {
-    String::from_utf8_lossy(&out.stderr)
+    last_line(&out.stderr).unwrap_or_else(|| fallback.to_string())
+}
+
+/// The last non-empty line of a process's output, trimmed.
+pub(crate) fn last_line(output: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(output)
         .lines()
         .rev()
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .unwrap_or(fallback)
-        .to_string()
+        .map(String::from)
 }
 
 /// Runs the tool with update checks off and the augmented PATH; kills it

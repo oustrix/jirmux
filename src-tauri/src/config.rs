@@ -250,6 +250,16 @@ pub fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The guard when `m` is free (a poisoned lock is recovered), `None` while
+/// someone else holds it.
+pub fn try_lock<T>(m: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 /// PATH for child processes. Finder-launched apps get a minimal PATH, so
 /// Homebrew's directories are prepended to whatever is inherited.
 pub fn augmented_path() -> std::ffi::OsString {

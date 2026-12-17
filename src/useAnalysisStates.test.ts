@@ -59,4 +59,23 @@ describe("useAnalysisStates", () => {
     );
     expect(result.current["A-1"]?.has_result).toBe(true);
   });
+
+  it("event_during_load_keeps_snapshot_for_other_keys", async () => {
+    let resolve: (v: unknown) => void = () => {};
+    api.getAnalysisStates.mockReturnValue(new Promise((r) => (resolve = r)));
+    const { result } = renderHook(() => useAnalysisStates(["A-1", "A-2"]));
+    await waitFor(() => expect(api.onAnalysisProgress).toHaveBeenCalled());
+    await act(async () => {
+      await Promise.resolve();
+      emit({ key: "A-1", status: "running", outdated: false } as AnalysisState);
+    });
+    await act(async () =>
+      resolve({
+        "A-1": { status: "queued", outdated: false, has_result: false },
+        "A-2": { status: "done", outdated: false, has_result: true },
+      }),
+    );
+    expect(result.current["A-1"]?.status).toBe("running");
+    expect(result.current["A-2"]?.status).toBe("done");
+  });
 });

@@ -26,8 +26,6 @@ const details = (description_html: string | null): IssueDetails => ({
   epic: null,
   labels: [],
   components: [],
-  created: null,
-  updated: null,
   due_date: null,
   description_html,
 });

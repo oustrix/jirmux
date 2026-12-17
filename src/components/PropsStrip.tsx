@@ -30,8 +30,6 @@ export default function PropsStrip({ issue, details: d }: Props) {
       <Prop label="Epic">{epic}</Prop>
       <Tags label="Labels" items={d?.labels} />
       <Tags label="Components" items={d?.components} />
-      {date("Created", d?.created)}
-      {date("Updated", d?.updated)}
       {date("Due", d?.due_date)}
     </div>
   );

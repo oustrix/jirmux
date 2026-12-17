@@ -43,8 +43,7 @@ pub struct EpicRef {
     pub summary: Option<String>,
 }
 
-/// Everything the task view shows; dates `created`/`updated` are RFC 3339,
-/// `due_date` is `YYYY-MM-DD`.
+/// Everything the task view shows; `due_date` is `YYYY-MM-DD`.
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
 pub struct IssueDetails {
@@ -60,8 +59,6 @@ pub struct IssueDetails {
     pub epic: Option<EpicRef>,
     pub labels: Vec<String>,
     pub components: Vec<String>,
-    pub created: Option<String>,
-    pub updated: Option<String>,
     pub due_date: Option<String>,
     /// Cleaned HTML; `None` when the issue has no description.
     pub description_html: Option<String>,
@@ -459,7 +456,7 @@ impl JiraClient {
         }
         let ids = self.field_ids().await?;
         let mut fields = String::from(
-            "summary,status,issuetype,priority,assignee,reporter,labels,components,created,updated,duedate,description",
+            "summary,status,issuetype,priority,assignee,reporter,labels,components,duedate,description",
         );
         for id in [&ids.story_points, &ids.epic_link].into_iter().flatten() {
             fields.push(',');
@@ -487,7 +484,6 @@ impl JiraClient {
                 })
                 .unwrap_or_default()
         };
-        let date = |p: &serde_json::Value| p.as_str().and_then(parse_ts).map(|d| d.to_rfc3339());
         let epic_key = ids
             .epic_link
             .as_deref()
@@ -522,8 +518,6 @@ impl JiraClient {
             epic,
             labels: names(&f["labels"], None),
             components: names(&f["components"], Some("name")),
-            created: date(&f["created"]),
-            updated: date(&f["updated"]),
             due_date: opt(&f["duedate"]),
             description_html,
         })
@@ -660,8 +654,6 @@ mod tests {
             "reporter":{"displayName":"Olga"},
             "labels":["net"],
             "components":[{"name":"lb"}],
-            "created":"2026-12-01T10:00:00.000+0300",
-            "updated":"2026-12-02T11:30:00.000+0300",
             "duedate":"2026-12-20"
         });
         for (k, v) in extra.as_object().unwrap() {
@@ -757,17 +749,6 @@ mod tests {
             let d = c.fetch_issue_details("A-1").await.unwrap();
             assert_eq!(d.description_html, None, "{rendered}");
         }
-    }
-
-    #[tokio::test]
-    async fn details_normalizes_dates() {
-        let server = MockServer::start().await;
-        mock_field(&server).await;
-        mock_details(&server, details_issue(json!({}), json!({}))).await;
-        let c = JiraClient::new(server.uri(), "t".into(), false);
-        let d = c.fetch_issue_details("A-1").await.unwrap();
-        assert_eq!(d.created.as_deref(), Some("2026-12-01T10:00:00+03:00"));
-        assert_eq!(d.updated.as_deref(), Some("2026-12-02T11:30:00+03:00"));
     }
 
     #[tokio::test]

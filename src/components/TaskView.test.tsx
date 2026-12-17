@@ -47,8 +47,6 @@ const details: IssueDetails = {
   epic: { key: "A-100", summary: "LB 2.0" },
   labels: ["net"],
   components: ["lb"],
-  created: "2026-12-01T10:00:00+03:00",
-  updated: "2026-12-02T11:30:00+03:00",
   due_date: "2026-12-20",
   description_html: "<p>hi</p>",
 };
@@ -93,6 +91,8 @@ describe("TaskView", () => {
     expect(screen.getByText("A-100 LB 2.0")).toBeTruthy();
     expect(screen.getByText("net")).toBeTruthy();
     expect(screen.getByText("20 Dec 2026")).toBeTruthy();
+    expect(screen.queryByText("Created")).toBeNull();
+    expect(screen.queryByText("Updated")).toBeNull();
     expect(screen.getByText("hi")).toBeTruthy();
     expect(api.getIssueDetails).toHaveBeenCalledWith("A-1");
   });

@@ -36,3 +36,4 @@ docs/superpowers/
 
 # локальные артефакты superpowers (макеты, журнал выполнения плана)
 .superpowers/
+.claude/worktrees/

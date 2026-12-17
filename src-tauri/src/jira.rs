@@ -36,6 +36,37 @@ pub struct Board {
     pub status_order: Vec<String>,
 }
 
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct EpicRef {
+    pub key: String,
+    pub summary: Option<String>,
+}
+
+/// Everything the task view shows; dates `created`/`updated` are RFC 3339,
+/// `due_date` is `YYYY-MM-DD`.
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct IssueDetails {
+    pub key: String,
+    pub summary: String,
+    pub status: String,
+    pub status_category: String,
+    pub issue_type: String,
+    pub priority: Option<String>,
+    pub assignee: Option<String>,
+    pub reporter: Option<String>,
+    pub story_points: Option<f64>,
+    pub epic: Option<EpicRef>,
+    pub labels: Vec<String>,
+    pub components: Vec<String>,
+    pub created: Option<String>,
+    pub updated: Option<String>,
+    pub due_date: Option<String>,
+    /// Cleaned HTML; `None` when the issue has no description.
+    pub description_html: Option<String>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum JiraError {
     #[error("Jira: unauthorized (401)")]
@@ -58,6 +89,15 @@ const JQL: &str = "assignee = currentUser() AND sprint in openSprints() ORDER BY
 /// Larger description images are shown as a placeholder.
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const SPRINT_SCHEMA: &str = "com.pyxis.greenhopper.jira:gh-sprint";
+const EPIC_LINK_SCHEMA: &str = "com.pyxis.greenhopper.jira:gh-epic-link";
+const STORY_POINTS_NAME: &str = "Story Points";
+
+#[derive(Clone, Debug)]
+struct FieldIds {
+    sprint: String,
+    epic_link: Option<String>,
+    story_points: Option<String>,
+}
 
 fn opt_clean(s: &str) -> Option<String> {
     let s = s.trim();
@@ -231,7 +271,7 @@ pub struct JiraClient {
     base: String,
     token: String,
     http: reqwest::Client,
-    sprint_field: Mutex<Option<String>>,
+    fields: Mutex<Option<FieldIds>>,
     /// Inlined description images by absolute URL; only successes are kept.
     images: Mutex<HashMap<String, String>>,
 }
@@ -263,7 +303,7 @@ impl JiraClient {
             base: base.trim_end_matches('/').to_string(),
             token,
             http,
-            sprint_field: Mutex::new(None),
+            fields: Mutex::new(None),
             images: Mutex::new(HashMap::new()),
         }
     }
@@ -294,23 +334,54 @@ impl JiraClient {
             .map_err(|e| JiraError::Parse(e.to_string()))
     }
 
-    pub async fn sprint_field_id(&self) -> Result<String, JiraError> {
-        if let Some(id) = crate::config::lock(&self.sprint_field).clone() {
-            return Ok(id);
+    /// Ids of the custom fields, looked up once by schema (Sprint, Epic
+    /// Link) or exact name (Story Points: similar names exist).
+    async fn field_ids(&self) -> Result<FieldIds, JiraError> {
+        if let Some(ids) = crate::config::lock(&self.fields).clone() {
+            return Ok(ids);
         }
         let v = self
             .get_json(&format!("{}/rest/api/2/field", self.base), &[])
             .await?;
-        let id = v
+        let all = v
             .as_array()
-            .ok_or_else(|| JiraError::Parse("field: expected an array".into()))?
-            .iter()
-            .find(|f| f["schema"]["custom"].as_str() == Some(SPRINT_SCHEMA))
-            .and_then(|f| f["id"].as_str())
-            .ok_or_else(|| JiraError::Parse("Sprint field not found".into()))?
-            .to_string();
-        *crate::config::lock(&self.sprint_field) = Some(id.clone());
-        Ok(id)
+            .ok_or_else(|| JiraError::Parse("field: expected an array".into()))?;
+        let id_where = |pred: &dyn Fn(&serde_json::Value) -> bool| {
+            all.iter()
+                .find(|f| pred(f))
+                .and_then(|f| f["id"].as_str())
+                .map(String::from)
+        };
+        let ids = FieldIds {
+            sprint: id_where(&|f| f["schema"]["custom"].as_str() == Some(SPRINT_SCHEMA))
+                .ok_or_else(|| JiraError::Parse("Sprint field not found".into()))?,
+            epic_link: id_where(&|f| f["schema"]["custom"].as_str() == Some(EPIC_LINK_SCHEMA)),
+            story_points: id_where(&|f| {
+                f["name"].as_str() == Some(STORY_POINTS_NAME)
+                    && f["schema"]["type"].as_str() == Some("number")
+            }),
+        };
+        *crate::config::lock(&self.fields) = Some(ids.clone());
+        Ok(ids)
+    }
+
+    async fn search(
+        &self,
+        jql: &str,
+        fields: &str,
+        expand: Option<&str>,
+    ) -> Result<Vec<serde_json::Value>, JiraError> {
+        let mut q = vec![("jql", jql), ("fields", fields), ("maxResults", "200")];
+        if let Some(e) = expand {
+            q.push(("expand", e));
+        }
+        let mut v = self
+            .get_json(&format!("{}/rest/api/2/search", self.base), &q)
+            .await?;
+        match v["issues"].take() {
+            serde_json::Value::Array(a) => Ok(a),
+            _ => Err(JiraError::Parse("search: no issues".into())),
+        }
     }
 
     /// Cleaned description HTML with Jira-hosted images inlined as data
@@ -378,20 +449,92 @@ impl JiraClient {
         Some(data)
     }
 
-    pub async fn fetch_board(&self) -> Result<Board, JiraError> {
-        let sf = self.sprint_field_id().await?;
-        let fields = format!("summary,status,issuetype,priority,{sf}");
-        let v = self
-            .get_json(
-                &format!("{}/rest/api/2/search", self.base),
-                &[("jql", JQL), ("fields", &fields), ("maxResults", "200")],
-            )
+    pub async fn fetch_issue_details(&self, key: &str) -> Result<IssueDetails, JiraError> {
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(JiraError::Parse(format!("invalid issue key: {key}")));
+        }
+        let ids = self.field_ids().await?;
+        let mut fields = String::from(
+            "summary,status,issuetype,priority,assignee,reporter,labels,components,created,updated,duedate,description",
+        );
+        for id in [&ids.story_points, &ids.epic_link].into_iter().flatten() {
+            fields.push(',');
+            fields.push_str(id);
+        }
+        let issues = self
+            .search(&format!("key = \"{key}\""), &fields, Some("renderedFields"))
             .await?;
-        let raw = v["issues"]
-            .as_array()
-            .ok_or_else(|| JiraError::Parse("search: no issues".into()))?;
+        let it = issues
+            .first()
+            .ok_or_else(|| JiraError::Parse("issue not found".into()))?;
+        let f = &it["fields"];
+        let s = |p: &serde_json::Value| p.as_str().unwrap_or("").to_string();
+        let opt = |p: &serde_json::Value| p.as_str().and_then(opt_clean);
+        let names = |p: &serde_json::Value, by: Option<&str>| -> Vec<String> {
+            p.as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| match by {
+                            Some(k) => x[k].as_str(),
+                            None => x.as_str(),
+                        })
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let date = |p: &serde_json::Value| p.as_str().and_then(parse_ts).map(|d| d.to_rfc3339());
+        let epic_key = ids
+            .epic_link
+            .as_deref()
+            .and_then(|id| f[id].as_str())
+            .and_then(opt_clean);
+        let epic = match epic_key {
+            None => None,
+            // The epic's own summary is a nice-to-have: its failure keeps the details.
+            Some(k) => Some(EpicRef {
+                summary: self
+                    .search(&format!("key = \"{k}\""), "summary", None)
+                    .await
+                    .ok()
+                    .and_then(|v| v.first().and_then(|e| opt(&e["fields"]["summary"]))),
+                key: k,
+            }),
+        };
+        let description_html = match it["renderedFields"]["description"].as_str() {
+            Some(h) if !h.trim().is_empty() => Some(self.render_description(h).await),
+            _ => None,
+        };
+        Ok(IssueDetails {
+            key: it["key"].as_str().unwrap_or(key).to_string(),
+            summary: s(&f["summary"]),
+            status: s(&f["status"]["name"]),
+            status_category: s(&f["status"]["statusCategory"]["key"]),
+            issue_type: s(&f["issuetype"]["name"]),
+            priority: opt(&f["priority"]["name"]),
+            assignee: opt(&f["assignee"]["displayName"]),
+            reporter: opt(&f["reporter"]["displayName"]),
+            story_points: ids.story_points.as_deref().and_then(|id| f[id].as_f64()),
+            epic,
+            labels: names(&f["labels"], None),
+            components: names(&f["components"], Some("name")),
+            created: date(&f["created"]),
+            updated: date(&f["updated"]),
+            due_date: opt(&f["duedate"]),
+            description_html,
+        })
+    }
+
+    pub async fn fetch_board(&self) -> Result<Board, JiraError> {
+        let sf = self.field_ids().await?.sprint;
+        let fields = format!("summary,status,issuetype,priority,{sf}");
+        let raw = self.search(JQL, &fields, None).await?;
         let mut issues = Vec::with_capacity(raw.len());
-        for it in raw {
+        for it in &raw {
             let f = &it["fields"];
             let s = |p: &serde_json::Value| p.as_str().unwrap_or("").to_string();
             issues.push(Issue {
@@ -415,7 +558,7 @@ impl JiraClient {
 mod tests {
     use super::*;
     use serde_json::json;
-    use wiremock::matchers::{header, method, path};
+    use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
@@ -492,6 +635,162 @@ mod tests {
             let out = c.render_description(r#"<img src="/a.png">"#).await;
             assert!(out.contains("data:image/png;base64,"), "{out}");
         }
+    }
+
+    async fn mock_fields_full(server: &MockServer) {
+        Mock::given(method("GET")).and(path("/rest/api/2/field"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"id":"summary","name":"Summary","schema":{"type":"string"}},
+                {"id":"customfield_10020","name":"Sprint","schema":{"type":"array","custom":"com.pyxis.greenhopper.jira:gh-sprint"}},
+                {"id":"customfield_37384","name":"Story points (not dev)","schema":{"type":"number"}},
+                {"id":"customfield_17991","name":"Original story points","schema":{"type":"number"}},
+                {"id":"customfield_10372","name":"Story Points","schema":{"type":"number"}},
+                {"id":"customfield_10008","name":"Epic Link","schema":{"type":"any","custom":"com.pyxis.greenhopper.jira:gh-epic-link"}}
+            ])))
+            .mount(server).await;
+    }
+
+    fn details_issue(extra: serde_json::Value, rendered: serde_json::Value) -> serde_json::Value {
+        let mut fields = json!({
+            "summary":"Do it",
+            "status":{"name":"In Progress","statusCategory":{"key":"indeterminate"}},
+            "issuetype":{"name":"Story"},
+            "priority":{"name":"High"},
+            "assignee":{"displayName":"Ivan"},
+            "reporter":{"displayName":"Olga"},
+            "labels":["net"],
+            "components":[{"name":"lb"}],
+            "created":"2026-12-01T10:00:00.000+0300",
+            "updated":"2026-12-02T11:30:00.000+0300",
+            "duedate":"2026-12-20"
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            fields[k] = v.clone();
+        }
+        json!({"issues":[{"key":"A-1","fields":fields,"renderedFields":rendered}]})
+    }
+
+    async fn mock_details(server: &MockServer, body: serde_json::Value) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/search"))
+            .and(query_param("jql", "key = \"A-1\""))
+            .and(query_param("expand", "renderedFields"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn details_maps_fields() {
+        let server = MockServer::start().await;
+        mock_fields_full(&server).await;
+        mock_details(
+            &server,
+            details_issue(
+                json!({"customfield_10372":5.0,"customfield_37384":99.0,"customfield_10008":"A-100"}),
+                json!({"description":"<p>hi</p>"}),
+            ),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/search"))
+            .and(query_param("jql", "key = \"A-100\""))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    json!({"issues":[{"key":"A-100","fields":{"summary":"LB 2.0"}}]}),
+                ),
+            )
+            .mount(&server)
+            .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let d = c.fetch_issue_details("A-1").await.unwrap();
+        assert_eq!(d.key, "A-1");
+        assert_eq!(d.summary, "Do it");
+        assert_eq!(d.status, "In Progress");
+        assert_eq!(d.status_category, "indeterminate");
+        assert_eq!(d.issue_type, "Story");
+        assert_eq!(d.priority.as_deref(), Some("High"));
+        assert_eq!(d.assignee.as_deref(), Some("Ivan"));
+        assert_eq!(d.reporter.as_deref(), Some("Olga"));
+        assert_eq!(d.story_points, Some(5.0));
+        assert_eq!(
+            d.epic,
+            Some(EpicRef {
+                key: "A-100".into(),
+                summary: Some("LB 2.0".into())
+            })
+        );
+        assert_eq!(d.labels, vec!["net".to_string()]);
+        assert_eq!(d.components, vec!["lb".to_string()]);
+        assert_eq!(d.due_date.as_deref(), Some("2026-12-20"));
+        assert_eq!(d.description_html.as_deref(), Some("<p>hi</p>"));
+    }
+
+    #[tokio::test]
+    async fn details_without_custom_fields() {
+        let server = MockServer::start().await;
+        mock_field(&server).await;
+        mock_details(
+            &server,
+            details_issue(json!({}), json!({"description":"<p>hi</p>"})),
+        )
+        .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let d = c.fetch_issue_details("A-1").await.unwrap();
+        assert_eq!(d.story_points, None);
+        assert_eq!(d.epic, None);
+        // Only the field list and one search: no epic lookup.
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn details_without_description() {
+        for rendered in [
+            json!({"description":null}),
+            json!({"description":""}),
+            json!(null),
+        ] {
+            let server = MockServer::start().await;
+            mock_field(&server).await;
+            mock_details(&server, details_issue(json!({}), rendered.clone())).await;
+            let c = JiraClient::new(server.uri(), "t".into(), false);
+            let d = c.fetch_issue_details("A-1").await.unwrap();
+            assert_eq!(d.description_html, None, "{rendered}");
+        }
+    }
+
+    #[tokio::test]
+    async fn details_normalizes_dates() {
+        let server = MockServer::start().await;
+        mock_field(&server).await;
+        mock_details(&server, details_issue(json!({}), json!({}))).await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let d = c.fetch_issue_details("A-1").await.unwrap();
+        assert_eq!(d.created.as_deref(), Some("2026-12-01T10:00:00+03:00"));
+        assert_eq!(d.updated.as_deref(), Some("2026-12-02T11:30:00+03:00"));
+    }
+
+    #[tokio::test]
+    async fn details_rejects_bad_key() {
+        let server = MockServer::start().await;
+        mock_field(&server).await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        assert!(c.fetch_issue_details("A-1\" OR x").await.is_err());
+        assert!(c.fetch_issue_details("").await.is_err());
+        let reqs = server.received_requests().await.unwrap();
+        assert!(reqs.iter().all(|r| r.url.path() != "/rest/api/2/search"));
+    }
+
+    #[tokio::test]
+    async fn details_issue_not_found() {
+        let server = MockServer::start().await;
+        mock_field(&server).await;
+        mock_details(&server, json!({"issues":[]})).await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        assert!(matches!(
+            c.fetch_issue_details("A-1").await,
+            Err(JiraError::Parse(_))
+        ));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use crate::config::{self, Config, lock};
-use crate::jira::{Board, JiraClient};
+use crate::jira::{Board, IssueDetails, JiraClient};
 use crate::launch;
 use crate::sessions::{self, SessionIndex, SessionMeta, WorktreeRoot};
 use crate::worktree::{self, Repo, WorktreePlan};
@@ -271,6 +271,14 @@ fn jira_browse_url(jira_url: &str, key: &str) -> Result<String, CmdError> {
     Ok(format!("{base}/browse/{key}"))
 }
 
+/// Links from issue descriptions open in the browser only for these schemes.
+fn open_url_scheme_allowed(url: &str) -> bool {
+    let u = url.trim_start().to_ascii_lowercase();
+    ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|p| u.starts_with(p))
+}
+
 async fn blocking<T, F>(f: F) -> Result<T, CmdError>
 where
     T: Send + 'static,
@@ -439,6 +447,15 @@ pub async fn get_board(state: Shared<'_>) -> Result<Board, CmdError> {
 }
 
 #[tauri::command]
+pub async fn get_issue_details(state: Shared<'_>, key: String) -> Result<IssueDetails, CmdError> {
+    let client = jira_client(&state).await?;
+    Ok(client
+        .fetch_issue_details(&key)
+        .await
+        .map_err(|e| e.to_string())?)
+}
+
+#[tauri::command]
 pub async fn get_task_sessions(
     state: Shared<'_>,
     key: String,
@@ -562,6 +579,17 @@ pub async fn open_in_jira(app: AppHandle, state: Shared<'_>, key: String) -> Res
         .map_err(|e| e.to_string())?)
 }
 
+#[tauri::command]
+pub async fn open_url(app: AppHandle, url: String) -> Result<(), CmdError> {
+    if !open_url_scheme_allowed(&url) {
+        return Err("Unsupported link".to_string().into());
+    }
+    Ok(app
+        .opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| e.to_string())?)
+}
+
 // ---- background indexing ----
 
 /// Watches `~/.claude/projects`; after a 500 ms quiet period (at most 2 s
@@ -609,6 +637,16 @@ pub fn on_focus(app: AppHandle, state: Arc<AppState>) {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn open_url_allows_only_web_and_mail_links() {
+        assert!(open_url_scheme_allowed("https://e.com/x"));
+        assert!(open_url_scheme_allowed("HTTP://e.com"));
+        assert!(open_url_scheme_allowed("mailto:a@b.c"));
+        assert!(!open_url_scheme_allowed("javascript:alert(1)"));
+        assert!(!open_url_scheme_allowed("file:///etc/passwd"));
+        assert!(!open_url_scheme_allowed("#anchor"));
+    }
 
     #[test]
     fn plan_equality_detects_any_change() {

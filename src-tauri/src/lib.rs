@@ -38,6 +38,7 @@ pub fn run() {
             commands::get_settings,
             commands::save_settings,
             commands::get_board,
+            commands::get_issue_details,
             commands::get_task_sessions,
             commands::get_session_summaries,
             commands::refresh_sessions,
@@ -47,6 +48,7 @@ pub fn run() {
             commands::start_session,
             commands::resume_session,
             commands::open_in_jira,
+            commands::open_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

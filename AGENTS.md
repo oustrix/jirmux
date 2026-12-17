@@ -32,4 +32,4 @@
 - Для git-подпроцессов и поиска `rex` использовать `config::augmented_path()`: при запуске из Finder PATH минимальный
 - Строки в интерфейсе (и тексты ошибок бэкенда, которые в нём показываются) на английском
 - CSP задана в `tauri.conf.json` (`app.security.csp`); внешние ресурсы во фронтенде не подключать
-- Релизы и обновления: `tauri-plugin-updater`, endpoint `releases/latest/download/latest.json`, pubkey в `plugins.updater.pubkey`; релиз делает `scripts/release.sh X.Y.Z` (правит версии, коммит, тег, не пушит), сборку по тегу `v*` делает `.github/workflows/release.yml`; из фронтенда плагины вызываются только через `src/updater.ts`
+- Релизы и обновления: `tauri-plugin-updater`, endpoint `releases/latest/download/latest.json`, pubkey в `plugins.updater.pubkey`; релиз делает `scripts/release.sh X.Y.Z` (правит версии, коммит, тег, не пушит), сборку по тегу `v*` делает `.github/workflows/release.yml`; из фронтенда плагины вызываются только через `src/updater.ts` и `src/dialog.ts`

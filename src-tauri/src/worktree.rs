@@ -122,7 +122,9 @@ fn branch_exists(repo: &Path, name: &str) -> bool {
     )
 }
 
-fn pick_base(repo: &Path) -> Option<String> {
+/// The branch new work starts from: origin's HEAD if it exists locally, else
+/// `master` or `main`.
+pub fn default_branch(repo: &Path) -> Option<String> {
     if let Some(head) = git_stdout(
         repo,
         &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
@@ -179,7 +181,7 @@ pub fn plan(repo: &Repo, key: &str, worktrees_root: &Path) -> Result<WorktreePla
     Ok(WorktreePlan::AddNewBranch {
         path,
         branch: key.to_string(),
-        base: pick_base(&repo.path),
+        base: default_branch(&repo.path),
         local_branches: local_branches(&repo.path),
     })
 }

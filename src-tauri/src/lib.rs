@@ -1,3 +1,4 @@
+pub mod code_index;
 pub mod commands;
 pub mod config;
 pub mod description;

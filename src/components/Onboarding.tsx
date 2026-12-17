@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { getSettings } from "../api";
 import type { Settings } from "../bindings/Settings";
 import { toApiError } from "../errors";
+import { createJiraStore } from "../jiraStore";
 import "./Onboarding.css";
 import { TLS_LABEL, TLS_WARNING, useJiraDraft } from "./settings/JiraSection";
 import { RepoRootsList, useRepoRootsSave } from "./settings/ReposSection";
@@ -58,7 +59,13 @@ function Wizard({
   const [step, setStep] = useState<1 | 2>(1);
   const merge = (patch: Partial<Settings>) =>
     setSettings((s) => ({ ...s, ...patch }));
-  const d = useJiraDraft(settings, merge);
+  // Its own store: the wizard outlives every check it starts.
+  const [jira] = useState(createJiraStore);
+  useEffect(
+    () => jira.onPersisted((p) => setSettings((s) => ({ ...s, ...p }))),
+    [jira],
+  );
+  const d = useJiraDraft(settings, jira);
 
   useEffect(() => {
     if (d.state === "ok") setStep(2);

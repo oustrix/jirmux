@@ -6,12 +6,18 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Settings } from "../../bindings/Settings";
 
 const api = vi.hoisted(() => ({ connectJira: vi.fn(), checkJira: vi.fn() }));
 vi.mock("../../api", () => api);
 
+import {
+  createJiraStore,
+  type JiraStore,
+  JiraStoreContext,
+} from "../../jiraStore";
 import JiraSection from "./JiraSection";
 
 const saved: Settings = {
@@ -25,15 +31,40 @@ const saved: Settings = {
 };
 
 const onChanged = vi.fn();
+let store: JiraStore;
+
+/** Like SettingsScreen: the settings copy follows what the store persisted. */
+function Screen({
+  initial,
+  show = true,
+}: {
+  initial: Settings;
+  show?: boolean;
+}) {
+  const [settings, setSettings] = useState(initial);
+  useEffect(
+    () =>
+      store.onPersisted((p) => {
+        onChanged(p);
+        setSettings((s) => ({ ...s, ...p }));
+      }),
+    [],
+  );
+  return (
+    <JiraStoreContext.Provider value={store}>
+      {show && (
+        <JiraSection
+          settings={settings}
+          onChanged={() => {}}
+          highlight={new Set()}
+        />
+      )}
+    </JiraStoreContext.Provider>
+  );
+}
 
 function setup(settings: Settings = saved) {
-  return render(
-    <JiraSection
-      settings={settings}
-      onChanged={onChanged}
-      highlight={new Set()}
-    />,
-  );
+  return render(<Screen initial={settings} />);
 }
 
 const urlInput = () => screen.getByLabelText("Server URL") as HTMLInputElement;
@@ -49,6 +80,7 @@ beforeEach(() => {
   api.connectJira.mockReset().mockResolvedValue(undefined);
   api.checkJira.mockReset().mockResolvedValue(undefined);
   onChanged.mockReset();
+  store = createJiraStore();
 });
 afterEach(cleanup);
 
@@ -443,5 +475,158 @@ describe("JiraSection", () => {
       undefined,
       true,
     );
+  });
+
+  describe("survives a remount", () => {
+    // Switching sections or reopening settings mounts a new section on the
+    // same store while a check started by the old one may still run.
+    const remount = (r: ReturnType<typeof setup>) => {
+      r.rerender(<Screen initial={saved} show={false} />);
+      r.rerender(<Screen initial={saved} show />);
+    };
+    const pendingConnect = () => {
+      const p: { resolve: () => void; reject: (e: unknown) => void } = {
+        resolve: () => {},
+        reject: () => {},
+      };
+      api.connectJira.mockReturnValueOnce(
+        new Promise<void>((res, rej) => {
+          p.resolve = res;
+          p.reject = rej;
+        }),
+      );
+      return p;
+    };
+
+    it("shows the check in flight, then its result, and a blur keeps it", async () => {
+      const job = pendingConnect();
+      const r = setup();
+      await changeUrl("https://new");
+      remount(r);
+      expect(screen.getByText("Checking…")).toBeTruthy();
+      expect(urlInput().value).toBe("https://new");
+      await act(async () => job.resolve());
+      expect(screen.getByText("Connected")).toBeTruthy();
+      expect(urlInput().value).toBe("https://new");
+      expect(screen.queryByRole("button", { name: "Revert" })).toBeNull();
+      // The bug: a stale draft resubmitted the old URL on the next blur.
+      await act(async () => {
+        fireEvent.blur(urlInput());
+      });
+      expect(api.connectJira).toHaveBeenCalledTimes(1);
+    });
+
+    it("queues an edit made after the remount behind the check in flight", async () => {
+      const job = pendingConnect();
+      const r = setup();
+      await changeUrl("https://a");
+      remount(r);
+      await changeUrl("https://b");
+      expect(api.connectJira).toHaveBeenCalledTimes(1);
+      await act(async () => job.resolve());
+      expect(api.connectJira).toHaveBeenCalledTimes(2);
+      expect(api.connectJira).toHaveBeenLastCalledWith(
+        "https://b",
+        undefined,
+        false,
+      );
+      await waitFor(() => expect(screen.getByText("Connected")).toBeTruthy());
+      expect(onChanged.mock.calls.map((c) => c[0].jira_url)).toEqual([
+        "https://a",
+        "https://b",
+      ]);
+      expect(urlInput().value).toBe("https://b");
+    });
+
+    it("a superseded success does not end the newer check's status", async () => {
+      const a = pendingConnect();
+      const b = pendingConnect();
+      const r = setup();
+      fireEvent.change(urlInput(), { target: { value: "https://a" } });
+      fireEvent.keyDown(urlInput(), { key: "Enter" });
+      fireEvent.change(urlInput(), { target: { value: "https://b" } });
+      fireEvent.keyDown(urlInput(), { key: "Enter" });
+      remount(r);
+      expect(urlInput().value).toBe("https://b");
+      await act(async () => a.resolve());
+      expect(screen.getByText("Checking…")).toBeTruthy();
+      expect(urlInput().value).toBe("https://b");
+      await act(async () => b.resolve());
+      expect(screen.getByText("Connected")).toBeTruthy();
+      expect(onChanged.mock.calls.map((c) => c[0].jira_url)).toEqual([
+        "https://a",
+        "https://b",
+      ]);
+    });
+
+    it("shows a failure that arrived meanwhile, with the failed draft", async () => {
+      const job = pendingConnect();
+      const r = setup();
+      await changeUrl("https://new");
+      r.rerender(<Screen initial={saved} show={false} />);
+      await act(async () => job.reject({ code: "error", message: "HTTP 500" }));
+      r.rerender(<Screen initial={saved} show />);
+      expect(screen.getByText("HTTP 500").className).toContain("err-text");
+      expect(urlInput().value).toBe("https://new");
+      // Unchanged failed bundle: a blur does not re-run it.
+      await act(async () => {
+        fireEvent.blur(urlInput());
+      });
+      expect(api.connectJira).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByRole("button", { name: "Revert" }));
+      expect(urlInput().value).toBe("https://old");
+      expect(screen.queryByText("HTTP 500")).toBeNull();
+      expect(onChanged).not.toHaveBeenCalled();
+    });
+
+    it("an auth rejection asks for a token after the remount", async () => {
+      const job = pendingConnect();
+      const r = setup();
+      await changeUrl("https://new");
+      remount(r);
+      await act(async () => job.reject({ code: "auth", message: "HTTP 401" }));
+      expect(
+        screen.getByText(
+          "This server rejected the saved token. Enter a token for it.",
+        ),
+      ).toBeTruthy();
+      const token = screen.getByLabelText("Token") as HTMLInputElement;
+      expect(document.activeElement).toBe(token);
+      fireEvent.change(token, { target: { value: "tok" } });
+      await act(async () => {
+        fireEvent.blur(token);
+      });
+      expect(api.connectJira).toHaveBeenLastCalledWith(
+        "https://new",
+        "tok",
+        false,
+      );
+    });
+
+    it("a TLS failure offers the toggle after the remount", async () => {
+      const job = pendingConnect();
+      const r = setup();
+      await changeUrl("https://new");
+      remount(r);
+      await act(async () => job.reject({ code: "tls", message: "bad cert" }));
+      expect(screen.getByText("bad cert")).toBeTruthy();
+      expect(screen.getByText(/Insecure: the connection to Jira/)).toBeTruthy();
+    });
+
+    it("shows the result of a Test started before the remount", async () => {
+      let resolve: () => void = () => {};
+      api.checkJira.mockReturnValueOnce(
+        new Promise<void>((r) => {
+          resolve = r;
+        }),
+      );
+      const r = setup();
+      fireEvent.click(screen.getByRole("button", { name: "Test" }));
+      remount(r);
+      expect(screen.getByText("Checking…")).toBeTruthy();
+      await act(async () => resolve());
+      expect(screen.getByText("Connected")).toBeTruthy();
+      expect(api.connectJira).not.toHaveBeenCalled();
+    });
   });
 });

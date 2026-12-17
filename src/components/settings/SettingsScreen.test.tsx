@@ -6,9 +6,13 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const api = vi.hoisted(() => ({ getSettings: vi.fn() }));
+const api = vi.hoisted(() => ({
+  getSettings: vi.fn(),
+  connectJira: vi.fn(),
+}));
 vi.mock("../../api", () => api);
 type StubProps = {
   settings: { jira_url: string; repo_roots: string[] };
@@ -42,9 +46,19 @@ vi.mock("./ReposSection", () => ({
     </div>
   ),
 }));
-vi.mock("./AgentSection", () => ({ default: () => <div>agent stub</div> }));
+vi.mock("./AgentSection", () => ({
+  default: () => {
+    const [n, setN] = useState(0);
+    return (
+      <button type="button" onClick={() => setN(n + 1)}>
+        agent stub {n}
+      </button>
+    );
+  },
+}));
 vi.mock("./BoardSection", () => ({ default: () => <div>board stub</div> }));
 
+import { createJiraStore, type JiraStore } from "../../jiraStore";
 import SettingsScreen from "./SettingsScreen";
 
 const updater = {
@@ -56,9 +70,12 @@ const updater = {
 };
 
 const onClose = vi.fn();
+let jira: JiraStore;
 
 beforeEach(() => {
   onClose.mockReset();
+  jira = createJiraStore();
+  api.connectJira.mockReset().mockResolvedValue(undefined);
   api.getSettings.mockReset().mockResolvedValue({
     jira_url: "",
     repo_roots: [],
@@ -71,7 +88,7 @@ beforeEach(() => {
 afterEach(cleanup);
 
 const open = async () => {
-  render(<SettingsScreen onClose={onClose} updater={updater} />);
+  render(<SettingsScreen onClose={onClose} updater={updater} jira={jira} />);
   await screen.findByText(/jira stub/);
 };
 const search = () => screen.getByLabelText("Search settings");
@@ -80,8 +97,13 @@ const item = (name: string) => screen.getByRole("button", { name });
 describe("SettingsScreen", () => {
   it("opens Jira first and switches sections", async () => {
     await open();
+    const hidden = (text: string | RegExp) =>
+      screen.getByText(text).closest("[hidden]") !== null;
+    expect(hidden(/jira stub/)).toBe(false);
+    expect(hidden("repos stub")).toBe(true);
     fireEvent.click(item("Repositories"));
-    expect(await screen.findByText("repos stub")).toBeTruthy();
+    expect(hidden("repos stub")).toBe(false);
+    expect(hidden(/jira stub/)).toBe(true);
   });
 
   it("Back to board and Esc close", async () => {
@@ -180,5 +202,62 @@ describe("SettingsScreen", () => {
     await open();
     fireEvent.change(search(), { target: { value: "zzz" } });
     expect(screen.getByText("No results")).toBeTruthy();
+  });
+
+  const applyJira = (url: string) =>
+    jira.apply({ url, token: "", insecure: false, savedUrl: "" });
+
+  it("a Jira save from the store updates the copy and counts for the board", async () => {
+    await open();
+    fireEvent.click(item("Repositories"));
+    // No Jira pane is shown: the store still reaches the screen.
+    await act(async () => {
+      applyJira("https://new");
+    });
+    fireEvent.click(item("Jira"));
+    expect(screen.getByText(/jira stub https:\/\/new/)).toBeTruthy();
+    fireEvent.click(screen.getByText("‹ Back to board"));
+    expect(onClose).toHaveBeenLastCalledWith(true);
+  });
+
+  it("a reopened screen gets the result of a check from the closed one", async () => {
+    let resolve: () => void = () => {};
+    api.connectJira.mockReturnValueOnce(
+      new Promise<void>((r) => {
+        resolve = r;
+      }),
+    );
+    await open();
+    act(() => {
+      applyJira("https://new");
+    });
+    fireEvent.click(screen.getByText("‹ Back to board"));
+    expect(onClose).toHaveBeenLastCalledWith(false);
+    cleanup();
+    await open();
+    expect(screen.getByText(/jira stub/).textContent).not.toContain("new");
+    await act(async () => resolve());
+    expect(screen.getByText(/jira stub https:\/\/new/)).toBeTruthy();
+  });
+
+  it("a check that finished while the screen loaded is not lost", async () => {
+    await act(async () => {
+      applyJira("https://new");
+    });
+    // getSettings answered with what it read before the check persisted.
+    await open();
+    expect(screen.getByText(/jira stub https:\/\/new/)).toBeTruthy();
+  });
+
+  it("switching sections and searching keep each section's state", async () => {
+    await open();
+    fireEvent.click(item("Agent"));
+    fireEvent.click(screen.getByText("agent stub 0"));
+    fireEvent.click(item("Jira"));
+    fireEvent.change(search(), { target: { value: "zzz" } });
+    expect(screen.getByText("No results")).toBeTruthy();
+    fireEvent.change(search(), { target: { value: "" } });
+    fireEvent.click(item("Agent"));
+    expect(screen.getByText("agent stub 1")).toBeTruthy();
   });
 });

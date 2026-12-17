@@ -9,6 +9,7 @@ import {
 import { getSettings } from "../../api";
 import type { Settings } from "../../bindings/Settings";
 import { type ApiError, toApiError } from "../../errors";
+import { type JiraStore, JiraStoreContext } from "../../jiraStore";
 import {
   SECTION_IDS,
   type SectionId,
@@ -71,6 +72,8 @@ const PANES: Record<
   board: BoardSection,
 };
 
+const PANE_IDS = Object.keys(PANES) as (keyof typeof PANES)[];
+
 /** Sidebar sections above the spacer; About sits alone at the bottom. */
 const MAIN = SECTION_IDS.filter((id) => id !== "about");
 
@@ -85,10 +88,16 @@ const BOARD_FIELDS: (keyof Settings)[] = [
 export default function SettingsScreen({
   onClose,
   updater,
+  jira,
 }: {
   /** `changed`: a save touched something the board depends on. */
   onClose: (changed: boolean) => void;
   updater: Updater;
+  /**
+   * Jira apply queue owned by the caller, so that a check outlives this
+   * screen: a reopened screen shows it, and the caller learns how it ended.
+   */
+  jira: JiraStore;
 }) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [loadError, setLoadError] = useState<ApiError | null>(null);
@@ -107,13 +116,23 @@ export default function SettingsScreen({
   useEffect(() => {
     let alive = true;
     getSettings().then(
-      (s) => alive && setSettings(s),
+      // A check that finished while this was loading may not be in `s`.
+      (s) => alive && setSettings({ ...s, ...jira.persisted() }),
       (e) => alive && setLoadError(toApiError(e)),
     );
     return () => {
       alive = false;
     };
-  }, []);
+  }, [jira]);
+
+  const onChanged = (patch: Partial<Settings>) => {
+    if (BOARD_FIELDS.some((f) => f in patch)) boardChanged.current = true;
+    setSettings((s) => s && { ...s, ...patch });
+  };
+  const onChangedRef = useRef(onChanged);
+  onChangedRef.current = onChanged;
+  // Jira saves arrive from the store, whichever pane (if any) started them.
+  useEffect(() => jira.onPersisted((p) => onChangedRef.current(p)), [jira]);
 
   const result = useMemo(() => searchSettings(query), [query]);
 
@@ -153,26 +172,31 @@ export default function SettingsScreen({
   const current = META[section];
   const noResults = result.sections.size === 0;
 
-  let pane: ReactNode;
+  let pane: ReactNode = null;
   if (section === "about") {
     pane = <AboutSection updater={updater} highlight={result.rows} />;
   } else if (loadError) {
     pane = <div className="err-text">{loadError.message}</div>;
   } else if (!settings) {
     pane = <div className="st-desc">Loading…</div>;
-  } else {
-    const Pane = PANES[section];
-    pane = (
-      <Pane
-        settings={settings}
-        onChanged={(patch) => {
-          if (BOARD_FIELDS.some((f) => f in patch)) boardChanged.current = true;
-          setSettings((s) => s && { ...s, ...patch });
-        }}
-        highlight={result.rows}
-      />
-    );
   }
+  // Once loaded, every section stays mounted and only the current one is
+  // shown: switching sections, a search jump or "No results" keep each
+  // section's draft and save queue.
+  const panes =
+    settings &&
+    PANE_IDS.map((id) => {
+      const Pane = PANES[id];
+      return (
+        <div key={id} hidden={noResults || id !== section}>
+          <Pane
+            settings={settings}
+            onChanged={onChanged}
+            highlight={result.rows}
+          />
+        </div>
+      );
+    });
 
   const item = (id: SectionId) => {
     const s = META[id];
@@ -230,6 +254,9 @@ export default function SettingsScreen({
             {pane}
           </>
         )}
+        <JiraStoreContext.Provider value={jira}>
+          {panes}
+        </JiraStoreContext.Provider>
       </main>
     </div>
   );

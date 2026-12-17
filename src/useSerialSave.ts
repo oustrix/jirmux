@@ -10,21 +10,93 @@ export type SendContext = {
   isLatest: () => boolean;
 };
 
+export type SerialQueue<T> = {
+  /** Returns false when the value was skipped (see `createSerialQueue`). */
+  submit: (v: T, opts?: { skipIfFailed?: boolean }) => boolean;
+  /** Makes everything submitted so far outdated; returns `isLatest` for the caller's own request. */
+  supersede: () => () => boolean;
+};
+
 /**
  * Runs `send` one request at a time. Values submitted while a request is in
  * flight collapse to the latest one, which is sent when the current finishes.
+ * `onSettled` gets the last send's failure (or null) once nothing is left.
  *
  * With `key`, `submit` skips (and returns false for) a value whose key equals
  * the latest one while that is queued or in flight; with `skipIfFailed` it
  * also skips a value whose key is that of the last failed send.
+ *
+ * Not tied to a component: a queue kept outside one keeps its order and
+ * state across remounts.
+ */
+export function createSerialQueue<T>(
+  send: (v: T, ctx: SendContext) => Promise<void>,
+  {
+    key,
+    onSettled,
+  }: {
+    key?: (v: T) => string | undefined;
+    onSettled?: (failure: ApiError | null) => void;
+  } = {},
+): SerialQueue<T> {
+  let inFlight = false;
+  let pending: { v: T; gen: number; key?: string } | null = null;
+  // Bumped by every accepted submit and by supersede().
+  let gen = 0;
+  // Key of the latest value while it is queued or in flight.
+  let latestKey: string | undefined;
+  let failedKey: string | undefined;
+
+  const drain = async () => {
+    inFlight = true;
+    let failure: ApiError | null = null;
+    while (pending) {
+      const job = pending;
+      pending = null;
+      const isLatest = () => job.gen === gen;
+      try {
+        await send(job.v, { isLatest });
+        failure = null;
+        if (failedKey === job.key) failedKey = undefined;
+      } catch (e) {
+        failure = toApiError(e);
+        failedKey = job.key;
+      }
+      if (isLatest()) latestKey = undefined;
+    }
+    inFlight = false;
+    onSettled?.(failure);
+  };
+
+  return {
+    submit(v, opts) {
+      const k = key?.(v);
+      if (k !== undefined) {
+        if (k === latestKey) return false;
+        if (opts?.skipIfFailed && k === failedKey) return false;
+      }
+      latestKey = k;
+      pending = { v, gen: ++gen, key: k };
+      if (!inFlight) void drain();
+      return true;
+    },
+    supersede() {
+      const g = ++gen;
+      latestKey = undefined;
+      return () => g === gen;
+    },
+  };
+}
+
+/**
+ * `createSerialQueue` owned by a component, with a save status for display.
+ * The queue lives as long as the component; a send already running when it
+ * unmounts still finishes.
  */
 export function useSerialSave<T>(
   send: (v: T, ctx: SendContext) => Promise<void>,
   { key }: { key?: (v: T) => string } = {},
-): {
-  submit: (v: T, opts?: { skipIfFailed?: boolean }) => boolean;
-  /** Makes everything submitted so far outdated; returns `isLatest` for the caller's own request. */
-  supersede: () => () => boolean;
+): SerialQueue<T> & {
   status: SaveStatus;
   error: ApiError | null;
 } {
@@ -34,13 +106,6 @@ export function useSerialSave<T>(
   sendRef.current = send;
   const keyRef = useRef(key);
   keyRef.current = key;
-  const inFlight = useRef(false);
-  const pending = useRef<{ v: T; gen: number; key?: string } | null>(null);
-  // Bumped by every accepted submit and by supersede().
-  const gen = useRef(0);
-  // Key of the latest value while it is queued or in flight.
-  const latestKey = useRef<string | undefined>(undefined);
-  const failedKey = useRef<string | undefined>(undefined);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const mounted = useRef(true);
 
@@ -52,56 +117,31 @@ export function useSerialSave<T>(
     };
   }, []);
 
-  const drain = useCallback(async () => {
-    inFlight.current = true;
-    let failure: ApiError | null = null;
-    while (pending.current) {
-      const job = pending.current;
-      pending.current = null;
-      const isLatest = () => job.gen === gen.current;
-      try {
-        await sendRef.current(job.v, { isLatest });
-        failure = null;
-        if (failedKey.current === job.key) failedKey.current = undefined;
-      } catch (e) {
-        failure = toApiError(e);
-        failedKey.current = job.key;
-      }
-      if (isLatest()) latestKey.current = undefined;
-    }
-    inFlight.current = false;
-    if (!mounted.current) return;
-    setError(failure);
-    if (failure) {
-      setStatus("error");
-      return;
-    }
-    setStatus("saved");
-    timer.current = setTimeout(() => setStatus("idle"), SAVED_MS);
-  }, []);
+  const [queue] = useState(() =>
+    createSerialQueue<T>((v, ctx) => sendRef.current(v, ctx), {
+      key: (v) => keyRef.current?.(v),
+      onSettled: (failure) => {
+        if (!mounted.current) return;
+        setError(failure);
+        if (failure) {
+          setStatus("error");
+          return;
+        }
+        setStatus("saved");
+        timer.current = setTimeout(() => setStatus("idle"), SAVED_MS);
+      },
+    }),
+  );
 
   const submit = useCallback(
     (v: T, opts?: { skipIfFailed?: boolean }) => {
-      const k = keyRef.current?.(v);
-      if (k !== undefined) {
-        if (k === latestKey.current) return false;
-        if (opts?.skipIfFailed && k === failedKey.current) return false;
-      }
-      latestKey.current = k;
-      pending.current = { v, gen: ++gen.current, key: k };
+      if (!queue.submit(v, opts)) return false;
       clearTimeout(timer.current);
       setStatus("saving");
-      if (!inFlight.current) void drain();
       return true;
     },
-    [drain],
+    [queue],
   );
 
-  const supersede = useCallback(() => {
-    const g = ++gen.current;
-    latestKey.current = undefined;
-    return () => g === gen.current;
-  }, []);
-
-  return { submit, supersede, status, error };
+  return { submit, supersede: queue.supersede, status, error };
 }

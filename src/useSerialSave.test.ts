@@ -1,6 +1,6 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useSerialSave } from "./useSerialSave";
+import { createSerialQueue, useSerialSave } from "./useSerialSave";
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
@@ -157,5 +157,47 @@ describe("useSerialSave", () => {
       expect(result.current.submit(1, { skipIfFailed: true })).toBe(true);
     });
     expect(send).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("createSerialQueue", () => {
+  it("reports the last send's outcome once it runs dry", async () => {
+    const resolvers: Array<() => void> = [];
+    const rejecters: Array<(e: unknown) => void> = [];
+    const settled = vi.fn();
+    const q = createSerialQueue<number>(
+      () =>
+        new Promise<void>((res, rej) => {
+          resolvers.push(res);
+          rejecters.push(rej);
+        }),
+      { onSettled: settled },
+    );
+    q.submit(1);
+    q.submit(2);
+    rejecters[0]("first failed");
+    await vi.waitFor(() => expect(resolvers.length).toBe(2));
+    expect(settled).not.toHaveBeenCalled();
+    resolvers[1]();
+    await vi.waitFor(() => expect(settled).toHaveBeenCalledTimes(1));
+    expect(settled).toHaveBeenLastCalledWith(null);
+    q.submit(3);
+    rejecters[2]({ code: "error", message: "x" });
+    await vi.waitFor(() => expect(settled).toHaveBeenCalledTimes(2));
+    expect(settled.mock.lastCall?.[0]?.message).toBe("x");
+  });
+
+  it("runs one send at a time without a component", async () => {
+    const resolvers: Array<() => void> = [];
+    const send = vi.fn(
+      (_: number) => new Promise<void>((r) => resolvers.push(r)),
+    );
+    const q = createSerialQueue<number>(send);
+    q.submit(1);
+    q.submit(2);
+    expect(send).toHaveBeenCalledTimes(1);
+    resolvers[0]();
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(send.mock.lastCall?.[0]).toBe(2);
   });
 });

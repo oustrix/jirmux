@@ -5,6 +5,7 @@ import Onboarding from "./components/Onboarding";
 import SettingsScreen from "./components/settings/SettingsScreen";
 import TaskPanel from "./components/TaskPanel";
 import type { ApiError } from "./errors";
+import { createJiraStore } from "./jiraStore";
 import { usePoll } from "./usePoll";
 import { useSessionSummaries } from "./useSessionSummaries";
 import { useSettingsShortcut } from "./useSettingsShortcut";
@@ -21,6 +22,8 @@ export default function App() {
   });
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  // Lives as long as the app: a Jira check outlives the settings screen.
+  const [jira] = useState(createJiraStore);
   const updater = useUpdater();
   const summaries = useSessionSummaries(data?.issues.map((i) => i.key) ?? []);
   const onboarding = !data && error !== null && notConfigured(error);
@@ -38,6 +41,7 @@ export default function App() {
     return (
       <SettingsScreen
         updater={updater}
+        jira={jira}
         onClose={(changed) => {
           setShowSettings(false);
           if (changed) refresh();

@@ -84,4 +84,20 @@ describe("ReposSection", () => {
     fireEvent.click(screen.getByLabelText("Remove /r"));
     await waitFor(() => expect(api.setRepoRoots).toHaveBeenCalledWith(["/s"]));
   });
+
+  it("shows a picker failure and saves nothing", async () => {
+    dialog.pickFolder.mockRejectedValue(new Error("dialog broke"));
+    renderSection(["/r"]);
+    fireEvent.click(screen.getByText("+ Add folder…"));
+    expect(await screen.findByText("dialog broke")).toBeTruthy();
+    expect(api.setRepoRoots).not.toHaveBeenCalled();
+  });
+
+  it("treats a trailing slash as a duplicate", async () => {
+    dialog.pickFolder.mockResolvedValue("/r/");
+    renderSection(["/r"]);
+    fireEvent.click(screen.getByText("+ Add folder…"));
+    await waitFor(() => expect(dialog.pickFolder).toHaveBeenCalled());
+    expect(api.setRepoRoots).not.toHaveBeenCalled();
+  });
 });

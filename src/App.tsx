@@ -57,9 +57,9 @@ export default function App() {
     return (
       <SettingsScreen
         updater={updater}
-        onClose={() => {
+        onClose={(changed) => {
           setShowSettings(false);
-          refresh();
+          if (changed) refresh();
         }}
       />
     );

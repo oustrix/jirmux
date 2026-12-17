@@ -27,11 +27,14 @@ vi.mock("./components/Onboarding", () => ({
   ),
 }));
 vi.mock("./components/settings/SettingsScreen", () => ({
-  default: ({ onClose }: { onClose: () => void }) => (
+  default: ({ onClose }: { onClose: (changed: boolean) => void }) => (
     <div>
       <h1>Settings screen</h1>
-      <button type="button" onClick={onClose}>
+      <button type="button" onClick={() => onClose(true)}>
         Close
+      </button>
+      <button type="button" onClick={() => onClose(false)}>
+        Close unchanged
       </button>
     </div>
   ),
@@ -104,7 +107,18 @@ describe("App", () => {
     expect(screen.getByText("Connect to Jira")).toBeTruthy();
   });
 
-  it("closing settings refreshes the board", async () => {
+  it("closing settings without board changes does not refresh", async () => {
+    api.getBoard.mockResolvedValue(board);
+    render(<App />);
+    await screen.findByText("board");
+    cmdComma();
+    const before = api.getBoard.mock.calls.length;
+    fireEvent.click(await screen.findByText("Close unchanged"));
+    await screen.findByText("board");
+    expect(api.getBoard.mock.calls.length).toBe(before);
+  });
+
+  it("closing settings after board changes refreshes the board", async () => {
     api.getBoard.mockResolvedValue(board);
     render(<App />);
     await screen.findByText("board");

@@ -288,19 +288,20 @@ pub fn parse_line(line: &str) -> Option<Event> {
 }
 
 /// Why a run was cancelled. When it is cancelled more than once the
-/// later variant wins: a quit beats the user's Cancel, which beats the
-/// task leaving the board, which beats a re-run.
+/// later variant wins: the user's Cancel beats the task leaving the board,
+/// which beats a re-run, which beats a quit (a quit stands only for runs
+/// nobody else cancelled).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum CancelReason {
+    /// The app quits.
+    Shutdown = 1,
     /// A manual re-run replaces the run; its key waits in the queue.
-    Rerun = 1,
+    Rerun,
     /// The task left the board.
     Board,
     /// The user pressed Cancel.
     User,
-    /// The app quits.
-    Shutdown,
 }
 
 #[derive(Clone, Default)]
@@ -316,7 +317,7 @@ impl Cancel {
     pub fn reason(&self) -> Option<CancelReason> {
         use CancelReason::*;
         let v = self.0.load(Ordering::SeqCst);
-        [Rerun, Board, User, Shutdown]
+        [Shutdown, Rerun, Board, User]
             .into_iter()
             .find(|r| *r as u8 == v)
     }
@@ -680,16 +681,19 @@ mod tests {
     fn strongest_cancel_reason_wins() {
         let c = Cancel::default();
         assert!(!c.is_cancelled() && c.reason().is_none());
+        c.cancel(CancelReason::Shutdown);
+        assert_eq!(c.reason(), Some(CancelReason::Shutdown));
+        assert!(c.is_cancelled());
+        // A quit only stands for runs nobody else cancelled.
         c.cancel(CancelReason::Rerun);
+        assert_eq!(c.reason(), Some(CancelReason::Rerun));
+        c.cancel(CancelReason::Shutdown);
         c.cancel(CancelReason::Board);
         assert_eq!(c.reason(), Some(CancelReason::Board));
         c.cancel(CancelReason::User);
         c.cancel(CancelReason::Board);
-        assert_eq!(c.reason(), Some(CancelReason::User));
         c.cancel(CancelReason::Shutdown);
-        c.cancel(CancelReason::User);
-        assert_eq!(c.reason(), Some(CancelReason::Shutdown));
-        assert!(c.is_cancelled());
+        assert_eq!(c.reason(), Some(CancelReason::User));
     }
 
     const ASSISTANT: &str = r#"{"type":"assistant","message":{"usage":{"input_tokens":2,"cache_creation_input_tokens":4782,"cache_read_input_tokens":0,"output_tokens":9},"content":[]}}"#;

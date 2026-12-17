@@ -10,7 +10,9 @@
 //!
 //! A running task's state file is written only by its run: `update_idle`
 //! (enqueue, cancel) leaves it to the run's finish, and observe leaves any
-//! `Queued`/`Running` state alone.
+//! `Queued`/`Running` state alone. The one exception is `cancelled_by_user`:
+//! the user's Cancel sets it at once (and a later Run clears it), so a quit
+//! before the run ends does not undo the Cancel at the next start.
 
 use super::agent::{self, Cancel, CancelReason, Event, RunResult, Step};
 use super::context::{self, History};
@@ -229,13 +231,15 @@ impl Runner {
     /// One step against a run's start and finish: `queue` edits the queue
     /// (told whether `key` runs) and returns whether it changed it; then,
     /// unless `key` runs, `write` may change its state (told whether the
-    /// queue changed). A running task's state is left to its run's finish.
+    /// queue changed). A running task's state is left to its run's finish,
+    /// but for `cancelled_by_user`, set to `running_by_user` if given.
     fn update_idle(
         &self,
         env: &dyn Env,
         key: &str,
         queue: impl FnOnce(&mut Inner, bool) -> bool,
         write: impl FnOnce(&mut Option<AnalysisState>, bool) -> bool,
+        running_by_user: Option<bool>,
     ) {
         let mut moved = false;
         self.update(env, key, |slot| {
@@ -245,17 +249,33 @@ impl Runner {
                 moved = queue(&mut inner, running);
                 running
             };
-            !running && write(slot, moved)
+            if !running {
+                return write(slot, moved);
+            }
+            match (slot.as_mut(), running_by_user) {
+                (Some(st), Some(by_user)) if st.cancelled_by_user != by_user => {
+                    st.cancelled_by_user = by_user;
+                    true
+                }
+                _ => false,
+            }
         });
         if moved {
             env.queue_changed();
         }
     }
 
-    /// The run's own writes of its `Running` state.
+    /// The run's own writes of its `Running` state; `cancelled_by_user`
+    /// stays as `update_idle` left it.
     fn save_run(&self, env: &dyn Env, st: &AnalysisState) {
-        let _ = self.store.save(st);
-        env.emit(st);
+        self.update(env, &st.key, |slot| {
+            let by_user = slot.as_ref().is_some_and(|s| s.cancelled_by_user);
+            *slot = Some(AnalysisState {
+                cancelled_by_user: by_user,
+                ..st.clone()
+            });
+            true
+        });
     }
 
     /// Puts `key` in the queue once and marks it `Queued`; the previous
@@ -296,13 +316,15 @@ impl Runner {
                 }
                 true
             },
+            manual.then_some(false),
         );
         Ok(())
     }
 
     /// The user's Cancel: takes `key` out of the queue and cancels its run,
     /// if any. Only a manual run starts it again: neither the board's retry
-    /// (`schedule::retryable`) nor a To Do edit (`schedule::on_hash`, `due`).
+    /// (`schedule::retryable`), nor a To Do edit (`schedule::on_hash`, `due`),
+    /// nor the next start, even when the quit did not wait for the run.
     pub fn cancel(&self, env: &dyn Env, key: &str) -> Result<(), String> {
         self.cancel_as(env, key, CancelReason::User)
     }
@@ -330,6 +352,7 @@ impl Runner {
                 st.stage = None;
                 true
             },
+            (reason == CancelReason::User).then_some(true),
         );
         Ok(())
     }
@@ -411,7 +434,15 @@ impl Runner {
     /// result get one more try at the first board.
     pub fn startup(self: &Arc<Self>, deps: Deps) {
         for st in self.store.load_all() {
-            if st.is_active() {
+            if st.is_active() && st.cancelled_by_user {
+                // The user's Cancel of a run the quit did not wait for.
+                self.update(deps.as_ref(), &st.key, |slot| {
+                    let Some(st) = slot else { return false };
+                    st.status = Status::Cancelled;
+                    st.stage = None;
+                    true
+                });
+            } else if st.is_active() {
                 let _ = self.enqueue(deps.as_ref(), &st.key, false);
             } else if schedule::retryable(&st) {
                 lock(&self.inner).retry_at_start.insert(st.key);
@@ -527,8 +558,10 @@ impl Runner {
         let env = deps.as_ref();
         let mut st = self
             .update(env, &key, |slot| {
-                slot.get_or_insert_with(|| AnalysisState::new(&key))
-                    .begin_run(now());
+                let st = slot.get_or_insert_with(|| AnalysisState::new(&key));
+                st.begin_run(now());
+                // Cancelled between `pump` and here.
+                st.cancelled_by_user = cancel.reason() == Some(CancelReason::User);
                 true
             })
             .unwrap_or_else(|| AnalysisState::new(&key));
@@ -759,6 +792,8 @@ mod tests {
         context_calls: AtomicUsize,
         /// While set, every `claude` run waits (until cancelled).
         blocked: AtomicBool,
+        /// While set, a blocked run does not stop when cancelled.
+        deaf: AtomicBool,
         in_flight: AtomicUsize,
         max_in_flight: AtomicUsize,
         calls: Mutex<Vec<(Vec<String>, PathBuf)>>,
@@ -790,6 +825,7 @@ mod tests {
                 context_fails: AtomicBool::new(false),
                 context_calls: AtomicUsize::new(0),
                 blocked: AtomicBool::new(false),
+                deaf: AtomicBool::new(false),
                 in_flight: AtomicUsize::new(0),
                 max_in_flight: AtomicUsize::new(0),
                 calls: Mutex::new(Vec::new()),
@@ -860,7 +896,9 @@ mod tests {
             std::io::Write::write_all(&mut f, step.as_bytes()).unwrap();
             let n = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight.fetch_max(n, Ordering::SeqCst);
-            while self.blocked.load(Ordering::SeqCst) && !cancel.is_cancelled() {
+            while self.blocked.load(Ordering::SeqCst)
+                && (self.deaf.load(Ordering::SeqCst) || !cancel.is_cancelled())
+            {
                 std::thread::sleep(Duration::from_millis(5));
             }
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -1487,6 +1525,63 @@ mod tests {
         // Nothing starts after shutdown.
         w.start("K-2");
         assert_eq!(w.fake.calls().len(), 1);
+    }
+
+    #[test]
+    fn user_cancel_then_quit_stays_cancelled() {
+        let w = world(true);
+        w.fake.blocked.store(true, Ordering::SeqCst);
+        w.start("K-1");
+        wait_until("running", || w.fake.in_flight.load(Ordering::SeqCst) == 1);
+        w.runner.cancel(w.fake.as_ref(), "K-1").unwrap();
+        w.runner.shutdown();
+        let st = w.state("K-1").unwrap();
+        assert_eq!(st.status, Status::Cancelled);
+        assert!(st.cancelled_by_user);
+        w.runner.startup(w.deps());
+        assert!(w.idle());
+    }
+
+    #[test]
+    fn user_cancel_survives_a_run_that_outlives_the_quit() {
+        let w = world(true);
+        let restart = || {
+            let r = Arc::new(Runner::new(
+                Store::new(w._tmp.path().join("analysis")),
+                w._tmp.path().join("worktrees"),
+            ));
+            r.startup(w.deps());
+            let queued: Vec<String> = lock(&r.inner).queue.iter().map(|e| e.key.clone()).collect();
+            (queued, r.store.load("K-1").unwrap())
+        };
+        w.fake.blocked.store(true, Ordering::SeqCst);
+        w.fake.deaf.store(true, Ordering::SeqCst);
+        lock(&w.fake.cfg).analysis.enabled = false;
+        w.runner.run_now(w.deps(), "K-1").unwrap();
+        wait_until("running", || w.fake.in_flight.load(Ordering::SeqCst) == 1);
+        // Cancelled, then the app quits before the run ends.
+        w.runner.cancel(w.fake.as_ref(), "K-1").unwrap();
+        let st = w.state("K-1").unwrap();
+        assert_eq!(st.status, Status::Running);
+        assert!(st.cancelled_by_user);
+        w.runner.shutdown();
+        let (queued, st) = restart();
+        assert!(queued.is_empty());
+        assert_eq!(st.status, Status::Cancelled);
+        assert!(st.cancelled_by_user);
+        // Run after the Cancel: the next start queues it again.
+        w.save(AnalysisState {
+            status: Status::Running,
+            ..st
+        });
+        // The deaf run still holds K-1 in `running`.
+        w.runner.cancel(w.fake.as_ref(), "K-1").unwrap();
+        w.runner.rerun(w.fake.as_ref(), "K-1").unwrap();
+        assert!(!w.state("K-1").unwrap().cancelled_by_user);
+        let (queued, st) = restart();
+        assert_eq!(queued, ["K-1"]);
+        assert_eq!(st.status, Status::Queued);
+        w.fake.deaf.store(false, Ordering::SeqCst);
     }
 
     #[test]

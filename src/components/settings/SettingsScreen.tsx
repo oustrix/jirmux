@@ -131,7 +131,8 @@ export default function SettingsScreen({
   const noResults = result.sections.size === 0;
   const props = settings && {
     settings,
-    onChanged: setSettings,
+    onChanged: (patch: Partial<Settings>) =>
+      setSettings((s) => s && { ...s, ...patch }),
     highlight: result.rows,
   };
 

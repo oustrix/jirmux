@@ -57,7 +57,9 @@ function Wizard({
 }) {
   const [settings, setSettings] = useState(initial);
   const [step, setStep] = useState<1 | 2>(1);
-  const d = useJiraDraft(settings, setSettings);
+  const merge = (patch: Partial<Settings>) =>
+    setSettings((s) => ({ ...s, ...patch }));
+  const d = useJiraDraft(settings, merge);
 
   useEffect(() => {
     if (d.state === "ok") setStep(2);
@@ -74,11 +76,7 @@ function Wizard({
         {step === 1 ? (
           <ConnectStep d={d} loadError={loadError} />
         ) : (
-          <ReposStep
-            settings={settings}
-            onChanged={setSettings}
-            onDone={onDone}
-          />
+          <ReposStep settings={settings} onChanged={merge} onDone={onDone} />
         )}
       </div>
     </div>
@@ -169,14 +167,14 @@ function ReposStep({
   onDone,
 }: {
   settings: Settings;
-  onChanged: (s: Settings) => void;
+  onChanged: (patch: Partial<Settings>) => void;
   onDone: () => void;
 }) {
   const [roots, setRoots] = useState(settings.repo_roots);
   const [pickError, setPickError] = useState<string | null>(null);
   const { submit, status, error } = useSerialSave(async (r: string[]) => {
     await setRepoRoots(r);
-    onChanged({ ...settings, repo_roots: r });
+    onChanged({ repo_roots: r });
   });
 
   const change = (r: string[]) => {

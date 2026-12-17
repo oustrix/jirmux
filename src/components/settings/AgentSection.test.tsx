@@ -81,7 +81,6 @@ describe("AgentSection", () => {
     );
     await waitFor(() =>
       expect(onChanged).toHaveBeenCalledWith({
-        ...base,
         agent_env: [{ name: "FOO", value: "2" }],
       }),
     );

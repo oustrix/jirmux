@@ -96,8 +96,6 @@ export default function AgentSection({
   );
   const withOrig = (ds: DraftRow[]) =>
     ds.map((d) => ({ ...d, orig: origRef.current.get(d.key) ?? null }));
-  const settingsRef = useRef(settings);
-  settingsRef.current = settings;
 
   const { submit, status, error } = useSerialSave<DraftRow[]>(async (draft) => {
     let { entries, errors: errs } = plan(savedRef.current, withOrig(draft));
@@ -133,7 +131,7 @@ export default function AgentSection({
       }
     }
     setErrors(new Map([...errs].map(([i, msg]) => [draft[i].key, msg])));
-    onChanged({ ...settingsRef.current, agent_env: sent });
+    onChanged({ agent_env: sent });
   });
 
   const commit = (next: DraftRow[]) => {

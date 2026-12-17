@@ -4,7 +4,8 @@ import type { SaveStatus } from "../../useSerialSave";
 
 export type SectionProps = {
   settings: Settings;
-  onChanged: (s: Settings) => void;
+  /** Merges the fields a section saved into the screen's copy. */
+  onChanged: (patch: Partial<Settings>) => void;
   highlight: Set<string>;
 };
 

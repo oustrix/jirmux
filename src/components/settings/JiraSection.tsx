@@ -24,8 +24,6 @@ export function useJiraDraft(
   const [tlsSeen, setTlsSeen] = useState(false);
   const seq = useRef(0);
   const editSeq = useRef(0);
-  const settingsRef = useRef(settings);
-  settingsRef.current = settings;
   const onChangedRef = useRef(onChanged);
   onChangedRef.current = onChanged;
   const inflight = useRef<string | null>(null);
@@ -68,7 +66,6 @@ export function useJiraDraft(
       // The backend persisted this bundle, so the settings copy must follow
       // it even when the draft has moved on.
       onChangedRef.current?.({
-        ...settingsRef.current,
         jira_url: nextUrl,
         jira_insecure_tls: nextInsecure,
         has_token: true,

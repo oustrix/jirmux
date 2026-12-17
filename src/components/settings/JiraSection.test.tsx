@@ -62,7 +62,6 @@ describe("JiraSection", () => {
     );
     await waitFor(() =>
       expect(onChanged).toHaveBeenCalledWith({
-        ...saved,
         jira_url: "https://new",
         jira_insecure_tls: false,
         has_token: true,

@@ -37,7 +37,7 @@ export default function BoardSection({
 
   const save = useSerialSave<string[]>(async (v) => {
     await setStatusOrder(v);
-    onChanged({ ...settings, status_order: v });
+    onChanged({ status_order: v });
   });
 
   useEffect(() => {

@@ -79,7 +79,7 @@ export default function ReposSection({
   const [pickError, setPickError] = useState<string | null>(null);
   const { submit, status, error } = useSerialSave(async (r: string[]) => {
     await setRepoRoots(r);
-    onChanged({ ...settings, repo_roots: r });
+    onChanged({ repo_roots: r });
   });
 
   const change = (r: string[]) => {

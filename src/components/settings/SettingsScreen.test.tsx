@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -9,14 +10,38 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const api = vi.hoisted(() => ({ getSettings: vi.fn() }));
 vi.mock("../../api", () => api);
+type StubProps = {
+  settings: { jira_url: string; repo_roots: string[] };
+  onChanged: (patch: object) => void;
+};
+const stubs = vi.hoisted(() => ({
+  jiraChanged: null as null | ((patch: object) => void),
+}));
 vi.mock("./JiraSection", () => ({
-  default: () => (
+  default: ({ settings, onChanged }: StubProps) => {
+    stubs.jiraChanged = onChanged;
+    return (
+      <div>
+        jira stub {settings.jira_url} <input aria-label="stub input" />
+      </div>
+    );
+  },
+}));
+vi.mock("./ReposSection", () => ({
+  default: ({ settings, onChanged }: StubProps) => (
     <div>
-      jira stub <input aria-label="stub input" />
+      repos stub {settings.repo_roots.join(",")}
+      <button
+        type="button"
+        onClick={() =>
+          onChanged({ repo_roots: [...settings.repo_roots, "/a"] })
+        }
+      >
+        stub add
+      </button>
     </div>
   ),
 }));
-vi.mock("./ReposSection", () => ({ default: () => <div>repos stub</div> }));
 vi.mock("./AgentSection", () => ({ default: () => <div>agent stub</div> }));
 vi.mock("./BoardSection", () => ({ default: () => <div>board stub</div> }));
 
@@ -101,6 +126,19 @@ describe("SettingsScreen", () => {
     await open();
     fireEvent.keyDown(window, { key: "f", metaKey: true });
     expect(document.activeElement).toBe(search());
+  });
+
+  it("a late patch from an unmounted section keeps other fields", async () => {
+    await open();
+    const late = stubs.jiraChanged;
+    fireEvent.click(item("Repositories"));
+    fireEvent.click(await screen.findByText("stub add"));
+    expect(screen.getByText("repos stub /a")).toBeTruthy();
+    act(() => late?.({ jira_url: "https://new" }));
+    fireEvent.click(item("Jira"));
+    expect(await screen.findByText(/jira stub https:\/\/new/)).toBeTruthy();
+    fireEvent.click(item("Repositories"));
+    expect(screen.getByText("repos stub /a")).toBeTruthy();
   });
 
   it("shows No results for zzz", async () => {

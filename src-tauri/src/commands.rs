@@ -1,5 +1,5 @@
 use crate::config::{self, Config, lock};
-use crate::jira::{Board, JiraClient};
+use crate::jira::{Board, JiraClient, JiraError};
 use crate::launch;
 use crate::sessions::{self, SessionIndex, SessionMeta, WorktreeRoot};
 use crate::worktree::{self, Repo, WorktreePlan};
@@ -52,7 +52,7 @@ impl AppState {
 type Shared<'a> = State<'a, Arc<AppState>>;
 
 /// Error returned by every command. `code` is stable and branched on by the
-/// frontend: `not_configured`, `plan_changed` or `error`.
+/// frontend: `not_configured`, `plan_changed`, `auth`, `tls` or `error`.
 #[derive(Serialize, Debug, Clone, PartialEq, TS)]
 #[ts(export, rename = "ApiError")]
 pub struct CmdError {
@@ -81,6 +81,17 @@ impl CmdError {
 impl From<String> for CmdError {
     fn from(message: String) -> Self {
         CmdError::new("error", message)
+    }
+}
+
+impl From<JiraError> for CmdError {
+    fn from(e: JiraError) -> Self {
+        let code = match e {
+            JiraError::Unauthorized => "auth",
+            JiraError::Tls(_) => "tls",
+            _ => "error",
+        };
+        CmdError::new(code, e.to_string())
     }
 }
 
@@ -433,7 +444,7 @@ pub async fn save_settings(
 #[tauri::command]
 pub async fn get_board(state: Shared<'_>) -> Result<Board, CmdError> {
     let client = jira_client(&state).await?;
-    let mut board = client.fetch_board().await.map_err(|e| e.to_string())?;
+    let mut board = client.fetch_board().await?;
     board.status_order = lock(&state.config).status_order.clone();
     Ok(board)
 }
@@ -625,6 +636,13 @@ mod tests {
         let plan: WorktreePlan =
             serde_json::from_str(&serde_json::to_string(&reuse).unwrap()).unwrap();
         assert_eq!(plan, reuse);
+    }
+
+    #[test]
+    fn jira_error_codes() {
+        assert_eq!(CmdError::from(JiraError::Unauthorized).code, "auth");
+        assert_eq!(CmdError::from(JiraError::Tls("x".into())).code, "tls");
+        assert_eq!(CmdError::from(JiraError::Http(500)).code, "error");
     }
 
     #[test]

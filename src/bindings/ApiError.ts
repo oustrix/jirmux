@@ -2,6 +2,6 @@
 
 /**
  * Error returned by every command. `code` is stable and branched on by the
- * frontend: `not_configured`, `plan_changed` or `error`.
+ * frontend: `not_configured`, `plan_changed`, `auth`, `tls` or `error`.
  */
 export type ApiError = { code: string, message: string, };

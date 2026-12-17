@@ -39,6 +39,7 @@ const ok = (over: Partial<CodeIndexStatus> = {}): CodeIndexStatus => ({
   daemon: true,
   repos: [repo("a"), repo("b"), repo("c")],
   projects_error: null,
+  indexing: false,
   ...over,
 });
 
@@ -178,6 +179,30 @@ describe("CodeIndexPanel", () => {
     render(<CodeIndexPanel root="/root" />);
     fireEvent.click(await screen.findByText("Index missing"));
     expect(await screen.findByText("Indexing is already running")).toBeTruthy();
+  });
+
+  it("shows a pass already running in the backend and disables the button", async () => {
+    api.getCodeIndexStatus.mockResolvedValue(
+      ok({ indexing: true, repos: [repo("b", { indexed: false })] }),
+    );
+    render(<CodeIndexPanel root="/root" />);
+    expect(await screen.findByText("Indexing in progress…")).toBeTruthy();
+    expect(
+      (screen.getByText("Index missing") as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it("reloads status when a background pass finishes", async () => {
+    api.getCodeIndexStatus.mockResolvedValueOnce(
+      ok({ indexing: true, repos: [repo("b", { indexed: false })] }),
+    );
+    render(<CodeIndexPanel root="/root" />);
+    await screen.findByText("Indexing in progress…");
+    await waitFor(() => expect(progress).not.toBeNull());
+    act(() => progress?.({ repo: "b", done: 1, total: 1, error: null }));
+    expect(await screen.findByText("All 3 repositories indexed")).toBeTruthy();
+    expect(api.getCodeIndexStatus).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText("Indexing in progress…")).toBeNull();
   });
 
   it("lists feature-branch repos as info", async () => {

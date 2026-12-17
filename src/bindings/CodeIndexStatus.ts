@@ -10,4 +10,8 @@ binary: BinaryInfo | null, mcp: boolean, skill: boolean, agents: boolean, hooks:
 /**
  * The index could not be read; every repo is then `indexed: false`.
  */
-projects_error: string | null, };
+projects_error: string | null, 
+/**
+ * A `code_index_repos` pass is running (filled in by the command).
+ */
+indexing: boolean, };

@@ -744,14 +744,22 @@ pub async fn list_repos(state: Shared<'_>) -> Result<Vec<Repo>, CmdError> {
 pub async fn code_index_status(state: Shared<'_>) -> Result<CodeIndexStatus, CmdError> {
     let st = state.inner().clone();
     blocking(move || {
-        let repos = repos_for(&lock(&st.config));
-        Ok(code_index::status(
-            &config::home_dir(),
-            &config::augmented_path(),
-            &repos,
-        ))
+        Ok(code_index_status_of(&st, |repos| {
+            code_index::status(&config::home_dir(), &config::augmented_path(), repos)
+        }))
     })
     .await
+}
+
+fn code_index_status_of(
+    st: &AppState,
+    status: impl FnOnce(&[Repo]) -> CodeIndexStatus,
+) -> CodeIndexStatus {
+    let repos = repos_for(&lock(&st.config));
+    CodeIndexStatus {
+        indexing: st.indexing.load(Ordering::SeqCst),
+        ..status(&repos)
+    }
 }
 
 #[tauri::command]
@@ -921,6 +929,7 @@ pub fn on_focus(app: AppHandle, state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
     use std::fs;
 
     #[test]
@@ -1581,6 +1590,15 @@ mod tests {
                 ("b".into(), 2, 2, None),
             ]
         );
+    }
+
+    #[test]
+    fn status_reports_a_running_pass() {
+        let st = state_with(Config::default());
+        let none = |_: &[Repo]| code_index::status(Path::new("/nonexistent"), OsStr::new(""), &[]);
+        assert!(!code_index_status_of(&st, none).indexing);
+        let _guard = claim_indexing(&st.indexing).unwrap();
+        assert!(code_index_status_of(&st, none).indexing);
     }
 
     #[test]

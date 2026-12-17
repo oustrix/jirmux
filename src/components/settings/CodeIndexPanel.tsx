@@ -44,6 +44,8 @@ export default function CodeIndexPanel({ root }: { root: string | null }) {
   const [indexing, setIndexing] = useState<Indexing | null>(null);
   const [failed, setFailed] = useState<string[]>([]);
   const loadSeq = useRef(0);
+  /** This panel started the running pass and reloads when its call returns. */
+  const ownPass = useRef(false);
 
   const load = async () => {
     const seq = ++loadSeq.current;
@@ -57,6 +59,34 @@ export default function CodeIndexPanel({ root }: { root: string | null }) {
       setError(toApiError(e).message);
     }
   };
+
+  // Progress of any pass, including one started before this panel mounted:
+  // a pass that ends while nobody awaits it still refreshes the status.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: subscribe once
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    onCodeIndexProgress((p) => {
+      setIndexing({ done: p.done, total: p.total });
+      if (p.error) {
+        const line = `Failed: ${p.repo} — ${p.error}`;
+        setFailed((f) => [...f, line]);
+      }
+      if (p.done >= p.total && !ownPass.current) {
+        setIndexing(null);
+        void load();
+      }
+    })
+      .then((u) => {
+        if (cancelled) u();
+        else unlisten = u;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reload on root change only
   useEffect(() => {
@@ -112,26 +142,20 @@ export default function CodeIndexPanel({ root }: { root: string | null }) {
       r.indexed_branch !== r.default_branch,
   );
   const wired = status.mcp && status.skill && status.agents && status.hooks;
+  const busy = indexing !== null || status.indexing;
 
   const indexMissing = async () => {
     setFailed([]);
     setError(null);
     setIndexing({ done: 0, total: missing.length });
-    let unlisten: (() => void) | undefined;
+    ownPass.current = true;
     try {
-      unlisten = await onCodeIndexProgress((p) => {
-        setIndexing((cur) => (cur ? { ...cur, done: p.done } : cur));
-        if (p.error) {
-          const line = `Failed: ${p.repo} — ${p.error}`;
-          setFailed((f) => [...f, line]);
-        }
-      });
       await indexCodeRepos(missing);
       await load();
     } catch (e) {
       setError(toApiError(e).message);
     } finally {
-      unlisten?.();
+      ownPass.current = false;
       setIndexing(null);
     }
   };
@@ -180,13 +204,16 @@ export default function CodeIndexPanel({ root }: { root: string | null }) {
             <Check ok={false}>{`Not indexed: ${missing.join(", ")}`}</Check>
             <button
               type="button"
-              disabled={indexing !== null}
+              disabled={busy}
               onClick={() => void indexMissing()}
             >
               Index missing
             </button>
           </div>
         )
+      )}
+      {indexing === null && status.indexing && (
+        <div className="ci-muted">Indexing in progress…</div>
       )}
       {indexing && (
         <div className="ci-muted">

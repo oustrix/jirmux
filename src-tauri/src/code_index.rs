@@ -46,6 +46,8 @@ pub struct CodeIndexStatus {
     pub repos: Vec<RepoIndex>,
     /// The index could not be read; every repo is then `indexed: false`.
     pub projects_error: Option<String>,
+    /// A `code_index_repos` pass is running (filled in by the command).
+    pub indexing: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -183,6 +185,7 @@ pub fn status(home: &Path, path_var: &OsStr, repos: &[Repo]) -> CodeIndexStatus 
             daemon: false,
             repos: unindexed(),
             projects_error: None,
+            indexing: false,
         };
     };
     let read = |p: PathBuf| std::fs::read_to_string(p).unwrap_or_default();
@@ -218,6 +221,7 @@ pub fn status(home: &Path, path_var: &OsStr, repos: &[Repo]) -> CodeIndexStatus 
         daemon,
         repos,
         projects_error,
+        indexing: false,
     }
 }
 

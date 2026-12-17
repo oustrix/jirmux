@@ -21,7 +21,7 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("../api", () => api);
 
-import TaskPanel from "./TaskPanel";
+import SessionsTab from "./SessionsTab";
 
 const issue: Issue = {
   key: "A-1",
@@ -52,12 +52,12 @@ afterEach(cleanup);
 
 /** Opens the panel for a task without sessions and confirms nothing yet. */
 const openAndPickRepo = async () => {
-  render(<TaskPanel issue={issue} onClose={vi.fn()} />);
+  render(<SessionsTab issue={issue} />);
   fireEvent.click(await screen.findByRole("button", { name: "repo" }));
   return screen.findByRole("button", { name: "Create and start" });
 };
 
-describe("TaskPanel worktree confirmation", () => {
+describe("SessionsTab worktree confirmation", () => {
   it("creates the worktree with exactly the plan the user saw", async () => {
     api.createWorktreeAndStart.mockResolvedValue("/wt/A-1/repo");
     fireEvent.click(await openAndPickRepo());
@@ -114,5 +114,32 @@ describe("TaskPanel worktree confirmation", () => {
     ).toBeNull();
     // the worktree may exist already, so sessions are reloaded
     await waitFor(() => expect(api.getTaskSessions).toHaveBeenCalledTimes(2));
+  });
+});
+
+describe("SessionsTab Escape", () => {
+  const esc = () => {
+    const e = new KeyboardEvent("keydown", { key: "Escape", cancelable: true });
+    window.dispatchEvent(e);
+    return e;
+  };
+
+  it("closes the worktree confirmation and consumes the key", async () => {
+    await openAndPickRepo();
+    expect(esc().defaultPrevented).toBe(true);
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "Create and start" }),
+      ).toBeNull(),
+    );
+  });
+
+  it("leaves the key alone without open dialogs", async () => {
+    api.getTaskSessions.mockResolvedValue([
+      { repo: "repo", path: "/wt/A-1/repo", sessions: [] },
+    ]);
+    render(<SessionsTab issue={issue} />);
+    await screen.findByText("+ Add repository…");
+    expect(esc().defaultPrevented).toBe(false);
   });
 });

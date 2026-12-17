@@ -3,11 +3,9 @@ import {
   createWorktreeAndStart,
   getTaskSessions,
   type Issue,
-  openInJira,
   planWorktree,
   type Repo,
   type RepoSessions,
-  refreshSessions,
   resumeSession,
   startSession,
   type WorktreePlan,
@@ -17,14 +15,14 @@ import { pushRecent } from "../recentRepos";
 import { relativeTime } from "../time";
 import { useSessionsChanged } from "../useSessionsChanged";
 import ConfirmWorktree from "./ConfirmWorktree";
+import ErrorBanner from "./ErrorBanner";
 import RepoPicker from "./RepoPicker";
 
 interface Props {
   issue: Issue;
-  onClose: () => void;
 }
 
-export default function TaskPanel({ issue, onClose }: Props) {
+export default function SessionsTab({ issue }: Props) {
   const key = issue.key;
   const [groups, setGroups] = useState<RepoSessions[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -61,24 +59,23 @@ export default function TaskPanel({ issue, onClose }: Props) {
       );
   }, [key]);
 
-  useEffect(() => {
-    // Explicit rescan on open; the watcher keeps the index fresh afterwards.
-    refreshSessions()
-      .catch(() => {})
-      .finally(load);
-  }, [load]);
+  useEffect(load, [load]);
   useSessionsChanged(load);
 
+  // Escape closes an open dialog here; otherwise it is left to TaskView
+  // (go back to the board). Capture phase: runs before TaskView's listener
+  // however often either one re-subscribes.
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+      if (e.key !== "Escape" || e.defaultPrevented) return;
       if (pending) setPending(null);
       else if (picking && groups && groups.length > 0) setPicking(false);
-      else onClose();
+      else return;
+      e.preventDefault();
     };
-    window.addEventListener("keydown", h);
-    return () => window.removeEventListener("keydown", h);
-  }, [onClose, pending, picking, groups]);
+    window.addEventListener("keydown", h, true);
+    return () => window.removeEventListener("keydown", h, true);
+  }, [pending, picking, groups]);
 
   const run = async (fn: () => Promise<unknown>, after?: () => void) => {
     setError(null);
@@ -138,45 +135,12 @@ export default function TaskPanel({ issue, onClose }: Props) {
   const showPicker = groups !== null && (groups.length === 0 || picking);
 
   return (
-    <aside className="panel">
-      <header className="panel-head">
-        <div className="panel-title">
-          <span className="panel-key">{key}</span>
-          <span className="status-pill">{issue.status}</span>
-          <button
-            type="button"
-            className="link"
-            onClick={() => run(() => openInJira(key))}
-            disabled={busy}
-          >
-            ↗ Jira
-          </button>
-          <button
-            type="button"
-            className="icon"
-            aria-label="Close"
-            onClick={onClose}
-          >
-            ✕
-          </button>
-        </div>
-        <div className="panel-summary">{issue.summary}</div>
-      </header>
-
+    <>
       {error && (
-        <div className="panel-error" role="alert">
-          <span>{error}</span>
-          <button
-            type="button"
-            aria-label="Dismiss"
-            onClick={() => setError(null)}
-          >
-            ✕
-          </button>
-        </div>
+        <ErrorBanner message={error} onDismiss={() => setError(null)} />
       )}
 
-      <div className="panel-body">
+      <div className="sessions-body">
         {groups === null && loading && <div className="muted">Loading…</div>}
         {groups === null && !loading && (
           <button
@@ -260,6 +224,6 @@ export default function TaskPanel({ issue, onClose }: Props) {
           </button>
         )}
       </div>
-    </aside>
+    </>
   );
 }

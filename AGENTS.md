@@ -18,14 +18,14 @@
 
 ## Устройство
 
-- `src-tauri/src`: `config` (конфиг, Keychain, `home_dir`, `augmented_path`, `lock`), `jira` (только чтение), `sessions` (индекс `~/.claude/projects`), `worktree`, `launch` (запуск через `rex run`), `commands` (тонкие Tauri-команды, логика вынесена в обычные функции)
+- `src-tauri/src`: `config` (конфиг, Keychain, `home_dir`, `augmented_path`, `lock`), `jira` (только чтение, доска и детали задачи), `description` (очистка HTML описания из Jira через `ammonia`), `sessions` (индекс `~/.claude/projects`), `worktree`, `launch` (запуск через `rex run`), `commands` (тонкие Tauri-команды, логика вынесена в обычные функции)
 - `src`: `api.ts` — единственное место, где вызывается `invoke`; ошибки приходят как `ApiError {code, message, detail?}`, коды: `not_configured`, `plan_changed`, `auth`, `tls`, `reserved_var` (в `detail` имя переменной), `error`
 - DTO сериализуются в snake_case; TS-типы для них генерирует ts-rs (`#[derive(TS)] #[ts(export)]`) в `src/bindings` при `cargo test`, руками их не писать и не править; новые DTO тоже помечать `TS`, `i64`/`u64` — через `#[ts(type = "number")]`; аргументы команд в JS пишутся в camelCase
 - Связь задачи и сессии определяется только по cwd внутри `~/.jirmux/worktrees/<KEY>/<repo>`; ветка называется ровно `<KEY>`
 
 ## Запреты
 
-- Jira только на чтение: `GET /rest/api/2/search` и `/rest/api/2/field`
+- Jira только на чтение: `GET /rest/api/2/search`, `/rest/api/2/field` и картинки из описания задачи с хоста Jira (`JiraClient::render_description`)
 - В продакшен-коде из git только `worktree list --porcelain`, `worktree add`, `rev-parse`, `show-ref`, `symbolic-ref`; в тестовых фикстурах можно любые команды
 - Токен хранится только в Keychain (service `jirmux`, account `jira-token`), никогда в файле
 - Worktree создаётся только после подтверждения пользователя; бэкенд перепланирует и отказывает (`plan_changed`), если план не совпадает с подтверждённым

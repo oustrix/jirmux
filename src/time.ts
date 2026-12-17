@@ -31,3 +31,20 @@ export function relativeTime(
   if (d < 30) return `${d} days ago`;
   return new Date(t).toLocaleDateString(LOCALE);
 }
+
+const DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/** "17 Dec 2026"; a bare `YYYY-MM-DD` is a local date, not UTC midnight. */
+export function shortDate(value: string | null): string {
+  if (!value) return "";
+  const m = DATE_ONLY.exec(value);
+  const d = m
+    ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]))
+    : new Date(value);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleDateString(LOCALE, {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
+}

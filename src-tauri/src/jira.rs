@@ -1,6 +1,7 @@
 use serde::{Serialize, Serializer};
+use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ts_rs::TS;
 
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
@@ -35,6 +36,29 @@ pub struct Board {
     pub status_order: Vec<String>,
 }
 
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct EpicRef {
+    pub key: String,
+    pub summary: Option<String>,
+}
+
+/// What the task view shows beyond the board's `Issue`; `due_date` is
+/// `YYYY-MM-DD`.
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct IssueDetails {
+    pub assignee: Option<String>,
+    pub reporter: Option<String>,
+    pub story_points: Option<f64>,
+    pub epic: Option<EpicRef>,
+    pub labels: Vec<String>,
+    pub components: Vec<String>,
+    pub due_date: Option<String>,
+    /// Cleaned HTML; `None` when the issue has no description.
+    pub description_html: Option<String>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum JiraError {
     #[error("Jira: unauthorized")]
@@ -67,7 +91,22 @@ impl Serialize for JiraError {
 }
 
 const JQL: &str = "assignee = currentUser() AND sprint in openSprints() ORDER BY Rank ASC";
+/// Larger description images are shown as a placeholder.
+const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Description images downloaded at once.
+const IMAGE_FETCHES: usize = 4;
+/// A failed image is tried again after this long.
+const FAILED_IMAGE_RETRY: Duration = Duration::from_secs(5 * 60);
 const SPRINT_SCHEMA: &str = "com.pyxis.greenhopper.jira:gh-sprint";
+const EPIC_LINK_SCHEMA: &str = "com.pyxis.greenhopper.jira:gh-epic-link";
+const STORY_POINTS_NAME: &str = "Story Points";
+
+#[derive(Clone, Debug)]
+struct FieldIds {
+    sprint: String,
+    epic_link: Option<String>,
+    story_points: Option<String>,
+}
 
 fn opt_clean(s: &str) -> Option<String> {
     let s = s.trim();
@@ -239,9 +278,16 @@ pub fn select_board(issues: Vec<Issue>) -> Board {
 
 pub struct JiraClient {
     base: String,
+    /// `base` parsed once: description images must share its origin.
+    base_url: Option<ammonia::Url>,
     token: String,
     http: reqwest::Client,
-    sprint_field: Mutex<Option<String>>,
+    fields: Mutex<Option<FieldIds>>,
+    /// Description images by absolute URL: the inlined `data:` URL, or the
+    /// time of a failed attempt.
+    images: Mutex<HashMap<String, Result<String, Instant>>>,
+    /// Epic summaries by key; an epic's summary rarely changes.
+    epics: Mutex<HashMap<String, String>>,
 }
 
 /// The error and all its sources, joined with ": ". reqwest's own message is
@@ -265,13 +311,30 @@ impl JiraClient {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(8))
             .danger_accept_invalid_certs(insecure_tls)
+            // Redirects stay on the origin they started from: description
+            // images must come from the Jira host only.
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let same = attempt
+                    .previous()
+                    .first()
+                    .is_some_and(|first| first.origin() == attempt.url().origin());
+                if !same || attempt.previous().len() > 10 {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            }))
             .build()
             .expect("reqwest client");
+        let base = base.trim_end_matches('/').to_string();
         Self {
-            base: base.trim_end_matches('/').to_string(),
+            base_url: ammonia::Url::parse(&base).ok(),
+            base,
             token,
             http,
-            sprint_field: Mutex::new(None),
+            fields: Mutex::new(None),
+            images: Mutex::new(HashMap::new()),
+            epics: Mutex::new(HashMap::new()),
         }
     }
 
@@ -301,39 +364,230 @@ impl JiraClient {
             .map_err(|e| JiraError::Parse(e.to_string()))
     }
 
+    /// The Sprint field's id; doubles as the connection check in settings.
     pub async fn sprint_field_id(&self) -> Result<String, JiraError> {
-        if let Some(id) = crate::config::lock(&self.sprint_field).clone() {
-            return Ok(id);
+        Ok(self.field_ids().await?.sprint)
+    }
+
+    /// Ids of the custom fields, looked up once by schema (Sprint, Epic
+    /// Link) or exact name (Story Points: similar names exist).
+    async fn field_ids(&self) -> Result<FieldIds, JiraError> {
+        if let Some(ids) = crate::config::lock(&self.fields).clone() {
+            return Ok(ids);
         }
         let v = self
             .get_json(&format!("{}/rest/api/2/field", self.base), &[])
             .await?;
-        let id = v
+        let all = v
             .as_array()
-            .ok_or_else(|| JiraError::Parse("field: expected an array".into()))?
-            .iter()
-            .find(|f| f["schema"]["custom"].as_str() == Some(SPRINT_SCHEMA))
-            .and_then(|f| f["id"].as_str())
-            .ok_or_else(|| JiraError::Parse("Sprint field not found".into()))?
-            .to_string();
-        *crate::config::lock(&self.sprint_field) = Some(id.clone());
-        Ok(id)
+            .ok_or_else(|| JiraError::Parse("field: expected an array".into()))?;
+        let id = |f: Option<&serde_json::Value>| f.and_then(|f| f["id"].as_str()).map(String::from);
+        let by_schema = |schema: &str| {
+            id(all
+                .iter()
+                .find(|f| f["schema"]["custom"].as_str() == Some(schema)))
+        };
+        let ids = FieldIds {
+            sprint: by_schema(SPRINT_SCHEMA)
+                .ok_or_else(|| JiraError::Parse("Sprint field not found".into()))?,
+            epic_link: by_schema(EPIC_LINK_SCHEMA),
+            story_points: id(all.iter().find(|f| {
+                f["name"].as_str() == Some(STORY_POINTS_NAME)
+                    && f["schema"]["type"].as_str() == Some("number")
+            })),
+        };
+        *crate::config::lock(&self.fields) = Some(ids.clone());
+        Ok(ids)
+    }
+
+    async fn search(
+        &self,
+        jql: &str,
+        fields: &str,
+        expand: Option<&str>,
+    ) -> Result<Vec<serde_json::Value>, JiraError> {
+        let mut q = vec![("jql", jql), ("fields", fields), ("maxResults", "200")];
+        if let Some(e) = expand {
+            q.push(("expand", e));
+        }
+        let mut v = self
+            .get_json(&format!("{}/rest/api/2/search", self.base), &q)
+            .await?;
+        match v["issues"].take() {
+            serde_json::Value::Array(a) => Ok(a),
+            _ => Err(JiraError::Parse("search: no issues".into())),
+        }
+    }
+
+    /// Cleaned description HTML with Jira-hosted images inlined as data
+    /// URLs; images that cannot be fetched lose their `src`.
+    pub async fn render_description(&self, html: &str) -> String {
+        use futures_util::StreamExt;
+        let images: HashMap<String, String> =
+            futures_util::stream::iter(crate::description::image_srcs(html, &self.base))
+                .map(|url| async move {
+                    let data = self.cached_image(&url).await;
+                    data.map(|d| (url, d))
+                })
+                .buffer_unordered(IMAGE_FETCHES)
+                .filter_map(|x| async move { x })
+                .collect()
+                .await;
+        crate::description::sanitize(html, &self.base, images)
+    }
+
+    /// `image_data_url` behind a cache: successes are kept for the client's
+    /// lifetime, failures for `FAILED_IMAGE_RETRY` (the details poll would
+    /// otherwise retry them every minute).
+    async fn cached_image(&self, url: &str) -> Option<String> {
+        match crate::config::lock(&self.images).get(url) {
+            Some(Ok(data)) => return Some(data.clone()),
+            Some(Err(at)) if at.elapsed() < FAILED_IMAGE_RETRY => return None,
+            _ => {}
+        }
+        let data = self.image_data_url(url).await;
+        let entry = data.clone().ok_or_else(Instant::now);
+        crate::config::lock(&self.images).insert(url.to_string(), entry);
+        data
+    }
+
+    /// `data:` URL of an image on the Jira host; `None` for other hosts,
+    /// failed requests, non-images and anything over `MAX_IMAGE_BYTES`.
+    async fn image_data_url(&self, url: &str) -> Option<String> {
+        use base64::Engine;
+        let same_origin = match (ammonia::Url::parse(url), &self.base_url) {
+            (Ok(u), Some(b)) => u.origin() == b.origin(),
+            _ => false,
+        };
+        if !same_origin {
+            return None;
+        }
+        let mut resp = self
+            .http
+            .get(url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let mime = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)?
+            .to_str()
+            .ok()?
+            .split(';')
+            .next()?
+            .trim()
+            .to_ascii_lowercase();
+        if !mime.starts_with("image/") {
+            return None;
+        }
+        if resp
+            .content_length()
+            .is_some_and(|n| n > MAX_IMAGE_BYTES as u64)
+        {
+            return None;
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.ok()? {
+            body.extend_from_slice(&chunk);
+            if body.len() > MAX_IMAGE_BYTES {
+                return None;
+            }
+        }
+        Some(format!(
+            "data:{mime};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&body)
+        ))
+    }
+
+    /// Cached summary of an epic. It is a nice-to-have: a failed lookup
+    /// leaves it out and keeps the details.
+    async fn epic_summary(&self, key: &str) -> Option<String> {
+        if let Some(hit) = crate::config::lock(&self.epics).get(key) {
+            return Some(hit.clone());
+        }
+        let summary = self
+            .search(&format!("key = \"{key}\""), "summary", None)
+            .await
+            .ok()?
+            .first()?["fields"]["summary"]
+            .as_str()
+            .and_then(opt_clean)?;
+        crate::config::lock(&self.epics).insert(key.to_string(), summary.clone());
+        Some(summary)
+    }
+
+    pub async fn fetch_issue_details(&self, key: &str) -> Result<IssueDetails, JiraError> {
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(JiraError::Parse(format!("invalid issue key: {key}")));
+        }
+        let ids = self.field_ids().await?;
+        let mut fields = String::from("assignee,reporter,labels,components,duedate,description");
+        for id in [&ids.story_points, &ids.epic_link].into_iter().flatten() {
+            fields.push(',');
+            fields.push_str(id);
+        }
+        let issues = self
+            .search(&format!("key = \"{key}\""), &fields, Some("renderedFields"))
+            .await?;
+        let it = issues
+            .first()
+            .ok_or_else(|| JiraError::Parse("issue not found".into()))?;
+        let f = &it["fields"];
+        let opt = |p: &serde_json::Value| p.as_str().and_then(opt_clean);
+        let strings = |p: &serde_json::Value| -> Vec<String> {
+            p.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        };
+        let epic_key = ids
+            .epic_link
+            .as_deref()
+            .and_then(|id| f[id].as_str())
+            .and_then(opt_clean);
+        let epic = match epic_key {
+            None => None,
+            Some(k) => Some(EpicRef {
+                summary: self.epic_summary(&k).await,
+                key: k,
+            }),
+        };
+        let description_html = match it["renderedFields"]["description"].as_str() {
+            Some(h) if !h.trim().is_empty() => Some(self.render_description(h).await),
+            _ => None,
+        };
+        Ok(IssueDetails {
+            assignee: opt(&f["assignee"]["displayName"]),
+            reporter: opt(&f["reporter"]["displayName"]),
+            story_points: ids.story_points.as_deref().and_then(|id| f[id].as_f64()),
+            epic,
+            labels: strings(&f["labels"]),
+            components: f["components"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c["name"].as_str().map(String::from))
+                .collect(),
+            due_date: opt(&f["duedate"]),
+            description_html,
+        })
     }
 
     pub async fn fetch_board(&self) -> Result<Board, JiraError> {
-        let sf = self.sprint_field_id().await?;
+        let sf = self.field_ids().await?.sprint;
         let fields = format!("summary,status,issuetype,priority,{sf}");
-        let v = self
-            .get_json(
-                &format!("{}/rest/api/2/search", self.base),
-                &[("jql", JQL), ("fields", &fields), ("maxResults", "200")],
-            )
-            .await?;
-        let raw = v["issues"]
-            .as_array()
-            .ok_or_else(|| JiraError::Parse("search: no issues".into()))?;
+        let raw = self.search(JQL, &fields, None).await?;
         let mut issues = Vec::with_capacity(raw.len());
-        for it in raw {
+        for it in &raw {
             let f = &it["fields"];
             let s = |p: &serde_json::Value| p.as_str().unwrap_or("").to_string();
             issues.push(Issue {
@@ -345,7 +599,7 @@ impl JiraClient {
                 status: s(&f["status"]["name"]),
                 status_category: s(&f["status"]["statusCategory"]["key"]),
                 issue_type: s(&f["issuetype"]["name"]),
-                priority: f["priority"]["name"].as_str().map(String::from),
+                priority: f["priority"]["name"].as_str().and_then(opt_clean),
                 sprints: parse_sprint_value(&f[sf.as_str()]),
             });
         }
@@ -357,8 +611,333 @@ impl JiraClient {
 mod tests {
     use super::*;
     use serde_json::json;
-    use wiremock::matchers::{header, method, path};
+    use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn inline_images_embeds_jira_images() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/secure/attachment/1/a.png"))
+            .and(header("Authorization", "Bearer t"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(vec![1u8, 2, 3]),
+            )
+            .mount(&server)
+            .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let out = c
+            .render_description(r#"<p><img src="/secure/attachment/1/a.png"></p>"#)
+            .await;
+        assert!(out.contains(r#"src="data:image/png;base64,AQID""#), "{out}");
+    }
+
+    #[tokio::test]
+    async fn inline_images_replaces_failures_with_no_src() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/a.png"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/b.png"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/html")
+                    .set_body_string("<html/>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/c.png"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(vec![0u8; MAX_IMAGE_BYTES + 1]),
+            )
+            .mount(&server)
+            .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let out = c
+            .render_description(
+                r#"<img src="/a.png"><img src="/b.png"><img src="/c.png"><img src="https://other.example/d.png">"#,
+            )
+            .await;
+        assert_eq!(out.matches("<img").count(), 4, "{out}");
+        assert!(!out.contains("src="), "{out}");
+    }
+
+    #[tokio::test]
+    async fn inline_images_fetches_concurrently() {
+        let server = MockServer::start().await;
+        for p in ["/a.png", "/b.png", "/c.png"] {
+            Mock::given(method("GET"))
+                .and(path(p))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "image/png")
+                        .set_body_bytes(vec![1u8])
+                        .set_delay(Duration::from_millis(600)),
+                )
+                .mount(&server)
+                .await;
+        }
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let started = std::time::Instant::now();
+        let out = c
+            .render_description(r#"<img src="/a.png"><img src="/b.png"><img src="/c.png">"#)
+            .await;
+        assert_eq!(out.matches("data:image/png").count(), 3, "{out}");
+        assert!(started.elapsed() < Duration::from_millis(1500));
+    }
+
+    #[tokio::test]
+    async fn inline_images_remembers_failures() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/a.png"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        for _ in 0..2 {
+            let out = c.render_description(r#"<img src="/a.png">"#).await;
+            assert!(!out.contains("src="), "{out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_images_matches_host_by_origin() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/a.png"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(vec![1u8]),
+            )
+            .mount(&server)
+            .await;
+        // Configured with an upper-case host; Jira renders a lower-case one.
+        let base = server.uri().replace("127.0.0.1", "LOCALHOST");
+        let html = format!(
+            r#"<img src="{}/a.png">"#,
+            server.uri().replace("127.0.0.1", "localhost")
+        );
+        let c = JiraClient::new(base, "t".into(), false);
+        let out = c.render_description(&html).await;
+        assert!(out.contains("data:image/png"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn inline_images_do_not_follow_redirects_off_the_jira_origin() {
+        let other = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/x.png"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(vec![1u8]),
+            )
+            .expect(0)
+            .mount(&other)
+            .await;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/a.png"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/x.png", other.uri()).as_str()),
+            )
+            .mount(&server)
+            .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let out = c.render_description(r#"<img src="/a.png">"#).await;
+        assert!(!out.contains("src="), "{out}");
+    }
+
+    #[tokio::test]
+    async fn inline_images_follow_redirects_within_the_jira_origin() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/a.png"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/b.png"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/b.png"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(vec![1u8]),
+            )
+            .mount(&server)
+            .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let out = c.render_description(r#"<img src="/a.png">"#).await;
+        assert!(out.contains("data:image/png"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn inline_images_uses_cache() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/a.png"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(vec![1u8]),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        for _ in 0..2 {
+            let out = c.render_description(r#"<img src="/a.png">"#).await;
+            assert!(out.contains("data:image/png;base64,"), "{out}");
+        }
+    }
+
+    async fn mock_fields_full(server: &MockServer) {
+        Mock::given(method("GET")).and(path("/rest/api/2/field"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"id":"summary","name":"Summary","schema":{"type":"string"}},
+                {"id":"customfield_10020","name":"Sprint","schema":{"type":"array","custom":"com.pyxis.greenhopper.jira:gh-sprint"}},
+                {"id":"customfield_37384","name":"Story points (not dev)","schema":{"type":"number"}},
+                {"id":"customfield_17991","name":"Original story points","schema":{"type":"number"}},
+                {"id":"customfield_10372","name":"Story Points","schema":{"type":"number"}},
+                {"id":"customfield_10008","name":"Epic Link","schema":{"type":"any","custom":"com.pyxis.greenhopper.jira:gh-epic-link"}}
+            ])))
+            .mount(server).await;
+    }
+
+    fn details_issue(extra: serde_json::Value, rendered: serde_json::Value) -> serde_json::Value {
+        let mut fields = json!({
+            "summary":"Do it",
+            "status":{"name":"In Progress","statusCategory":{"key":"indeterminate"}},
+            "issuetype":{"name":"Story"},
+            "priority":{"name":"High"},
+            "assignee":{"displayName":"Ivan"},
+            "reporter":{"displayName":"Olga"},
+            "labels":["net"],
+            "components":[{"name":"lb"}],
+            "duedate":"2026-12-20"
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            fields[k] = v.clone();
+        }
+        json!({"issues":[{"key":"A-1","fields":fields,"renderedFields":rendered}]})
+    }
+
+    async fn mock_details(server: &MockServer, body: serde_json::Value) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/search"))
+            .and(query_param("jql", "key = \"A-1\""))
+            .and(query_param("expand", "renderedFields"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn details_maps_fields() {
+        let server = MockServer::start().await;
+        mock_fields_full(&server).await;
+        mock_details(
+            &server,
+            details_issue(
+                json!({"customfield_10372":5.0,"customfield_37384":99.0,"customfield_10008":"A-100"}),
+                json!({"description":"<p>hi</p>"}),
+            ),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/search"))
+            .and(query_param("jql", "key = \"A-100\""))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    json!({"issues":[{"key":"A-100","fields":{"summary":"LB 2.0"}}]}),
+                ),
+            )
+            .mount(&server)
+            .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let d = c.fetch_issue_details("A-1").await.unwrap();
+        assert_eq!(d.assignee.as_deref(), Some("Ivan"));
+        assert_eq!(d.reporter.as_deref(), Some("Olga"));
+        assert_eq!(d.story_points, Some(5.0));
+        assert_eq!(
+            d.epic,
+            Some(EpicRef {
+                key: "A-100".into(),
+                summary: Some("LB 2.0".into())
+            })
+        );
+        assert_eq!(d.labels, vec!["net".to_string()]);
+        assert_eq!(d.components, vec!["lb".to_string()]);
+        assert_eq!(d.due_date.as_deref(), Some("2026-12-20"));
+        assert_eq!(d.description_html.as_deref(), Some("<p>hi</p>"));
+    }
+
+    #[tokio::test]
+    async fn details_without_custom_fields() {
+        let server = MockServer::start().await;
+        mock_field(&server).await;
+        mock_details(
+            &server,
+            details_issue(json!({}), json!({"description":"<p>hi</p>"})),
+        )
+        .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let d = c.fetch_issue_details("A-1").await.unwrap();
+        assert_eq!(d.story_points, None);
+        assert_eq!(d.epic, None);
+        // Only the field list and one search: no epic lookup.
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn details_without_description() {
+        for rendered in [
+            json!({"description":null}),
+            json!({"description":""}),
+            json!(null),
+        ] {
+            let server = MockServer::start().await;
+            mock_field(&server).await;
+            mock_details(&server, details_issue(json!({}), rendered.clone())).await;
+            let c = JiraClient::new(server.uri(), "t".into(), false);
+            let d = c.fetch_issue_details("A-1").await.unwrap();
+            assert_eq!(d.description_html, None, "{rendered}");
+        }
+    }
+
+    #[tokio::test]
+    async fn details_rejects_bad_key() {
+        let server = MockServer::start().await;
+        mock_field(&server).await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        assert!(c.fetch_issue_details("A-1\" OR x").await.is_err());
+        assert!(c.fetch_issue_details("").await.is_err());
+        let reqs = server.received_requests().await.unwrap();
+        assert!(reqs.iter().all(|r| r.url.path() != "/rest/api/2/search"));
+    }
+
+    #[tokio::test]
+    async fn details_issue_not_found() {
+        let server = MockServer::start().await;
+        mock_field(&server).await;
+        mock_details(&server, json!({"issues":[]})).await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        assert!(matches!(
+            c.fetch_issue_details("A-1").await,
+            Err(JiraError::Parse(_))
+        ));
+    }
 
     #[test]
     fn parses_server_string_sprint() {

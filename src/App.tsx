@@ -3,7 +3,7 @@ import { getBoard, type Issue } from "./api";
 import Board from "./components/Board";
 import Onboarding from "./components/Onboarding";
 import SettingsScreen from "./components/settings/SettingsScreen";
-import TaskPanel from "./components/TaskPanel";
+import TaskView from "./components/TaskView";
 import type { ApiError } from "./errors";
 import { createJiraStore } from "./jiraStore";
 import { usePoll } from "./usePoll";
@@ -52,9 +52,9 @@ export default function App() {
     if (!onboarding) openSettings();
   });
 
-  const closePanel = useCallback(() => setSelectedKey(null), []);
+  const backToBoard = useCallback(() => setSelectedKey(null), []);
   const selectIssue = useCallback((i: Issue) => setSelectedKey(i.key), []);
-  // Derived: the panel disappears by itself when the issue leaves the sprint.
+  // Derived: the task view closes by itself when the issue leaves the sprint.
   const selected = data?.issues.find((i) => i.key === selectedKey) ?? null;
 
   if (onboarding) return <Onboarding onDone={refresh} />;
@@ -90,20 +90,26 @@ export default function App() {
       </div>
     );
   }
-  return (
-    <>
-      <Board
-        board={data}
-        error={jiraFailure ?? error?.message ?? null}
-        summaries={summaries}
-        lastOk={lastOk}
-        selectedKey={selectedKey}
-        onSelect={selectIssue}
-        updater={updater}
+  const boardError = jiraFailure ?? error?.message ?? null;
+  if (selected) {
+    return (
+      <TaskView
+        key={selected.key}
+        issue={selected}
+        sessionCount={summaries[selected.key]?.count ?? 0}
+        boardError={boardError}
+        onBack={backToBoard}
       />
-      {selected && (
-        <TaskPanel key={selected.key} issue={selected} onClose={closePanel} />
-      )}
-    </>
+    );
+  }
+  return (
+    <Board
+      board={data}
+      error={boardError}
+      summaries={summaries}
+      lastOk={lastOk}
+      onSelect={selectIssue}
+      updater={updater}
+    />
   );
 }

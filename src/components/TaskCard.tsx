@@ -4,7 +4,6 @@ import { relativeTime } from "../time";
 
 interface Props {
   issue: Issue;
-  selected: boolean;
   count: number;
   latest: string | null;
   onSelect: (issue: Issue) => void;
@@ -12,18 +11,13 @@ interface Props {
 
 export default memo(function TaskCard({
   issue,
-  selected,
   count,
   latest,
   onSelect,
 }: Props) {
   const when = latest ? relativeTime(latest) : "";
   return (
-    <button
-      type="button"
-      className={`card${selected ? " selected" : ""}`}
-      onClick={() => onSelect(issue)}
-    >
+    <button type="button" className="card" onClick={() => onSelect(issue)}>
       <div className="card-key">{issue.key}</div>
       <div className="card-summary">{issue.summary}</div>
       <div className="card-meta">

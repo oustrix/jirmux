@@ -28,6 +28,7 @@ describe("useAnalysisStates", () => {
     const { result } = renderHook(() => useAnalysisStates(["A-1", "A-2"]));
     await waitFor(() => expect(result.current["A-1"]?.status).toBe("queued"));
     expect(api.getAnalysisStates).toHaveBeenCalledTimes(1);
+    expect(api.getAnalysisStates).toHaveBeenCalledWith(["A-1", "A-2"]);
 
     act(() =>
       emit({ key: "A-1", status: "done", outdated: true } as AnalysisState),
@@ -58,6 +59,19 @@ describe("useAnalysisStates", () => {
       emit({ key: "A-1", status: "running", outdated: false } as AnalysisState),
     );
     expect(result.current["A-1"]?.has_result).toBe(true);
+  });
+
+  it("unchanged_summary_keeps_the_same_object", async () => {
+    api.getAnalysisStates.mockResolvedValue({
+      "A-1": { status: "running", outdated: false, has_result: false },
+    });
+    const { result } = renderHook(() => useAnalysisStates(["A-1"]));
+    await waitFor(() => expect(result.current["A-1"]).toBeDefined());
+    const before = result.current;
+    act(() =>
+      emit({ key: "A-1", status: "running", outdated: false } as AnalysisState),
+    );
+    expect(result.current).toBe(before);
   });
 
   it("event_during_load_keeps_snapshot_for_other_keys", async () => {

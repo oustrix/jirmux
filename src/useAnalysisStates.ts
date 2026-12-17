@@ -21,7 +21,7 @@ export function useAnalysisStates(
     if (!joined) return;
     const id = ++reqId.current;
     fresh.current = new Set();
-    getAnalysisStates()
+    getAnalysisStates(joined.split("\n"))
       .then((s) => {
         if (id !== reqId.current) return;
         const newer = fresh.current;
@@ -39,14 +39,23 @@ export function useAnalysisStates(
     onAnalysisProgress,
     useCallback((s: AnalysisState) => {
       fresh.current.add(s.key);
-      setStates((prev) => ({
-        ...prev,
-        [s.key]: {
+      setStates((prev) => {
+        const old = prev[s.key];
+        const next = {
           status: s.status,
           outdated: s.outdated,
-          has_result: s.status === "done" || !!prev[s.key]?.has_result,
-        },
-      }));
+          has_result: s.status === "done" || !!old?.has_result,
+        };
+        // Progress ticks change nothing here: keep the object, and the cards' memo.
+        if (
+          old &&
+          old.status === next.status &&
+          old.outdated === next.outdated &&
+          old.has_result === next.has_result
+        )
+          return prev;
+        return { ...prev, [s.key]: next };
+      });
     }, []),
   );
   return states;

@@ -5,7 +5,8 @@ use std::fs::{DirBuilder, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use ts_rs::TS;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default, TS)]
@@ -53,7 +54,6 @@ pub struct AnalysisState {
     pub cancelled_by_user: bool,
     pub stage: Option<Stage>,
     pub task_hash: Option<String>,
-    pub task_updated: Option<String>,
     pub seen_updated: Option<String>,
     pub outdated: bool,
     pub pending_hash: Option<String>,
@@ -71,17 +71,62 @@ pub struct AnalysisState {
     pub tokens_out: u64,
     pub error: Option<String>,
     pub repos: Vec<RepoMeta>,
-    pub without_index: Vec<String>,
     pub select_notes: Option<String>,
+}
+
+impl AnalysisState {
+    pub fn new(key: &str) -> Self {
+        Self {
+            key: key.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// Waiting in the queue or running.
+    pub fn is_active(&self) -> bool {
+        matches!(self.status, Status::Queued | Status::Running)
+    }
+
+    /// Back in the queue; the previous result's repositories and metrics
+    /// stay until the run starts.
+    pub fn mark_queued(&mut self) {
+        self.status = Status::Queued;
+        self.cancelled_by_user = false;
+        self.stage = None;
+        self.error = None;
+    }
+
+    /// A run starts: fresh metrics, and it answers whatever change was pending.
+    pub fn begin_run(&mut self, now: i64) {
+        self.status = Status::Running;
+        self.cancelled_by_user = false;
+        self.stage = Some(Stage::Context);
+        self.started_at = Some(now);
+        self.finished_at = None;
+        self.turns = 0;
+        self.tokens_in = 0;
+        self.tokens_out = 0;
+        self.error = None;
+        self.pending_hash = None;
+        self.pending_since = None;
+    }
 }
 
 pub struct Store {
     root: PathBuf,
+    /// Held by every state write, and across a whole `update`.
+    states: Mutex<()>,
+    /// Set once the directory exists with its mode.
+    dir_ready: AtomicBool,
 }
 
 impl Store {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            states: Mutex::new(()),
+            dir_ready: AtomicBool::new(false),
+        }
     }
 
     fn path(&self, key: &str, ext: &str) -> PathBuf {
@@ -105,8 +150,34 @@ impl Store {
     }
 
     pub fn save(&self, st: &AnalysisState) -> io::Result<()> {
-        let s = serde_json::to_string_pretty(st).map_err(io::Error::other)?;
-        self.write_atomic(&self.path(&st.key, "json"), s.as_bytes())
+        let _g = crate::config::lock(&self.states);
+        self.write_state(st)
+    }
+
+    /// Every read-modify-write of a state: load, `f`, save when `f` returns
+    /// true, then `saved` with the new state, all under one lock, so no two
+    /// updates interleave and what `saved` reports leaves in save order.
+    /// `f` sees `None` when there is no state yet. Returns the saved state.
+    pub fn update(
+        &self,
+        key: &str,
+        f: impl FnOnce(&mut Option<AnalysisState>) -> bool,
+        saved: impl FnOnce(&AnalysisState),
+    ) -> Option<AnalysisState> {
+        let _g = crate::config::lock(&self.states);
+        let mut slot = self.load(key);
+        if !f(&mut slot) {
+            return None;
+        }
+        let st = slot?;
+        let _ = self.write_state(&st);
+        saved(&st);
+        Some(st)
+    }
+
+    fn write_state(&self, st: &AnalysisState) -> io::Result<()> {
+        let bytes = serde_json::to_vec(st).map_err(io::Error::other)?;
+        self.write_atomic(&self.path(&st.key, "json"), &bytes)
     }
 
     pub fn write_result(&self, key: &str, md: &str) -> io::Result<()> {
@@ -138,12 +209,18 @@ impl Store {
     }
 
     /// The directory, `0700`: results and logs quote task text and code.
+    /// Made once; a failed attempt is tried again by the next write.
     fn ensure_dir(&self) -> io::Result<()> {
+        if self.dir_ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&self.root)?;
-        std::fs::set_permissions(&self.root, Permissions::from_mode(0o700))
+        std::fs::set_permissions(&self.root, Permissions::from_mode(0o700))?;
+        self.dir_ready.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// Temp file in the same directory, then `rename`.
@@ -288,6 +365,28 @@ mod tests {
         let fresh = Store::new(tmp.path().join("new/analysis"));
         fresh.clear_log("ABC-1").unwrap();
         assert_eq!(mode(&tmp.path().join("new/analysis")), 0o700);
+    }
+
+    #[test]
+    fn update_saves_and_reports_only_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path().to_path_buf());
+        let mut reported = Vec::new();
+        let none = store.update("ABC-1", |slot| slot.is_some(), |s| reported.push(s.clone()));
+        assert_eq!(none, None);
+        assert_eq!(store.load("ABC-1"), None);
+        let saved = store.update(
+            "ABC-1",
+            |slot| {
+                slot.get_or_insert_with(|| AnalysisState::new("ABC-1"))
+                    .turns = 3;
+                true
+            },
+            |s| reported.push(s.clone()),
+        );
+        assert_eq!(saved.as_ref().map(|s| s.turns), Some(3));
+        assert_eq!(store.load("ABC-1"), saved);
+        assert_eq!(reported, [saved.unwrap()]);
     }
 
     #[test]

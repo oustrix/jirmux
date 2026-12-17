@@ -22,6 +22,7 @@ const api = vi.hoisted(() => ({
   onSessionsChanged: vi.fn(),
   getAnalysis: vi.fn(),
   onAnalysisProgress: vi.fn(),
+  onAnalysisQueue: vi.fn(),
 }));
 vi.mock("../api", () => api);
 
@@ -110,6 +111,7 @@ describe("TaskView", () => {
       auto_enabled: true,
     });
     api.onAnalysisProgress.mockResolvedValue(() => {});
+    api.onAnalysisQueue.mockResolvedValue(() => {});
     show({});
     fireEvent.click(screen.getByRole("tab", { name: "Analysis" }));
     expect(await screen.findByText("Not analysed yet")).toBeTruthy();

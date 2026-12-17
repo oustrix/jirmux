@@ -4,8 +4,8 @@
 use super::store::RepoMeta;
 use crate::code_index::IndexedProject;
 use crate::worktree::{self, Repo, canon};
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct History {
@@ -53,12 +53,27 @@ pub fn history(
     out
 }
 
-/// The repository as it is checked out now, matched against the code index
-/// by canonical path.
-pub fn repo_meta(repo: &Repo, index: &[IndexedProject]) -> RepoMeta {
+/// Code index projects by canonical root path.
+pub type Index = HashMap<PathBuf, IndexedProject>;
+
+/// Canonicalizes every root once; for a root listed twice the first wins.
+pub fn index_by_path(projects: Vec<IndexedProject>) -> Index {
+    let mut index = Index::new();
+    for p in projects {
+        index.entry(canon(&p.root_path)).or_insert(p);
+    }
+    index
+}
+
+/// The index project of `repo`, matched by canonical path.
+pub fn index_project<'a>(repo: &Repo, index: &'a Index) -> Option<&'a IndexedProject> {
+    index.get(&canon(&repo.path))
+}
+
+/// The repository as it is checked out now, with its index project.
+pub fn repo_meta(repo: &Repo, index: &Index) -> RepoMeta {
     let (branch, head) = worktree::head_info(&repo.path);
-    let path = canon(&repo.path);
-    let project = index.iter().find(|p| canon(&p.root_path) == path);
+    let project = index_project(repo, index);
     RepoMeta {
         name: repo.name.clone(),
         branch,
@@ -122,11 +137,11 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let a = init_repo(t.path(), "a");
         let b = init_repo(t.path(), "b");
-        let index = [IndexedProject {
+        let index = index_by_path(vec![IndexedProject {
             name: "tmp-a".into(),
-            root_path: canon(&a.path),
+            root_path: a.path.clone(),
             branch: Some("feature/X".into()),
-        }];
+        }]);
         let ma = repo_meta(&a, &index);
         assert_eq!(ma.branch, "master");
         assert_eq!(ma.head.len(), 40);

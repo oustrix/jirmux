@@ -19,10 +19,6 @@ pub enum Seen {
     NeedHash,
 }
 
-fn active(s: &AnalysisState) -> bool {
-    matches!(s.status, Status::Queued | Status::Running)
-}
-
 /// A run that ended without ever producing a result, for a reason other
 /// than the user's Cancel: it failed, or its task left the board.
 pub fn retryable(s: &AnalysisState) -> bool {
@@ -50,7 +46,7 @@ pub fn on_board(
         };
     };
     let changed = st.seen_updated.as_deref() != Some(updated);
-    if active(st) {
+    if st.is_active() {
         Seen::Nothing
     } else if retryable(st) && status_category != "done" && (changed || first_since_start) {
         Seen::Enqueue
@@ -91,7 +87,7 @@ pub fn due(state: &AnalysisState, now: i64, debounce_min: u64) -> bool {
     let Some(since) = state.pending_since else {
         return false;
     };
-    !active(state) && since.saturating_add((debounce_min as i64).saturating_mul(60)) <= now
+    !state.is_active() && since.saturating_add((debounce_min as i64).saturating_mul(60)) <= now
 }
 
 #[cfg(test)]

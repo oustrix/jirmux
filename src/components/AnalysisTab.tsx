@@ -6,6 +6,7 @@ import {
   getAnalysis,
   type Issue,
   onAnalysisProgress,
+  onAnalysisQueue,
   runAnalysis,
 } from "../api";
 import { toApiError } from "../errors";
@@ -34,10 +35,11 @@ function marks(s: AnalysisState): { warn: boolean; text: string }[] {
   const out: { warn: boolean; text: string }[] = [];
   if (s.outdated)
     out.push({ warn: true, text: "Task changed since this analysis" });
-  if (s.without_index.length > 0)
+  const withoutIndex = s.repos.filter((r) => !r.indexed).map((r) => r.name);
+  if (withoutIndex.length > 0)
     out.push({
       warn: true,
-      text: `Analysed without code index: ${s.without_index.join(", ")}`,
+      text: `Analysed without code index: ${withoutIndex.join(", ")}`,
     });
   for (const r of s.repos) {
     if (r.default_branch && r.branch !== r.default_branch)
@@ -55,9 +57,6 @@ function marks(s: AnalysisState): { warn: boolean; text: string }[] {
 }
 
 const NO_ROOT = "Choose a repository root in Settings to analyse tasks";
-
-/** Other tasks' runs starting or ending move this one up the queue. */
-const MOVES_QUEUE = new Set(["running", "done", "failed", "cancelled"]);
 
 function statusLine(view: AnalysisView, done: boolean, now: number): string {
   if (!view.repo_root_set) return NO_ROOT;
@@ -113,14 +112,16 @@ export default function AnalysisTab({ issue }: { issue: Issue }) {
   }, [load]);
 
   useTauriEvent(onAnalysisProgress, (s) => {
-    if (s.key !== key) {
-      if (view?.state?.status === "queued" && MOVES_QUEUE.has(s.status)) load();
-      return;
-    }
+    if (s.key !== key) return;
     // Progress ticks only change the counters; anything else needs the full view.
     if (s.status === "running" && view?.state?.status === "running")
       setView({ ...view, state: s });
     else load();
+  });
+
+  // The queue position is the backend's: ask again whenever the queue moves.
+  useTauriEvent<void>(onAnalysisQueue, () => {
+    if (view?.state?.status === "queued") load();
   });
 
   const status = view?.state?.status;

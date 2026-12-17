@@ -14,6 +14,7 @@ const api = vi.hoisted(() => ({
   runAnalysis: vi.fn(),
   cancelAnalysis: vi.fn(),
   onAnalysisProgress: vi.fn(),
+  onAnalysisQueue: vi.fn(),
   openUrl: vi.fn(),
 }));
 vi.mock("../api", () => api);
@@ -37,7 +38,6 @@ const state = (p: Partial<AnalysisState> = {}): AnalysisState => ({
   cancelled_by_user: false,
   stage: null,
   task_hash: null,
-  task_updated: null,
   seen_updated: null,
   outdated: false,
   pending_hash: null,
@@ -49,7 +49,6 @@ const state = (p: Partial<AnalysisState> = {}): AnalysisState => ({
   tokens_out: 0,
   error: null,
   repos: [],
-  without_index: [],
   select_notes: null,
   ...p,
 });
@@ -63,6 +62,7 @@ const view = (p: Partial<AnalysisView> = {}): AnalysisView => ({
 });
 
 let emit: (s: AnalysisState) => void;
+let emitQueue: () => void;
 
 beforeEach(() => {
   for (const f of Object.values(api)) f.mockReset();
@@ -70,6 +70,10 @@ beforeEach(() => {
   api.cancelAnalysis.mockResolvedValue(undefined);
   api.onAnalysisProgress.mockImplementation((cb) => {
     emit = cb;
+    return Promise.resolve(() => {});
+  });
+  api.onAnalysisQueue.mockImplementation((cb) => {
+    emitQueue = cb;
     return Promise.resolve(() => {});
   });
 });
@@ -225,23 +229,29 @@ describe("AnalysisTab", () => {
     expect(screen.queryByText("Automatic analysis is off")).toBeNull();
   });
 
-  it("queued_reloads_when_other_tasks_start_or_end", async () => {
+  it("queued_reloads_when_the_queue_moves", async () => {
     api.getAnalysis.mockResolvedValue(
       view({ state: state({ status: "queued" }), queue_position: 2 }),
     );
     render(<AnalysisTab issue={issue} />);
     await screen.findByText("Queued (2 ahead)");
-    act(() => emit(state({ key: "B-2", status: "queued" })));
+    // Other tasks' progress says nothing about this one's place.
+    act(() => emit(state({ key: "B-2", status: "running" })));
     expect(api.getAnalysis).toHaveBeenCalledTimes(1);
     api.getAnalysis.mockResolvedValue(
       view({ state: state({ status: "queued" }), queue_position: 1 }),
     );
-    act(() => emit(state({ key: "B-2", status: "running" })));
+    act(() => emitQueue());
     expect(await screen.findByText("Queued (1 ahead)")).toBeTruthy();
     expect(api.getAnalysis).toHaveBeenCalledTimes(2);
-    for (const status of ["done", "failed", "cancelled"] as const)
-      act(() => emit(state({ key: "B-2", status })));
-    expect(api.getAnalysis).toHaveBeenCalledTimes(5);
+  });
+
+  it("not_queued_ignores_queue_moves", async () => {
+    api.getAnalysis.mockResolvedValue(view());
+    render(<AnalysisTab issue={issue} />);
+    await screen.findByText("Analysed");
+    act(() => emitQueue());
+    expect(api.getAnalysis).toHaveBeenCalledTimes(1);
   });
 
   it("shows_failed_error", async () => {
@@ -258,8 +268,16 @@ describe("AnalysisTab", () => {
       view({
         state: state({
           outdated: true,
-          without_index: ["a", "b"],
           repos: [
+            ...["a", "b"].map((name) => ({
+              name,
+              branch: "master",
+              head: "x",
+              default_branch: "master",
+              indexed: false,
+              index_project: null,
+              indexed_branch: null,
+            })),
             {
               name: "api",
               branch: "feature/A-1",

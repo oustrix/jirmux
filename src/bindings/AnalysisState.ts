@@ -8,8 +8,8 @@ export type AnalysisState = { key: string, status: Status,
  * With `Cancelled`: the user pressed Cancel. Otherwise the run was
  * cancelled because its task left the board, and may be retried.
  */
-cancelled_by_user: boolean, stage: Stage | null, task_hash: string | null, task_updated: string | null, seen_updated: string | null, outdated: boolean, pending_hash: string | null, 
+cancelled_by_user: boolean, stage: Stage | null, task_hash: string | null, seen_updated: string | null, outdated: boolean, pending_hash: string | null, 
 /**
  * Unix seconds.
  */
-pending_since: number | null, started_at: number | null, finished_at: number | null, turns: number, tokens_in: number, tokens_out: number, error: string | null, repos: Array<RepoMeta>, without_index: Array<string>, select_notes: string | null, };
+pending_since: number | null, started_at: number | null, finished_at: number | null, turns: number, tokens_in: number, tokens_out: number, error: string | null, repos: Array<RepoMeta>, select_notes: string | null, };

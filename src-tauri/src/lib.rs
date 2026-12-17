@@ -21,9 +21,9 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let st = state.clone();
-            st.analysis
-                .startup(commands::analysis_deps(handle.clone(), st.clone()));
             std::thread::spawn(move || {
+                st.analysis
+                    .startup(commands::analysis_deps(handle.clone(), st.clone()));
                 commands::refresh_index(&handle, &st);
                 commands::start_watcher(handle, st);
             });

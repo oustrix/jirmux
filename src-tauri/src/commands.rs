@@ -1,5 +1,7 @@
 use crate::analysis::agent::{self, Cancel, Event, RunResult};
-use crate::analysis::runner::{AnalysisSummary, AnalysisView, Deps, Env, Runner};
+use crate::analysis::runner::{
+    AnalysisSummary, AnalysisView, BoardTask, ClaudeCall, Deps, Env, Runner,
+};
 use crate::analysis::store::{AnalysisState, Store};
 use crate::code_index::{self, CodeIndexStatus, IndexedProject};
 use crate::config::{self, Config, lock};
@@ -12,6 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_opener::OpenerExt;
 use ts_rs::TS;
@@ -32,6 +35,8 @@ pub struct AppState {
     pub refresh: Mutex<()>,
     pub worktrees: WorktreeRoot,
     pub analysis: Arc<Runner>,
+    /// Board-poll Jira lookups for the analysis that failed lately.
+    failed_lookups: FailedLookups,
 }
 
 impl AppState {
@@ -49,6 +54,7 @@ impl AppState {
                 Store::new(config::analysis_root()),
                 config::worktrees_root(),
             )),
+            failed_lookups: FailedLookups::default(),
         }
     }
 
@@ -70,6 +76,7 @@ impl AppState {
                 worktrees.clone(),
             )),
             worktrees: WorktreeRoot::new(worktrees),
+            failed_lookups: FailedLookups::default(),
         }
     }
 }
@@ -312,17 +319,11 @@ fn index_repos(
 
 /// The guard of the running indexing pass, or the error a second one gets.
 fn claim_indexing(lock: &Mutex<()>) -> Result<std::sync::MutexGuard<'_, ()>, CmdError> {
-    match lock.try_lock() {
-        Ok(g) => Ok(g),
-        Err(std::sync::TryLockError::Poisoned(p)) => Ok(p.into_inner()),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            Err("Indexing is already running".to_string().into())
-        }
-    }
+    config::try_lock(lock).ok_or_else(|| "Indexing is already running".to_string().into())
 }
 
 fn indexing_now(lock: &Mutex<()>) -> bool {
-    matches!(lock.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+    config::try_lock(lock).is_none()
 }
 
 fn repo_from_path(repo_path: &str) -> Result<Repo, String> {
@@ -697,11 +698,11 @@ pub async fn get_board(app: AppHandle, state: Shared<'_>) -> Result<Board, CmdEr
     let client = jira_client(&state).await?;
     let mut board = client.fetch_board().await?;
     board.status_order = lock(&state.config).status_order.clone();
-    let issues = board.issues.clone();
+    let tasks: Vec<BoardTask> = board.issues.iter().map(BoardTask::from).collect();
     let st = state.inner().clone();
     // In the background: the board answers without waiting for Jira lookups.
     tauri::async_runtime::spawn_blocking(move || {
-        st.analysis.observe(&issues, analysis_deps(app, st.clone()));
+        st.analysis.observe(&tasks, analysis_deps(app, st.clone()));
     });
     Ok(board)
 }
@@ -709,9 +710,10 @@ pub async fn get_board(app: AppHandle, state: Shared<'_>) -> Result<Board, CmdEr
 #[tauri::command]
 pub async fn get_analysis_states(
     state: Shared<'_>,
+    keys: Vec<String>,
 ) -> Result<HashMap<String, AnalysisSummary>, CmdError> {
     let st = state.inner().clone();
-    blocking(move || Ok(st.analysis.summaries())).await
+    blocking(move || Ok(st.analysis.summaries(&keys))).await
 }
 
 #[tauri::command]
@@ -727,13 +729,7 @@ pub async fn get_analysis(state: Shared<'_>, key: String) -> Result<AnalysisView
 #[tauri::command]
 pub async fn run_analysis(app: AppHandle, state: Shared<'_>, key: String) -> Result<(), CmdError> {
     let st = state.inner().clone();
-    blocking(move || {
-        let deps = analysis_deps(app, st.clone());
-        st.analysis.rerun(deps.as_ref(), &key)?;
-        st.analysis.pump(deps);
-        Ok(())
-    })
-    .await
+    blocking(move || Ok(st.analysis.run_now(analysis_deps(app, st.clone()), &key)?)).await
 }
 
 #[tauri::command]
@@ -816,7 +812,7 @@ pub async fn code_index_repos(
     let st = state.inner().clone();
     blocking(move || {
         let _guard = claim_indexing(&st.indexing)?;
-        let bin = code_index::find_binary(&config::augmented_path(), &config::home_dir())
+        let bin = code_index::find_binary_default()
             .ok_or_else(|| "codebase-memory-mcp is not installed".to_string())?;
         let repos = repos_for(&lock(&st.config));
         index_repos(&bin, &repos, &names, |p| {
@@ -854,19 +850,7 @@ pub async fn create_worktree_and_start(
         let repo = repo_from_path(&repo_path)?;
         let plan = checked_plan(&repo, &key, &config::worktrees_root(), &expected_plan)?;
         let path = worktree::create(&repo, &plan, base.as_deref())?;
-        let id = uuid::Uuid::new_v4().to_string();
-        let env = lock(&st.config).agent_env.clone();
-        let note = crate::analysis::analysis_note(st.analysis.store(), &key);
-        launch::launch(
-            &key,
-            &launch::new_command(
-                &path,
-                &id,
-                &launch::session_name(&key, &summary),
-                &env,
-                note.as_deref(),
-            ),
-        )?;
+        start_claude(&st, &key, &summary, &path)?;
         Ok(path.to_string_lossy().into_owned())
     })
     .await
@@ -882,21 +866,26 @@ pub async fn start_session(
     let st = state.inner().clone();
     blocking(move || {
         let dir = existing_worktree(&config::worktrees_root(), &key, &repo)?;
-        let id = uuid::Uuid::new_v4().to_string();
-        let env = lock(&st.config).agent_env.clone();
-        let note = crate::analysis::analysis_note(st.analysis.store(), &key);
-        Ok(launch::launch(
-            &key,
-            &launch::new_command(
-                &dir,
-                &id,
-                &launch::session_name(&key, &summary),
-                &env,
-                note.as_deref(),
-            ),
-        )?)
+        Ok(start_claude(&st, &key, &summary, &dir)?)
     })
     .await
+}
+
+/// A new Claude Code session in `dir`, told about the task's analysis.
+fn start_claude(st: &AppState, key: &str, summary: &str, dir: &Path) -> Result<(), String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let env = lock(&st.config).agent_env.clone();
+    let note = crate::analysis::analysis_note(st.analysis.store(), key);
+    launch::launch(
+        key,
+        &launch::new_command(
+            dir,
+            &id,
+            &launch::session_name(key, summary),
+            &env,
+            note.as_deref(),
+        ),
+    )
 }
 
 #[tauri::command]
@@ -944,6 +933,34 @@ fn open_external(app: &AppHandle, url: String) -> Result<(), CmdError> {
 
 // ---- task analysis ----
 
+/// After a failed lookup a key is not asked again for this long, so a Jira
+/// outage does not turn every board poll into a request per edited task.
+const LOOKUP_BACKOFF: Duration = Duration::from_secs(5 * 60);
+
+/// When each key's lookup last failed.
+#[derive(Default)]
+struct FailedLookups(Mutex<HashMap<String, Instant>>);
+
+impl FailedLookups {
+    /// `f`, unless it failed for `key` within `LOOKUP_BACKOFF`.
+    fn run<T>(&self, key: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        if lock(&self.0)
+            .get(key)
+            .is_some_and(|t| t.elapsed() < LOOKUP_BACKOFF)
+        {
+            return Err("The last Jira lookup failed; retrying later".into());
+        }
+        let r = f();
+        let mut failed = lock(&self.0);
+        if r.is_ok() {
+            failed.remove(key);
+        } else {
+            failed.insert(key.to_string(), Instant::now());
+        }
+        r
+    }
+}
+
 /// The analysis runner's view of the app: config, Jira, `claude`, events.
 struct AppEnv {
     app: AppHandle,
@@ -969,32 +986,54 @@ impl Env for AppEnv {
         })
     }
 
+    fn summary_description(&self, key: &str) -> Result<(String, String), String> {
+        self.state.failed_lookups.run(key, || {
+            tauri::async_runtime::block_on(async {
+                let client = jira_client(&self.state).await.map_err(|e| e.message)?;
+                client
+                    .fetch_summary_description(key)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+        })
+    }
+
     fn emit(&self, state: &AnalysisState) {
         let _ = self.app.emit("analysis-progress", state);
     }
 
+    fn queue_changed(&self) {
+        let _ = self.app.emit("analysis-queue", ());
+    }
+
     fn run_claude(
         &self,
-        args: &[String],
-        cwd: &Path,
-        timeout: std::time::Duration,
-        log: &Path,
+        call: &ClaudeCall,
         cancel: &Cancel,
         on_event: &mut dyn FnMut(&Event),
     ) -> Result<RunResult, String> {
         let bin = crate::launch::find_claude().ok_or(agent::CLAUDE_NOT_FOUND)?;
         let env = self.config().agent_env;
-        agent::run(&bin, args, cwd, &env, timeout, log, cancel, on_event)
+        let spec = agent::RunSpec {
+            bin: &bin,
+            args: call.args,
+            cwd: call.cwd,
+            env: &env,
+            timeout: call.timeout,
+            grace: agent::GRACE,
+            log: call.log,
+        };
+        agent::run(&spec, cancel, on_event)
     }
 
     fn index(&self) -> Vec<IndexedProject> {
-        code_index::find_binary(&config::augmented_path(), &config::home_dir())
+        code_index::find_binary_default()
             .and_then(|bin| code_index::indexed_projects(&bin).ok())
             .unwrap_or_default()
     }
 
     fn claude_json(&self) -> String {
-        std::fs::read_to_string(config::home_dir().join(".claude.json")).unwrap_or_default()
+        code_index::read_claude_json(&config::home_dir())
     }
 }
 
@@ -1006,7 +1045,6 @@ impl Env for AppEnv {
 pub fn start_watcher(app: AppHandle, state: Arc<AppState>) {
     use notify::{RecursiveMode, Watcher};
     use std::sync::mpsc;
-    use std::time::Duration;
 
     let dir = sessions::projects_dir();
     if !dir.is_dir() || state.watching.swap(true, Ordering::SeqCst) {
@@ -1045,6 +1083,29 @@ pub fn on_focus(app: AppHandle, state: Arc<AppState>) {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn failed_lookup_is_not_repeated_for_a_while() {
+        let failed = FailedLookups::default();
+        let calls = std::cell::Cell::new(0);
+        let lookup = |ok: bool| {
+            failed.run("K-1", || {
+                calls.set(calls.get() + 1);
+                if ok { Ok(()) } else { Err("down".to_string()) }
+            })
+        };
+        assert!(lookup(false).is_err());
+        assert!(lookup(true).is_err());
+        assert_eq!(calls.get(), 1);
+        // Other keys are asked as usual.
+        assert!(failed.run("K-2", || Ok(())).is_ok());
+        // Once the backoff has passed it is asked again.
+        let past = Instant::now().checked_sub(LOOKUP_BACKOFF).unwrap();
+        lock(&failed.0).insert("K-1".into(), past);
+        assert!(lookup(true).is_ok());
+        assert_eq!(calls.get(), 2);
+        assert!(lock(&failed.0).is_empty());
+    }
 
     #[test]
     fn open_url_allows_only_web_and_mail_links() {

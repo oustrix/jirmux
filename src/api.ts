@@ -123,8 +123,8 @@ export const onCodeIndexProgress = (
 ): Promise<UnlistenFn> =>
   listen<CodeIndexProgress>("code-index-progress", (e) => cb(e.payload));
 
-export const getAnalysisStates = () =>
-  call<Record<string, AnalysisSummary>>("get_analysis_states");
+export const getAnalysisStates = (keys: string[]) =>
+  call<Record<string, AnalysisSummary>>("get_analysis_states", { keys });
 
 export const getAnalysis = (key: string) =>
   call<AnalysisView>("get_analysis", { key });
@@ -138,3 +138,7 @@ export const onAnalysisProgress = (
   cb: (s: AnalysisState) => void,
 ): Promise<UnlistenFn> =>
   listen<AnalysisState>("analysis-progress", (e) => cb(e.payload));
+
+/** The analysis queue changed: queued tasks may have moved. */
+export const onAnalysisQueue = (cb: () => void): Promise<UnlistenFn> =>
+  listen("analysis-queue", () => cb());

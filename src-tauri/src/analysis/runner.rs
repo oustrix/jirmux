@@ -3,15 +3,16 @@
 //!
 //! Locks, always taken in this order and never held across a `claude` run or
 //! a Jira call:
-//! 1. `files` — every read-modify-write of a `<KEY>.json` (and the emit that
-//!    reports it, so events leave in the order the states were saved);
+//! 1. the store's state lock — every read-modify-write of a `<KEY>.json`
+//!    (`Store::update`) and the emit that reports it, so events leave in the
+//!    order the states were saved;
 //! 2. `inner` — the queue and the running set.
 //!
-//! A running task's state file is written only by its run; others (observe,
-//! enqueue, cancel) leave a `Queued`/`Running` state alone and let the run's
-//! finish settle it.
+//! A running task's state file is written only by its run: `update_idle`
+//! (enqueue, cancel) leaves it to the run's finish, and observe leaves any
+//! `Queued`/`Running` state alone.
 
-use super::agent::{self, Cancel, Event, RunResult, Step};
+use super::agent::{self, Cancel, CancelReason, Event, RunResult, Step};
 use super::context::{self, History};
 use super::prompt::{self, Selection};
 use super::render;
@@ -21,32 +22,32 @@ use crate::code_index::IndexedProject;
 use crate::commands::safe_component;
 use crate::config::{self, Config, lock};
 use crate::jira::{Issue, TaskContext};
-use crate::worktree::{self, Repo, canon};
+use crate::worktree::{self, Repo};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use ts_rs::TS;
 
 const NO_REPO_ROOT: &str = "Choose a repository root in Settings to analyse tasks";
 /// How long `shutdown` waits for the runs to kill their process groups.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
-/// After a failed Jira lookup a task's change is not checked again for this long.
-const CONTEXT_BACKOFF: Duration = Duration::from_secs(5 * 60);
 
 /// What a run takes from the outside world; faked in tests.
 pub trait Env: Send + Sync {
     fn config(&self) -> Config;
+    /// Everything a run needs from Jira.
     fn context(&self, key: &str) -> Result<TaskContext, String>;
+    /// The task's summary and description: what `schedule::task_hash` covers.
+    fn summary_description(&self, key: &str) -> Result<(String, String), String>;
     fn emit(&self, state: &AnalysisState);
+    /// The queue changed: queued tasks may have moved.
+    fn queue_changed(&self);
     fn run_claude(
         &self,
-        args: &[String],
-        cwd: &Path,
-        timeout: Duration,
-        log: &Path,
+        call: &ClaudeCall,
         cancel: &Cancel,
         on_event: &mut dyn FnMut(&Event),
     ) -> Result<RunResult, String>;
@@ -58,6 +59,33 @@ pub trait Env: Send + Sync {
 }
 
 pub type Deps = Arc<dyn Env>;
+
+/// One `claude` run as the runner asks for it; the `Env` adds the binary
+/// and the user's environment.
+pub struct ClaudeCall<'a> {
+    pub args: &'a [String],
+    pub cwd: &'a Path,
+    pub timeout: Duration,
+    pub log: &'a Path,
+}
+
+/// What `observe` needs of a board task.
+#[derive(Clone, Debug)]
+pub struct BoardTask {
+    pub key: String,
+    pub status_category: String,
+    pub updated: String,
+}
+
+impl From<&Issue> for BoardTask {
+    fn from(i: &Issue) -> Self {
+        BoardTask {
+            key: i.key.clone(),
+            status_category: i.status_category.clone(),
+            updated: i.updated.clone(),
+        }
+    }
+}
 
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
@@ -87,20 +115,14 @@ struct Inner {
     /// A cancelled run stays here until it has finished; meanwhile the same
     /// key may wait in `queue` (re-run) but is not started twice.
     running: HashMap<String, Cancel>,
-    /// Running keys the user cancelled (not the board): their run ends
-    /// `Cancelled` for good.
-    user_cancelled: HashSet<String>,
     /// Retryable tasks (`schedule::retryable`) found at startup; the first
     /// board that has them gives them one more try.
     retry_at_start: HashSet<String>,
-    /// When the Jira lookup for a task's change last failed.
-    context_failed: HashMap<String, Instant>,
 }
 
 pub struct Runner {
     store: Store,
     worktrees_root: PathBuf,
-    files: Mutex<()>,
     inner: Mutex<Inner>,
     /// Held by the one `observe` in progress; another one is skipped.
     observing: Mutex<()>,
@@ -108,13 +130,7 @@ pub struct Runner {
 }
 
 fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
-}
-
-fn active(s: &AnalysisState) -> bool {
-    matches!(s.status, Status::Queued | Status::Running)
+    chrono::Utc::now().timestamp()
 }
 
 /// Runs start on their own (board changes, app start) only with this.
@@ -122,33 +138,110 @@ fn auto(cfg: &Config) -> bool {
     cfg.analysis.enabled && cfg.repo_root.is_some()
 }
 
+/// Puts `key` in the queue once, `front` moving it to the head; returns
+/// whether the queue changed.
+fn queue_put(queue: &mut VecDeque<String>, key: &str, front: bool) -> bool {
+    let pos = queue.iter().position(|k| k == key);
+    if front {
+        if let Some(i) = pos {
+            queue.remove(i);
+        }
+        queue.push_front(key.to_string());
+        pos != Some(0)
+    } else if pos.is_none() {
+        queue.push_back(key.to_string());
+        true
+    } else {
+        false
+    }
+}
+
+/// How a run ends. A re-run asked for meanwhile waits in the queue; a run
+/// cut short by quitting is picked up again at the next start.
+fn finish(
+    st: &mut AnalysisState,
+    outcome: Result<(), String>,
+    requeued: bool,
+    cancelled: Option<CancelReason>,
+) {
+    st.stage = None;
+    st.finished_at = Some(now());
+    if requeued {
+        st.status = Status::Queued;
+        return;
+    }
+    let Err(e) = outcome else {
+        return;
+    };
+    match cancelled {
+        Some(CancelReason::Shutdown) => st.status = Status::Queued,
+        Some(reason) => {
+            st.status = Status::Cancelled;
+            st.cancelled_by_user = reason == CancelReason::User;
+        }
+        None => {
+            st.status = Status::Failed;
+            st.error = Some(e);
+        }
+    }
+}
+
 impl Runner {
     pub fn new(store: Store, worktrees_root: PathBuf) -> Self {
         Runner {
             store,
             worktrees_root,
-            files: Mutex::new(()),
             inner: Mutex::new(Inner::default()),
             observing: Mutex::new(()),
             stopped: AtomicBool::new(false),
         }
     }
 
-    fn state_or_new(&self, key: &str) -> AnalysisState {
-        self.store.load(key).unwrap_or_else(|| AnalysisState {
-            key: key.to_string(),
-            ..Default::default()
-        })
-    }
-
-    fn save(&self, env: &dyn Env, st: &AnalysisState) {
-        let _ = self.store.save(st);
-        env.emit(st);
-    }
-
     /// The analysis files store.
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// `Store::update` that reports the saved state.
+    fn update(
+        &self,
+        env: &dyn Env,
+        key: &str,
+        f: impl FnOnce(&mut Option<AnalysisState>) -> bool,
+    ) -> Option<AnalysisState> {
+        self.store.update(key, f, |st| env.emit(st))
+    }
+
+    /// One step against a run's start and finish: `queue` edits the queue
+    /// (told whether `key` runs) and returns whether it changed it; then,
+    /// unless `key` runs, `write` may change its state (told whether the
+    /// queue changed). A running task's state is left to its run's finish.
+    fn update_idle(
+        &self,
+        env: &dyn Env,
+        key: &str,
+        queue: impl FnOnce(&mut Inner, bool) -> bool,
+        write: impl FnOnce(&mut Option<AnalysisState>, bool) -> bool,
+    ) {
+        let mut moved = false;
+        self.update(env, key, |slot| {
+            let running = {
+                let mut inner = lock(&self.inner);
+                let running = inner.running.contains_key(key);
+                moved = queue(&mut inner, running);
+                running
+            };
+            !running && write(slot, moved)
+        });
+        if moved {
+            env.queue_changed();
+        }
+    }
+
+    /// The run's own writes of its `Running` state.
+    fn save_run(&self, env: &dyn Env, st: &AnalysisState) {
+        let _ = self.store.save(st);
+        env.emit(st);
     }
 
     /// Puts `key` in the queue once (`front` moves it to the head) and marks
@@ -169,46 +262,26 @@ impl Runner {
         seen_updated: Option<&str>,
     ) -> Result<(), String> {
         safe_component(key)?;
-        let _files = lock(&self.files);
-        let running = {
-            let mut inner = lock(&self.inner);
-            let running = inner.running.contains_key(key);
-            if running && !front {
-                return Ok(());
-            }
-            if let Some(i) = inner.queue.iter().position(|k| k == key) {
-                if front {
-                    inner.queue.remove(i);
-                    inner.queue.push_front(key.to_string());
+        self.update_idle(
+            env,
+            key,
+            |inner, running| (front || !running) && queue_put(&mut inner.queue, key, front),
+            |slot, _| {
+                // A new task has no state yet: the default status is `Queued`
+                // too, but the file must exist for the UI and the next start.
+                let seen = slot.as_ref().and_then(|s| s.seen_updated.as_deref());
+                let seen_changes = seen_updated.is_some_and(|u| seen != Some(u));
+                if !seen_changes && slot.as_ref().is_some_and(|s| s.status == Status::Queued) {
+                    return false;
                 }
-            } else if front {
-                inner.queue.push_front(key.to_string());
-            } else {
-                inner.queue.push_back(key.to_string());
-            }
-            running
-        };
-        if !running {
-            // A new task has no state yet: the default status is `Queued`
-            // too, but the file must exist for the UI and the next start.
-            let saved = self.store.load(key);
-            let seen_changes = seen_updated
-                .is_some_and(|u| saved.as_ref().and_then(|s| s.seen_updated.as_deref()) != Some(u));
-            if seen_changes || saved.as_ref().is_none_or(|s| s.status != Status::Queued) {
-                let mut st = saved.unwrap_or_else(|| AnalysisState {
-                    key: key.to_string(),
-                    ..Default::default()
-                });
-                st.status = Status::Queued;
-                st.cancelled_by_user = false;
-                st.stage = None;
-                st.error = None;
+                let st = slot.get_or_insert_with(|| AnalysisState::new(key));
+                st.mark_queued();
                 if let Some(u) = seen_updated {
                     st.seen_updated = Some(u.to_string());
                 }
-                self.save(env, &st);
-            }
-        }
+                true
+            },
+        );
         Ok(())
     }
 
@@ -216,29 +289,33 @@ impl Runner {
     /// if any. The board does not retry it (`schedule::retryable`); only a
     /// manual run or a To Do edit (after the debounce) runs it again.
     pub fn cancel(&self, env: &dyn Env, key: &str) -> Result<(), String> {
-        self.cancel_as(env, key, true)
+        self.cancel_as(env, key, CancelReason::User)
     }
 
-    fn cancel_as(&self, env: &dyn Env, key: &str, by_user: bool) -> Result<(), String> {
+    fn cancel_as(&self, env: &dyn Env, key: &str, reason: CancelReason) -> Result<(), String> {
         safe_component(key)?;
-        let _files = lock(&self.files);
-        let (dequeued, running) = {
-            let mut inner = lock(&self.inner);
-            let before = inner.queue.len();
-            inner.queue.retain(|k| k != key);
-            let running = inner.running.get(key).inspect(|c| c.cancel()).is_some();
-            if running && by_user {
-                inner.user_cancelled.insert(key.to_string());
-            }
-            (inner.queue.len() != before, running)
-        };
-        if dequeued && !running {
-            let mut st = self.state_or_new(key);
-            st.status = Status::Cancelled;
-            st.cancelled_by_user = by_user;
-            st.stage = None;
-            self.save(env, &st);
-        }
+        self.update_idle(
+            env,
+            key,
+            |inner, _| {
+                if let Some(c) = inner.running.get(key) {
+                    c.cancel(reason);
+                }
+                let before = inner.queue.len();
+                inner.queue.retain(|k| k != key);
+                inner.queue.len() != before
+            },
+            |slot, dequeued| {
+                if !dequeued {
+                    return false;
+                }
+                let st = slot.get_or_insert_with(|| AnalysisState::new(key));
+                st.status = Status::Cancelled;
+                st.cancelled_by_user = reason == CancelReason::User;
+                st.stage = None;
+                true
+            },
+        );
         Ok(())
     }
 
@@ -246,52 +323,64 @@ impl Runner {
     pub fn rerun(&self, env: &dyn Env, key: &str) -> Result<(), String> {
         safe_component(key)?;
         if let Some(c) = lock(&self.inner).running.get(key) {
-            c.cancel();
+            c.cancel(CancelReason::Rerun);
         }
         self.enqueue(env, key, true)
     }
 
+    /// `rerun`, then start what may start.
+    pub fn run_now(self: &Arc<Self>, deps: Deps, key: &str) -> Result<(), String> {
+        self.rerun(deps.as_ref(), key)?;
+        self.pump(deps);
+        Ok(())
+    }
+
     /// Cancels every queued or running task not in `keys`.
-    pub fn retain(&self, env: &dyn Env, keys: &HashSet<String>) {
-        let gone: Vec<String> = {
+    pub fn retain(&self, env: &dyn Env, keys: &HashSet<&str>) {
+        let gone: HashSet<String> = {
             let inner = lock(&self.inner);
             inner
                 .queue
                 .iter()
                 .chain(inner.running.keys())
-                .filter(|k| !keys.contains(*k))
+                .filter(|k| !keys.contains(k.as_str()))
                 .cloned()
-                .collect::<HashSet<_>>()
-                .into_iter()
                 .collect()
         };
         for k in gone {
-            let _ = self.cancel_as(env, &k, false);
+            let _ = self.cancel_as(env, &k, CancelReason::Board);
         }
     }
 
     /// Starts queued tasks while fewer than `concurrency` run.
     pub fn pump(self: &Arc<Self>, deps: Deps) {
         let limit = deps.config().analysis.concurrency.max(1) as usize;
-        let mut inner = lock(&self.inner);
-        // Read under `inner`, where `shutdown` sets it: no run starts after
-        // `shutdown` has cancelled the running ones.
-        if self.stopped.load(Ordering::SeqCst) {
-            return;
+        let mut started = false;
+        {
+            let mut inner = lock(&self.inner);
+            // Read under `inner`, where `shutdown` sets it: no run starts after
+            // `shutdown` has cancelled the running ones.
+            if self.stopped.load(Ordering::SeqCst) {
+                return;
+            }
+            while inner.running.len() < limit {
+                let Some(i) = inner
+                    .queue
+                    .iter()
+                    .position(|k| !inner.running.contains_key(k))
+                else {
+                    break;
+                };
+                let key = inner.queue.remove(i).unwrap_or_default();
+                let cancel = Cancel::default();
+                inner.running.insert(key.clone(), cancel.clone());
+                let (runner, deps) = (self.clone(), deps.clone());
+                std::thread::spawn(move || runner.run_one(deps, key, cancel));
+                started = true;
+            }
         }
-        while inner.running.len() < limit {
-            let Some(i) = inner
-                .queue
-                .iter()
-                .position(|k| !inner.running.contains_key(k))
-            else {
-                break;
-            };
-            let key = inner.queue.remove(i).unwrap_or_default();
-            let cancel = Cancel::default();
-            inner.running.insert(key.clone(), cancel.clone());
-            let (runner, deps) = (self.clone(), deps.clone());
-            std::thread::spawn(move || runner.run_one(deps, key, cancel));
+        if started {
+            deps.queue_changed();
         }
     }
 
@@ -300,7 +389,7 @@ impl Runner {
     /// Runs that ended without a result get one more try at the first board.
     pub fn startup(self: &Arc<Self>, deps: Deps) {
         for st in self.store.load_all() {
-            if active(&st) {
+            if st.is_active() {
                 let _ = self.enqueue(deps.as_ref(), &st.key, false);
             } else if schedule::retryable(&st) {
                 lock(&self.inner).retry_at_start.insert(st.key);
@@ -318,7 +407,7 @@ impl Runner {
             let inner = lock(&self.inner);
             self.stopped.store(true, Ordering::SeqCst);
             for c in inner.running.values() {
-                c.cancel();
+                c.cancel(CancelReason::Shutdown);
             }
         }
         let until = Instant::now() + SHUTDOWN_WAIT;
@@ -329,22 +418,20 @@ impl Runner {
 
     /// Reacts to a fresh board: new tasks, edited tasks, tasks that left it.
     /// One at a time; a concurrent call returns at once.
-    pub fn observe(self: &Arc<Self>, issues: &[Issue], deps: Deps) {
-        let _one = match self.observing.try_lock() {
-            Ok(g) => g,
-            Err(TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(TryLockError::WouldBlock) => return,
+    pub fn observe(self: &Arc<Self>, tasks: &[BoardTask], deps: Deps) {
+        let Some(_one) = config::try_lock(&self.observing) else {
+            return;
         };
         let cfg = deps.config();
         let env = deps.as_ref();
-        let keys: HashSet<String> = issues.iter().map(|i| i.key.clone()).collect();
+        let keys: HashSet<&str> = tasks.iter().map(|t| t.key.as_str()).collect();
         self.retain(env, &keys);
         // Without a repository root every run would fail and leave a state
         // that keeps the task from being analysed once the root is set.
         if auto(&cfg) {
             let t = now();
-            for issue in issues.iter().filter(|i| safe_component(&i.key).is_ok()) {
-                self.observe_one(env, issue, t, cfg.analysis.debounce_min);
+            for task in tasks.iter().filter(|t| safe_component(&t.key).is_ok()) {
+                self.observe_one(env, task, t, cfg.analysis.debounce_min);
             }
             // Retries at start are for tasks on the first board only.
             lock(&self.inner).retry_at_start.clear();
@@ -352,68 +439,54 @@ impl Runner {
         }
     }
 
-    fn observe_one(&self, env: &dyn Env, issue: &Issue, now: i64, debounce_min: u64) {
-        let key = &issue.key;
+    fn observe_one(&self, env: &dyn Env, task: &BoardTask, now: i64, debounce_min: u64) {
+        let key = &task.key;
         let first_since_start = lock(&self.inner).retry_at_start.remove(key);
+        let state = self.store.load(key);
         let seen = schedule::on_board(
-            self.store.load(key).as_ref(),
-            &issue.status_category,
-            &issue.updated,
+            state.as_ref(),
+            &task.status_category,
+            &task.updated,
             first_since_start,
         );
-        match seen {
-            Seen::Nothing => {}
+        let state = match seen {
+            Seen::Nothing => state,
             Seen::Enqueue => {
-                let _ = self.enqueue_seen(env, key, false, Some(&issue.updated));
+                let _ = self.enqueue_seen(env, key, false, Some(&task.updated));
                 return;
             }
             Seen::NeedHash => {
-                if lock(&self.inner)
-                    .context_failed
-                    .get(key)
-                    .is_some_and(|t| t.elapsed() < CONTEXT_BACKOFF)
-                {
-                    return;
-                }
-                let ctx = env.context(key);
-                let mut inner = lock(&self.inner);
-                let Ok(ctx) = ctx else {
-                    inner.context_failed.insert(key.clone(), Instant::now());
+                let Ok((summary, description)) = env.summary_description(key) else {
                     return;
                 };
-                inner.context_failed.remove(key);
-                drop(inner);
-                let hash = schedule::task_hash(&ctx.summary, &ctx.description);
-                let _files = lock(&self.files);
-                // Re-read: a run may have started during the Jira call.
-                let Some(mut st) = self.store.load(key).filter(|s| !active(s)) else {
-                    return;
-                };
-                schedule::on_hash(&mut st, &issue.status_category, &issue.updated, &hash, now);
-                self.save(env, &st);
+                let hash = schedule::task_hash(&summary, &description);
+                // Re-read under the lock: a run may have started during the Jira call.
+                self.update(env, key, |slot| {
+                    let Some(st) = slot.as_mut().filter(|s| !s.is_active()) else {
+                        return false;
+                    };
+                    schedule::on_hash(st, &task.status_category, &task.updated, &hash, now);
+                    true
+                })
             }
-        }
-        if self
-            .store
-            .load(key)
-            .is_some_and(|s| schedule::due(&s, now, debounce_min))
-        {
+        };
+        if state.is_some_and(|s| schedule::due(&s, now, debounce_min)) {
             let _ = self.enqueue(env, key, false);
         }
     }
 
-    pub fn summaries(&self) -> HashMap<String, AnalysisSummary> {
-        self.store
-            .load_all()
-            .into_iter()
-            .filter(|s| safe_component(&s.key).is_ok())
-            .map(|s| {
+    /// Summaries of `keys` that have a state.
+    pub fn summaries(&self, keys: &[String]) -> HashMap<String, AnalysisSummary> {
+        keys.iter()
+            .filter(|k| safe_component(k).is_ok())
+            .filter_map(|k| {
+                let s = self.store.load(k)?;
                 let summary = AnalysisSummary {
                     status: s.status,
                     outdated: s.outdated,
-                    has_result: self.store.has_result(&s.key),
+                    has_result: self.store.has_result(k),
                 };
-                (s.key, summary)
+                Some((k.clone(), summary))
             })
             .collect()
     }
@@ -436,53 +509,24 @@ impl Runner {
 
     fn run_one(self: Arc<Self>, deps: Deps, key: String, cancel: Cancel) {
         let env = deps.as_ref();
-        let mut st = {
-            let _files = lock(&self.files);
-            let mut st = self.state_or_new(&key);
-            st.status = Status::Running;
-            st.cancelled_by_user = false;
-            st.stage = Some(Stage::Context);
-            st.started_at = Some(now());
-            st.finished_at = None;
-            st.turns = 0;
-            st.tokens_in = 0;
-            st.tokens_out = 0;
-            st.error = None;
-            // The run answers whatever change was pending.
-            st.pending_hash = None;
-            st.pending_since = None;
-            self.save(env, &st);
-            st
-        };
+        let mut st = self
+            .update(env, &key, |slot| {
+                slot.get_or_insert_with(|| AnalysisState::new(&key))
+                    .begin_run(now());
+                true
+            })
+            .unwrap_or_else(|| AnalysisState::new(&key));
         let outcome = self.analyse(env, &mut st, &cancel);
-        {
-            let _files = lock(&self.files);
-            let (requeued, by_user) = {
+        self.update(env, &key, |slot| {
+            let requeued = {
                 let mut inner = lock(&self.inner);
                 inner.running.remove(&key);
-                let by_user = inner.user_cancelled.remove(&key);
-                (inner.queue.contains(&key), by_user)
+                inner.queue.contains(&key)
             };
-            st.stage = None;
-            st.finished_at = Some(now());
-            // A re-run asked for while this one ended waits in the queue; a
-            // run cut short by quitting is picked up again at the next start.
-            let stopped = self.stopped.load(Ordering::SeqCst);
-            match outcome {
-                _ if requeued => st.status = Status::Queued,
-                Ok(()) => {}
-                Err(_) if stopped => st.status = Status::Queued,
-                Err(_) if cancel.is_cancelled() => {
-                    st.status = Status::Cancelled;
-                    st.cancelled_by_user = by_user;
-                }
-                Err(e) => {
-                    st.status = Status::Failed;
-                    st.error = Some(e);
-                }
-            }
-            self.save(env, &st);
-        }
+            finish(&mut st, outcome, requeued, cancel.reason());
+            *slot = Some(st);
+            true
+        });
         self.pump(deps);
     }
 
@@ -503,10 +547,20 @@ impl Runner {
         let repos = worktree::list_repos(&root);
         let (mcp_json, has_cbm, has_jira) =
             agent::mcp_config_json(&env.claude_json(), &cfg.analysis.jira_mcp_server);
-        // Without the graph server in the run the index is of no use to the
-        // agent: every repository counts as not indexed.
-        let index = if has_cbm { env.index() } else { Vec::new() };
-        let history = self.history(&ctx, &repos);
+        // Both wait on subprocesses; neither needs the other.
+        let (index, history) = std::thread::scope(|scope| {
+            // Without the graph server in the run the index is of no use to
+            // the agent: every repository counts as not indexed.
+            let index = scope.spawn(|| {
+                if has_cbm {
+                    context::index_by_path(env.index())
+                } else {
+                    context::Index::new()
+                }
+            });
+            let history = self.history(&ctx, &repos);
+            (index.join().unwrap(), history)
+        });
         let checked_cancel = || {
             if cancel.is_cancelled() {
                 Err("Cancelled".to_string())
@@ -528,11 +582,7 @@ impl Runner {
         self.set_stage(env, st, Stage::Select);
         let with_index: Vec<(Repo, bool)> = repos
             .iter()
-            .map(|r| {
-                let p = canon(&r.path);
-                let indexed = index.iter().any(|i| canon(&i.root_path) == p);
-                (r.clone(), indexed)
-            })
+            .map(|r| (r.clone(), context::index_project(r, &index).is_some()))
             .collect();
         let step = Step::Select {
             model: cfg.analysis.select_model.clone(),
@@ -545,8 +595,13 @@ impl Runner {
             jira_server,
             &prompt::select_prompt(&ctx, &with_index, &history),
         );
-        let timeout = Duration::from_secs(cfg.analysis.select_timeout_min * 60);
-        let r = self.step(env, st, &args, &root, timeout, &log, cancel)?;
+        let call = ClaudeCall {
+            args: &args,
+            cwd: &root,
+            timeout: Duration::from_secs(cfg.analysis.select_timeout_min * 60),
+            log: &log,
+        };
+        let r = self.step(env, st, &call, cancel)?;
         if !r.ok {
             return Err(step_error("Repository selection", &r));
         }
@@ -573,8 +628,13 @@ impl Runner {
             jira_server,
             &prompt::deep_prompt(&ctx, &metas, &root, &sel),
         );
-        let timeout = Duration::from_secs(cfg.analysis.deep_timeout_min * 60);
-        let r = self.step(env, st, &args, &root, timeout, &log, cancel)?;
+        let call = ClaudeCall {
+            args: &args,
+            cwd: &root,
+            timeout: Duration::from_secs(cfg.analysis.deep_timeout_min * 60),
+            log: &log,
+        };
+        let r = self.step(env, st, &call, cancel)?;
         if !r.ok {
             return Err(step_error("Analysis", &r));
         }
@@ -584,17 +644,14 @@ impl Runner {
         }
         checked_cancel()?;
 
-        let mut done = AnalysisState {
+        // Built aside: if the result cannot be written, `st` keeps the
+        // previous analysis's hash and repositories.
+        let done = AnalysisState {
             status: Status::Done,
+            stage: None,
             task_hash: Some(hash),
-            task_updated: st.seen_updated.clone(),
             outdated: false,
             finished_at: Some(now()),
-            without_index: metas
-                .iter()
-                .filter(|m| !m.indexed)
-                .map(|m| m.name.clone())
-                .collect(),
             repos: metas,
             select_notes: Some(sel.notes).filter(|n| !n.is_empty()),
             error: None,
@@ -605,7 +662,6 @@ impl Runner {
         self.store
             .write_result(&key, &md)
             .map_err(|e| format!("Cannot write the result: {e}"))?;
-        done.stage = None;
         *st = done;
         Ok(())
     }
@@ -626,21 +682,16 @@ impl Runner {
 
     fn set_stage(&self, env: &dyn Env, st: &mut AnalysisState, stage: Stage) {
         st.stage = Some(stage);
-        let _files = lock(&self.files);
-        self.save(env, st);
+        self.save_run(env, st);
     }
 
     /// One `claude` run; turns and tokens add up across both steps, live from
     /// the stream and then exactly from the result.
-    #[allow(clippy::too_many_arguments)]
     fn step(
         &self,
         env: &dyn Env,
         st: &mut AnalysisState,
-        args: &[String],
-        cwd: &Path,
-        timeout: Duration,
-        log: &Path,
+        call: &ClaudeCall,
         cancel: &Cancel,
     ) -> Result<RunResult, String> {
         let base = (st.turns, st.tokens_in, st.tokens_out);
@@ -653,11 +704,10 @@ impl Runner {
                 st.turns += 1;
                 st.tokens_in += tokens_in;
                 st.tokens_out += tokens_out;
-                let _files = lock(&self.files);
-                self.save(env, st);
+                self.save_run(env, st);
             }
         };
-        let r = env.run_claude(args, cwd, timeout, log, cancel, &mut on_event)?;
+        let r = env.run_claude(call, cancel, &mut on_event)?;
         if r.turns > 0 {
             st.turns = base.0 + r.turns;
         }
@@ -697,6 +747,7 @@ mod tests {
         max_in_flight: AtomicUsize,
         calls: Mutex<Vec<(Vec<String>, PathBuf)>>,
         events: Mutex<Vec<AnalysisState>>,
+        queue_events: AtomicUsize,
     }
 
     impl Fake {
@@ -727,6 +778,7 @@ mod tests {
                 max_in_flight: AtomicUsize::new(0),
                 calls: Mutex::new(Vec::new()),
                 events: Mutex::new(Vec::new()),
+                queue_events: AtomicUsize::new(0),
             })
         }
 
@@ -758,20 +810,27 @@ mod tests {
             })
         }
 
+        fn summary_description(&self, key: &str) -> Result<(String, String), String> {
+            let c = self.context(key)?;
+            Ok((c.summary, c.description))
+        }
+
         fn emit(&self, state: &AnalysisState) {
             lock(&self.events).push(state.clone());
         }
 
+        fn queue_changed(&self) {
+            self.queue_events.fetch_add(1, Ordering::SeqCst);
+        }
+
         fn run_claude(
             &self,
-            args: &[String],
-            cwd: &Path,
-            _timeout: Duration,
-            log: &Path,
+            call: &ClaudeCall,
             cancel: &Cancel,
             on_event: &mut dyn FnMut(&Event),
         ) -> Result<RunResult, String> {
-            lock(&self.calls).push((args.to_vec(), cwd.to_path_buf()));
+            let (args, log) = (call.args, call.log);
+            lock(&self.calls).push((args.to_vec(), call.cwd.to_path_buf()));
             let step = if args.iter().any(|a| a == "--json-schema") {
                 "select\n"
             } else {
@@ -892,16 +951,11 @@ mod tests {
         }
     }
 
-    fn issue(key: &str, category: &str, updated: &str) -> Issue {
-        Issue {
+    fn issue(key: &str, category: &str, updated: &str) -> BoardTask {
+        BoardTask {
             key: key.into(),
-            summary: "s".into(),
-            status: "x".into(),
             status_category: category.into(),
-            issue_type: "Story".into(),
-            priority: None,
             updated: updated.into(),
-            sprints: vec![],
         }
     }
 
@@ -934,7 +988,7 @@ mod tests {
         );
         assert_eq!(st.repos.len(), 1);
         assert_eq!(st.repos[0].name, "a");
-        assert!(st.without_index.is_empty());
+        assert!(st.repos[0].indexed);
         assert_eq!(st.repos[0].index_project.as_deref(), Some("repos-a"));
         assert_eq!(st.select_notes.as_deref(), Some("look at the client"));
         assert!(st.started_at.is_some() && st.finished_at.is_some());
@@ -977,7 +1031,9 @@ mod tests {
         for (args, _) in w.fake.calls() {
             assert!(!args.join(" ").contains("atlassian"));
         }
-        assert_eq!(w.state("K-1").unwrap().without_index, ["a"]);
+        let repos = w.state("K-1").unwrap().repos;
+        assert_eq!(repos.len(), 1);
+        assert!(!repos[0].indexed);
         let md = w.runner.store.read_result("K-1").unwrap();
         assert!(
             md.contains("- a @ ") && md.contains("no code index"),
@@ -1296,7 +1352,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_context_lookup_backs_off() {
+    fn failed_lookup_changes_nothing_until_it_succeeds() {
         let w = world(true);
         w.save(AnalysisState {
             key: "K-1".into(),
@@ -1308,21 +1364,35 @@ mod tests {
         w.fake.context_fails.store(true, Ordering::SeqCst);
         let board = [issue("K-1", "indeterminate", "u2")];
         w.runner.observe(&board, w.deps());
-        w.runner.observe(&board, w.deps());
         assert_eq!(w.fake.context_calls.load(Ordering::SeqCst), 1);
         assert_eq!(w.state("K-1").unwrap().seen_updated.as_deref(), Some("u1"));
-        // Five minutes later it is asked again.
         w.fake.context_fails.store(false, Ordering::SeqCst);
-        let past = Instant::now().checked_sub(CONTEXT_BACKOFF).unwrap();
-        lock(&w.runner.inner)
-            .context_failed
-            .insert("K-1".into(), past);
         w.runner.observe(&board, w.deps());
         assert_eq!(w.fake.context_calls.load(Ordering::SeqCst), 2);
         let st = w.state("K-1").unwrap();
         assert!(st.outdated);
         assert_eq!(st.seen_updated.as_deref(), Some("u2"));
-        assert!(lock(&w.runner.inner).context_failed.is_empty());
+    }
+
+    #[test]
+    fn queue_changes_are_reported() {
+        let w = world(true);
+        let events = || w.fake.queue_events.load(Ordering::SeqCst);
+        w.runner.enqueue(w.fake.as_ref(), "K-1", false).unwrap();
+        w.runner.enqueue(w.fake.as_ref(), "K-2", false).unwrap();
+        assert_eq!(events(), 2);
+        // Already there, or already first: nothing moved.
+        w.runner.enqueue(w.fake.as_ref(), "K-1", false).unwrap();
+        w.runner.enqueue(w.fake.as_ref(), "K-1", true).unwrap();
+        assert_eq!(events(), 2);
+        w.runner.enqueue(w.fake.as_ref(), "K-2", true).unwrap();
+        assert_eq!(events(), 3);
+        w.runner.cancel(w.fake.as_ref(), "K-2").unwrap();
+        w.runner.cancel(w.fake.as_ref(), "K-2").unwrap();
+        assert_eq!(events(), 4);
+        w.runner.pump(w.deps());
+        assert_eq!(events(), 5);
+        wait_until("done", || w.status("K-1") == Some(Status::Done) && w.idle());
     }
 
     #[test]
@@ -1372,7 +1442,11 @@ mod tests {
         assert_eq!(st.seen_updated.as_deref(), Some("u2"));
         assert!(w.idle());
         assert!(w.fake.calls().is_empty());
-        assert!(w.runner.summaries()["K-1"].outdated);
+        let summaries = w
+            .runner
+            .summaries(&["K-1".into(), "K-2".into(), "..".into()]);
+        assert_eq!(summaries.len(), 1);
+        assert!(summaries["K-1"].outdated);
     }
 
     #[test]
@@ -1464,7 +1538,6 @@ mod tests {
             .observe(&[issue("K-1", "new", "2026-12-17T10:00")], w.deps());
         wait_until("done", || w.status("K-1") == Some(Status::Done) && w.idle());
         let st = w.state("K-1").unwrap();
-        assert_eq!(st.task_updated.as_deref(), Some("2026-12-17T10:00"));
         assert_eq!(st.seen_updated.as_deref(), Some("2026-12-17T10:00"));
     }
 

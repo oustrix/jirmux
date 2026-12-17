@@ -9,7 +9,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -104,14 +104,8 @@ fn safe_rule_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
-fn mcp_rules(server: &str, tools: &[&str]) -> impl Iterator<Item = String> {
-    let server = server.to_string();
-    tools
-        .iter()
-        .map(|t| t.to_string())
-        .collect::<Vec<_>>()
-        .into_iter()
-        .map(move |t| format!("mcp__{server}__{t}"))
+fn mcp_rules<'a>(server: &'a str, tools: &'a [&str]) -> impl Iterator<Item = String> + 'a {
+    tools.iter().map(move |t| format!("mcp__{server}__{t}"))
 }
 
 /// Arguments for `claude` (without the binary name). The prompt goes last,
@@ -291,15 +285,38 @@ pub fn parse_line(line: &str) -> Option<Event> {
     }
 }
 
+/// Why a run was cancelled. When it is cancelled more than once the
+/// later variant wins: a quit beats the user's Cancel, which beats the
+/// task leaving the board, which beats a re-run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum CancelReason {
+    /// A manual re-run replaces the run; its key waits in the queue.
+    Rerun = 1,
+    /// The task left the board.
+    Board,
+    /// The user pressed Cancel.
+    User,
+    /// The app quits.
+    Shutdown,
+}
+
 #[derive(Clone, Default)]
-pub struct Cancel(Arc<AtomicBool>);
+pub struct Cancel(Arc<AtomicU8>);
 
 impl Cancel {
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+    pub fn cancel(&self, reason: CancelReason) {
+        self.0.fetch_max(reason as u8, Ordering::SeqCst);
     }
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.load(Ordering::SeqCst) != 0
+    }
+    pub fn reason(&self) -> Option<CancelReason> {
+        use CancelReason::*;
+        let v = self.0.load(Ordering::SeqCst);
+        [Rerun, Board, User, Shutdown]
+            .into_iter()
+            .find(|r| *r as u8 == v)
     }
 }
 
@@ -330,21 +347,21 @@ fn script(bin: &Path, args: &[String], env: &BTreeMap<String, String>) -> String
 }
 
 /// How long the process may linger after the `result` event before its group is killed.
-const GRACE: Duration = Duration::from_secs(5);
+pub const GRACE: Duration = Duration::from_secs(5);
 
-/// Runs `claude` (absolute path `bin`) with `args`.
-#[allow(clippy::too_many_arguments)]
-pub fn run(
-    bin: &Path,
-    args: &[String],
-    cwd: &Path,
-    env: &BTreeMap<String, String>,
-    timeout: Duration,
-    log: &Path,
-    cancel: &Cancel,
-    on_event: impl FnMut(&Event),
-) -> Result<RunResult, String> {
-    run_checking(bin, args, cwd, env, timeout, GRACE, log, cancel, on_event)
+/// One `claude` run.
+pub struct RunSpec<'a> {
+    /// Absolute path of `claude`.
+    pub bin: &'a Path,
+    pub args: &'a [String],
+    pub cwd: &'a Path,
+    /// The user's variables, exported before `claude` starts.
+    pub env: &'a BTreeMap<String, String>,
+    pub timeout: Duration,
+    /// See `GRACE`.
+    pub grace: Duration,
+    /// Appended to.
+    pub log: &'a Path,
 }
 
 fn kill_group(pgid: i32) {
@@ -354,21 +371,23 @@ fn kill_group(pgid: i32) {
     }
 }
 
-/// Runs `bin` with `args` through a login zsh (the user's profile env),
-/// after checking that `bin` exists. The process leads its own group, which
-/// is killed as a whole: zsh, claude and the MCP servers it started.
-#[allow(clippy::too_many_arguments)]
-fn run_checking(
-    bin: &Path,
-    args: &[String],
-    cwd: &Path,
-    env: &BTreeMap<String, String>,
-    timeout: Duration,
-    grace: Duration,
-    log: &Path,
+/// Runs `spec.bin` with its args through a login zsh (the user's profile
+/// env), after checking that the binary exists. The process leads its own
+/// group, which is killed as a whole: zsh, claude and the MCP servers it started.
+pub fn run(
+    spec: &RunSpec,
     cancel: &Cancel,
     mut on_event: impl FnMut(&Event),
 ) -> Result<RunResult, String> {
+    let RunSpec {
+        bin,
+        args,
+        cwd,
+        env,
+        timeout,
+        grace,
+        log,
+    } = *spec;
     if !bin.is_file() {
         return Err(CLAUDE_NOT_FOUND.into());
     }
@@ -412,16 +431,11 @@ fn run_checking(
     let stderr = child.stderr.take();
     let (err_tx, err_rx) = mpsc::channel::<Option<String>>();
     std::thread::spawn(move || {
-        let mut buf = String::new();
+        let mut buf = Vec::new();
         if let Some(mut s) = stderr {
-            let _ = s.read_to_string(&mut buf);
+            let _ = s.read_to_end(&mut buf);
         }
-        let _ = err_tx.send(
-            buf.lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .map(|l| l.trim().to_string()),
-        );
+        let _ = err_tx.send(crate::code_index::last_line(&buf));
     });
 
     let deadline = Instant::now() + timeout;
@@ -644,6 +658,22 @@ mod tests {
         assert!(!path.exists());
     }
 
+    #[test]
+    fn strongest_cancel_reason_wins() {
+        let c = Cancel::default();
+        assert!(!c.is_cancelled() && c.reason().is_none());
+        c.cancel(CancelReason::Rerun);
+        c.cancel(CancelReason::Board);
+        assert_eq!(c.reason(), Some(CancelReason::Board));
+        c.cancel(CancelReason::User);
+        c.cancel(CancelReason::Board);
+        assert_eq!(c.reason(), Some(CancelReason::User));
+        c.cancel(CancelReason::Shutdown);
+        c.cancel(CancelReason::User);
+        assert_eq!(c.reason(), Some(CancelReason::Shutdown));
+        assert!(c.is_cancelled());
+    }
+
     const ASSISTANT: &str = r#"{"type":"assistant","message":{"usage":{"input_tokens":2,"cache_creation_input_tokens":4782,"cache_read_input_tokens":0,"output_tokens":9},"content":[]}}"#;
 
     #[test]
@@ -692,13 +722,14 @@ mod tests {
 
     struct Fixture {
         dir: tempfile::TempDir,
+        log: PathBuf,
     }
 
     impl Fixture {
         fn new() -> Self {
-            Self {
-                dir: tempfile::tempdir().unwrap(),
-            }
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("run.log");
+            Self { dir, log }
         }
         fn script(&self, body: &str) -> PathBuf {
             let path = self.dir.path().join("fake claude.sh");
@@ -707,7 +738,19 @@ mod tests {
             path
         }
         fn log(&self) -> PathBuf {
-            self.dir.path().join("run.log")
+            self.log.clone()
+        }
+        fn spec<'a>(&'a self, cmd: &'a Path, timeout: Duration, grace: Duration) -> RunSpec<'a> {
+            static NO_ENV: BTreeMap<String, String> = BTreeMap::new();
+            RunSpec {
+                bin: cmd,
+                args: &[],
+                cwd: self.dir.path(),
+                env: &NO_ENV,
+                timeout,
+                grace,
+                log: &self.log,
+            }
         }
         fn go(
             &self,
@@ -716,14 +759,8 @@ mod tests {
             cancel: &Cancel,
             events: &mut Vec<String>,
         ) -> Result<RunResult, String> {
-            run_checking(
-                cmd,
-                &[],
-                self.dir.path(),
-                &BTreeMap::new(),
-                timeout,
-                Duration::from_millis(300),
-                &self.log(),
+            run(
+                &self.spec(cmd, timeout, Duration::from_millis(300)),
                 cancel,
                 |e| {
                     events.push(match e {
@@ -821,18 +858,12 @@ mod tests {
         let f = Fixture::new();
         let cmd = f.script(&format!("echo '{RESULT}'\nsleep 600"));
         let cancel = Cancel::default();
-        let r = run_checking(
-            &cmd,
-            &[],
-            f.dir.path(),
-            &BTreeMap::new(),
-            Duration::from_secs(60),
-            Duration::from_millis(600),
-            &f.log(),
+        let r = run(
+            &f.spec(&cmd, Duration::from_secs(60), Duration::from_millis(600)),
             &cancel,
             |e| {
                 if matches!(e, Event::Result(_)) {
-                    cancel.cancel();
+                    cancel.cancel(CancelReason::User);
                 }
             },
         );
@@ -879,7 +910,7 @@ mod tests {
         let c2 = cancel.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
-            c2.cancel();
+            c2.cancel(CancelReason::User);
         });
         let start = Instant::now();
         let e = f
@@ -917,14 +948,13 @@ mod tests {
     #[test]
     fn runner_reports_missing_binary() {
         let f = Fixture::new();
-        let e = run_checking(
-            &f.dir.path().join("missing-claude"),
-            &[],
-            f.dir.path(),
-            &BTreeMap::new(),
-            Duration::from_secs(20),
-            Duration::from_millis(300),
-            &f.log(),
+        let missing = f.dir.path().join("missing-claude");
+        let e = run(
+            &f.spec(
+                &missing,
+                Duration::from_secs(20),
+                Duration::from_millis(300),
+            ),
             &Cancel::default(),
             |_| {},
         )

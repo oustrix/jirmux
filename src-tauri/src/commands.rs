@@ -1,6 +1,9 @@
-use crate::code_index::{self, CodeIndexStatus};
+use crate::analysis::agent::{self, Cancel, Event, RunResult};
+use crate::analysis::runner::{AnalysisSummary, AnalysisView, Deps, Env, Runner};
+use crate::analysis::store::{AnalysisState, Store};
+use crate::code_index::{self, CodeIndexStatus, IndexedProject};
 use crate::config::{self, Config, lock};
-use crate::jira::{Board, IssueDetails, JiraClient, JiraError};
+use crate::jira::{Board, IssueDetails, JiraClient, JiraError, TaskContext};
 use crate::launch;
 use crate::sessions::{self, SessionIndex, SessionMeta, WorktreeRoot};
 use crate::worktree::{self, Repo, WorktreePlan};
@@ -28,6 +31,7 @@ pub struct AppState {
     /// is released during the disk I/O.
     pub refresh: Mutex<()>,
     pub worktrees: WorktreeRoot,
+    pub analysis: Arc<Runner>,
 }
 
 impl AppState {
@@ -41,6 +45,10 @@ impl AppState {
             index: Mutex::new(SessionIndex::default()),
             refresh: Mutex::new(()),
             worktrees: WorktreeRoot::new(config::worktrees_root()),
+            analysis: Arc::new(Runner::new(
+                Store::new(config::analysis_root()),
+                config::worktrees_root(),
+            )),
         }
     }
 
@@ -54,6 +62,13 @@ impl AppState {
             indexing: Mutex::new(()),
             index: Mutex::new(SessionIndex::default()),
             refresh: Mutex::new(()),
+            analysis: Arc::new(Runner::new(
+                Store::new(
+                    std::env::temp_dir()
+                        .join(format!("jirmux-test-analysis-{}", uuid::Uuid::new_v4())),
+                ),
+                worktrees.clone(),
+            )),
             worktrees: WorktreeRoot::new(worktrees),
         }
     }
@@ -320,7 +335,7 @@ fn repo_from_path(repo_path: &str) -> Result<Repo, String> {
 }
 
 /// Folder name only: no separators, no `.`/`..`.
-fn safe_component(s: &str) -> Result<(), String> {
+pub(crate) fn safe_component(s: &str) -> Result<(), String> {
     if s.is_empty() || s == "." || s == ".." || s.contains('/') || s.contains('\\') {
         return Err(format!("invalid name: {s}"));
     }
@@ -678,11 +693,57 @@ pub async fn set_status_order(
 }
 
 #[tauri::command]
-pub async fn get_board(state: Shared<'_>) -> Result<Board, CmdError> {
+pub async fn get_board(app: AppHandle, state: Shared<'_>) -> Result<Board, CmdError> {
     let client = jira_client(&state).await?;
     let mut board = client.fetch_board().await?;
     board.status_order = lock(&state.config).status_order.clone();
+    let issues = board.issues.clone();
+    let st = state.inner().clone();
+    // In the background: the board answers without waiting for Jira lookups.
+    tauri::async_runtime::spawn_blocking(move || {
+        st.analysis.observe(&issues, analysis_deps(app, st.clone()));
+    });
     Ok(board)
+}
+
+#[tauri::command]
+pub async fn get_analysis_states(
+    state: Shared<'_>,
+) -> Result<HashMap<String, AnalysisSummary>, CmdError> {
+    let st = state.inner().clone();
+    blocking(move || Ok(st.analysis.summaries())).await
+}
+
+#[tauri::command]
+pub async fn get_analysis(state: Shared<'_>, key: String) -> Result<AnalysisView, CmdError> {
+    let st = state.inner().clone();
+    blocking(move || Ok(st.analysis.view(&key)?)).await
+}
+
+#[tauri::command]
+pub async fn run_analysis(app: AppHandle, state: Shared<'_>, key: String) -> Result<(), CmdError> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let deps = analysis_deps(app, st.clone());
+        st.analysis.rerun(deps.as_ref(), &key)?;
+        st.analysis.pump(deps);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn cancel_analysis(
+    app: AppHandle,
+    state: Shared<'_>,
+    key: String,
+) -> Result<(), CmdError> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let deps = analysis_deps(app, st.clone());
+        Ok(st.analysis.cancel(deps.as_ref(), &key)?)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -861,6 +922,69 @@ fn open_external(app: &AppHandle, url: String) -> Result<(), CmdError> {
         .opener()
         .open_url(url, None::<&str>)
         .map_err(|e| e.to_string())?)
+}
+
+// ---- task analysis ----
+
+/// The analysis runner's view of the app: config, Jira, `claude`, events.
+struct AppEnv {
+    app: AppHandle,
+    state: Arc<AppState>,
+}
+
+pub fn analysis_deps(app: AppHandle, state: Arc<AppState>) -> Deps {
+    Arc::new(AppEnv { app, state })
+}
+
+impl Env for AppEnv {
+    fn config(&self) -> Config {
+        lock(&self.state.config).clone()
+    }
+
+    fn context(&self, key: &str) -> Result<TaskContext, String> {
+        tauri::async_runtime::block_on(async {
+            let client = jira_client(&self.state).await.map_err(|e| e.message)?;
+            client
+                .fetch_task_context(key)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn emit(&self, state: &AnalysisState) {
+        let _ = self.app.emit("analysis-progress", state);
+    }
+
+    fn run_claude(
+        &self,
+        args: &[String],
+        cwd: &Path,
+        timeout: std::time::Duration,
+        log: &Path,
+        cancel: &Cancel,
+        on_event: &mut dyn FnMut(&Event),
+    ) -> Result<RunResult, String> {
+        let env = self.config().agent_env;
+        agent::run(
+            &agent::shell_cmd(args),
+            cwd,
+            &env,
+            timeout,
+            log,
+            cancel,
+            on_event,
+        )
+    }
+
+    fn index(&self) -> Vec<IndexedProject> {
+        code_index::find_binary(&config::augmented_path(), &config::home_dir())
+            .and_then(|bin| code_index::indexed_projects(&bin).ok())
+            .unwrap_or_default()
+    }
+
+    fn claude_json(&self) -> String {
+        std::fs::read_to_string(config::home_dir().join(".claude.json")).unwrap_or_default()
+    }
 }
 
 // ---- background indexing ----

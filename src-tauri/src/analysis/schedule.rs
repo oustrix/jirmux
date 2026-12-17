@@ -4,8 +4,6 @@ use sha2::{Digest, Sha256};
 
 use super::store::{AnalysisState, Status};
 
-// Consumed by the runner (Task 7).
-#[allow(dead_code)]
 pub fn task_hash(summary: &str, description: &str) -> String {
     let mut h = Sha256::new();
     h.update(summary.as_bytes());
@@ -14,7 +12,6 @@ pub fn task_hash(summary: &str, description: &str) -> String {
     format!("{:x}", h.finalize())
 }
 
-#[allow(dead_code)]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Seen {
     Nothing,
@@ -26,7 +23,6 @@ fn active(s: &AnalysisState) -> bool {
     matches!(s.status, Status::Queued | Status::Running)
 }
 
-#[allow(dead_code)]
 pub fn on_board(state: Option<&AnalysisState>, status_category: &str, updated: &str) -> Seen {
     let Some(st) = state else {
         return if status_category == "done" {
@@ -43,7 +39,6 @@ pub fn on_board(state: Option<&AnalysisState>, status_category: &str, updated: &
 }
 
 /// Only mutates the state; the caller saves it and then asks `due`.
-#[allow(dead_code)]
 pub fn on_hash(
     state: &mut AnalysisState,
     status_category: &str,
@@ -68,7 +63,6 @@ pub fn on_hash(
     }
 }
 
-#[allow(dead_code)]
 pub fn due(state: &AnalysisState, now: i64, debounce_min: u64) -> bool {
     let Some(since) = state.pending_since else {
         return false;

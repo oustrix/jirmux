@@ -87,8 +87,6 @@ const CBM_DENY: [&str; 4] = [
     "ingest_traces",
 ];
 
-// Consumed by the runner (Task 7).
-#[allow(dead_code)]
 pub enum Step {
     /// Step 1: cheap model picks repositories, structured output.
     Select { model: String, schema: String },
@@ -118,7 +116,6 @@ fn mcp_rules(server: &str, tools: &[&str]) -> impl Iterator<Item = String> {
 
 /// Arguments for `claude` (without the binary name). The prompt goes last,
 /// after `--`, so the variadic tool-list flags cannot swallow it.
-#[allow(dead_code)]
 pub fn claude_args(
     step: &Step,
     max_turns: u32,
@@ -179,7 +176,6 @@ pub fn claude_args(
 /// Builds the MCP config from `~/.claude.json` contents: the code graph server
 /// (update check disabled) and the Jira server, whichever exist.
 /// Returns `(json, has_codebase_memory, has_jira)`.
-#[allow(dead_code)]
 pub fn mcp_config_json(claude_json: &str, jira_server: &str) -> (String, bool, bool) {
     let parsed: serde_json::Value = serde_json::from_str(claude_json).unwrap_or_default();
     let servers = parsed.get("mcpServers");
@@ -212,11 +208,9 @@ pub fn mcp_config_json(claude_json: &str, jira_server: &str) -> (String, bool, b
 }
 
 /// Temporary file removed on drop; entries may carry secrets, hence `0600`.
-#[allow(dead_code)]
 pub struct TempFile(PathBuf);
 
 impl TempFile {
-    #[allow(dead_code)]
     pub fn path(&self) -> &Path {
         &self.0
     }
@@ -228,7 +222,6 @@ impl Drop for TempFile {
     }
 }
 
-#[allow(dead_code)]
 pub fn write_temp_mcp_config(json: &str) -> std::io::Result<TempFile> {
     let path = std::env::temp_dir().join(format!("jirmux-mcp-{}.json", uuid::Uuid::new_v4()));
     let mut f = OpenOptions::new()
@@ -266,7 +259,6 @@ fn usage(v: &serde_json::Value) -> (u64, u64) {
     )
 }
 
-#[allow(dead_code)]
 pub fn parse_line(line: &str) -> Option<Event> {
     let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
     match v.get("type")?.as_str()? {
@@ -303,7 +295,6 @@ pub fn parse_line(line: &str) -> Option<Event> {
 pub struct Cancel(Arc<AtomicBool>);
 
 impl Cancel {
-    #[allow(dead_code)]
     pub fn cancel(&self) {
         self.0.store(true, Ordering::SeqCst);
     }
@@ -313,7 +304,6 @@ impl Cancel {
 }
 
 /// `claude` followed by the quoted arguments.
-#[allow(dead_code)]
 pub fn shell_cmd(args: &[String]) -> String {
     let mut s = String::from("claude");
     for a in args {
@@ -326,7 +316,6 @@ pub fn shell_cmd(args: &[String]) -> String {
 /// How long the process may linger after the `result` event before its group is killed.
 const GRACE: Duration = Duration::from_secs(5);
 
-#[allow(dead_code)]
 pub fn run(
     shell_cmd: &str,
     cwd: &Path,

@@ -70,13 +70,10 @@ pub struct AnalysisState {
     pub select_notes: Option<String>,
 }
 
-// Consumed by the runner (Task 7).
-#[allow(dead_code)]
 pub struct Store {
     root: PathBuf,
 }
 
-#[allow(dead_code)]
 impl Store {
     pub fn new(root: PathBuf) -> Self {
         Self { root }
@@ -113,6 +110,10 @@ impl Store {
 
     pub fn read_result(&self, key: &str) -> Option<String> {
         std::fs::read_to_string(self.path(key, "md")).ok()
+    }
+
+    pub fn has_result(&self, key: &str) -> bool {
+        self.path(key, "md").is_file()
     }
 
     pub fn log_path(&self, key: &str) -> PathBuf {

@@ -11,6 +11,7 @@ pub mod worktree;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let state = std::sync::Arc::new(commands::AppState::load());
+    let runner = state.analysis.clone();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -20,6 +21,8 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let st = state.clone();
+            st.analysis
+                .startup(commands::analysis_deps(handle.clone(), st.clone()).as_ref());
             std::thread::spawn(move || {
                 commands::refresh_index(&handle, &st);
                 commands::start_watcher(handle, st);
@@ -58,7 +61,16 @@ pub fn run() {
             commands::resume_session,
             commands::open_in_jira,
             commands::open_url,
+            commands::get_analysis_states,
+            commands::get_analysis,
+            commands::run_analysis,
+            commands::cancel_analysis,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(move |_, event| {
+            if let tauri::RunEvent::Exit = event {
+                runner.shutdown();
+            }
+        });
 }

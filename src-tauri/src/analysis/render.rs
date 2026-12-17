@@ -7,8 +7,6 @@ use pulldown_cmark::{Options, Parser, html};
 
 /// Sanitizing is the security boundary: no scripts, no images, links only
 /// `http`, `https` and `mailto`; relative links are dropped.
-// Consumed by `get_analysis` (Task 7).
-#[allow(dead_code)]
 pub fn to_html(md: &str) -> String {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;

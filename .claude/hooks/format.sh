@@ -1,5 +1,5 @@
 #!/bin/sh
-# PostToolUse(Write|Edit): форматирует изменённый файл тем же инструментом, что проверяет CI.
+# PostToolUse(Write|Edit): formats the changed file with the same tool CI checks it with.
 f="$(jq -r '.tool_response.filePath // .tool_input.file_path // empty')"
 [ -n "$f" ] && [ -f "$f" ] || exit 0
 cd "${CLAUDE_PROJECT_DIR:-.}" || exit 0

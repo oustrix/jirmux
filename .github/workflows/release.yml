@@ -11,7 +11,7 @@ jobs:
   release:
     runs-on: macos-latest
     steps:
-      # actions/checkout всегда создаёт SHA-1-репозиторий, а этот репозиторий в SHA-256
+      # actions/checkout always creates a SHA-1 repository, while this repository is SHA-256
       - name: Checkout (SHA-256)
         run: |
           git init -q --object-format=sha256 .
@@ -36,13 +36,13 @@ jobs:
             exit 1
           fi
       - run: npm ci
-      # Черновик создаём сами от уже запушенного тега, без target_commitish:
-      # tauri-action передаёт GITHUB_SHA (64-символьный SHA-256), и API отвечает
-      # "Resource not accessible by integration". Черновик держим до конца загрузки,
-      # чтобы releases/latest/download/latest.json не отдавал 404.
-      # Список изменений: заголовки коммитов от прошлого опубликованного релиза
-      # (черновики releases/latest не отдаёт) до тега, без коммита "release vX.Y.Z".
-      # История берётся через compare API: локальный checkout неглубокий.
+      # We create the draft ourselves from the already pushed tag, without target_commitish:
+      # tauri-action passes GITHUB_SHA (a 64-character SHA-256), and the API responds
+      # "Resource not accessible by integration". The draft is kept until the upload finishes
+      # so that releases/latest/download/latest.json does not return 404.
+      # Changelog: commit subjects from the previous published release
+      # (releases/latest does not return drafts) up to the tag, without the "release vX.Y.Z" commit.
+      # History comes from the compare API: the local checkout is shallow.
       - name: Create draft release
         id: draft
         env:

@@ -1,39 +1,40 @@
-# jirmux — заметки для агентов
+# jirmux — notes for agents
 
-Десктоп-приложение для macOS (Tauri 2): канбан задач активного спринта Jira, у каждой задачи свои git worktree и сессии Claude Code в них.
+A macOS desktop app (Tauri 2): a kanban of the active Jira sprint's tasks; each task has its own git worktrees and Claude Code sessions in them.
 
-## Команды
+## Commands
 
-- `export PATH="$HOME/.cargo/bin:$PATH"`: в неинтерактивных шеллах cargo может не оказаться в PATH
-- `npm run check`: все проверки разом, как в CI; перед коммитом должен проходить чисто
-- `npm test`: фронтенд-тесты (vitest + jsdom)
-- `npm run lint` / `npm run format`: Biome (линт и форматирование фронтенда); `src/bindings` и `src-tauri` он не трогает
-- `npm run build`: проверка типов и сборка фронтенда
-- `npm run check:rust`: бэкенд (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`)
-- `npm run tauri dev`: запуск в окне, `npm run tauri build` собирает `src-tauri/target/release/bundle/macos/jirmux.app`
+- `export PATH="$HOME/.cargo/bin:$PATH"`: cargo may be missing from PATH in non-interactive shells
+- `npm run check`: all checks at once, as in CI; must pass cleanly before a commit
+- `npm test`: frontend tests (vitest + jsdom)
+- `npm run lint` / `npm run format`: Biome (frontend lint and formatting); it leaves `src/bindings` and `src-tauri` alone
+- `npm run build`: type check and frontend build
+- `npm run check:rust`: backend (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`)
+- `npm run tauri dev`: run in a window; `npm run tauri build` builds `src-tauri/target/release/bundle/macos/jirmux.app`
 
-## Инструменты
-- Версии Rust и Node зафиксированы в `rust-toolchain.toml` и `.nvmrc`
-- `.claude/settings.json`: хук после Edit/Write форматирует файл (`rustfmt` для `.rs`, Biome для фронтенда) и разрешения на команды проверок
+## Tooling
+- Rust and Node versions are pinned in `rust-toolchain.toml` and `.nvmrc`
+- `.claude/settings.json`: a hook after Edit/Write formats the file (`rustfmt` for `.rs`, Biome for the frontend) and permissions for the check commands
 
-## Устройство
+## Layout
 
-- `src-tauri/src`: `config` (конфиг, Keychain, `home_dir`, `augmented_path`, `lock`), `jira` (только чтение, доска и детали задачи), `description` (очистка HTML описания из Jira через `ammonia`), `sessions` (индекс `~/.claude/projects`), `code_index` (проверка codebase-memory-mcp и индекса репозиториев корня), `worktree`, `launch` (запуск через `rex run`), `analysis` (анализ задачи через headless `claude -p`, файлы `~/.jirmux/analysis/<KEY>.{md,json,log}`; вкладка Analysis, события `analysis-progress` (состояние задачи) и `analysis-queue` (очередь сдвинулась)), `commands` (тонкие Tauri-команды, логика вынесена в обычные функции)
-- `src`: `api.ts` — единственное место, где вызывается `invoke`; ошибки приходят как `ApiError {code, message, detail?}`, коды: `not_configured`, `plan_changed`, `auth`, `tls`, `reserved_var` (в `detail` имя переменной), `error`
-- DTO сериализуются в snake_case; TS-типы для них генерирует ts-rs (`#[derive(TS)] #[ts(export)]`) в `src/bindings` при `cargo test`, руками их не писать и не править; новые DTO тоже помечать `TS`, `i64`/`u64` — через `#[ts(type = "number")]`; аргументы команд в JS пишутся в camelCase
-- Корень репозиториев один (`Config.repo_root`), значения по умолчанию нет
-- Связь задачи и сессии определяется только по cwd внутри `~/.jirmux/worktrees/<KEY>/<repo>`; ветка называется ровно `<KEY>`
+- `src-tauri/src`: `config` (config, Keychain, `home_dir`, `augmented_path`, `lock`), `jira` (read-only: the board and task details), `description` (cleaning Jira description HTML with `ammonia`), `sessions` (index of `~/.claude/projects`), `code_index` (checks of codebase-memory-mcp and of the root's repository index), `worktree`, `launch` (launching through `rex run`), `analysis` (task analysis via headless `claude -p`, files `~/.jirmux/analysis/<KEY>.{md,json,log}`; the Analysis tab, events `analysis-progress` (a task's state) and `analysis-queue` (the queue moved)), `commands` (thin Tauri commands, the logic lives in plain functions)
+- `src`: `api.ts` is the only place that calls `invoke`; errors arrive as `ApiError {code, message, detail?}`, codes: `not_configured`, `plan_changed`, `auth`, `tls`, `reserved_var` (`detail` holds the variable name), `error`
+- DTOs serialize in snake_case; ts-rs generates their TS types (`#[derive(TS)] #[ts(export)]`) into `src/bindings` during `cargo test`, never write or edit them by hand; mark new DTOs with `TS` too, `i64`/`u64` via `#[ts(type = "number")]`; command arguments are camelCase in JS
+- There is one repository root (`Config.repo_root`), with no default
+- A task and a session are linked only by a cwd inside `~/.jirmux/worktrees/<KEY>/<repo>`; the branch is named exactly `<KEY>`
 
-## Запреты
+## Rules
 
-- Jira только на чтение: `GET /rest/api/2/search`, `/rest/api/2/field` и картинки из описания задачи с хоста Jira (`JiraClient::render_description`)
-- В продакшен-коде из git только `worktree list --porcelain`, `worktree add`, `rev-parse`, `show-ref`, `symbolic-ref`; в тестовых фикстурах можно любые команды
-- Конфиги Claude Code (`~/.claude.json`, `~/.claude/settings.json`, `~/.claude/skills`, `~/.claude/agents`) только читаются (из `~/.claude.json` собирается `--mcp-config` для анализа: временный файл `0600`, удаляется после запуска); из `codebase-memory-mcp` только `--version`, `daemon status`, `cli list_projects`, `cli index_repository`, всегда с `CBM_DISABLE_UPDATE_CHECK=1`; `install` jirmux не запускает
-- Анализ (headless `claude -p`) только читает. Граница безопасности: всё, чего нет в белом списке `--allowedTools`, отклоняет `--permission-mode dontAsk`; `--disallowedTools` добавляет явные запреты (инструменты записи Jira/Confluence, инструменты записи codebase-memory-mcp, `Bash(git * --output*)`). Флаги `--no-session-persistence --strict-mcp-config --setting-sources "" --settings '{"disableAllHooks":true}'` (никакие настройки пользователя, проекта и локальные не расширяют права), `--tools` без Write/Edit; Bash только на шаге 2 и только `git -C <repo> {log,show,blame,diff,ls-files,rev-parse} *`, git агента не пишет `.git/index` чекаута пользователя: `GIT_OPTIONAL_LOCKS=0` не даёт `git status` брать `index.lock` и обновлять индекс, `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.autoRefreshIndex GIT_CONFIG_VALUE_0=false` не даёт `git diff` его обновлять и перезаписывать (экспортируются после переменных пользователя); MCP (codebase-memory, Jira) только чтение. `claude` запускается по абсолютному пути, найденному как `rex` (`launch::find_claude`: `augmented_path()`, `~/.local/bin`, `~/.claude/local`, новейшая версия Node в `~/.nvm`), его каталог добавляется в начало PATH
-- Результат анализа пишет только jirmux (`~/.jirmux/analysis`, каталог `0700`, файлы `0600`), агент файлы не создаёт; Jira по-прежнему только на чтение
-- Токен хранится только в Keychain (service `jirmux`, account `jira-token`), никогда в файле
-- Worktree создаётся только после подтверждения пользователя; бэкенд перепланирует и отказывает (`plan_changed`), если план не совпадает с подтверждённым
-- Для git-подпроцессов и поиска `rex` использовать `config::augmented_path()`: при запуске из Finder PATH минимальный
-- Строки в интерфейсе (и тексты ошибок бэкенда, которые в нём показываются) на английском
-- CSP задана в `tauri.conf.json` (`app.security.csp`); внешние ресурсы во фронтенде не подключать
-- Релизы и обновления: `tauri-plugin-updater`, endpoint `releases/latest/download/latest.json`, pubkey в `plugins.updater.pubkey`; релиз делает `scripts/release.sh X.Y.Z` (правит версии, коммит, тег, не пушит), сборку по тегу `v*` делает `.github/workflows/release.yml`; из фронтенда плагины вызываются только через `src/updater.ts` и `src/dialog.ts`
+- Jira is read-only: `GET /rest/api/2/search`, `/rest/api/2/field` and images from the task description on the Jira host (`JiraClient::render_description`)
+- Production code runs only these git commands: `worktree list --porcelain`, `worktree add`, `rev-parse`, `show-ref`, `symbolic-ref`; test fixtures may run any
+- Claude Code configs (`~/.claude.json`, `~/.claude/settings.json`, `~/.claude/skills`, `~/.claude/agents`) are only read (`~/.claude.json` is the source of the analysis's `--mcp-config`: a temporary `0600` file, deleted after the launch); from `codebase-memory-mcp` only `--version`, `daemon status`, `cli list_projects`, `cli index_repository`, always with `CBM_DISABLE_UPDATE_CHECK=1`; jirmux never runs `install`
+- The analysis (headless `claude -p`) only reads. The security boundary: `--permission-mode dontAsk` rejects everything not on the `--allowedTools` whitelist; `--disallowedTools` adds explicit bans (Jira/Confluence write tools, codebase-memory-mcp write tools, `Bash(git * --output*)`). Flags `--no-session-persistence --strict-mcp-config --setting-sources "" --settings '{"disableAllHooks":true}'` (no user, project or local settings widen the permissions), `--tools` without Write/Edit; Bash only in step 2 and only `git -C <repo> {log,show,blame,diff,ls-files,rev-parse} *`; the agent's git never writes the user checkout's `.git/index`: `GIT_OPTIONAL_LOCKS=0` keeps `git status` from taking `index.lock` and refreshing the index, `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.autoRefreshIndex GIT_CONFIG_VALUE_0=false` keeps `git diff` from refreshing and rewriting it (exported after the user's variables); MCP (codebase-memory, Jira) read-only. `claude` is launched by the absolute path found the way `rex` is (`launch::find_claude`: `augmented_path()`, `~/.local/bin`, `~/.claude/local`, the newest Node version in `~/.nvm`), and its directory is prepended to PATH
+- Only jirmux writes the analysis result (`~/.jirmux/analysis`, directory `0700`, files `0600`); the agent creates no files; Jira stays read-only
+- The token is stored only in the Keychain (service `jirmux`, account `jira-token`), never in a file
+- A worktree is created only after the user confirms; the backend re-plans and refuses (`plan_changed`) if the plan differs from the confirmed one
+- Use `config::augmented_path()` for git subprocesses and for finding `rex`: launched from Finder, PATH is minimal
+- Strings in the UI (and backend error texts shown in it) are in English
+- The CSP is set in `tauri.conf.json` (`app.security.csp`); do not load external resources in the frontend
+- Releases and updates: `tauri-plugin-updater`, endpoint `releases/latest/download/latest.json`, pubkey in `plugins.updater.pubkey`; `scripts/release.sh X.Y.Z` makes a release (bumps versions, commits, tags, does not push), `.github/workflows/release.yml` builds on a `v*` tag; the frontend calls plugins only through `src/updater.ts` and `src/dialog.ts`
+- Code, comments, docs and commit messages are in English

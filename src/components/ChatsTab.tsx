@@ -104,6 +104,8 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
+      // It is for the dialog on top.
+      if (document.querySelector("dialog[open]")) return;
       if (pending) setPending(null);
       else if (picking) setPicking(false);
       else

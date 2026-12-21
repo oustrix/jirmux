@@ -13,10 +13,13 @@ use std::path::PathBuf;
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// How long output may still arrive after the process is gone.
 const DRAIN: Duration = Duration::from_millis(500);
+/// How long `claude` may take to end by itself.
+const TERM_GRACE: Duration = Duration::from_secs(1);
 
 pub struct ChatSpec {
     /// Absolute path of `claude`.
@@ -62,9 +65,10 @@ fn of_terminal(name: &str) -> bool {
 }
 
 pub struct ChatProcess {
-    stdin: Mutex<ChildStdin>,
+    stdin: Arc<Mutex<ChildStdin>>,
     pid: u32,
     exited: Arc<AtomicBool>,
+    ending: AtomicBool,
 }
 
 impl ChatProcess {
@@ -125,9 +129,10 @@ impl ChatProcess {
             on_exit(err_rx.recv_timeout(DRAIN).ok().flatten());
         });
         Ok(ChatProcess {
-            stdin: Mutex::new(stdin),
+            stdin: Arc::new(Mutex::new(stdin)),
             pid,
             exited,
+            ending: AtomicBool::new(false),
         })
     }
 
@@ -142,16 +147,42 @@ impl ChatProcess {
             .map_err(|e| format!("claude does not take messages: {e}"))
     }
 
-    pub fn kill(&self) {
-        if !self.exited.load(Ordering::SeqCst) {
-            kill_group(self.pid as i32);
-        }
+    /// Ends `claude` and everything it started. It is asked first: then it
+    /// ends its commands itself. The rest is killed `TERM_GRACE` later, with
+    /// the commands that lead groups of their own. Does not wait; join the
+    /// handle for that.
+    pub fn end(&self) -> JoinHandle<()> {
+        let again = self.ending.swap(true, Ordering::SeqCst);
+        let (pid, exited) = (self.pid as i32, self.exited.clone());
+        // Kept open for now: `claude` may exit when it closes, and its commands
+        // can be found only while it lives.
+        let stdin = self.stdin.clone();
+        std::thread::spawn(move || {
+            if again || exited.load(Ordering::SeqCst) {
+                return;
+            }
+            let groups = proc::descendant_groups(pid);
+            drop(stdin);
+            // SAFETY: plain signal syscall. The process is a child of ours that
+            // was not reaped yet, so the pid is still its own.
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + TERM_GRACE;
+            while !exited.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if !exited.load(Ordering::SeqCst) {
+                kill_group(pid);
+            }
+            groups.into_iter().for_each(kill_group);
+        })
     }
 }
 
 impl Drop for ChatProcess {
     fn drop(&mut self) {
-        self.kill();
+        self.end();
     }
 }
 
@@ -327,7 +358,7 @@ read -r line; printf '{"got":%s}\n' "$line""#,
         let bin = fake_claude(d.path(), r#"sleep 60 & printf '{"child":%s}\n' $!; wait"#);
         let (p, lines, exit) = start(&spec(bin, d.path()));
         let child = lines.recv_timeout(WAIT).unwrap()["child"].as_i64().unwrap() as i32;
-        p.kill();
+        p.end().join().unwrap();
         exit.recv_timeout(WAIT).unwrap();
         let gone = (0..100).any(|_| {
             std::thread::sleep(Duration::from_millis(20));

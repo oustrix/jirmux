@@ -82,7 +82,8 @@ The stage ships in two parts, each with its own design doc, review and merge.
 - [x] Stop interrupts the turn
 - [x] The agent keeps working when the user goes to the board or another task
 - [x] Quitting while an agent works asks for confirmation; an interrupted chat
-      can be continued
+      can be continued. Known gap: Quit in the Dock's menu does not ask (it
+      goes past the app's menu); the chat is still stopped properly
 - [x] A chat that is still open elsewhere (Rex) is marked as such; continuing it
       asks for confirmation first
 - [x] Clear errors: `claude` not found, not logged in, usage limit, process died
@@ -115,7 +116,7 @@ The stage ships in two parts, each with its own design doc, review and merge.
   updates.
 - Opening a chat only reads its history; `claude` starts with the first message.
 - Escape in a chat closes a menu or moves the focus back to the chat list. It never stops
-  the agent (only Stop does) and does not jump to the board, as it does today.
+  the agent (only Stop does) and does not jump to the board.
 
 Done when (both parts): a task can be taken from discussion to reviewed commits
 without opening Rex, apart from viewing the whole diff and pushing.
@@ -139,7 +140,7 @@ It is always clear which task needs attention.
 - [ ] Several chats run in parallel, in one task and across tasks
 - [ ] Chat states: working, needs you (permission, question, plan), finished,
       failed
-- [ ] The state is shown on the board card, in the Sessions tab and in the chat
+- [ ] The state is shown on the board card, in the Chats tab and in the chat
 - [ ] macOS notifications for "needs you" and "finished"; a click opens the chat
 - [ ] Quick switching between active chats
 - [ ] An app update does not restart jirmux while an agent works
@@ -155,7 +156,7 @@ The code is reviewed in jirmux; revdiff is not needed.
 ```
 ┌ Description │ api-gateway ▾   Whole branch ▾     3 files  +48 −9 ┐
 │ Analysis    │ ┌──────────────┬───────────────────────────────────┐ │
-│ Sessions 2  │ │ handler.go   │ 41    if q == nil {               │ │
+│ Chats 2     │ │ handler.go   │ 41    if q == nil {               │ │
 │ Diff        │ │ quota.go     │ 41  + if q == nil || q.Limit == 0 │ │
 │             │ │ quota_test.go│     ┌───────────────────────────┐ │ │
 │             │ │              │     │ Why is 0 not "unlimited"? │ │ │

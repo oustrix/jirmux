@@ -170,7 +170,7 @@ export default function AgentSection({
       <Row
         id="agent.env"
         label="Environment variables"
-        hint="Applied to new and resumed agent sessions. Values are used literally ($VAR is not expanded) and stored in plain text."
+        hint="Applied when a chat or a task analysis starts. Values are used literally ($VAR is not expanded) and stored in plain text."
         highlight={highlight}
       >
         <div className="st-env">

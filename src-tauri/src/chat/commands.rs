@@ -78,7 +78,6 @@ impl Host for AppHost {
         Some(Known {
             key: self.state.worktrees.task_key(&meta.cwd)?,
             cwd: meta.cwd.clone(),
-            mode: meta.mode.clone(),
         })
     }
 
@@ -165,7 +164,7 @@ fn check_elsewhere(open: &HashMap<String, Elsewhere>, id: &str) -> Result<(), Cm
 
 fn elsewhere(m: &Manager) -> HashMap<String, Elsewhere> {
     launch::find_claude()
-        .map(|bin| agents::others(&bin, &m.pids()))
+        .map(|bin| agents::others(&bin, || m.pids()))
         .unwrap_or_default()
 }
 
@@ -318,6 +317,7 @@ pub async fn open_chat_in_rex(
 ) -> Result<(), CmdError> {
     let (st, m) = (state.inner().clone(), chats.manager.clone());
     blocking(move || {
+        safe_component(&issue.key)?;
         refresh_index(&app, &st);
         if m.is_running(&id) && !anyway {
             return Err(CmdError::new("running", "This chat is running in jirmux"));

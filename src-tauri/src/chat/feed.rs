@@ -136,7 +136,17 @@ struct Growing {
     sent: Option<Instant>,
 }
 
+/// The permission modes a transcript records, as Claude Code spells them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Modes {
+    /// The last one and where its record ends, in bytes.
+    pub last: Option<(String, u64)>,
+    /// The last one that is not Plan: what a plan was made from.
+    pub before_plan: Option<String>,
+}
+
 pub struct Feed {
+    pub modes: Modes,
     /// Paths inside it are shown relative.
     base: PathBuf,
     items: Vec<Item>,
@@ -235,6 +245,7 @@ fn cut(mut s: String) -> String {
 impl Feed {
     pub fn new(base: &Path) -> Self {
         Feed {
+            modes: Modes::default(),
             base: base.to_path_buf(),
             items: Vec::new(),
             index: HashMap::new(),
@@ -245,24 +256,26 @@ impl Feed {
         }
     }
 
-    pub fn from_transcript(reader: impl BufRead, base: &Path) -> Self {
-        let mut feed = Feed::new(base);
-        feed.read(reader);
-        feed
-    }
-
-    /// Takes in the complete lines of a transcript, or of what was appended
-    /// to it. Returns their length in bytes.
-    pub fn read(&mut self, mut reader: impl BufRead) -> u64 {
+    /// Takes in the complete lines of a transcript from byte `from` on, where
+    /// `reader` stands. Returns where they end.
+    pub fn read(&mut self, mut reader: impl BufRead, from: u64) -> u64 {
         let now = Instant::now();
-        let mut done = 0;
+        let mut done = from;
         let mut line = Vec::new();
         while let Ok(n) = reader.read_until(b'\n', &mut line) {
             if line.last() != Some(&b'\n') {
                 break;
             }
             done += n as u64;
-            if let Ok(v) = serde_json::from_slice(&line) {
+            if let Ok(v) = serde_json::from_slice::<Value>(&line) {
+                if let Some(mode) = str_of(&v, "permissionMode")
+                    && !flag(&v, "isSidechain")
+                {
+                    self.modes.last = Some((mode.into(), done));
+                    if mode != "plan" {
+                        self.modes.before_plan = Some(mode.into());
+                    }
+                }
                 self.apply(&v, now);
             }
             line.clear();
@@ -539,13 +552,15 @@ impl Feed {
             (Some(Item::Request { request, .. }), _) => (tool_use_id.into(), request.clone()),
             (_, Some(request)) => (tool_use_id.into(), request),
             _ => {
-                let known = ["file_path", "notebook_path", "command"]
-                    .iter()
-                    .any(|k| input.get(k).is_some());
-                let detail = match self.detail(input) {
-                    Some(d) if known => d,
-                    _ => serde_json::to_string_pretty(input).unwrap_or_default(),
+                // The short form only where it says it all: any other tool may
+                // have arguments the user must see before allowing it.
+                let detail = match tool {
+                    "Bash" => str_of(input, "command").map(String::from),
+                    "Read" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => self.detail(input),
+                    _ => None,
                 };
+                let detail = detail
+                    .unwrap_or_else(|| serde_json::to_string_pretty(input).unwrap_or_default());
                 let request = Request::Permission {
                     tool: tool.to_string(),
                     detail,
@@ -690,7 +705,8 @@ mod tests {
         ]);
         assert_eq!(f.items(), &[]);
         let raw = b"not json\n{\"type\":\"user\",\"uuid\":\"u\",\"message\":{\"content\":\"hi\"}}\n{\"type\":\"us";
-        let f = Feed::from_transcript(&raw[..], Path::new("/w"));
+        let mut f = feed();
+        f.read(&raw[..], 0);
         assert_eq!(f.items().len(), 1);
     }
 
@@ -698,9 +714,9 @@ mod tests {
     fn reads_on_from_a_half_written_line() {
         let all = b"{\"type\":\"user\",\"uuid\":\"a\",\"message\":{\"content\":\"1\"}}\n{\"type\":\"user\",\"uuid\":\"b\",\"message\":{\"content\":\"2\"}}\n";
         let mut f = feed();
-        let done = f.read(&all[..80]) as usize;
+        let done = f.read(&all[..80], 0) as usize;
         assert_eq!((f.items().len(), all[done - 1]), (1, b'\n'));
-        assert_eq!(f.read(&all[done..]) as usize, all.len() - done);
+        assert_eq!(f.read(&all[done..], done as u64) as usize, all.len());
         assert_eq!(f.items().len(), 2);
     }
 
@@ -950,5 +966,40 @@ mod tests {
         let cut = f.output("t2").unwrap();
         assert!(cut.len() <= OUTPUT_MAX + 32 && cut.ends_with("… output cut"));
         assert_eq!(f.output("nope"), None);
+    }
+
+    #[test]
+    fn injected_messages_are_not_the_users() {
+        let synthetic = |id: &str, text: &str| {
+            let mut v = user(id, json!([{"type":"text","text":text}]));
+            v["isSynthetic"] = json!(true);
+            v
+        };
+        let f = run(&[
+            synthetic("a", "Base directory for this skill"),
+            synthetic("s", "[Request interrupted by user]"),
+        ]);
+        assert_eq!(
+            f.items(),
+            &[Item::Notice {
+                id: "s".into(),
+                text: "Stopped".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn permission_of_an_unknown_tool_shows_all_arguments() {
+        let input = json!({"command":"rm -rf build","path":"/x"});
+        let detail = |tool: &str| match feed().open_request("t", tool, &input, None) {
+            Item::Request {
+                request: Request::Permission { detail, .. },
+                ..
+            } => detail,
+            other => panic!("{other:?}"),
+        };
+        let mcp = detail("mcp__x__run");
+        assert!(mcp.contains("rm -rf build") && mcp.contains("/x"), "{mcp}");
+        assert_eq!(detail("Bash"), "rm -rf build");
     }
 }

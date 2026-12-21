@@ -11,8 +11,6 @@ pub struct SessionMeta {
     pub title: Option<String>,
     /// The name given with `claude -n` or `/rename`.
     pub custom_title: Option<String>,
-    /// The permission mode last recorded, as Claude Code spells it.
-    pub mode: Option<String>,
     pub preview: Option<String>,
     pub last_activity: Option<String>,
     pub user_messages: u32,
@@ -68,7 +66,7 @@ pub fn plain_text(content: &serde_json::Value) -> String {
 
 pub fn user_record(v: &serde_json::Value) -> UserRecord {
     let is = |k: &str| v.get(k).and_then(|x| x.as_bool()) == Some(true);
-    if is("isSidechain") || is("isMeta") || is("isCompactSummary") {
+    if is("isSidechain") {
         return UserRecord::Other;
     }
     let Some(content) = v.pointer("/message/content") else {
@@ -85,6 +83,10 @@ pub fn user_record(v: &serde_json::Value) -> UserRecord {
     let t = text.trim();
     if t.starts_with(INTERRUPTED) {
         return UserRecord::Interrupted;
+    }
+    // Injected by hooks and skills; the stream has its own name for it.
+    if is("isMeta") || is("isSynthetic") || is("isCompactSummary") {
+        return UserRecord::Other;
     }
     if t.is_empty() || SERVICE_TAGS.iter().any(|p| t.starts_with(p)) {
         return UserRecord::Other;
@@ -122,7 +124,6 @@ pub fn parse_session_file(path: &Path) -> Option<SessionMeta> {
     let mut cwd: Option<PathBuf> = None;
     let mut title = None;
     let mut custom_title = None;
-    let mut mode = None;
     let mut preview: Option<String> = None;
     let mut last_activity: Option<String> = None;
     let mut user_messages = 0u32;
@@ -158,9 +159,6 @@ pub fn parse_session_file(path: &Path) -> Option<SessionMeta> {
         {
             custom_title = Some(t.to_string());
         }
-        if let Some(m) = v.get("permissionMode").and_then(|x| x.as_str()) {
-            mode = Some(m.to_string());
-        }
         if v.get("type").and_then(|x| x.as_str()) == Some("user")
             && let UserRecord::Typed(text) = user_record(&v)
             // It starts the transcript over, and says nothing about the chat.
@@ -177,7 +175,6 @@ pub fn parse_session_file(path: &Path) -> Option<SessionMeta> {
         cwd: cwd?,
         title,
         custom_title,
-        mode,
         preview,
         last_activity,
         user_messages,
@@ -636,16 +633,6 @@ mod tests {
         assert_eq!(title(&custom("My chat")).as_deref(), Some("My chat"));
         let ai = custom("My chat") + "{\"type\":\"ai-title\",\"aiTitle\":\"Quota\"}\n";
         assert_eq!(title(&ai).as_deref(), Some("Quota"));
-    }
-
-    #[test]
-    fn last_mode_wins() {
-        assert_eq!(meta("").mode, None);
-        let m = meta(concat!(
-            "{\"type\":\"permission-mode\",\"permissionMode\":\"auto\"}\n",
-            "{\"type\":\"user\",\"permissionMode\":\"plan\",\"message\":{\"content\":\"x\"}}\n",
-        ));
-        assert_eq!(m.mode.as_deref(), Some("plan"));
     }
 
     #[test]

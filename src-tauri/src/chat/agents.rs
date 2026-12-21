@@ -44,14 +44,15 @@ fn parse(json: &[u8], own: &[u32]) -> HashMap<String, Elsewhere> {
         .collect()
 }
 
-/// Chats live in processes other than `own`. Empty when `claude` cannot tell:
+/// Chats live in processes other than `own`, which is asked for last: a chat
+/// may start while `claude` answers. Empty when `claude` cannot tell:
 /// that must not block a chat.
-pub fn others(bin: &Path, own: &[u32]) -> HashMap<String, Elsewhere> {
+pub fn others(bin: &Path, own: impl FnOnce() -> Vec<u32>) -> HashMap<String, Elsewhere> {
     let mut cmd = Command::new(bin);
     cmd.args(["agents", "--json"])
         .env("PATH", launch::path_with(bin));
     proc::output(cmd, "claude", Some(TIMEOUT))
-        .map(|o| parse(&o.stdout, own))
+        .map(|o| parse(&o.stdout, &own()))
         .unwrap_or_default()
 }
 
@@ -73,6 +74,6 @@ mod tests {
         assert_eq!(m["b"], Elsewhere::Other);
         assert_eq!(m["c"], Elsewhere::Other);
         assert!(parse(b"oops", &[]).is_empty());
-        assert!(others(Path::new("/nope/claude"), &[]).is_empty());
+        assert!(others(Path::new("/nope/claude"), Vec::new).is_empty());
     }
 }

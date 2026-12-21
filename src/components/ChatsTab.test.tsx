@@ -221,6 +221,18 @@ describe("Escape", () => {
     expect(esc().defaultPrevented).toBe(true);
   });
 
+  it("is left to a dialog on top", async () => {
+    render(<ChatsTab issue={issue} />);
+    fireEvent.click(await screen.findByText("1 repository"));
+    await click("+ Add…");
+    const dialog = document.createElement("dialog");
+    dialog.setAttribute("open", "");
+    document.body.append(dialog);
+    expect(esc().defaultPrevented).toBe(false);
+    dialog.remove();
+    expect(screen.getByPlaceholderText("Search repositories…")).toBeTruthy();
+  });
+
   it("moves the focus from the chat to its row", async () => {
     render(<ChatsTab issue={issue} />);
     await click(/Title c1/);

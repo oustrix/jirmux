@@ -457,6 +457,16 @@ describe("open elsewhere", () => {
     ).toBeTruthy();
   });
 
+  it("consent does not outlive leaving the chat", async () => {
+    const { unmount } = show("rex");
+    await screen.findByText("This chat is open in Rex.");
+    fireEvent.click(button("Continue here anyway"));
+    unmount();
+    show("rex");
+    expect(await screen.findByText("This chat is open in Rex.")).toBeTruthy();
+    expect(box().disabled).toBe(true);
+  });
+
   it("the backend's own finding is shown like an error", async () => {
     api.sendChatMessage.mockRejectedValue({
       code: "open_elsewhere",
@@ -485,6 +495,24 @@ describe("Open in Rex", () => {
     expect(api.openChatInRex).not.toHaveBeenCalled();
     fireEvent.click(button("Stop here and open in Rex"));
     expect(api.openChatInRex).toHaveBeenCalledWith("c1", issue, true);
+  });
+
+  it("a second click does not open a second terminal", async () => {
+    let opened: () => void = () => {};
+    api.openChatInRex.mockReturnValue(
+      new Promise<void>((done) => {
+        opened = done;
+      }),
+    );
+    await open([user("u", "x")], { meta: meta({ state: "not_running" }) });
+    fireEvent.click(button("Open in Rex"));
+    expect(button("Open in Rex").disabled).toBe(true);
+    // Open, but not seen by the poll yet.
+    await act(async () => opened());
+    expect(screen.getByText("This chat is open in Rex.")).toBeTruthy();
+    fireEvent.click(button("Open in Rex"));
+    expect(screen.getByText("This chat is already open in Rex.")).toBeTruthy();
+    expect(api.openChatInRex).toHaveBeenCalledTimes(1);
   });
 
   it("opens a resting chat at once", async () => {

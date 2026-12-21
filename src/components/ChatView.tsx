@@ -13,7 +13,6 @@ import {
 import { toApiError } from "../errors";
 import { hhmm } from "../time";
 import { useChat } from "../useChat";
-import { useKept } from "../useKept";
 import ChatFeed from "./ChatFeed";
 import Composer from "./Composer";
 import ErrorBanner from "./ErrorBanner";
@@ -28,6 +27,9 @@ const STATES: Record<ChatState, string> = {
 
 /** Closer to the end than this counts as being there. */
 const NEAR_END_PX = 40;
+
+/** Until then a chat just opened in Rex may be missing from the poll. */
+const REX_START_MS = 15_000;
 
 function errorText(e: ChatError): string {
   switch (e.code) {
@@ -53,11 +55,21 @@ interface Props {
 }
 
 /** An open chat. Mounted per chat: the parent gives it `key={id}`. */
-export default function ChatView({ id, issue, title, elsewhere }: Props) {
+export default function ChatView({ id, issue, title, ...props }: Props) {
   const { chat, error, reload, showEarlier } = useChat(id);
   const [failure, setFailure] = useState<string | null>(null);
-  // The user agreed to write here although the chat is open elsewhere.
-  const [agreed, setAgreed] = useKept(`agreed/${id}`, false);
+  // Just opened in Rex from here.
+  const [launched, setLaunched] = useState(false);
+  const [launching, setLaunching] = useState(false);
+  useEffect(() => {
+    if (!launched) return;
+    const t = setTimeout(() => setLaunched(false), REX_START_MS);
+    return () => clearTimeout(t);
+  }, [launched]);
+  const elsewhere = props.elsewhere ?? (launched ? "rex" : undefined);
+  // The user agreed to write here although the chat is open elsewhere. Not
+  // kept: nobody watches whether it was closed there while this is unmounted.
+  const [agreed, setAgreed] = useState(false);
   // The backend found it open elsewhere before the poll did.
   const [refused, setRefused] = useState<string | null>(null);
   const [askingRex, setAskingRex] = useState(false);
@@ -69,7 +81,7 @@ export default function ChatView({ id, issue, title, elsewhere }: Props) {
       setRefused(null);
     }
     wasElsewhere.current = elsewhere;
-  }, [elsewhere, setAgreed]);
+  }, [elsewhere]);
 
   const feed = useRef<HTMLDivElement>(null);
   const atEnd = useRef(true);
@@ -120,9 +132,14 @@ export default function ChatView({ id, issue, title, elsewhere }: Props) {
       return false;
     }
   };
-  const openInRex = (anyway: boolean) => {
+  const openInRex = async (anyway: boolean) => {
     setAskingRex(false);
-    void run(() => openChatInRex(id, issue, anyway));
+    setLaunching(true);
+    if (await run(() => openChatInRex(id, issue, anyway))) {
+      setAgreed(false);
+      setLaunched(true);
+    }
+    setLaunching(false);
   };
   const toEnd = () => {
     const el = feed.current;
@@ -139,9 +156,9 @@ export default function ChatView({ id, issue, title, elsewhere }: Props) {
         </span>
         <button
           type="button"
-          disabled={chat.items.length === 0 || !chat.writable}
+          disabled={launching || chat.items.length === 0 || !chat.writable}
           onClick={() =>
-            running || elsewhere ? setAskingRex(true) : openInRex(false)
+            running || elsewhere ? setAskingRex(true) : void openInRex(false)
           }
         >
           Open in Rex
@@ -202,7 +219,7 @@ export default function ChatView({ id, issue, title, elsewhere }: Props) {
             <button type="button" onClick={() => setAskingRex(false)}>
               Cancel
             </button>
-            <button type="button" onClick={() => openInRex(true)}>
+            <button type="button" onClick={() => void openInRex(true)}>
               {running ? "Stop here and open in Rex" : "Open once more"}
             </button>
           </div>

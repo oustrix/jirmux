@@ -11,6 +11,7 @@ import {
   stopChat,
 } from "../api";
 import { toApiError } from "../errors";
+import { hhmm } from "../time";
 import { useChat } from "../useChat";
 import { useKept } from "../useKept";
 import ChatFeed from "./ChatFeed";
@@ -34,11 +35,7 @@ function errorText(e: ChatError): string {
       return "Claude Code is not logged in. Run claude in a terminal and log in.";
     case "limit": {
       if (e.resets_at === null) return "Usage limit reached.";
-      const at = new Date(e.resets_at * 1000).toLocaleTimeString("en-GB", {
-        hour: "2-digit",
-        minute: "2-digit",
-      });
-      return `Usage limit reached. It resets at ${at}.`;
+      return `Usage limit reached. It resets at ${hhmm(new Date(e.resets_at * 1000))}.`;
     }
     case "died":
       return `Claude Code stopped: ${e.message}`;
@@ -161,7 +158,7 @@ export default function ChatView({ id, issue, title, elsewhere }: Props) {
             setAway(!atEnd.current);
           }}
         >
-          {chat.earlier && (
+          {chat.from > 0 && (
             <button type="button" onClick={showEarlier}>
               Show earlier
             </button>
@@ -182,7 +179,10 @@ export default function ChatView({ id, issue, title, elsewhere }: Props) {
         {meta.error && (
           <div className="chat-note bad" role="alert">
             <span>{errorText(meta.error)}</span>
-            <button type="button" onClick={() => void run(() => retryChat(id))}>
+            <button
+              type="button"
+              onClick={() => void run(() => retryChat(id, agreed))}
+            >
               Try again
             </button>
           </div>

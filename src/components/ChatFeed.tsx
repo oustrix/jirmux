@@ -1,6 +1,7 @@
 import { memo, useEffect, useState } from "react";
 import { type ChatItem, type ChatState, chatActionOutput } from "../api";
 import { toApiError } from "../errors";
+import { plural } from "../plural";
 import ChatRequest from "./ChatRequest";
 import JiraHtml from "./JiraHtml";
 
@@ -40,8 +41,6 @@ function toRows(items: ChatItem[]): Row[] {
   }
   return rows;
 }
-
-const plural = (n: number, what: string) => `${n} ${what}${n === 1 ? "" : "s"}`;
 
 function Changes({ added, removed }: { added: number; removed: number }) {
   return (
@@ -92,15 +91,24 @@ const ActionRow = memo(function ActionRow({
   );
 });
 
-function ActionGroup({
-  chatId,
-  actions,
-  live,
-}: {
+interface GroupProps {
   chatId: string;
   actions: Action[];
   live: boolean;
-}) {
+}
+
+/** The array is new on every update; unchanged actions stay the same objects. */
+const sameGroup = (a: GroupProps, b: GroupProps) =>
+  a.live === b.live &&
+  a.chatId === b.chatId &&
+  a.actions.length === b.actions.length &&
+  a.actions.every((x, i) => x === b.actions[i]);
+
+const ActionGroup = memo(function ActionGroup({
+  chatId,
+  actions,
+  live,
+}: GroupProps) {
   const now = live && actions.findLast((a) => a.status === "running");
   const files = new Set(actions.flatMap((a) => (a.file ? [a.file] : []))).size;
   const sum = (k: "added" | "removed") => actions.reduce((n, a) => n + a[k], 0);
@@ -122,7 +130,7 @@ function ActionGroup({
       ))}
     </details>
   );
-}
+}, sameGroup);
 
 /** Nothing on the screen moves: Claude is thinking. */
 function isThinking(items: ChatItem[]): boolean {

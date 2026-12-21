@@ -6,6 +6,7 @@ pub mod config;
 pub mod description;
 pub mod jira;
 pub mod launch;
+pub mod proc;
 pub mod sessions;
 pub mod worktree;
 
@@ -119,8 +120,10 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(move |_, event| {
             if let tauri::RunEvent::Exit = event {
-                runner.shutdown();
-                chats.shutdown();
+                std::thread::scope(|s| {
+                    s.spawn(|| runner.shutdown());
+                    s.spawn(|| chats.shutdown());
+                });
             }
         });
 }

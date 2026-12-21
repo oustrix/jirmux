@@ -427,9 +427,6 @@ button {
   border-color: var(--accent);
   color: #fff;
 }
-.add-repo {
-  align-self: flex-start;
-}
 .picker-head {
   display: flex;
   gap: 6px;

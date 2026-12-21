@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { plural } from "../plural";
 
 interface Props {
   busy: number;
@@ -31,9 +32,7 @@ export default function QuitDialog({
       onKeyDown={(e) => e.stopPropagation()}
     >
       <p>
-        <b>
-          Claude is still working in {busy} {busy === 1 ? "chat" : "chats"}.
-        </b>
+        <b>Claude is still working in {plural(busy, "chat")}.</b>
       </p>
       <p className="muted">
         It will be interrupted. You can go on with a message later.

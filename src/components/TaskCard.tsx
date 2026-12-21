@@ -1,5 +1,6 @@
 import { memo } from "react";
 import type { AnalysisSummary, Issue } from "../api";
+import { plural } from "../plural";
 import { taskKind } from "../taskKind";
 import { relativeTime } from "../time";
 import KindLabel from "./KindLabel";
@@ -38,17 +39,13 @@ export default memo(function TaskCard({
       {issue.priority && <div className="card-meta">{issue.priority}</div>}
       {count > 0 && (
         <div className="badge">
-          {count} {plural(count)}
+          {plural(count, "chat")}
           {when && ` · ${when}`}
         </div>
       )}
     </button>
   );
 });
-
-function plural(n: number): string {
-  return n === 1 ? "chat" : "chats";
-}
 
 function analysisDot(
   a: AnalysisSummary,

@@ -8,9 +8,9 @@ export type ChatSnapshot = { id: string,
  */
 seq: number, meta: ChatMeta, items: Array<Item>, 
 /**
- * There are older items than these.
+ * How many older items there are.
  */
-earlier: boolean, 
+from: number, 
 /**
  * False when the chat's folder is gone.
  */

@@ -135,7 +135,8 @@ export const setChatMode = (id: string, mode: string) =>
 
 export const stopChat = (id: string) => call<void>("stop_chat", { id });
 
-export const retryChat = (id: string) => call<void>("retry_chat", { id });
+export const retryChat = (id: string, anyway: boolean) =>
+  call<void>("retry_chat", { id, anyway });
 
 export const chatActionOutput = (id: string, actionId: string) =>
   call<string | null>("chat_action_output", { id, actionId });

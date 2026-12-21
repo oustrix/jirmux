@@ -2,6 +2,7 @@
 //! snapshot and then numbered updates; everything about a running chat lives
 //! here, so it goes on when its page is closed.
 
+use super::context::ChatContext;
 use super::feed::{self, Feed, Item, Request};
 use super::process::{self, ChatProcess, ChatSpec};
 use crate::config::lock;
@@ -9,6 +10,7 @@ use crate::jira::Issue;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
+use std::io::{BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
@@ -73,10 +75,18 @@ pub struct ChatSnapshot {
     pub seq: u64,
     pub meta: ChatMeta,
     pub items: Vec<Item>,
-    /// There are older items than these.
-    pub earlier: bool,
+    /// How many older items there are.
+    pub from: usize,
     /// False when the chat's folder is gone.
     pub writable: bool,
+}
+
+/// An item and its place in the whole feed.
+#[derive(Serialize, Clone, Debug, TS)]
+#[ts(export)]
+pub struct PlacedItem {
+    pub at: usize,
+    pub item: Item,
 }
 
 /// Sent as `chat-update`: `items` were added or changed.
@@ -87,7 +97,7 @@ pub struct ChatUpdate {
     #[ts(type = "number")]
     pub seq: u64,
     pub meta: ChatMeta,
-    pub items: Vec<Item>,
+    pub items: Vec<PlacedItem>,
 }
 
 #[derive(Serialize, Clone, Debug, TS)]
@@ -137,8 +147,7 @@ pub struct Known {
 pub struct Launch {
     pub bin: PathBuf,
     pub env: BTreeMap<String, String>,
-    pub note: String,
-    pub settings: Option<String>,
+    pub context: ChatContext,
 }
 
 /// The rest of the app, as the chats see it.
@@ -167,6 +176,12 @@ struct Pending {
     input: Value,
 }
 
+struct Read {
+    stamp: (SystemTime, u64),
+    /// The end of the last complete line.
+    end: u64,
+}
+
 struct Chat {
     id: String,
     key: String,
@@ -174,8 +189,9 @@ struct Chat {
     /// Known once a message is sent from here.
     issue: Option<Issue>,
     feed: Feed,
-    /// The transcript as `feed` read it.
-    stamp: Option<(SystemTime, u64)>,
+    /// The transcript as `feed` read it; `None` when the feed has more, or
+    /// nothing.
+    read: Option<Read>,
     seq: u64,
     phase: Phase,
     mode: String,
@@ -214,7 +230,7 @@ impl Chat {
             cwd,
             issue: None,
             feed: Feed::new(task_dir),
-            stamp: None,
+            read: None,
             seq: 0,
             phase: Phase::Idle,
             mode: DEFAULT_MODE.into(),
@@ -253,7 +269,7 @@ impl Chat {
 
     /// Nothing was ever sent, here or elsewhere.
     fn is_draft(&self) -> bool {
-        self.last.is_none() && self.stamp.is_none() && self.feed.items().is_empty()
+        self.last.is_none() && self.read.is_none() && self.feed.items().is_empty()
     }
 
     fn enter_mode(&mut self, mode: &str) {
@@ -309,21 +325,20 @@ fn stamp_of(path: &Path) -> Option<(SystemTime, u64)> {
 pub struct Manager {
     host: Arc<dyn Host>,
     chats: Mutex<HashMap<String, Arc<Mutex<Chat>>>>,
-    stop_timeout: Mutex<Duration>,
+    stop_timeout: Duration,
 }
 
 impl Manager {
     pub fn new(host: Arc<dyn Host>) -> Self {
+        Self::with_stop_timeout(host, STOP_TIMEOUT)
+    }
+
+    fn with_stop_timeout(host: Arc<dyn Host>, stop_timeout: Duration) -> Self {
         Manager {
             host,
             chats: Mutex::default(),
-            stop_timeout: Mutex::new(STOP_TIMEOUT),
+            stop_timeout,
         }
-    }
-
-    #[cfg(test)]
-    fn set_stop_timeout(&self, d: Duration) {
-        *lock(&self.stop_timeout) = d;
     }
 
     fn all(&self) -> Vec<Arc<Mutex<Chat>>> {
@@ -350,6 +365,13 @@ impl Manager {
     /// in order.
     fn push(&self, c: &mut Chat, items: Vec<Item>) {
         c.seq += 1;
+        let items = items
+            .into_iter()
+            .filter_map(|item| {
+                let at = c.feed.position(item.id())?;
+                Some(PlacedItem { at, item })
+            })
+            .collect();
         self.host.emit(&ChatUpdate {
             id: c.id.clone(),
             seq: c.seq,
@@ -367,16 +389,25 @@ impl Manager {
         let Some(path) = self.host.transcript(&c.id, &c.cwd) else {
             return;
         };
-        let stamp = stamp_of(&path);
-        if stamp.is_none() || stamp == c.stamp {
+        let Some(stamp) = stamp_of(&path) else { return };
+        if c.read.as_ref().is_some_and(|r| r.stamp == stamp) {
             return;
         }
-        let Ok(file) = std::fs::File::open(&path) else {
+        let Ok(mut file) = std::fs::File::open(&path) else {
             return;
         };
-        let dir = self.host.task_dir(&c.key);
-        c.feed = Feed::from_transcript(std::io::BufReader::new(file), &dir);
-        c.stamp = stamp;
+        // Transcripts only grow: what was read stays, unless this one was
+        // written anew.
+        let mut end = c.read.take().map_or(0, |r| r.end);
+        if end > stamp.1 || file.seek(SeekFrom::Start(end)).is_err() {
+            end = 0;
+        }
+        if end == 0 {
+            let _ = file.rewind();
+            c.feed = Feed::new(&self.host.task_dir(&c.key));
+        }
+        end += c.feed.read(BufReader::new(file));
+        c.read = Some(Read { stamp, end });
         c.seq += 1;
         if !c.mode_chosen
             && let Some(mode) = self.host.known(&c.id).and_then(|k| k.mode)
@@ -402,7 +433,7 @@ impl Manager {
             seq: c.seq,
             meta: c.meta(),
             items: items[from..].to_vec(),
-            earlier: from > 0,
+            from,
             writable: self.writable(&c),
         })
     }
@@ -412,9 +443,9 @@ impl Manager {
         for chat in self.all() {
             let Ok(mut c) = chat.try_lock() else { continue };
             let resting = c.process.is_none() && c.phase == Phase::Idle;
-            if c.id != id && resting && c.stamp.is_some() {
+            if c.id != id && resting && c.read.is_some() {
                 c.feed = Feed::new(&self.host.task_dir(&c.key));
-                c.stamp = None;
+                c.read = None;
             }
         }
     }
@@ -489,6 +520,8 @@ impl Manager {
             ));
         }
         self.reload(&mut c);
+        // From here on the feed is ahead of the transcript.
+        c.read = None;
         c.issue = Some(issue.clone());
         let uuid = uuid::Uuid::new_v4().to_string();
         let item = c.feed.put(Item::User {
@@ -547,8 +580,7 @@ impl Manager {
             id: c.id.clone(),
             resume: self.host.transcript(&c.id, &c.cwd).is_some(),
             mode: c.mode.clone(),
-            note: launch.note,
-            settings: launch.settings,
+            context: launch.context,
         };
         c.generation += 1;
         let generation = c.generation;
@@ -722,6 +754,8 @@ impl Manager {
             c.pending[at].request_id.clone(),
             c.pending[at].input.clone(),
         );
+        // Denying ends the turn: its failure is expected.
+        let denied = matches!(answer, Answer::Deny);
         let mut mode = None;
         let (reply, text) = match (request, answer) {
             (Request::Permission { .. }, Answer::Allow) => {
@@ -764,7 +798,6 @@ impl Manager {
                 ));
             }
         };
-        let denied = text == "Denied";
         c.process
             .as_ref()
             .ok_or_else(gone)?
@@ -781,7 +814,7 @@ impl Manager {
     }
 
     pub fn set_mode(&self, id: &str, mode: &str) -> Result<(), ChatError> {
-        if !["auto", "manual", "acceptEdits", PLAN].contains(&mode) {
+        if ui_mode(mode) != mode {
             return Err(ChatError::new("error", format!("Unknown mode: {mode}")));
         }
         let chat = self.get(id)?;
@@ -807,7 +840,7 @@ impl Manager {
         if let Some(p) = &c.process {
             let _ = p.send(&process::interrupt(&uuid::Uuid::new_v4().to_string()));
         }
-        let (turn, timeout) = (c.turns, *lock(&self.stop_timeout));
+        let (turn, timeout) = (c.turns, self.stop_timeout);
         let weak = Arc::downgrade(&chat);
         std::thread::spawn(move || {
             std::thread::sleep(timeout);
@@ -853,8 +886,9 @@ impl Manager {
         Ok(())
     }
 
-    /// Ends the chat's process, for the chat to go on in another place.
-    pub fn release(&self, id: &str) -> Result<Known, ChatError> {
+    /// Ends the chat's process, for the chat to go on in another place;
+    /// returns its folder.
+    pub fn release(&self, id: &str) -> Result<PathBuf, ChatError> {
         let chat = self.get(id)?;
         let mut c = lock(&chat);
         if self.host.transcript(&c.id, &c.cwd).is_none() {
@@ -866,11 +900,7 @@ impl Manager {
             let items = c.end_turn(Phase::Idle);
             self.push(&mut c, items);
         }
-        Ok(Known {
-            key: c.key.clone(),
-            cwd: c.cwd.clone(),
-            mode: Some(c.mode.clone()),
-        })
+        Ok(c.cwd.clone())
     }
 
     /// Has a process, working or not.
@@ -967,8 +997,7 @@ mod tests {
             Ok(Launch {
                 bin: self.bin.clone(),
                 env: BTreeMap::from([("OUT".into(), self.dir.to_string_lossy().into())]),
-                note: "n".into(),
-                settings: None,
+                context: ChatContext::default(),
             })
         }
         fn emit(&self, u: &ChatUpdate) {
@@ -996,6 +1025,10 @@ ask() { printf '{"type":"control_request","request_id":"%s","request":{"subtype"
 "#;
 
     fn fx(body: &str) -> Fx {
+        fx_with(body, STOP_TIMEOUT)
+    }
+
+    fn fx_with(body: &str, stop_timeout: Duration) -> Fx {
         let dir = tempfile::tempdir().unwrap();
         let bin = fake_claude(dir.path(), &format!("{LIB}\n{body}"));
         let (tx, rx) = mpsc::channel();
@@ -1005,7 +1038,7 @@ ask() { printf '{"type":"control_request","request_id":"%s","request":{"subtype"
             updates: Mutex::new(tx),
             known: Mutex::default(),
         });
-        let m = Arc::new(Manager::new(host.clone()));
+        let m = Arc::new(Manager::with_stop_timeout(host.clone(), stop_timeout));
         Fx {
             m,
             host,
@@ -1076,7 +1109,7 @@ ask() { printf '{"type":"control_request","request_id":"%s","request":{"subtype"
         assert!(f.file("args").contains(&format!("--session-id {id}")));
         // Updates are numbered without gaps.
         assert_eq!(f.m.snapshot(&id, 1).unwrap().items.len(), 1);
-        assert!(f.m.snapshot(&id, 1).unwrap().earlier);
+        assert!(f.m.snapshot(&id, 1).unwrap().from > 0);
     }
 
     #[test]
@@ -1266,8 +1299,7 @@ printf '{"type":"control_response","response":{"subtype":"error","request_id":"%
             (polite, ChatState::Finished, 10_000),
             ("while read -r l; do :; done", ChatState::NotRunning, 300),
         ] {
-            let f = fx(body);
-            f.m.set_stop_timeout(Duration::from_millis(timeout));
+            let f = fx_with(body, Duration::from_millis(timeout));
             let id = f.chat();
             f.send(&id, "x").unwrap();
             f.m.stop(&id).unwrap();
@@ -1490,7 +1522,7 @@ sleep 0.2; ok; read -r l"#);
         f.send(&id, "x").unwrap();
         f.until(ChatState::Finished);
         assert!(f.m.is_running(&id));
-        let cwd = f.m.release(&id).unwrap().cwd;
+        let cwd = f.m.release(&id).unwrap();
         assert_eq!(cwd, f.host.dir.join("wt/K-1"));
         assert_eq!(f.snap(&id).meta.state, ChatState::NotRunning);
         assert!(f.m.pids().is_empty() && !f.m.is_running(&id));

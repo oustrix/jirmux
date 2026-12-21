@@ -17,12 +17,14 @@ import {
   type WorktreePlan,
 } from "../api";
 import { toApiError } from "../errors";
+import { plural } from "../plural";
 import { pushRecent } from "../recentRepos";
 import { relativeTime } from "../time";
 import { useKept } from "../useKept";
 import { usePoll } from "../usePoll";
 import { useSessionsChanged } from "../useSessionsChanged";
 import { useTauriEvent } from "../useTauriEvent";
+import { useVisible } from "../useVisible";
 import ChatView from "./ChatView";
 import ConfirmWorktree from "./ConfirmWorktree";
 import ErrorBanner from "./ErrorBanner";
@@ -45,7 +47,9 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
     repo: Repo;
     plan: WorktreePlan;
   } | null>(null);
-  const elsewhere = usePoll(chatsElsewhere, ELSEWHERE_POLL_MS).data;
+  const elsewhere = usePoll(chatsElsewhere, ELSEWHERE_POLL_MS, {
+    active: useVisible(),
+  }).data;
 
   // The analysis's repositories, shown even when it is outdated: an old
   // hint beats none. Best-effort: without it the picker works as before.
@@ -228,7 +232,7 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
         ))}
         <details className="chat-repos">
           <summary>
-            {repos.length} {repos.length === 1 ? "repository" : "repositories"}
+            {plural(repos.length, "repository", "repositories")}
           </summary>
           {repos.map((r) => (
             <div key={r.dir} title={r.path}>

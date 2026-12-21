@@ -1,13 +1,10 @@
-use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
-use ts_rs::TS;
 
-#[derive(Serialize, Clone, Debug, PartialEq, TS)]
-#[ts(export)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SessionMeta {
     pub id: String,
     pub cwd: PathBuf,
@@ -28,38 +25,80 @@ pub fn projects_dir() -> PathBuf {
     crate::config::home_dir().join(".claude").join("projects")
 }
 
-/// Returns the text of a "meaningful" user message, if the record is one.
-fn user_text(v: &serde_json::Value) -> Option<&str> {
-    if v.get("type")?.as_str()? != "user"
-        || v.get("isSidechain").and_then(|x| x.as_bool()) == Some(true)
-    {
-        return None;
+/// Records of the terminal's own bookkeeping, stored as user messages.
+const SERVICE_TAGS: [&str; 6] = [
+    "<local-command-",
+    "<task-notification",
+    "<system-reminder",
+    "<bash-",
+    "<agent-message",
+    "<teammate-message",
+];
+
+const INTERRUPTED: &str = "[Request interrupted by user";
+
+/// What a `user` record of a transcript or of the live stream holds.
+#[derive(Debug, PartialEq)]
+pub enum UserRecord {
+    /// Typed by the user; a slash command as `/name args`.
+    Typed(String),
+    /// Written when a turn is stopped.
+    Interrupted,
+    /// Results of tools, or bookkeeping.
+    Other,
+}
+
+fn between<'a>(s: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let rest = &s[s.find(open)? + open.len()..];
+    Some(rest[..rest.find(close)?].trim())
+}
+
+/// A string, or the texts of an array of blocks.
+pub fn plain_text(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| b.get("text")?.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
     }
-    if v.get("isMeta").and_then(|x| x.as_bool()) == Some(true) {
-        return None;
+}
+
+pub fn user_record(v: &serde_json::Value) -> UserRecord {
+    let is = |k: &str| v.get(k).and_then(|x| x.as_bool()) == Some(true);
+    if is("isSidechain") || is("isMeta") || is("isCompactSummary") {
+        return UserRecord::Other;
     }
-    let content = v.get("message")?.get("content")?;
-    let text = match content {
-        serde_json::Value::String(s) => s.as_str(),
-        serde_json::Value::Array(items) => {
-            if items
-                .iter()
-                .any(|i| i.get("type").and_then(|t| t.as_str()) == Some("tool_result"))
-            {
-                return None;
-            }
-            items
-                .iter()
-                .find(|i| i.get("type").and_then(|t| t.as_str()) == Some("text"))?
-                .get("text")?
-                .as_str()?
-        }
-        _ => return None,
+    let Some(content) = v.pointer("/message/content") else {
+        return UserRecord::Other;
     };
-    if text.trim_start().starts_with('<') || text.trim().is_empty() {
-        return None;
+    let blocks = content.as_array().into_iter().flatten();
+    if blocks
+        .into_iter()
+        .any(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result"))
+    {
+        return UserRecord::Other;
     }
-    Some(text)
+    let text = plain_text(content);
+    let t = text.trim();
+    if t.starts_with(INTERRUPTED) {
+        return UserRecord::Interrupted;
+    }
+    if t.is_empty() || SERVICE_TAGS.iter().any(|p| t.starts_with(p)) {
+        return UserRecord::Other;
+    }
+    if !t.starts_with("<command-") {
+        return UserRecord::Typed(t.to_string());
+    }
+    match between(t, "<command-name>", "</command-name>") {
+        Some(name) => {
+            let args = between(t, "<command-args>", "</command-args>").unwrap_or("");
+            UserRecord::Typed(format!("{name} {args}").trim().to_string())
+        }
+        None => UserRecord::Other,
+    }
 }
 
 /// Session id of a transcript: Claude Code names each file `<sessionId>.jsonl`,
@@ -122,10 +161,14 @@ pub fn parse_session_file(path: &Path) -> Option<SessionMeta> {
         if let Some(m) = v.get("permissionMode").and_then(|x| x.as_str()) {
             mode = Some(m.to_string());
         }
-        if let Some(text) = user_text(&v) {
+        if v.get("type").and_then(|x| x.as_str()) == Some("user")
+            && let UserRecord::Typed(text) = user_record(&v)
+            // It starts the transcript over, and says nothing about the chat.
+            && text != "/clear"
+        {
             user_messages += 1;
             if preview.is_none() {
-                preview = Some(text.trim().chars().take(PREVIEW_MAX).collect());
+                preview = Some(text.chars().take(PREVIEW_MAX).collect());
             }
         }
     }
@@ -603,5 +646,16 @@ mod tests {
             "{\"type\":\"user\",\"permissionMode\":\"plan\",\"message\":{\"content\":\"x\"}}\n",
         ));
         assert_eq!(m.mode.as_deref(), Some("plan"));
+    }
+
+    #[test]
+    fn counts_only_what_the_user_typed() {
+        let m = meta(concat!(
+            "{\"type\":\"user\",\"message\":{\"content\":\"<div> is broken\"}}\n",
+            "{\"type\":\"user\",\"message\":{\"content\":\"<command-name>/review</command-name><command-args>all</command-args>\"}}\n",
+            "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"[Request interrupted by user]\"}]}}\n",
+            "{\"type\":\"user\",\"isCompactSummary\":true,\"message\":{\"content\":\"summary\"}}\n",
+        ));
+        assert_eq!(m.user_messages, 3);
     }
 }

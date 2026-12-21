@@ -1,10 +1,14 @@
 //! Which chats are open outside jirmux, by `claude agents --json`.
 
+use crate::{launch, proc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 use ts_rs::TS;
+
+const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, TS)]
 #[serde(rename_all = "snake_case")]
@@ -43,11 +47,10 @@ fn parse(json: &[u8], own: &[u32]) -> HashMap<String, Elsewhere> {
 /// Chats live in processes other than `own`. Empty when `claude` cannot tell:
 /// that must not block a chat.
 pub fn others(bin: &Path, own: &[u32]) -> HashMap<String, Elsewhere> {
-    Command::new(bin)
-        .args(["agents", "--json"])
-        .env("PATH", crate::launch::path_with(bin))
-        .stdin(Stdio::null())
-        .output()
+    let mut cmd = Command::new(bin);
+    cmd.args(["agents", "--json"])
+        .env("PATH", launch::path_with(bin));
+    proc::output(cmd, "claude", Some(TIMEOUT))
         .map(|o| parse(&o.stdout, own))
         .unwrap_or_default()
 }

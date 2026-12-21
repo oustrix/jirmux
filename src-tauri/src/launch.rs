@@ -44,6 +44,39 @@ pub fn resume_command(
     )
 }
 
+/// The quoted absolute path of `claude` followed by the quoted arguments.
+pub fn shell_cmd(bin: &Path, args: &[String]) -> String {
+    let mut s = shell_quote(&bin.to_string_lossy());
+    for a in args {
+        s.push(' ');
+        s.push_str(&shell_quote(a));
+    }
+    s
+}
+
+/// The `zsh -lc` script: user env, then `fixed` (after the user's, so it
+/// wins), then `claude`'s own directory first in PATH (MCP servers started
+/// through `node`/`npx` need nvm's bin dir, which a login shell from Finder
+/// does not have), then `exec claude …`.
+pub fn script(
+    bin: &Path,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    fixed: &[(&str, &str)],
+) -> String {
+    let dir = bin.parent().unwrap_or(Path::new("/"));
+    let fixed: String = fixed
+        .iter()
+        .map(|(k, v)| format!("export {k}={v}; "))
+        .collect();
+    format!(
+        "{}{fixed}export PATH={}:\"$PATH\"; exec {}",
+        exports(env),
+        shell_quote(&dir.to_string_lossy()),
+        shell_cmd(bin, args),
+    )
+}
+
 /// The first candidate that exists on disk.
 pub fn first_existing(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|p| p.is_file()).cloned()

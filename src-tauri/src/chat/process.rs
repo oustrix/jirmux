@@ -1,8 +1,10 @@
 //! One `claude` process of a chat, speaking `stream-json` both ways. Unlike
 //! the analysis it runs with the user's own settings and may change files.
 
-use crate::analysis::agent::{kill_group, script};
-use crate::{code_index, config};
+use super::context::ChatContext;
+use crate::config;
+use crate::launch::script;
+use crate::proc::{self, kill_group};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -26,14 +28,11 @@ pub struct ChatSpec {
     /// The chat has a transcript already.
     pub resume: bool,
     pub mode: String,
-    /// See `context::context_note`.
-    pub note: String,
-    /// See `context::memory_settings`.
-    pub settings: Option<String>,
+    pub context: ChatContext,
 }
 
 pub fn chat_args(s: &ChatSpec) -> Vec<String> {
-    let mut args: Vec<&str> = vec![
+    let mut args: Vec<String> = [
         "-p",
         "--input-format",
         "stream-json",
@@ -45,17 +44,13 @@ pub fn chat_args(s: &ChatSpec) -> Vec<String> {
         "stdio",
         "--permission-mode",
         &s.mode,
-        // Without it a resumed chat keeps the note it was started with.
-        "--system-prompt-snapshot",
-        "off",
-        "--append-system-prompt",
-        &s.note,
-    ];
-    if let Some(settings) = &s.settings {
-        args.extend(["--settings", settings]);
-    }
-    args.extend([if s.resume { "--resume" } else { "--session-id" }, &s.id]);
-    args.into_iter().map(String::from).collect()
+    ]
+    .map(String::from)
+    .to_vec();
+    args.extend(s.context.args());
+    args.push(if s.resume { "--resume" } else { "--session-id" }.into());
+    args.push(s.id.clone());
+    args
 }
 
 /// Variables of the terminal jirmux may have been started from: with them the
@@ -117,7 +112,7 @@ impl ChatProcess {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = BufReader::new(stderr).read_to_end(&mut buf);
-            let _ = err_tx.send(code_index::last_line(&buf));
+            let _ = err_tx.send(proc::last_line(&buf));
         });
         let exited = Arc::new(AtomicBool::new(false));
         let done = exited.clone();
@@ -225,8 +220,10 @@ pub(crate) mod tests {
             id: "id-1".into(),
             resume: false,
             mode: "auto".into(),
-            note: "note".into(),
-            settings: None,
+            context: ChatContext {
+                note: "note".into(),
+                settings: None,
+            },
         }
     }
 
@@ -267,7 +264,7 @@ pub(crate) mod tests {
         want.extend(["--session-id", "id-1"]);
         assert_eq!(chat_args(&s), want);
         s.resume = true;
-        s.settings = Some("{}".into());
+        s.context.settings = Some("{}".into());
         let mut want = common.to_vec();
         want.extend(["--settings", "{}", "--resume", "id-1"]);
         assert_eq!(chat_args(&s), want);

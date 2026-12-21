@@ -2,7 +2,9 @@
 //! same items. The protocol is not documented as stable, so whatever is not
 //! recognised is skipped.
 
+use super::context::one_line;
 use crate::analysis::render::to_html;
+use crate::sessions::{UserRecord, plain_text, user_record};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -16,16 +18,6 @@ pub const OUTPUT_MAX: usize = 200 * 1024;
 const DETAIL_MAX_CHARS: usize = 200;
 /// How often a growing answer is rendered.
 const TEXT_EVERY: Duration = Duration::from_millis(100);
-
-/// Records of the terminal's own bookkeeping, stored as user messages.
-const SERVICE_TAGS: [&str; 6] = [
-    "<local-command-",
-    "<task-notification",
-    "<system-reminder",
-    "<bash-",
-    "<agent-message",
-    "<teammate-message",
-];
 
 /// Start of the tool result Claude Code writes when the user says no. A
 /// denial must be worded like this: a bare text is taken for a tool error.
@@ -166,38 +158,6 @@ fn flag(v: &Value, key: &str) -> bool {
     v.get(key).and_then(Value::as_bool) == Some(true)
 }
 
-/// A string, or the texts of an array of blocks.
-fn plain_text(content: &Value) -> String {
-    match content {
-        Value::String(s) => s.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter_map(|b| str_of(b, "text"))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    }
-}
-
-fn between<'a>(s: &'a str, open: &str, close: &str) -> Option<&'a str> {
-    let rest = &s[s.find(open)? + open.len()..];
-    Some(rest[..rest.find(close)?].trim())
-}
-
-/// What the user typed; `None` for the terminal's bookkeeping.
-fn typed(text: &str) -> Option<String> {
-    let t = text.trim();
-    if t.is_empty() || SERVICE_TAGS.iter().any(|p| t.starts_with(p)) {
-        return None;
-    }
-    if t.starts_with("<command-") {
-        let name = between(t, "<command-name>", "</command-name>")?;
-        let args = between(t, "<command-args>", "</command-args>").unwrap_or("");
-        return Some(format!("{name} {args}").trim().to_string());
-    }
-    Some(t.to_string())
-}
-
 /// Lines (added, removed) between two texts, without the common ends.
 fn changed_lines(old: &str, new: &str) -> (u32, u32) {
     let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
@@ -287,18 +247,36 @@ impl Feed {
 
     pub fn from_transcript(reader: impl BufRead, base: &Path) -> Self {
         let mut feed = Feed::new(base);
-        let now = Instant::now();
-        for line in reader.split(b'\n') {
-            let Ok(line) = line else { break };
-            if let Ok(v) = serde_json::from_slice(&line) {
-                feed.apply(&v, now);
-            }
-        }
+        feed.read(reader);
         feed
+    }
+
+    /// Takes in the complete lines of a transcript, or of what was appended
+    /// to it. Returns their length in bytes.
+    pub fn read(&mut self, mut reader: impl BufRead) -> u64 {
+        let now = Instant::now();
+        let mut done = 0;
+        let mut line = Vec::new();
+        while let Ok(n) = reader.read_until(b'\n', &mut line) {
+            if line.last() != Some(&b'\n') {
+                break;
+            }
+            done += n as u64;
+            if let Ok(v) = serde_json::from_slice(&line) {
+                self.apply(&v, now);
+            }
+            line.clear();
+        }
+        done
     }
 
     pub fn items(&self) -> &[Item] {
         &self.items
+    }
+
+    /// The item's place in the feed; it never changes.
+    pub fn position(&self, id: &str) -> Option<usize> {
+        self.index.get(id).copied()
     }
 
     pub fn get(&self, id: &str) -> Option<&Item> {
@@ -353,9 +331,6 @@ impl Feed {
         let Some(content) = v.pointer("/message/content") else {
             return Vec::new();
         };
-        if flag(v, "isMeta") || flag(v, "isCompactSummary") {
-            return Vec::new();
-        }
         let results: Vec<&Value> = content
             .as_array()
             .into_iter()
@@ -368,19 +343,14 @@ impl Feed {
                 .filter_map(|r| self.result(v, r))
                 .collect();
         }
-        let text = plain_text(content);
-        if text.starts_with("[Request interrupted by user") {
-            return vec![self.notice(v, "Stopped")];
+        match user_record(v) {
+            UserRecord::Typed(text) => vec![self.put(Item::User {
+                id: str_of(v, "uuid").unwrap_or("").to_string(),
+                text,
+            })],
+            UserRecord::Interrupted => vec![self.notice(v, "Stopped")],
+            UserRecord::Other => Vec::new(),
         }
-        typed(&text)
-            .map(|text| {
-                self.put(Item::User {
-                    id: str_of(v, "uuid").unwrap_or("").to_string(),
-                    text,
-                })
-            })
-            .into_iter()
-            .collect()
     }
 
     fn result(&mut self, record: &Value, block: &Value) -> Option<Item> {
@@ -484,15 +454,10 @@ impl Feed {
         }
         let text = |k: &str| str_of(input, k).unwrap_or("");
         let (mut added, mut removed) = (0, 0);
-        let edits = match tool {
-            "Edit" => true,
-            "MultiEdit" => true,
-            "Write" => {
-                added = text("content").lines().count() as u32;
-                true
-            }
-            _ => false,
-        };
+        let edits = matches!(tool, "Edit" | "MultiEdit" | "Write");
+        if tool == "Write" {
+            added = text("content").lines().count() as u32;
+        }
         let parts = input.get("edits").and_then(Value::as_array);
         for e in parts.into_iter().flatten().chain([input]) {
             let part = |k: &str| str_of(e, k).unwrap_or("");
@@ -504,14 +469,7 @@ impl Feed {
         if let Some(cmd) = str_of(input, "command") {
             self.outputs.insert(id.clone(), format!("$ {cmd}\n\n"));
         }
-        let detail = self.detail(input).unwrap_or_default();
-        let detail: String = detail
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(DETAIL_MAX_CHARS)
-            .collect();
+        let detail = one_line(&self.detail(input).unwrap_or_default(), DETAIL_MAX_CHARS);
         Some(self.put(Item::Action {
             id,
             tool: tool.to_string(),
@@ -734,6 +692,16 @@ mod tests {
         let raw = b"not json\n{\"type\":\"user\",\"uuid\":\"u\",\"message\":{\"content\":\"hi\"}}\n{\"type\":\"us";
         let f = Feed::from_transcript(&raw[..], Path::new("/w"));
         assert_eq!(f.items().len(), 1);
+    }
+
+    #[test]
+    fn reads_on_from_a_half_written_line() {
+        let all = b"{\"type\":\"user\",\"uuid\":\"a\",\"message\":{\"content\":\"1\"}}\n{\"type\":\"user\",\"uuid\":\"b\",\"message\":{\"content\":\"2\"}}\n";
+        let mut f = feed();
+        let done = f.read(&all[..80]) as usize;
+        assert_eq!((f.items().len(), all[done - 1]), (1, b'\n'));
+        assert_eq!(f.read(&all[done..]) as usize, all.len() - done);
+        assert_eq!(f.items().len(), 2);
     }
 
     #[test]

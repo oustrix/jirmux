@@ -9,6 +9,29 @@ use ts_rs::TS;
 
 const WHY_MAX_CHARS: usize = 200;
 
+/// What a chat is started with, in jirmux and in Rex alike.
+#[derive(Clone, Debug, Default)]
+pub struct ChatContext {
+    /// See `context_note`.
+    pub note: String,
+    /// See `memory_settings`.
+    pub settings: Option<String>,
+}
+
+impl ChatContext {
+    /// Arguments of `claude`.
+    pub fn args(&self) -> Vec<String> {
+        // Without the snapshot flag a resumed chat keeps the note it was
+        // started with.
+        let mut args = vec!["--system-prompt-snapshot", "off"];
+        args.extend(["--append-system-prompt", &self.note]);
+        if let Some(settings) = &self.settings {
+            args.extend(["--settings", settings]);
+        }
+        args.into_iter().map(String::from).collect()
+    }
+}
+
 /// A worktree in the task's folder. `dir` may differ from the repository's
 /// name, and one repository may have several.
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
@@ -69,13 +92,13 @@ pub struct ContextInput<'a> {
     pub projects_dir: &'a Path,
 }
 
-/// One line, at most `WHY_MAX_CHARS`: the text comes from a model that read Jira.
-fn one_line(s: &str) -> String {
+/// `s` on one line, at most `max` characters.
+pub(super) fn one_line(s: &str, max: usize) -> String {
     s.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
-        .take(WHY_MAX_CHARS)
+        .take(max)
         .collect()
 }
 
@@ -88,7 +111,7 @@ pub fn context_note(c: &ContextInput) -> String {
          more may be added while you talk, so list it again when you need one. \
          Do not create worktrees for the task yourself.\n",
         c.key,
-        one_line(c.summary),
+        one_line(c.summary, WHY_MAX_CHARS),
     );
     if c.cwd != c.task_dir {
         out.push_str(
@@ -103,7 +126,9 @@ pub fn context_note(c: &ContextInput) -> String {
     let mut listed: Vec<(String, PathBuf, Option<String>)> = Vec::new();
     if let Some(root) = c.repo_root {
         for m in c.suggested {
-            let why = m.why.as_deref().map(one_line).filter(|w| !w.is_empty());
+            // Written by a model that read Jira: kept to a line.
+            let why = m.why.as_deref().map(|w| one_line(w, WHY_MAX_CHARS));
+            let why = why.filter(|w| !w.is_empty());
             listed.push((m.name.clone(), root.join(&m.name), why));
         }
     }

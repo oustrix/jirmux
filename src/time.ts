@@ -2,6 +2,10 @@ const LOCALE = "en-GB";
 
 const hhmmss = (d: Date) => d.toLocaleTimeString(LOCALE, { hour12: false });
 
+/** "18:05" */
+export const hhmm = (d: Date) =>
+  d.toLocaleTimeString(LOCALE, { hour: "2-digit", minute: "2-digit" });
+
 /** Time of day, prefixed with the date when it is not today. */
 export function updatedAt(d: Date, now: Date = new Date()): string {
   if (d.toDateString() === now.toDateString()) return hhmmss(d);

@@ -1,7 +1,7 @@
 //! Tauri commands of the chats, and what the chats need from the app.
 
 use super::agents::{self, Elsewhere};
-use super::context::{self, ContextInput, TaskRepo};
+use super::context::{self, ChatContext, ContextInput, TaskRepo};
 use super::manager::{
     Answer, ChatError, ChatSnapshot, ChatState, ChatSummary, ChatUpdate, Host, Known, Launch,
     LiveTask, Manager,
@@ -47,8 +47,8 @@ fn transcript_path(projects: &Path, cwd: &Path, id: &str) -> PathBuf {
         .join(format!("{id}.jsonl"))
 }
 
-/// The note and the memory setting of a chat, for jirmux and for Rex alike.
-fn context_of(st: &AppState, issue: &Issue, cwd: &Path) -> (String, Option<String>) {
+/// What a chat is started with.
+fn context_of(st: &AppState, issue: &Issue, cwd: &Path) -> ChatContext {
     let repo_root = lock(&st.config).repo_root.clone();
     let task_dir = config::worktrees_root().join(&issue.key);
     let projects = sessions::projects_dir();
@@ -68,7 +68,7 @@ fn context_of(st: &AppState, issue: &Issue, cwd: &Path) -> (String, Option<Strin
     let user = std::fs::read_to_string(config::home_dir().join(".claude/settings.json"))
         .unwrap_or_default();
     let settings = context::memory_settings(cwd, &task_dir, repo_root.as_deref(), &projects, &user);
-    (note, settings)
+    ChatContext { note, settings }
 }
 
 impl Host for AppHost {
@@ -94,18 +94,12 @@ impl Host for AppHost {
     }
 
     fn launch(&self, issue: &Issue, cwd: &Path) -> Result<Launch, ChatError> {
-        let bin = launch::find_claude().ok_or_else(|| {
-            ChatError::new(
-                "not_found",
-                "claude not found in PATH, ~/.local/bin, ~/.claude/local or ~/.nvm",
-            )
-        })?;
-        let (note, settings) = context_of(&self.state, issue, cwd);
+        let bin = launch::find_claude()
+            .ok_or_else(|| ChatError::new("not_found", analysis::agent::CLAUDE_NOT_FOUND))?;
         Ok(Launch {
             bin,
             env: lock(&self.state.config).agent_env.clone(),
-            note,
-            settings,
+            context: context_of(&self.state, issue, cwd),
         })
     }
 
@@ -156,31 +150,32 @@ impl Chats {
     }
 }
 
-/// Refuses a chat that is open in another process, unless the user agreed.
-fn check_elsewhere(
-    open: &HashMap<String, Elsewhere>,
-    id: &str,
-    anyway: bool,
-) -> Result<(), CmdError> {
-    match open.get(id) {
-        Some(place) if !anyway => {
-            let place = match place {
-                Elsewhere::Rex => "in Rex",
-                Elsewhere::Other => "elsewhere",
-            };
-            Err(CmdError::new(
-                "open_elsewhere",
-                format!("This chat is open {place}"),
-            ))
-        }
-        _ => Ok(()),
-    }
+/// Refuses a chat that is open in another process.
+fn check_elsewhere(open: &HashMap<String, Elsewhere>, id: &str) -> Result<(), CmdError> {
+    let place = match open.get(id) {
+        None => return Ok(()),
+        Some(Elsewhere::Rex) => "in Rex",
+        Some(Elsewhere::Other) => "elsewhere",
+    };
+    Err(CmdError::new(
+        "open_elsewhere",
+        format!("This chat is open {place}"),
+    ))
 }
 
 fn elsewhere(m: &Manager) -> HashMap<String, Elsewhere> {
     launch::find_claude()
         .map(|bin| agents::others(&bin, &m.pids()))
         .unwrap_or_default()
+}
+
+/// Before anything that may start a process for the chat. `anyway`: the user
+/// agreed to write to a chat that is open elsewhere.
+fn check_start(m: &Manager, id: &str, anyway: bool) -> Result<(), CmdError> {
+    if anyway || m.is_running(id) {
+        return Ok(());
+    }
+    check_elsewhere(&elsewhere(m), id)
 }
 
 #[tauri::command]
@@ -257,9 +252,7 @@ pub async fn send_chat_message(
     let m = chats.manager.clone();
     blocking(move || {
         safe_component(&issue.key)?;
-        if !anyway && !m.is_running(&id) {
-            check_elsewhere(&elsewhere(&m), &id, false)?;
-        }
+        check_start(&m, &id, anyway)?;
         Ok(m.send(&id, &issue, &text)?)
     })
     .await
@@ -293,9 +286,13 @@ pub async fn stop_chat(chats: SharedChats<'_>, id: String) -> Result<(), CmdErro
 }
 
 #[tauri::command]
-pub async fn retry_chat(chats: SharedChats<'_>, id: String) -> Result<(), CmdError> {
+pub async fn retry_chat(chats: SharedChats<'_>, id: String, anyway: bool) -> Result<(), CmdError> {
     let m = chats.manager.clone();
-    blocking(move || Ok(m.retry(&id)?)).await
+    blocking(move || {
+        check_start(&m, &id, anyway)?;
+        Ok(m.retry(&id)?)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -325,27 +322,18 @@ pub async fn open_chat_in_rex(
         if m.is_running(&id) && !anyway {
             return Err(CmdError::new("running", "This chat is running in jirmux"));
         }
-        check_elsewhere(&elsewhere(&m), &id, anyway)?;
-        let chat = m.release(&id)?;
-        if !chat.cwd.is_dir() {
+        check_start(&m, &id, anyway)?;
+        let cwd = m.release(&id)?;
+        if !cwd.is_dir() {
             return Err(CmdError::new(
                 "folder",
                 "The chat's folder has been deleted",
             ));
         }
-        let (note, settings) = context_of(&st, &issue, &chat.cwd);
-        let mut extra = vec![
-            "--system-prompt-snapshot".to_string(),
-            "off".into(),
-            "--append-system-prompt".into(),
-            note,
-        ];
-        if let Some(s) = settings {
-            extra.extend(["--settings".into(), s]);
-        }
         let env = lock(&st.config).agent_env.clone();
-        let cmd = launch::resume_command(&chat.cwd, &id, &env, &extra);
-        Ok(launch::launch(&chat.key, &cmd)?)
+        let extra = context_of(&st, &issue, &cwd).args();
+        let cmd = launch::resume_command(&cwd, &id, &env, &extra);
+        Ok(launch::launch(&issue.key, &cmd)?)
     })
     .await
 }
@@ -391,20 +379,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn open_elsewhere_needs_consent() {
+    fn names_where_a_chat_is_open() {
         let open = HashMap::from([
             ("a".to_string(), Elsewhere::Rex),
             ("b".to_string(), Elsewhere::Other),
         ]);
-        let e = check_elsewhere(&open, "a", false).unwrap_err();
+        let e = check_elsewhere(&open, "a").unwrap_err();
         assert_eq!(
             (e.code.as_str(), e.message.as_str()),
             ("open_elsewhere", "This chat is open in Rex")
         );
-        let e = check_elsewhere(&open, "b", false).unwrap_err();
+        let e = check_elsewhere(&open, "b").unwrap_err();
         assert_eq!(e.message, "This chat is open elsewhere");
-        assert!(check_elsewhere(&open, "a", true).is_ok());
-        assert!(check_elsewhere(&open, "c", false).is_ok());
+        assert!(check_elsewhere(&open, "c").is_ok());
     }
 
     #[test]

@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  type ChatItem,
   type ChatSnapshot,
   type ChatUpdate,
   getChat,
@@ -11,20 +10,12 @@ import { useSessionsChanged } from "./useSessionsChanged";
 
 const PAGE = 200;
 
-/** Items missing from a cut snapshot: an update to one of them is dropped. */
-const isLate = (i: ChatItem) =>
-  (i.kind === "action" && i.status !== "running") ||
-  (i.kind === "request" && !i.open);
-
 function merge(s: ChatSnapshot, u: ChatUpdate): ChatSnapshot {
   if (u.items.length === 0) return { ...s, seq: u.seq, meta: u.meta };
   const items = [...s.items];
-  for (const item of u.items) {
-    // Changes are near the end.
-    const at = items.findLastIndex((i) => i.id === item.id);
-    if (at >= 0) items[at] = item;
-    else if (!s.earlier || !isLate(item)) items.push(item);
-  }
+  // A change to an item before the loaded part is not shown.
+  for (const { at, item } of u.items)
+    if (at >= s.from) items[at - s.from] = item;
   return { ...s, seq: u.seq, meta: u.meta, items };
 }
 
@@ -58,9 +49,17 @@ export function useChat(id: string): {
           if (u.seq === next.seq + 1) next = merge(next, u);
         const last = waiting.current?.at(-1);
         waiting.current = null;
+        setError(null);
+        const old = current.current;
+        // Another chat's news: keep the items, and the rows' memo.
+        if (
+          old?.seq === next.seq &&
+          old.from === next.from &&
+          old.writable === next.writable
+        )
+          return;
         current.current = next;
         setChatState(next);
-        setError(null);
         if (last && last.seq > next.seq) load();
       })
       .catch((e) => {

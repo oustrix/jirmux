@@ -77,8 +77,8 @@ describe("updates", () => {
     );
     show();
     await waitFor(() => expect(api.getChat).toHaveBeenCalled());
-    act(() => emit(update(1, [user("old", "in the snapshot already")])));
-    act(() => emit(update(2, [user("u2", "second")])));
+    act(() => emit(update(1, [[0, user("old", "in the snapshot already")]])));
+    act(() => emit(update(2, [[1, user("u2", "second")]])));
     await act(async () => answer(snapshot({ items: [user("u1", "first")] })));
     expect(screen.getByText("first")).toBeTruthy();
     expect(screen.getAllByText("second")).toHaveLength(1);
@@ -88,8 +88,8 @@ describe("updates", () => {
 
   it("replaces items by id and ignores other chats", async () => {
     await open([action("t1", { status: "running" })]);
-    act(() => emit({ ...update(2, [user("x", "foreign")]), id: "c2" }));
-    act(() => emit(update(2, [action("t1", { detail: "ls -la" })])));
+    act(() => emit({ ...update(2, [[0, user("x", "foreign")]]), id: "c2" }));
+    act(() => emit(update(2, [[0, action("t1", { detail: "ls -la" })]])));
     fireEvent.click(screen.getByText("1 action"));
     expect(screen.getByText("ls -la")).toBeTruthy();
     expect(screen.queryByText("foreign")).toBeNull();
@@ -114,11 +114,22 @@ describe("updates", () => {
   });
 
   it("loads earlier items on demand", async () => {
-    await open([user("u", "late")], { earlier: true });
+    await open([user("u", "late")], { from: 7 });
     fireEvent.click(button("Show earlier"));
     await waitFor(() =>
       expect(api.getChat).toHaveBeenLastCalledWith("c1", 400),
     );
+    // Item 3 is not loaded; item 8 is new.
+    act(() =>
+      emit(
+        update(2, [
+          [3, user("x", "too early")],
+          [8, user("y", "newest")],
+        ]),
+      ),
+    );
+    expect(screen.queryByText("too early")).toBeNull();
+    expect(screen.getByText("newest")).toBeTruthy();
   });
 });
 
@@ -168,7 +179,9 @@ describe("feed", () => {
     await open([user("u", "go")], { meta: meta({ state: "working" }) });
     expect(screen.getByText("Thinking…")).toBeTruthy();
     act(() =>
-      emit(update(2, [action("t", { detail: "go test", status: "running" })])),
+      emit(
+        update(2, [[1, action("t", { detail: "go test", status: "running" })]]),
+      ),
     );
     expect(document.querySelector(".chat-group > summary")?.textContent).toBe(
       "Running go test",
@@ -190,7 +203,7 @@ describe("feed", () => {
     feed.scrollTop = 100;
     fireEvent.scroll(feed);
     expect(button("↓")).toBeTruthy();
-    act(() => emit(update(2, [permission], { state: "needs_you" })));
+    act(() => emit(update(2, [[1, permission]], { state: "needs_you" })));
     expect(feed.scrollTop).toBe(100);
     fireEvent.click(button("↓ Claude needs you"));
     expect(feed.scrollTop).toBe(1000);
@@ -265,7 +278,7 @@ describe("requests", () => {
     act(() =>
       emit(
         update(2, [
-          { ...permission, open: false, answer: "Allowed" } as ChatItem,
+          [0, { ...permission, open: false, answer: "Allowed" } as ChatItem],
         ]),
       ),
     );
@@ -497,7 +510,7 @@ describe("errors", () => {
     await open([], { meta: meta({ state: "failed", error }) });
     expect(screen.getByRole("alert").textContent).toMatch(text);
     fireEvent.click(button("Try again"));
-    expect(api.retryChat).toHaveBeenCalledWith("c1");
+    expect(api.retryChat).toHaveBeenCalledWith("c1", false);
   });
 
   it("a chat that cannot be loaded says why", async () => {

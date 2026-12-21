@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import {
   type Answer,
   answerChatRequest,
@@ -13,7 +13,7 @@ import JiraHtml from "./JiraHtml";
 type Item = Extract<ChatItem, { kind: "request" }>;
 
 /** What Claude waits for the user to decide; one line once it is decided. */
-export default function ChatRequest({
+export default memo(function ChatRequest({
   chatId,
   item,
 }: {
@@ -25,7 +25,7 @@ export default function ChatRequest({
   ) : (
     <ClosedRequest item={item} />
   );
-}
+});
 
 function ClosedRequest({ item: { request: r, answer } }: { item: Item }) {
   const said = answer ?? "Not answered";

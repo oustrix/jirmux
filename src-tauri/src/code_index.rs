@@ -3,16 +3,15 @@
 //! read; the tool's CLI is called only for `--version`, `daemon status`,
 //! `cli list_projects` and `cli index_repository`.
 
-use crate::config;
 use crate::worktree::{Repo, canon};
+use crate::{config, proc};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Output};
+use std::time::Duration;
 use ts_rs::TS;
 
 pub const BIN: &str = "codebase-memory-mcp";
@@ -296,66 +295,19 @@ pub fn index_repo(bin: &Path, repo: &Path) -> Result<(), String> {
 
 /// The last non-empty line of stderr, or `fallback`.
 fn failure(out: &Output, fallback: &str) -> String {
-    last_line(&out.stderr).unwrap_or_else(|| fallback.to_string())
-}
-
-/// The last non-empty line of a process's output, trimmed.
-pub(crate) fn last_line(output: &[u8]) -> Option<String> {
-    String::from_utf8_lossy(output)
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .map(String::from)
+    proc::last_line(&out.stderr).unwrap_or_else(|| fallback.to_string())
 }
 
 /// Runs the tool with update checks off and the augmented PATH; kills it
-/// after `timeout`. Output is read on threads so a full pipe never stalls it.
+/// after `timeout`.
 fn run(bin: &Path, args: &[&str], timeout: Option<Duration>) -> Result<Output, String> {
-    let mut child = Command::new(bin)
-        .args(args)
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .env("CBM_DISABLE_UPDATE_CHECK", "1")
-        .env("PATH", config::augmented_path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Could not run {BIN}: {e}"))?;
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
-    let status = match timeout {
-        None => child.wait().map_err(|e| e.to_string())?,
-        Some(t) => {
-            let deadline = Instant::now() + t;
-            loop {
-                match child.try_wait().map_err(|e| e.to_string())? {
-                    Some(s) => break s,
-                    None if Instant::now() >= deadline => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(format!("{BIN} did not answer in time"));
-                    }
-                    None => std::thread::sleep(Duration::from_millis(20)),
-                }
-            }
-        }
-    };
-    Ok(Output {
-        status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
-    })
+        .env("PATH", config::augmented_path());
+    proc::output(cmd, BIN, timeout)
 }
 
-fn drain<R: Read + Send + 'static>(r: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = r {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    })
-}
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

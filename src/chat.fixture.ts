@@ -37,14 +37,15 @@ export const snapshot = (over: Partial<ChatSnapshot> = {}): ChatSnapshot => ({
   seq: 1,
   meta: { state: "finished", mode: "auto", pending_mode: null, error: null },
   items: [],
-  earlier: false,
+  from: 0,
   writable: true,
   ...over,
 });
 
 export const update = (
   seq: number,
-  items: ChatItem[],
+  /** With their places in the feed. */
+  items: [number, ChatItem][],
   meta: Partial<ChatUpdate["meta"]> = {},
 ): ChatUpdate => ({
   id: "c1",
@@ -56,5 +57,5 @@ export const update = (
     error: null,
     ...meta,
   },
-  items,
+  items: items.map(([at, item]) => ({ at, item })),
 });

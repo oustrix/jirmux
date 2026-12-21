@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getBoard, type Issue } from "./api";
+import { getBoard, type Issue, type Planning } from "./api";
 import Board from "./components/Board";
 import Onboarding from "./components/Onboarding";
 import PlanningView from "./components/PlanningView";
@@ -26,6 +26,7 @@ export default function App() {
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   // Kept while a task is open: Back returns to the view it was opened from.
   const [view, setView] = useState<View>("board");
+  const planningCache = useRef<Planning | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const showSettingsRef = useRef(showSettings);
   showSettingsRef.current = showSettings;
@@ -112,8 +113,7 @@ export default function App() {
   if (view === "planning") {
     return (
       <PlanningView
-        sprintName={data.sprint?.name ?? null}
-        boardError={boardError}
+        cache={planningCache}
         updater={updater}
         onSelect={setSelectedKey}
         onView={setView}

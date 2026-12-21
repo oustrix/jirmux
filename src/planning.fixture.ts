@@ -15,7 +15,6 @@ export function issue(key: string, o: Partial<PlanIssue> = {}): PlanIssue {
     summary: `summary ${key}`,
     status: "To Do",
     status_category: "new",
-    issue_type: "Story",
     priority: "Medium",
     created: "2026-12-10T12:00:00.000+0300",
     story_points: 1,

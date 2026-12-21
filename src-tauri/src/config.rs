@@ -42,6 +42,28 @@ pub struct DayOff {
     pub label: String,
 }
 
+impl DayOff {
+    /// A day off in canonical form (see `parse_day`), `from <= to`, the
+    /// label trimmed; the error is the message shown to the user.
+    pub fn new(from: &str, to: &str, label: &str) -> Result<Self, String> {
+        let day = |s: &str| parse_day(s).ok_or_else(|| format!("Invalid date: {s}"));
+        let (from, to) = (day(from)?, day(to)?);
+        if from > to {
+            return Err("\"From\" must not be after \"To\"".into());
+        }
+        Ok(DayOff {
+            from: from.to_string(),
+            to: to.to_string(),
+            label: label.trim().into(),
+        })
+    }
+}
+
+/// The stored order of `Config::days_off`.
+pub fn sort_days_off(days: &mut [DayOff]) {
+    days.sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
+}
+
 /// Limits and switches of the headless `claude -p` task analysis.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AnalysisConfig {
@@ -162,33 +184,21 @@ where
     D: serde::Deserializer<'de>,
 {
     let raw = toml::Value::deserialize(d)?;
-    let day = |v: Option<&toml::Value>| {
-        let s = match v? {
-            toml::Value::String(s) => s.clone(),
-            toml::Value::Datetime(dt) => dt.to_string(),
-            _ => return None,
-        };
-        parse_day(&s)
+    let text = |v: Option<&toml::Value>| match v? {
+        toml::Value::String(s) => Some(s.clone()),
+        toml::Value::Datetime(dt) => Some(dt.to_string()),
+        _ => None,
     };
     let mut days: Vec<DayOff> = raw
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|e| {
-            let (from, to) = (day(e.get("from"))?, day(e.get("to"))?);
-            (from <= to).then(|| DayOff {
-                from: from.to_string(),
-                to: to.to_string(),
-                label: e
-                    .get("label")
-                    .and_then(|l| l.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string(),
-            })
+            let label = e.get("label").and_then(|l| l.as_str()).unwrap_or("");
+            DayOff::new(&text(e.get("from"))?, &text(e.get("to"))?, label).ok()
         })
         .collect();
-    days.sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
+    sort_days_off(&mut days);
     Ok(days)
 }
 

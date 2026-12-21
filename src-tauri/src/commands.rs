@@ -276,21 +276,10 @@ fn add_day_off_to(
     to: &str,
     label: &str,
 ) -> Result<(), CmdError> {
-    let date =
-        |s: &str| config::parse_day(s).ok_or_else(|| CmdError::from(format!("Invalid date: {s}")));
-    let (from, to) = (date(from)?.to_string(), date(to)?.to_string());
-    if from > to {
-        return Err(CmdError::from(
-            "\"From\" must not be after \"To\"".to_string(),
-        ));
-    }
-    remove_day_off_from(days, &from, &to);
-    days.push(config::DayOff {
-        from,
-        to,
-        label: label.trim().into(),
-    });
-    days.sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
+    let day = config::DayOff::new(from, to, label).map_err(CmdError::from)?;
+    remove_day_off_from(days, &day.from, &day.to);
+    days.push(day);
+    config::sort_days_off(days);
     Ok(())
 }
 
@@ -729,20 +718,28 @@ pub async fn add_day_off(
     from: String,
     to: String,
     label: String,
-) -> Result<(), CmdError> {
+) -> Result<Vec<config::DayOff>, CmdError> {
     update_shared(state.inner().clone(), move |c| {
         add_day_off_to(&mut c.days_off, &from, &to, &label)
     })
-    .await
+    .await?;
+    Ok(lock(&state.config).days_off.clone())
 }
 
+/// Returns the days off left, so the Planning tab redraws without asking
+/// Jira again (as does `add_day_off`).
 #[tauri::command]
-pub async fn remove_day_off(state: Shared<'_>, from: String, to: String) -> Result<(), CmdError> {
+pub async fn remove_day_off(
+    state: Shared<'_>,
+    from: String,
+    to: String,
+) -> Result<Vec<config::DayOff>, CmdError> {
     update_shared(state.inner().clone(), move |c| {
         remove_day_off_from(&mut c.days_off, &from, &to);
         Ok(())
     })
-    .await
+    .await?;
+    Ok(lock(&state.config).days_off.clone())
 }
 
 /// What the Planning tab computes from: the active sprint, its issues with
@@ -758,10 +755,10 @@ pub struct Planning {
 #[tauri::command]
 pub async fn get_planning(state: Shared<'_>) -> Result<Planning, CmdError> {
     let client = jira_client(&state).await?;
-    let data = client.fetch_planning().await?;
+    let (sprint, issues) = client.fetch_planning().await?;
     Ok(Planning {
-        sprint: data.sprint,
-        issues: data.issues,
+        sprint,
+        issues,
         days_off: lock(&state.config).days_off.clone(),
     })
 }

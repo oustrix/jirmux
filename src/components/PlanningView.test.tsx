@@ -16,8 +16,7 @@ const updater = { state: { kind: "idle" } } as never;
 function show(onSelect = vi.fn()) {
   render(
     <PlanningView
-      sprintName="S12"
-      boardError={null}
+      cache={{ current: null }}
       updater={updater}
       onSelect={onSelect}
       onView={vi.fn()}
@@ -134,6 +133,31 @@ describe("PlanningView", () => {
       await screen.findByText("The sprint has not started yet."),
     ).toBeTruthy();
     expect(screen.queryByRole("img", { name: "Burn-up chart" })).toBeNull();
+  });
+
+  it("redraws after a day off without asking Jira again", async () => {
+    api.getPlanning.mockResolvedValue(mockup);
+    api.removeDayOff.mockResolvedValue([]);
+    show();
+    await screen.findByText("Behind by 4 SP");
+    fireEvent.click(screen.getByTitle("Remove"));
+    // Without the vacation: 10 working days, plan for today 24 × 5/10 = 12.
+    expect(await screen.findByText("Behind by 1 SP")).toBeTruthy();
+    expect(api.getPlanning).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the cached answer at once and its sprint name", () => {
+    api.getPlanning.mockReturnValue(new Promise(() => {}));
+    render(
+      <PlanningView
+        cache={{ current: mockup }}
+        updater={updater}
+        onSelect={vi.fn()}
+        onView={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Behind by 4 SP")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "S12" })).toBeTruthy();
   });
 
   it("shows a load error", async () => {

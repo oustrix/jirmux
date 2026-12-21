@@ -55,17 +55,11 @@ pub struct PlanIssue {
     pub summary: String,
     pub status: String,
     pub status_category: String,
-    pub issue_type: String,
     pub priority: Option<String>,
     pub created: String,
     pub story_points: Option<f64>,
     pub status_changes: Vec<StatusChange>,
     pub sprint_changes: Vec<SprintChange>,
-}
-
-pub struct PlanningData {
-    pub sprint: Option<Sprint>,
-    pub issues: Vec<PlanIssue>,
 }
 
 #[derive(Serialize, Clone, Debug, TS)]
@@ -359,15 +353,24 @@ fn active_sprint<'a>(sprints: impl Iterator<Item = &'a Sprint>) -> Option<Sprint
     best.cloned()
 }
 
-pub fn select_board(issues: Vec<Issue>) -> Board {
-    let sprint = active_sprint(issues.iter().flat_map(|i| i.sprints.iter()));
-    let issues = match &sprint {
-        None => issues,
-        Some(sp) => issues
+/// The active sprint and the items in it; without one, every item.
+fn in_active_sprint<T>(
+    items: Vec<T>,
+    sprints: impl Fn(&T) -> &[Sprint],
+) -> (Option<Sprint>, Vec<T>) {
+    let sprint = active_sprint(items.iter().flat_map(|i| sprints(i).iter()));
+    let items = match &sprint {
+        None => items,
+        Some(sp) => items
             .into_iter()
-            .filter(|i| i.sprints.iter().any(|s| s.id == sp.id))
+            .filter(|i| sprints(i).iter().any(|s| s.id == sp.id))
             .collect(),
     };
+    (sprint, items)
+}
+
+pub fn select_board(issues: Vec<Issue>) -> Board {
+    let (sprint, issues) = in_active_sprint(issues, |i| &i.sprints);
     Board {
         sprint,
         issues,
@@ -796,10 +799,10 @@ impl JiraClient {
 
     /// The board's issues with story points and changelog (status and
     /// Sprint changes), limited to the active sprint.
-    pub async fn fetch_planning(&self) -> Result<PlanningData, JiraError> {
+    pub async fn fetch_planning(&self) -> Result<(Option<Sprint>, Vec<PlanIssue>), JiraError> {
         let ids = self.field_ids().await?;
         let sf = ids.sprint.as_str();
-        let mut fields = format!("summary,status,issuetype,priority,created,{sf}");
+        let mut fields = format!("summary,status,priority,created,{sf}");
         if let Some(id) = &ids.story_points {
             fields.push(',');
             fields.push_str(id);
@@ -831,9 +834,8 @@ impl JiraClient {
                     }
                 }
             }
-            let by_time = |a: &String, b: &String| parse_ts(a).cmp(&parse_ts(b));
-            status_changes.sort_by(|a, b| by_time(&a.at, &b.at));
-            sprint_changes.sort_by(|a, b| by_time(&a.at, &b.at));
+            status_changes.sort_by_cached_key(|c| parse_ts(&c.at));
+            sprint_changes.sort_by_cached_key(|c| parse_ts(&c.at));
             let issue = PlanIssue {
                 key: it["key"]
                     .as_str()
@@ -842,7 +844,6 @@ impl JiraClient {
                 summary: text(&f["summary"]),
                 status: text(&f["status"]["name"]),
                 status_category: text(&f["status"]["statusCategory"]["key"]),
-                issue_type: text(&f["issuetype"]["name"]),
                 priority: f["priority"]["name"].as_str().and_then(opt_clean),
                 created: text(&f["created"]),
                 story_points: ids.story_points.as_deref().and_then(|id| f[id].as_f64()),
@@ -851,17 +852,8 @@ impl JiraClient {
             };
             rows.push((issue, parse_sprint_value(&f[sf])));
         }
-        let sprint = active_sprint(rows.iter().flat_map(|(_, s)| s.iter()));
-        let issues = rows
-            .into_iter()
-            .filter(|(_, s)| {
-                sprint
-                    .as_ref()
-                    .is_none_or(|sp| s.iter().any(|x| x.id == sp.id))
-            })
-            .map(|(i, _)| i)
-            .collect();
-        Ok(PlanningData { sprint, issues })
+        let (sprint, rows) = in_active_sprint(rows, |(_, s)| s);
+        Ok((sprint, rows.into_iter().map(|(i, _)| i).collect()))
     }
 }
 
@@ -1345,14 +1337,14 @@ mod tests {
             .mount(&server)
             .await;
         let c = JiraClient::new(server.uri(), "t".into(), false);
-        let p = c.fetch_planning().await.unwrap();
-        let sp = p.sprint.unwrap();
+        let (sprint, issues) = c.fetch_planning().await.unwrap();
+        let sp = sprint.unwrap();
         assert_eq!(sp.id, 12);
         assert_eq!(
             sp.end_date.as_deref(),
             Some("2026-12-26T10:00:00.000+03:00")
         );
-        let i = &p.issues[0];
+        let i = &issues[0];
         assert_eq!(i.key, "A-1");
         assert_eq!(i.created, "2026-12-10T09:00:00.000+0300");
         assert_eq!(i.story_points, Some(5.0));
@@ -1398,8 +1390,8 @@ mod tests {
             .mount(&server)
             .await;
         let c = JiraClient::new(server.uri(), "t".into(), false);
-        let p = c.fetch_planning().await.unwrap();
-        let i = &p.issues[0];
+        let (_, issues) = c.fetch_planning().await.unwrap();
+        let i = &issues[0];
         assert_eq!(i.story_points, None);
         assert_eq!(i.status_category, "done");
         assert!(i.status_changes.is_empty());

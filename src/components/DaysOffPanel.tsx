@@ -6,8 +6,8 @@ import { fmtRange } from "../planningFormat";
 interface Props {
   /** Days off that overlap the sprint. */
   daysOff: DayOff[];
-  /** Called after a day off was added or removed. */
-  onChanged: () => void;
+  /** Called with all days off after one was added or removed. */
+  onChanged: (days: DayOff[]) => void;
 }
 
 export default function DaysOffPanel({ daysOff, onChanged }: Props) {
@@ -18,13 +18,13 @@ export default function DaysOffPanel({ daysOff, onChanged }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const run = async (f: () => Promise<void>, after?: () => void) => {
+  const run = async (f: () => Promise<DayOff[]>, after?: () => void) => {
     setBusy(true);
     setError(null);
     try {
-      await f();
+      const days = await f();
       after?.();
-      onChanged();
+      onChanged(days);
     } catch (e) {
       setError(toApiError(e).message);
     } finally {

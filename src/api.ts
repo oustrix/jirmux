@@ -7,6 +7,7 @@ import type { AnalysisView } from "./bindings/AnalysisView";
 import type { Board } from "./bindings/Board";
 import type { CodeIndexProgress } from "./bindings/CodeIndexProgress";
 import type { CodeIndexStatus } from "./bindings/CodeIndexStatus";
+import type { DayOff } from "./bindings/DayOff";
 import type { EnvVar } from "./bindings/EnvVar";
 import type { IssueDetails } from "./bindings/IssueDetails";
 import type { Planning } from "./bindings/Planning";
@@ -49,10 +50,10 @@ export const getBoard = () => call<Board>("get_board");
 export const getPlanning = () => call<Planning>("get_planning");
 
 export const addDayOff = (from: string, to: string, label: string) =>
-  call<void>("add_day_off", { from, to, label });
+  call<DayOff[]>("add_day_off", { from, to, label });
 
 export const removeDayOff = (from: string, to: string) =>
-  call<void>("remove_day_off", { from, to });
+  call<DayOff[]>("remove_day_off", { from, to });
 
 export const getIssueDetails = (key: string) =>
   call<IssueDetails>("get_issue_details", { key });

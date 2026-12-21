@@ -1,4 +1,4 @@
-import type { Day, PlanModel } from "../planning";
+import { type Day, type PlanModel, toDate } from "../planning";
 import { fmtDay, fmtNum } from "../planningFormat";
 
 const W = 1000;
@@ -7,13 +7,6 @@ const LEFT = 36;
 const RIGHT = 12;
 const TOP = 20;
 const BOTTOM = 200;
-
-const weekday = (day: Day) => {
-  const [y, m, d] = day.split("-").map(Number);
-  return new Date(y, m - 1, d).toLocaleDateString("en-US", {
-    weekday: "short",
-  });
-};
 
 /** Done, plan and scope per day; weekends and days off shaded. */
 export default function BurnupChart({ model }: { model: PlanModel }) {
@@ -44,7 +37,7 @@ export default function BurnupChart({ model }: { model: PlanModel }) {
     .join(" ");
   const hasPlan = days.some((d) => d.plan !== null);
   const label = (d: Day, i: number) =>
-    i === 0 || d.endsWith("-01") || weekday(d) === "Mon"
+    i === 0 || d.endsWith("-01") || toDate(d).getDay() === 1
       ? fmtDay(d)
       : d.slice(8).replace(/^0/, "");
 

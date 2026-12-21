@@ -1,12 +1,12 @@
-import { useMemo } from "react";
-import { getPlanning } from "../api";
+import { useEffect, useMemo, useState } from "react";
+import { type DayOff, getPlanning, type Planning } from "../api";
 import {
   buildPlan,
   type PlanModel,
   priorityLevel,
   type RemainingRow,
 } from "../planning";
-import { fmtDay, fmtNum } from "../planningFormat";
+import { fmtDay, fmtNum, fmtRange } from "../planningFormat";
 import { usePoll } from "../usePoll";
 import type { useUpdater } from "../useUpdater";
 import BurnupChart from "./BurnupChart";
@@ -14,9 +14,9 @@ import DaysOffPanel from "./DaysOffPanel";
 import TopBar, { type View } from "./TopBar";
 
 interface Props {
-  sprintName: string | null;
-  /** The board poll's error: the sprint name comes from it. */
-  boardError: string | null;
+  /** The last answer, kept by the parent across remounts (opening a task
+   * unmounts the tab): shown at once while a fresh one loads. */
+  cache: { current: Planning | null };
   updater: ReturnType<typeof useUpdater>;
   onSelect: (key: string) => void;
   onView: (v: View) => void;
@@ -34,19 +34,26 @@ const plural = (n: number, one: string, many = `${one}s`) =>
   `${n} ${n === 1 ? one : many}`;
 
 export default function PlanningView(p: Props) {
-  const { data, error, lastOk, refresh } = usePoll(
-    getPlanning,
-    PLANNING_POLL_MS,
+  const { data, error, lastOk } = usePoll(getPlanning, PLANNING_POLL_MS);
+  // Days off saved here: the commands answer with the new list, so the plan
+  // is redrawn without asking Jira again.
+  const [daysOff, setDaysOff] = useState<DayOff[] | null>(null);
+  const base = data ?? p.cache.current;
+  const planning = useMemo(
+    () => (base && daysOff ? { ...base, days_off: daysOff } : base),
+    [base, daysOff],
   );
-  // Recomputed on each answer; "today" is the time of that answer.
+  useEffect(() => {
+    if (planning) p.cache.current = planning;
+  }, [planning, p.cache]);
+  // "today" is the time of the answer or of the edit.
   const model = useMemo(
-    () => (data ? buildPlan(data, new Date()) : null),
-    [data],
+    () => (planning ? buildPlan(planning, new Date()) : null),
+    [planning],
   );
-  const shownError = error?.message ?? p.boardError;
 
   let body: React.ReactNode;
-  if (!data) {
+  if (!planning) {
     body = (
       <div className="placeholder">
         {error ? <span className="err-text">{error.message}</span> : "Loading…"}
@@ -62,7 +69,10 @@ export default function PlanningView(p: Props) {
         <BurnupChart model={model} />
         <div className="plan-row">
           <Remaining m={model} onSelect={p.onSelect} />
-          <DaysOffPanel daysOff={model.daysOffInSprint} onChanged={refresh} />
+          <DaysOffPanel
+            daysOff={model.daysOffInSprint}
+            onChanged={setDaysOff}
+          />
         </div>
       </div>
     );
@@ -71,10 +81,12 @@ export default function PlanningView(p: Props) {
   return (
     <div className="board-root">
       <TopBar
-        title={p.sprintName ?? "No active sprint"}
+        title={
+          planning ? (planning.sprint?.name ?? "No active sprint") : "Planning"
+        }
         view="planning"
         onView={p.onView}
-        error={data ? shownError : p.boardError}
+        error={planning ? (error?.message ?? null) : null}
         lastOk={lastOk}
         updater={p.updater}
       />
@@ -85,14 +97,10 @@ export default function PlanningView(p: Props) {
 
 function sprintLine(m: PlanModel): string {
   if (!m.end) return `${fmtDay(m.start)} – no end date`;
-  const parts = [`${fmtDay(m.start)} – ${fmtDay(m.end)}`];
-  const total = m.workingTotal ?? 0;
+  const parts = [fmtRange(m.start, m.end)];
   if (m.today > m.end) parts.push("sprint ended");
-  else {
-    const todayWorks = m.days.find((d) => d.day === m.today)?.working ?? false;
-    const k = Math.min(total, m.workingElapsed + (todayWorks ? 1 : 0));
-    if (m.today >= m.start && k > 0) parts.push(`working day ${k} of ${total}`);
-  }
+  else if (m.workingDay)
+    parts.push(`working day ${m.workingDay} of ${m.workingTotal}`);
   if (m.offDays > 0) parts.push(plural(m.offDays, "day off", "days off"));
   if (m.today <= m.end)
     parts.push(`${plural(m.workingLeft ?? 0, "working day")} left`);

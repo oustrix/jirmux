@@ -42,6 +42,9 @@ export interface PlanModel {
   workingElapsed: number;
   /** Working days from today (included) to the end. */
   workingLeft: number | null;
+  /** Today's number among the working days, counting today if it works;
+   * null outside the sprint or without an end date. */
+  workingDay: number | null;
   /** The user's days off on weekdays inside the sprint. */
   offDays: number;
   scope: number;
@@ -75,10 +78,15 @@ const PRIORITIES = [
 const URGENT = PRIORITIES.indexOf("high");
 const NORMAL = PRIORITIES.indexOf("medium");
 
+/** Position in `PRIORITIES`; unknown and missing ones go last. */
+function priorityRank(p: string | null): number {
+  const k = PRIORITIES.indexOf((p ?? "").toLowerCase());
+  return k < 0 ? PRIORITIES.length : k;
+}
+
 /** How urgent a priority is; unknown and missing ones count as low. */
 export function priorityLevel(p: string | null): "urgent" | "normal" | "low" {
-  const k = PRIORITIES.indexOf((p ?? "").toLowerCase());
-  if (k < 0) return "low";
+  const k = priorityRank(p);
   return k <= URGENT ? "urgent" : k <= NORMAL ? "normal" : "low";
 }
 
@@ -97,9 +105,16 @@ export function localDay(ts: string): Day {
   return dayOf(parse(ts));
 }
 
-function addDays(day: Day, n: number): Day {
+/** Local midnight of a day. */
+export function toDate(day: Day): Date {
   const [y, m, d] = day.split("-").map(Number);
-  return dayOf(new Date(y, m - 1, d + n));
+  return new Date(y, m - 1, d);
+}
+
+function addDays(day: Day, n: number): Day {
+  const d = toDate(day);
+  d.setDate(d.getDate() + n);
+  return dayOf(d);
 }
 
 /** The sprint's last day: an end before noon (say Monday 10:00) ends it the
@@ -110,8 +125,7 @@ export function sprintEnd(endDate: string): Day {
 }
 
 function isWeekend(day: Day): boolean {
-  const [y, m, d] = day.split("-").map(Number);
-  const wd = new Date(y, m - 1, d).getDay();
+  const wd = toDate(day).getDay();
   return wd === 0 || wd === 6;
 }
 
@@ -171,7 +185,7 @@ function doneAt(
 
 const FORECAST_MAX_DAYS = 5 * 366;
 
-const round1 = (n: number) => Math.round(n * 10) / 10;
+export const round1 = (n: number) => Math.round(n * 10) / 10;
 
 export function buildPlan(p: Planning, today: Date): PlanModel | null {
   const sprint = p.sprint;
@@ -235,10 +249,8 @@ export function buildPlan(p: Planning, today: Date): PlanModel | null {
     };
   });
 
-  const planToday =
-    end && workingTotal
-      ? (scope * Math.min(workingElapsed, workingTotal)) / workingTotal
-      : null;
+  // The plan at the end of yesterday: E working days done.
+  const planToday = plan(addDays(now, -1));
   let verdict: Verdict = null;
   if (planToday !== null) {
     const diff = done - planToday;
@@ -250,7 +262,7 @@ export function buildPlan(p: Planning, today: Date): PlanModel | null {
 
   const left = scope - done;
   const pace = workingElapsed > 0 ? done / workingElapsed : null;
-  const neededPace = end && workingLeft && left > 0 ? left / workingLeft : null;
+  const neededPace = workingLeft && left > 0 ? left / workingLeft : null;
   let forecast: Day | "done" | null = null;
   if (left <= 0) forecast = "done";
   else if (end && pace) {
@@ -265,15 +277,13 @@ export function buildPlan(p: Planning, today: Date): PlanModel | null {
     }
   }
 
-  const prio = (i: PlanIssue) => {
-    const k = PRIORITIES.indexOf((i.priority ?? "").toLowerCase());
-    return k < 0 ? PRIORITIES.length : k;
-  };
   const remaining = tracked
     .filter((t) => !isDone(t.issue))
-    .map((t, rank) => ({ t, rank }))
-    .sort((a, b) => prio(a.t.issue) - prio(b.t.issue) || a.rank - b.rank)
-    .map(({ t }) => ({
+    // A stable sort: Rank order within a priority.
+    .sort(
+      (a, b) => priorityRank(a.issue.priority) - priorityRank(b.issue.priority),
+    )
+    .map((t) => ({
       issue: t.issue,
       added: t.added,
       notStarted:
@@ -292,6 +302,7 @@ export function buildPlan(p: Planning, today: Date): PlanModel | null {
     workingTotal,
     workingElapsed,
     workingLeft,
+    workingDay: end && start <= now && now <= end ? workingThrough(now) : null,
     offDays: days.filter((d) => d.offLabel !== null).length,
     scope,
     done,

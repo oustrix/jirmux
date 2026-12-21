@@ -6,4 +6,4 @@ import type { StatusChange } from "./StatusChange";
  * An issue of the active sprint with the history the Planning tab needs;
  * changes are sorted by time, issues come in Rank order.
  */
-export type PlanIssue = { key: string, summary: string, status: string, status_category: string, issue_type: string, priority: string | null, created: string, story_points: number | null, status_changes: Array<StatusChange>, sprint_changes: Array<SprintChange>, };
+export type PlanIssue = { key: string, summary: string, status: string, status_category: string, priority: string | null, created: string, story_points: number | null, status_changes: Array<StatusChange>, sprint_changes: Array<SprintChange>, };

@@ -21,7 +21,8 @@ describe("DaysOffPanel", () => {
   });
 
   it("adds a day off from the form", async () => {
-    api.addDayOff.mockResolvedValue(undefined);
+    const saved = [{ from: "2026-12-31", to: "2026-12-31", label: "New Year" }];
+    api.addDayOff.mockResolvedValue(saved);
     const onChanged = vi.fn();
     render(<DaysOffPanel daysOff={[]} onChanged={onChanged} />);
     fireEvent.click(screen.getByText("+ Add day off"));
@@ -32,7 +33,7 @@ describe("DaysOffPanel", () => {
       target: { value: "New Year" },
     });
     fireEvent.click(screen.getByText("Add"));
-    await waitFor(() => expect(onChanged).toHaveBeenCalled());
+    await waitFor(() => expect(onChanged).toHaveBeenCalledWith(saved));
     expect(api.addDayOff).toHaveBeenCalledWith(
       "2026-12-31",
       "2026-12-31",
@@ -56,13 +57,13 @@ describe("DaysOffPanel", () => {
   });
 
   it("removes a day off", async () => {
-    api.removeDayOff.mockResolvedValue(undefined);
+    api.removeDayOff.mockResolvedValue([]);
     const onChanged = vi.fn();
     render(<DaysOffPanel daysOff={[vacation]} onChanged={onChanged} />);
     expect(screen.getByText("Dec 24 – Dec 25")).toBeTruthy();
     expect(screen.getByText("· Vacation")).toBeTruthy();
     fireEvent.click(screen.getByTitle("Remove"));
-    await waitFor(() => expect(onChanged).toHaveBeenCalled());
+    await waitFor(() => expect(onChanged).toHaveBeenCalledWith([]));
     expect(api.removeDayOff).toHaveBeenCalledWith("2026-12-24", "2026-12-25");
   });
 });

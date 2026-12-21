@@ -38,7 +38,7 @@ ts-rs = "12"
 tauri-plugin-dialog = "2"
 ammonia = "4"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
-base64 = "0.22"
+base64 = "0.23"
 futures-util = "0.3"
 libc = "0.2"
 

@@ -347,18 +347,23 @@ const GIT_ENV: [(&str, &str); 4] = [
     ("GIT_CONFIG_VALUE_0", "false"),
 ];
 
-/// The `zsh -lc` script: user env, then `GIT_ENV` (after the user's, so it
+/// The `zsh -lc` script: user env, then `fixed` (after the user's, so it
 /// wins), then `claude`'s own directory first in PATH (MCP servers started
 /// through `node`/`npx` need nvm's bin dir, which a login shell from Finder
 /// does not have), then `exec claude …`.
-fn script(bin: &Path, args: &[String], env: &BTreeMap<String, String>) -> String {
+pub(crate) fn script(
+    bin: &Path,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    fixed: &[(&str, &str)],
+) -> String {
     let dir = bin.parent().unwrap_or(Path::new("/"));
-    let git: String = GIT_ENV
+    let fixed: String = fixed
         .iter()
         .map(|(k, v)| format!("export {k}={v}; "))
         .collect();
     format!(
-        "{}{git}export PATH={}:\"$PATH\"; exec {}",
+        "{}{fixed}export PATH={}:\"$PATH\"; exec {}",
         launch::exports(env),
         launch::shell_quote(&dir.to_string_lossy()),
         shell_cmd(bin, args),
@@ -383,7 +388,7 @@ pub struct RunSpec<'a> {
     pub log: &'a Path,
 }
 
-fn kill_group(pgid: i32) {
+pub(crate) fn kill_group(pgid: i32) {
     // SAFETY: plain signal syscall; a negative pid addresses the process group.
     unsafe {
         libc::kill(-pgid, libc::SIGKILL);
@@ -416,7 +421,7 @@ pub fn run(
         super::store::private_file(log, false).map_err(|e| format!("Cannot write log: {e}"))?;
     let mut child = Command::new("zsh")
         .arg("-lc")
-        .arg(script(bin, args, env))
+        .arg(script(bin, args, env, &GIT_ENV))
         .current_dir(cwd)
         .env("PATH", config::augmented_path())
         .stdin(Stdio::null())
@@ -995,6 +1000,7 @@ mod tests {
                 // The user's value does not win: it comes before ours.
                 ("GIT_OPTIONAL_LOCKS".to_string(), "1".to_string()),
             ]),
+            &GIT_ENV,
         );
         assert_eq!(
             s,

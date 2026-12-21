@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use ts_rs::TS;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Config {
@@ -26,6 +27,19 @@ pub struct Config {
     /// defaults for the keys it omits.
     #[serde(default)]
     pub analysis: AnalysisConfig,
+    /// Holidays and vacations (`[[days_off]]`), on top of Saturdays and
+    /// Sundays; dates are `YYYY-MM-DD`, `to` inclusive, sorted by `from`.
+    #[serde(default)]
+    pub days_off: Vec<DayOff>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct DayOff {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub label: String,
 }
 
 /// Limits and switches of the headless `claude -p` task analysis.
@@ -140,6 +154,7 @@ impl Default for Config {
             agent_env: BTreeMap::new(),
             status_order: default_status_order(),
             analysis: AnalysisConfig::default(),
+            days_off: Vec::new(),
         }
     }
 }
@@ -413,6 +428,16 @@ mod tests {
     }
 
     #[test]
+    fn config_without_days_off_loads_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "jira_url = \"https://j\"\n").unwrap();
+        let cfg = load_config(&path);
+        assert_eq!(cfg.jira_url, "https://j");
+        assert!(cfg.days_off.is_empty());
+    }
+
+    #[test]
     fn save_then_load_roundtrip() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = Config {
@@ -422,6 +447,18 @@ mod tests {
             status_order: vec!["progress".into(), "review".into()],
             agent_env: BTreeMap::new(),
             analysis: AnalysisConfig::default(),
+            days_off: vec![
+                DayOff {
+                    from: "2026-12-24".into(),
+                    to: "2026-12-25".into(),
+                    label: "Vacation".into(),
+                },
+                DayOff {
+                    from: "2026-12-31".into(),
+                    to: "2026-12-31".into(),
+                    label: String::new(),
+                },
+            ],
         };
         let path = tmp.path().join("a/b/config.toml");
         save_config(&path, &cfg).unwrap();
@@ -549,6 +586,7 @@ mod tests {
             status_order: vec![],
             agent_env: BTreeMap::new(),
             analysis: AnalysisConfig::default(),
+            days_off: vec![],
         };
         save_config(&path, &cfg).unwrap();
         assert!(load_config(&path).jira_insecure_tls);

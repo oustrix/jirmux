@@ -48,6 +48,8 @@ pub fn run() {
             commands::set_agent_env,
             commands::set_status_order,
             commands::get_board,
+            commands::add_day_off,
+            commands::remove_day_off,
             commands::get_issue_details,
             commands::get_task_sessions,
             commands::get_session_summaries,

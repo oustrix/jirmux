@@ -268,6 +268,37 @@ fn clean_status_order(rows: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// Adds a day off (`YYYY-MM-DD`, `to` inclusive); one with the same range
+/// is replaced, the list stays sorted by `from`.
+fn add_day_off_to(
+    days: &mut Vec<config::DayOff>,
+    from: &str,
+    to: &str,
+    label: &str,
+) -> Result<(), CmdError> {
+    let date = |s: &str| {
+        chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+            .map_err(|_| CmdError::from(format!("Invalid date: {s}")))
+    };
+    if date(from)? > date(to)? {
+        return Err(CmdError::from(
+            "\"From\" must not be after \"To\"".to_string(),
+        ));
+    }
+    remove_day_off_from(days, from, to);
+    days.push(config::DayOff {
+        from: from.into(),
+        to: to.into(),
+        label: label.trim().into(),
+    });
+    days.sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
+    Ok(())
+}
+
+fn remove_day_off_from(days: &mut Vec<config::DayOff>, from: &str, to: &str) {
+    days.retain(|d| !(d.from == from && d.to == to));
+}
+
 /// Settings rows to a validated map: names are trimmed (values are not),
 /// rows with an empty name are dropped, duplicates and bad names are errors.
 fn env_map(vars: Vec<EnvVar>) -> Result<BTreeMap<String, String>, CmdError> {
@@ -694,6 +725,28 @@ pub async fn set_status_order(
 }
 
 #[tauri::command]
+pub async fn add_day_off(
+    state: Shared<'_>,
+    from: String,
+    to: String,
+    label: String,
+) -> Result<(), CmdError> {
+    update_shared(state.inner().clone(), move |c| {
+        add_day_off_to(&mut c.days_off, &from, &to, &label)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn remove_day_off(state: Shared<'_>, from: String, to: String) -> Result<(), CmdError> {
+    update_shared(state.inner().clone(), move |c| {
+        remove_day_off_from(&mut c.days_off, &from, &to);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn get_board(app: AppHandle, state: Shared<'_>) -> Result<Board, CmdError> {
     let client = jira_client(&state).await?;
     let mut board = client.fetch_board().await?;
@@ -1093,6 +1146,65 @@ mod tests {
     use super::*;
     use std::fs;
 
+    fn off(from: &str, to: &str, label: &str) -> config::DayOff {
+        config::DayOff {
+            from: from.into(),
+            to: to.into(),
+            label: label.into(),
+        }
+    }
+
+    #[test]
+    fn day_off_rejects_bad_date() {
+        let mut days = vec![];
+        let e = add_day_off_to(&mut days, "2026-13-01", "2026-12-31", "").unwrap_err();
+        assert_eq!(e.message, "Invalid date: 2026-13-01");
+        assert!(days.is_empty());
+    }
+
+    #[test]
+    fn day_off_rejects_reversed_range() {
+        let mut days = vec![];
+        let e = add_day_off_to(&mut days, "2026-12-25", "2026-12-24", "").unwrap_err();
+        assert_eq!(e.message, "\"From\" must not be after \"To\"");
+    }
+
+    #[test]
+    fn day_off_replaces_same_range_and_sorts() {
+        let mut days = vec![
+            off("2026-12-31", "2026-12-31", "NY"),
+            off("2026-12-24", "2026-12-25", "a"),
+        ];
+        add_day_off_to(&mut days, "2026-12-24", "2026-12-25", "Vacation").unwrap();
+        add_day_off_to(&mut days, "2026-12-01", "2026-12-01", "").unwrap();
+        assert_eq!(
+            days,
+            vec![
+                off("2026-12-01", "2026-12-01", ""),
+                off("2026-12-24", "2026-12-25", "Vacation"),
+                off("2026-12-31", "2026-12-31", "NY"),
+            ]
+        );
+    }
+
+    #[test]
+    fn day_off_trims_label() {
+        let mut days = vec![];
+        add_day_off_to(&mut days, "2026-12-31", "2026-12-31", "  New Year ").unwrap();
+        assert_eq!(days, vec![off("2026-12-31", "2026-12-31", "New Year")]);
+    }
+
+    #[test]
+    fn remove_day_off_drops_matching_range_only() {
+        let mut days = vec![
+            off("2026-12-24", "2026-12-25", ""),
+            off("2026-12-31", "2026-12-31", ""),
+        ];
+        remove_day_off_from(&mut days, "2026-12-24", "2026-12-25");
+        remove_day_off_from(&mut days, "2027-01-01", "2027-01-01");
+        assert_eq!(days, vec![off("2026-12-31", "2026-12-31", "")]);
+    }
+
     #[test]
     fn failed_lookup_is_not_repeated_for_a_while() {
         let failed = FailedLookups::default();
@@ -1464,6 +1576,7 @@ mod tests {
             status_order: vec!["review".into()],
             agent_env: BTreeMap::from([("A".into(), "1".into())]),
             analysis: Default::default(),
+            days_off: vec![],
         }
     }
 

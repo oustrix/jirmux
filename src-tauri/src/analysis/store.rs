@@ -41,6 +41,8 @@ pub struct RepoMeta {
     pub indexed: bool,
     pub index_project: Option<String>,
     pub indexed_branch: Option<String>,
+    /// Why repository selection picked it; absent in older analyses.
+    pub why: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]

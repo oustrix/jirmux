@@ -62,6 +62,7 @@ pub fn run() {
             commands::open_in_jira,
             commands::open_url,
             commands::get_analysis_states,
+            commands::get_analysis_state,
             commands::get_analysis,
             commands::run_analysis,
             commands::cancel_analysis,

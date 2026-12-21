@@ -1,10 +1,21 @@
 import { useEffect, useMemo, useState } from "react";
 import { listRepos, type Repo } from "../api";
 import { toApiError } from "../errors";
-import { getRecent, sortRepos } from "../recentRepos";
+import {
+  getRecent,
+  type Suggestion,
+  sortRepos,
+  splitSuggested,
+} from "../recentRepos";
+
+const NO_SUGGESTIONS: Suggestion[] = [];
 
 interface Props {
   existing: string[];
+  // Repositories the task's analysis picked, most relevant first.
+  suggested?: Suggestion[];
+  // The analysis predates the task's latest edit.
+  outdated?: boolean;
   disabled: boolean;
   onPick: (repo: Repo) => void;
   onCancel?: () => void;
@@ -13,6 +24,8 @@ interface Props {
 
 export default function RepoPicker({
   existing,
+  suggested = NO_SUGGESTIONS,
+  outdated = false,
   disabled,
   onPick,
   onCancel,
@@ -40,10 +53,25 @@ export default function RepoPicker({
 
   const shown = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    return sortRepos(repos ?? [], getRecent(), existing).filter(
+    const sorted = sortRepos(repos ?? [], getRecent(), existing).filter(
       (r) => !q || r.name.toLowerCase().includes(q),
     );
-  }, [repos, filter, existing]);
+    return splitSuggested(sorted, suggested);
+  }, [repos, filter, existing, suggested]);
+
+  const item = (r: Repo, why?: string | null) => (
+    <li key={r.path}>
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => onPick(r)}
+        title={r.path}
+      >
+        <div className="repo-name-line">{r.name}</div>
+        {why && <div className="repo-why muted">{why}</div>}
+      </button>
+    </li>
+  );
 
   return (
     <div className="picker">
@@ -61,23 +89,23 @@ export default function RepoPicker({
         )}
       </div>
       {repos === null && <div className="muted">Loading…</div>}
-      {repos !== null && shown.length === 0 && (
-        <div className="muted">No repositories found</div>
+      {repos !== null &&
+        shown.suggested.length === 0 &&
+        shown.rest.length === 0 && (
+          <div className="muted">No repositories found</div>
+        )}
+      {shown.suggested.length > 0 && (
+        <>
+          <div className="repo-section muted">
+            Suggested by analysis{outdated && " · outdated"}
+          </div>
+          <ul className="repo-list suggested">
+            {shown.suggested.map((r) => item(r, r.why))}
+          </ul>
+          {shown.rest.length > 0 && <hr className="repo-divider" />}
+        </>
       )}
-      <ul className="repo-list">
-        {shown.map((r) => (
-          <li key={r.path}>
-            <button
-              type="button"
-              disabled={disabled}
-              onClick={() => onPick(r)}
-              title={r.path}
-            >
-              {r.name}
-            </button>
-          </li>
-        ))}
-      </ul>
+      <ul className="repo-list">{shown.rest.map((r) => item(r))}</ul>
     </div>
   );
 }

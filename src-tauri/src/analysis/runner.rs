@@ -566,6 +566,12 @@ impl Runner {
             .collect()
     }
 
+    /// The stored state alone, without rendering the result.
+    pub fn state(&self, key: &str) -> Result<Option<AnalysisState>, String> {
+        safe_component(key)?;
+        Ok(self.store.load(key))
+    }
+
     pub fn view(&self, key: &str, cfg: &Config) -> Result<AnalysisView, String> {
         safe_component(key)?;
         let queue_position = queue_pos(&lock(&self.inner).queue, key).map(|i| i as u32);
@@ -687,8 +693,10 @@ impl Runner {
         let metas: Vec<_> = sel
             .repos
             .iter()
-            .filter_map(|(name, _)| repos.iter().find(|r| r.name == *name))
-            .map(|r| context::repo_meta(r, &index))
+            .filter_map(|(name, why)| {
+                let r = repos.iter().find(|r| r.name == *name)?;
+                Some(context::repo_meta(r, &index, why))
+            })
             .collect();
         self.set_stage(env, st, Stage::Deep);
         let step = Step::Deep {
@@ -1069,6 +1077,7 @@ mod tests {
         assert_eq!(st.repos[0].name, "a");
         assert!(st.repos[0].indexed);
         assert_eq!(st.repos[0].index_project.as_deref(), Some("repos-a"));
+        assert_eq!(st.repos[0].why.as_deref(), Some("client"));
         assert_eq!(st.select_notes.as_deref(), Some("look at the client"));
         assert!(st.started_at.is_some() && st.finished_at.is_some());
 

@@ -405,6 +405,24 @@ button {
   width: 100%;
   text-align: left;
 }
+.repo-section {
+  margin-top: 10px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.repo-list.suggested {
+  margin-top: 4px;
+}
+.repo-why {
+  font-size: 12px;
+  margin-top: 2px;
+}
+.repo-divider {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 8px 0 0;
+}
 .confirm {
   display: flex;
   flex-direction: column;

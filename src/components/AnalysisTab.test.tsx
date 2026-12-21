@@ -277,6 +277,7 @@ describe("AnalysisTab", () => {
               indexed: false,
               index_project: null,
               indexed_branch: null,
+              why: null,
             })),
             {
               name: "api",
@@ -286,6 +287,7 @@ describe("AnalysisTab", () => {
               indexed: true,
               index_project: "p",
               indexed_branch: "master",
+              why: null,
             },
           ],
         }),

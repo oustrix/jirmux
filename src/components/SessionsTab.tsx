@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  type AnalysisState,
   createWorktreeAndStart,
+  getAnalysisState,
   getTaskSessions,
   type Issue,
+  onAnalysisProgress,
   planWorktree,
   type Repo,
   type RepoSessions,
@@ -14,6 +17,7 @@ import { toApiError } from "../errors";
 import { pushRecent } from "../recentRepos";
 import { relativeTime } from "../time";
 import { useSessionsChanged } from "../useSessionsChanged";
+import { useTauriEvent } from "../useTauriEvent";
 import ConfirmWorktree from "./ConfirmWorktree";
 import ErrorBanner from "./ErrorBanner";
 import RepoPicker from "./RepoPicker";
@@ -33,6 +37,28 @@ export default function SessionsTab({ issue }: Props) {
     repo: Repo;
     plan: WorktreePlan;
   } | null>(null);
+
+  // The analysis's repositories, shown even when it is outdated: an old
+  // hint beats none. Best-effort: without it the picker works as before.
+  // A progress event carries the whole state and wins over a slower load.
+  const [analysis, setAnalysis] = useState<AnalysisState | null>(null);
+  const heard = useRef(false);
+  useEffect(() => {
+    let cancelled = false;
+    heard.current = false;
+    setAnalysis(null);
+    getAnalysisState(key)
+      .then((s) => !cancelled && !heard.current && setAnalysis(s))
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [key]);
+  useTauriEvent(onAnalysisProgress, (s) => {
+    if (s.key !== key) return;
+    heard.current = true;
+    setAnalysis(s);
+  });
 
   const alive = useRef(true);
   const reqId = useRef(0);
@@ -131,7 +157,7 @@ export default function SessionsTab({ issue }: Props) {
     );
   };
 
-  const existing = (groups ?? []).map((g) => g.repo);
+  const existing = useMemo(() => (groups ?? []).map((g) => g.repo), [groups]);
   const showPicker = groups !== null && (groups.length === 0 || picking);
 
   return (
@@ -195,6 +221,8 @@ export default function SessionsTab({ issue }: Props) {
         {showPicker && !pending && (
           <RepoPicker
             existing={existing}
+            suggested={analysis?.repos}
+            outdated={analysis?.outdated}
             disabled={busy}
             onPick={pick}
             onCancel={

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getBoard, type Issue, type Planning } from "./api";
+import { getBoard, type Issue, onOpenSettings, type Planning } from "./api";
 import Board from "./components/Board";
 import Onboarding from "./components/Onboarding";
 import Pager from "./components/Pager";
@@ -12,7 +12,7 @@ import { createJiraStore } from "./jiraStore";
 import { useAnalysisStates } from "./useAnalysisStates";
 import { usePoll } from "./usePoll";
 import { useSessionSummaries } from "./useSessionSummaries";
-import { useSettingsShortcut } from "./useSettingsShortcut";
+import { useTauriEvent } from "./useTauriEvent";
 import { useUpdater } from "./useUpdater";
 import "./styles.css";
 
@@ -78,7 +78,7 @@ export default function App() {
   const summaries = useSessionSummaries(keys);
   const analyses = useAnalysisStates(keys);
   const onboarding = !data && error !== null && notConfigured(error);
-  useSettingsShortcut(() => {
+  useTauriEvent<void>(onOpenSettings, () => {
     if (!onboarding) openSettings();
   });
 

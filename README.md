@@ -25,7 +25,7 @@ Rust and Node versions are pinned in `rust-toolchain.toml` and `.nvmrc`. ts-rs g
 
 ## First run
 
-A settings screen opens: enter the Jira URL and a personal access token (PAT). The token is stored only in the macOS Keychain (service `jirmux`, account `jira-token`) and is never written to a file. Settings can be opened later with Cmd+,. The board refreshes automatically every 10 seconds.
+A settings screen opens: enter the Jira URL and a personal access token (PAT). The token is stored only in the macOS Keychain (service `jirmux`, account `jira-token`) and is never written to a file. Settings can be opened later from the app menu (jirmux → Settings…) or with Cmd+,. The board refreshes automatically every 10 seconds.
 
 Tasks in a column are grouped and coloured by kind: Dev (`Change task`), Analytics (`Process task`, or `[Аналитика]` / `[Analytics]` in the summary), Bug (`Bug`) and Other (everything else, labelled with its Jira type). Within a group tasks keep Jira's rank order.
 

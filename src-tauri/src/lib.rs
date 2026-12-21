@@ -5,6 +5,7 @@ pub mod config;
 pub mod description;
 pub mod jira;
 pub mod launch;
+mod menu;
 pub mod sessions;
 pub mod worktree;
 
@@ -17,8 +18,11 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_dialog::init())
+        .menu(menu::build)
+        .on_menu_event(menu::on_event)
         .manage(state.clone())
         .setup(move |app| {
+            menu::add_settings_icon();
             let handle = app.handle().clone();
             let st = state.clone();
             std::thread::spawn(move || {

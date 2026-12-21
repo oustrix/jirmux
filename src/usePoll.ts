@@ -6,6 +6,7 @@ import { type ApiError, toApiError } from "./errors";
  * keeps the last data. While there is no data and the current error matches
  * `pauseOn`, interval requests are skipped: such an error only goes away
  * through `refresh()`. A poll that has data keeps polling regardless.
+ * While not `active` nothing is polled; becoming active asks at once.
  * `refresh()` clears the current error and makes sure the next answer applied
  * comes from a request started after the call: an answer already in flight is
  * dropped and a new request follows it.
@@ -13,7 +14,10 @@ import { type ApiError, toApiError } from "./errors";
 export function usePoll<T>(
   fn: () => Promise<T>,
   intervalMs: number,
-  { pauseOn }: { pauseOn?: (e: ApiError) => boolean } = {},
+  {
+    pauseOn,
+    active = true,
+  }: { pauseOn?: (e: ApiError) => boolean; active?: boolean } = {},
 ): {
   data: T | null;
   error: ApiError | null;
@@ -81,6 +85,7 @@ export function usePoll<T>(
   }, []);
 
   useEffect(() => {
+    if (!active) return;
     void run();
     const id = setInterval(() => {
       const e = errorRef.current;
@@ -88,7 +93,7 @@ export function usePoll<T>(
       void run();
     }, intervalMs);
     return () => clearInterval(id);
-  }, [run, intervalMs]);
+  }, [run, intervalMs, active]);
 
   const refresh = useCallback(() => {
     gen.current++;

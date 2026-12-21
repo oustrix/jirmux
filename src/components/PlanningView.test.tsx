@@ -16,6 +16,7 @@ const updater = { state: { kind: "idle" } } as never;
 function show(onSelect = vi.fn()) {
   render(
     <PlanningView
+      active
       cache={{ current: null }}
       settingsError={null}
       updater={updater}
@@ -57,6 +58,28 @@ describe("PlanningView", () => {
         "Dec 14 – Dec 25 · working day 6 of 8 · 2 days off · 3 working days left",
       ),
     ).toBeTruthy();
+  });
+
+  it("off screen asks nothing; back on screen counts from today", async () => {
+    api.getPlanning.mockResolvedValue(mockup);
+    const view = (active: boolean) => (
+      <PlanningView
+        active={active}
+        cache={{ current: mockup }}
+        settingsError={null}
+        updater={updater}
+        onSelect={vi.fn()}
+        onView={vi.fn()}
+      />
+    );
+    const { rerender } = render(view(false));
+    expect(api.getPlanning).not.toHaveBeenCalled();
+    expect(screen.getByText(/working day 6 of 8/)).toBeTruthy();
+    vi.setSystemTime(new Date(monday.getTime() + 24 * 3600 * 1000));
+    api.getPlanning.mockReturnValue(new Promise(() => {}));
+    rerender(view(true));
+    expect(api.getPlanning).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/working day 7 of 8/)).toBeTruthy();
   });
 
   it("lists the remaining tasks by priority and opens one", async () => {
@@ -151,6 +174,7 @@ describe("PlanningView", () => {
     api.getPlanning.mockReturnValue(new Promise(() => {}));
     render(
       <PlanningView
+        active
         cache={{ current: mockup }}
         settingsError={null}
         updater={updater}
@@ -184,6 +208,7 @@ describe("PlanningView", () => {
     api.getPlanning.mockResolvedValue(mockup);
     const { container } = render(
       <PlanningView
+        active
         cache={{ current: null }}
         settingsError={null}
         updater={updater}
@@ -200,6 +225,7 @@ describe("PlanningView", () => {
     api.getPlanning.mockResolvedValue(mockup);
     render(
       <PlanningView
+        active
         cache={{ current: null }}
         settingsError="Jira settings not saved: HTTP 500"
         updater={updater}
@@ -224,6 +250,7 @@ describe("PlanningView", () => {
     });
     const { container } = render(
       <PlanningView
+        active
         cache={{ current: null }}
         settingsError={null}
         updater={updater}
@@ -241,6 +268,7 @@ describe("PlanningView", () => {
     api.getPlanning.mockResolvedValue({ ...mockup, days_off: [] });
     const { container } = render(
       <PlanningView
+        active
         cache={{ current: null }}
         settingsError={null}
         updater={updater}

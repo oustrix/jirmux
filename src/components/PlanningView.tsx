@@ -14,8 +14,10 @@ import DaysOffPanel from "./DaysOffPanel";
 import TopBar, { type View } from "./TopBar";
 
 interface Props {
-  /** The last answer, kept by the parent across remounts (opening a task
-   * unmounts the tab): shown at once while a fresh one loads. */
+  /** Whether the tab is the one on screen: only then it polls. */
+  active: boolean;
+  /** The last answer, kept by the parent across remounts (settings unmount
+   * the tab): shown at once while a fresh one loads. */
   cache: { current: Planning | null };
   /** A Jira settings check that failed after Settings closed. */
   settingsError: string | null;
@@ -25,14 +27,16 @@ interface Props {
 }
 
 /** The changelog makes the answer heavy: poll it rarely, and only while the
- * tab is open (the component is mounted only then). */
+ * tab is open. */
 const PLANNING_POLL_MS = 120_000;
 
 const plural = (n: number, one: string, many = `${one}s`) =>
   `${n} ${n === 1 ? one : many}`;
 
 export default function PlanningView(p: Props) {
-  const { data, error, lastOk } = usePoll(getPlanning, PLANNING_POLL_MS);
+  const { data, error, lastOk } = usePoll(getPlanning, PLANNING_POLL_MS, {
+    active: p.active,
+  });
   // Days off saved here: the commands answer with the new list, so the plan
   // is redrawn without asking Jira again.
   const [daysOff, setDaysOff] = useState<DayOff[] | null>(null);
@@ -44,10 +48,12 @@ export default function PlanningView(p: Props) {
   useEffect(() => {
     if (planning) p.cache.current = planning;
   }, [planning, p.cache]);
-  // "today" is the time of the answer or of the edit.
+  // "today" is the time of the answer, of the edit, or of coming on screen:
+  // the tab may have been away overnight.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `active` renews the date
   const model = useMemo(
     () => (planning ? buildPlan(planning, new Date()) : null),
-    [planning],
+    [planning, p.active],
   );
 
   let body: React.ReactNode;

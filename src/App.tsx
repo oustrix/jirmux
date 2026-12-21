@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { getBoard, type Issue, type Planning } from "./api";
 import Board from "./components/Board";
 import Onboarding from "./components/Onboarding";
+import Pager from "./components/Pager";
 import PlanningView from "./components/PlanningView";
 import SettingsScreen from "./components/settings/SettingsScreen";
 import TaskView from "./components/TaskView";
@@ -23,7 +24,10 @@ export default function App() {
   const { data, error, lastOk, refresh } = usePoll(getBoard, 10_000, {
     pauseOn: notConfigured,
   });
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  // The task's page stays mounted until it has slid off the screen; `from`
+  // keeps its left neighbour, the view it was opened from.
+  const [task, setTask] = useState<{ key: string; from: View } | null>(null);
+  const [taskOpen, setTaskOpen] = useState(false);
   // Kept while a task is open: Back returns to the view it was opened from.
   const [view, setView] = useState<View>("board");
   const planningCache = useRef<Planning | null>(null);
@@ -55,7 +59,17 @@ export default function App() {
       }),
     [jira, jiraChanged],
   );
+  // A closed task still sliding away hides Planning, and settings would cut
+  // its slide short: it goes at once.
+  const dropClosedTask = () => {
+    if (!taskOpen) setTask(null);
+  };
+  const showView = (v: View) => {
+    dropClosedTask();
+    setView(v);
+  };
   const openSettings = () => {
+    dropClosedTask();
     setJiraFailure(null);
     setShowSettings(true);
   };
@@ -68,10 +82,18 @@ export default function App() {
     if (!onboarding) openSettings();
   });
 
-  const backToBoard = useCallback(() => setSelectedKey(null), []);
-  const selectIssue = useCallback((i: Issue) => setSelectedKey(i.key), []);
+  const closeTask = useCallback(() => setTaskOpen(false), []);
+  // Stable: a new identity would render every card in the middle of a swipe.
+  const openTask = useCallback((key: string, from: View) => {
+    setTask({ key, from });
+    setTaskOpen(true);
+  }, []);
+  const selectIssue = useCallback(
+    (i: Issue) => openTask(i.key, "board"),
+    [openTask],
+  );
   // Derived: the task view closes by itself when the issue leaves the sprint.
-  const selected = data?.issues.find((i) => i.key === selectedKey) ?? null;
+  const selected = data?.issues.find((i) => i.key === task?.key) ?? null;
 
   if (onboarding) return <Onboarding onDone={refresh} />;
   if (showSettings) {
@@ -107,39 +129,65 @@ export default function App() {
     );
   }
   const boardError = jiraFailure ?? error?.message ?? null;
-  if (selected) {
-    return (
-      <TaskView
-        key={selected.key}
-        issue={selected}
-        sessionCount={summaries[selected.key]?.count ?? 0}
-        boardError={boardError}
-        onBack={backToBoard}
-      />
-    );
-  }
-  if (view === "planning") {
-    return (
-      <PlanningView
-        key={planningGen}
-        cache={planningCache}
-        settingsError={jiraFailure}
-        updater={updater}
-        onSelect={setSelectedKey}
-        onView={setView}
-      />
-    );
-  }
+  const page = selected && taskOpen ? "task" : view;
   return (
-    <Board
-      board={data}
-      onView={setView}
-      error={boardError}
-      summaries={summaries}
-      analyses={analyses}
-      lastOk={lastOk}
-      onSelect={selectIssue}
-      updater={updater}
+    <Pager
+      current={page}
+      onChange={(id) => {
+        setTaskOpen(id === "task");
+        if (id !== "task") setView(id);
+      }}
+      onSettle={(id) => {
+        if (id !== "task") setTask(null);
+      }}
+      pages={[
+        {
+          id: "board",
+          node: (
+            <Board
+              board={data}
+              onView={showView}
+              error={boardError}
+              summaries={summaries}
+              analyses={analyses}
+              lastOk={lastOk}
+              onSelect={selectIssue}
+              updater={updater}
+            />
+          ),
+        },
+        {
+          id: "planning",
+          hidden: selected !== null && task?.from === "board",
+          node: (
+            <PlanningView
+              key={planningGen}
+              active={page === "planning"}
+              cache={planningCache}
+              settingsError={jiraFailure}
+              updater={updater}
+              onSelect={(key) => openTask(key, "planning")}
+              onView={showView}
+            />
+          ),
+        },
+        ...(selected
+          ? [
+              {
+                id: "task" as const,
+                node: (
+                  <TaskView
+                    key={selected.key}
+                    issue={selected}
+                    sessionCount={summaries[selected.key]?.count ?? 0}
+                    boardError={boardError}
+                    onBack={closeTask}
+                  />
+                ),
+              },
+            ]
+          : []),
+      ]}
     />
   );
 }

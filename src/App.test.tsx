@@ -17,11 +17,16 @@ vi.mock("./components/Board", () => ({
   default: ({
     error,
     onView,
+    onSelect,
   }: {
     error: string | null;
     onView: (v: string) => void;
+    onSelect: (i: { key: string }) => void;
   }) => (
     <div>
+      <button type="button" onClick={() => onSelect({ key: "A-1" })}>
+        Open from board
+      </button>
       board{error && <span> error: {error}</span>}
       <button type="button" onClick={() => onView("planning")}>
         To planning
@@ -34,9 +39,13 @@ vi.mock("./components/PlanningView", async () => {
   const { useEffect } = await vi.importActual<typeof import("react")>("react");
   return {
     default: ({
+      active,
       onView,
+      onSelect,
       settingsError,
     }: {
+      active: boolean;
+      onSelect: (key: string) => void;
       onView: (v: string) => void;
       settingsError: string | null;
     }) => {
@@ -45,7 +54,11 @@ vi.mock("./components/PlanningView", async () => {
       }, []);
       return (
         <div>
-          planning{settingsError && <span> error: {settingsError}</span>}
+          planning{active && <span>polling</span>}
+          <button type="button" onClick={() => onSelect("A-1")}>
+            Open from planning
+          </button>
+          {settingsError && <span> error: {settingsError}</span>}
           <button type="button" onClick={() => onView("board")}>
             To board
           </button>
@@ -54,7 +67,13 @@ vi.mock("./components/PlanningView", async () => {
     },
   };
 });
-vi.mock("./components/TaskPanel", () => ({ default: () => null }));
+vi.mock("./components/TaskView", () => ({
+  default: ({ onBack }: { onBack: () => void }) => (
+    <button type="button" onClick={onBack}>
+      Back
+    </button>
+  ),
+}));
 vi.mock("./components/Onboarding", () => ({
   default: ({ onDone }: { onDone: () => void }) => (
     <div>
@@ -110,13 +129,18 @@ vi.mock("./components/settings/SettingsScreen", async () => {
 
 import App from "./App";
 import type { JiraStore } from "./jiraStore";
+import { stubScrolling, swipeTo } from "./pager.fixture";
 
 const board = { issues: [], columns: [] };
 const notConfigured = { code: "not_configured", message: "not configured" };
+/** The text of the page on screen. */
+const onScreen = () =>
+  document.querySelector(".page:not([inert])")?.textContent ?? "";
 const cmdComma = () => fireEvent.keyDown(window, { key: ",", metaKey: true });
 
 // Braces matter: a function returned from beforeEach runs as its teardown.
 beforeEach(() => {
+  stubScrolling();
   api.getBoard.mockReset();
   api.connectJira.mockReset();
 });
@@ -164,10 +188,115 @@ describe("App", () => {
     api.getBoard.mockResolvedValue(board);
     render(<App />);
     fireEvent.click(await screen.findByText("To planning"));
-    expect(await screen.findByText("planning")).toBeTruthy();
-    expect(screen.queryByText("board")).toBeNull();
+    expect(onScreen()).toMatch(/^planning/);
     fireEvent.click(screen.getByText("To board"));
-    expect(await screen.findByText("board")).toBeTruthy();
+    expect(onScreen()).toContain("board");
+  });
+
+  describe("swipes", () => {
+    const withTask = { issues: [{ key: "A-1" }], columns: [] };
+    const swipe = (pages: number) =>
+      act(() =>
+        swipeTo(document.querySelector(".pager") as HTMLElement, pages),
+      );
+    const start = async () => {
+      api.getBoard.mockResolvedValue(withTask);
+      render(<App />);
+      await screen.findByText("board");
+    };
+
+    it("move between the board and planning, which polls only on screen", async () => {
+      await start();
+      expect(screen.queryByText("polling")).toBeNull();
+      swipe(1);
+      expect(onScreen()).toMatch(/^planning/);
+      expect(screen.getByText("polling")).toBeTruthy();
+      swipe(0);
+      expect(onScreen()).toContain("board");
+      expect(screen.queryByText("polling")).toBeNull();
+    });
+
+    it("leave a task for the board; swiping on goes to planning", async () => {
+      await start();
+      fireEvent.click(screen.getByText("Open from board"));
+      expect(onScreen()).toBe("Back");
+      swipe(0.4); // still under the fingers: the task must not vanish yet
+      expect(onScreen()).toContain("board");
+      expect(screen.getByText("Back")).toBeTruthy();
+      swipe(0);
+      expect(screen.queryByText("Back")).toBeNull();
+      swipe(1);
+      expect(onScreen()).toMatch(/^planning/);
+    });
+
+    it("leave a task for planning when it was opened there", async () => {
+      await start();
+      swipe(1);
+      fireEvent.click(screen.getByText("Open from planning"));
+      expect(onScreen()).toBe("Back");
+      swipe(1);
+      expect(onScreen()).toMatch(/^planning/);
+      expect(screen.queryByText("Back")).toBeNull();
+    });
+
+    it("the Back button returns to the view too", async () => {
+      await start();
+      swipe(1);
+      fireEvent.click(screen.getByText("Open from planning"));
+      fireEvent.click(screen.getByText("Back"));
+      expect(onScreen()).toMatch(/^planning/);
+      expect(screen.queryByText("Back")).toBeNull();
+    });
+
+    describe("before a closed task has slid away", () => {
+      const closing = async () => {
+        await start();
+        fireEvent.click(screen.getByText("Open from board"));
+        const strip = document.querySelector(".pager") as HTMLElement;
+        strip.scrollTo = () => {}; // the smooth scroll is still on its way
+        fireEvent.click(screen.getByText("Back"));
+        expect(onScreen()).toContain("board");
+      };
+
+      it("planning can be chosen", async () => {
+        await closing();
+        fireEvent.click(screen.getByText("To planning"));
+        expect(onScreen()).toMatch(/^planning/);
+        expect(screen.queryByText("Back")).toBeNull();
+      });
+
+      it("settings drop it", async () => {
+        await closing();
+        cmdComma();
+        fireEvent.click(await screen.findByText("Close unchanged"));
+        expect(onScreen()).toContain("board");
+        expect(screen.queryByText("Back")).toBeNull();
+      });
+    });
+
+    it("a task stays open over settings", async () => {
+      await start();
+      fireEvent.click(screen.getByText("Open from board"));
+      cmdComma();
+      fireEvent.click(await screen.findByText("Close unchanged"));
+      expect(onScreen()).toBe("Back");
+    });
+
+    it("a task that left the sprint closes on its view", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        await start();
+        fireEvent.click(screen.getByText("Open from board"));
+        api.getBoard.mockResolvedValue(board);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(10_500);
+        });
+        expect(screen.queryByText("Back")).toBeNull();
+        expect(onScreen()).toContain("board");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   it("Cmd+, opens settings when the board is loaded", async () => {
@@ -280,9 +409,7 @@ describe("App", () => {
       fireEvent.click(screen.getByText("Close unchanged"));
       await screen.findByText("planning");
       await act(async () => job.reject({ code: "error", message: "HTTP 500" }));
-      expect(
-        await screen.findByText(/Jira settings not saved: HTTP 500/),
-      ).toBeTruthy();
+      expect(onScreen()).toMatch(/^planning.*not saved: HTTP 500/);
     });
 
     it("restarts the planning tab once new settings are saved", async () => {
@@ -303,9 +430,7 @@ describe("App", () => {
       const job = pendingConnect();
       const before = await closeDuringCheck();
       await act(async () => job.reject({ code: "error", message: "HTTP 500" }));
-      expect(
-        await screen.findByText(/Jira settings not saved: HTTP 500/),
-      ).toBeTruthy();
+      expect(onScreen()).toContain("Jira settings not saved: HTTP 500");
       expect(api.getBoard.mock.calls.length).toBe(before);
       // Settings show the failure themselves; the board drops it.
       cmdComma();

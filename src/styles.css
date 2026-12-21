@@ -67,6 +67,33 @@ button {
 .err-text {
   color: var(--err);
 }
+/* The strip of pages (see Pager.tsx): snapping makes a swipe land on one. */
+.pager {
+  height: 100%;
+  display: flex;
+  overflow: auto hidden;
+  overscroll-behavior-x: none;
+  scroll-snap-type: x mandatory;
+  scrollbar-width: none;
+}
+.pager::-webkit-scrollbar {
+  display: none;
+}
+.pager:has(.page:not([inert]) [data-no-swipe]) {
+  overflow-x: hidden;
+}
+.page {
+  flex: none;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  scroll-snap-align: start;
+  scroll-snap-stop: always;
+}
+/* Outside the page: seen only while the pages move. */
+.page + .page {
+  box-shadow: -1px 0 var(--border);
+}
 .board-root {
   height: 100%;
   display: flex;

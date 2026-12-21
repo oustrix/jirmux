@@ -144,17 +144,20 @@ describe("feed", () => {
         removed: 2,
       }),
       action("t3", { status: "failed" }),
+      action("t5", { status: "denied" }),
       { kind: "text", id: "m", html: "<p>Done</p>" },
       action("t4"),
     ]);
     const groups = [...document.querySelectorAll(".chat-group > summary")];
     expect(groups.map((g) => g.textContent)).toEqual([
-      "3 actions · 1 file edited +4 −2",
+      "4 actions · 1 file edited +4 −2",
       "1 action",
     ]);
     fireEvent.click(groups[0]);
     expect(screen.getAllByText("Edited")).toHaveLength(2);
     expect(screen.getByText("failed")).toBeTruthy();
+    // An interrupted action and a denied one look the same in the transcript.
+    expect(screen.getByText("stopped")).toBeTruthy();
     expect(api.chatActionOutput).not.toHaveBeenCalled();
     fireEvent.click(screen.getAllByText("Edited")[0]);
     expect(await screen.findByText("<i>out</i>")).toBeTruthy();
@@ -268,6 +271,15 @@ describe("requests", () => {
     );
     expect(screen.getByText("Allowed: make generate")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Allow" })).toBeNull();
+  });
+
+  it("does not repeat a description that says the same", async () => {
+    const same = {
+      ...permission,
+      request: { ...permission.request, description: "make generate" },
+    } as ChatItem;
+    await open([same], needs);
+    expect(screen.getAllByText("make generate")).toHaveLength(1);
   });
 
   it("deny, and a failed answer can be repeated", async () => {

@@ -73,7 +73,9 @@ function OpenRequest({ chatId, item }: { chatId: string; item: Item }) {
               : `Claude wants to use ${r.tool}`}
           </h4>
           <pre>{r.detail}</pre>
-          {r.description && <div className="muted">{r.description}</div>}
+          {r.description && r.description !== r.detail && (
+            <div className="muted">{r.description}</div>
+          )}
           <div className="request-buttons">
             <button
               type="button"

@@ -18,6 +18,12 @@ const VERBS: Record<string, [string, string]> = {
   Glob: ["Searching", "Searched"],
 };
 
+/** An interrupted action and a denied one look the same in the transcript. */
+const BAD: Partial<Record<Action["status"], string>> = {
+  failed: "failed",
+  denied: "stopped",
+};
+
 const toolName = (tool: string) =>
   tool.replace(/^mcp__/, "").replace("__", ": ");
 const verb = (a: Action, doing: boolean) =>
@@ -79,9 +85,7 @@ const ActionRow = memo(function ActionRow({
       <summary>
         <span>{verb(a, doing)}</span> <code>{a.detail}</code>
         <Changes added={a.added} removed={a.removed} />
-        {(a.status === "failed" || a.status === "denied") && (
-          <span className="action-bad">{a.status}</span>
-        )}
+        {BAD[a.status] && <span className="action-bad">{BAD[a.status]}</span>}
       </summary>
       {open && output !== null && <pre>{output}</pre>}
     </details>

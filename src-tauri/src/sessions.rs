@@ -12,6 +12,10 @@ pub struct SessionMeta {
     pub id: String,
     pub cwd: PathBuf,
     pub title: Option<String>,
+    /// The name given with `claude -n` or `/rename`.
+    pub custom_title: Option<String>,
+    /// The permission mode last recorded, as Claude Code spells it.
+    pub mode: Option<String>,
     pub preview: Option<String>,
     pub last_activity: Option<String>,
     pub user_messages: u32,
@@ -78,6 +82,8 @@ pub fn parse_session_file(path: &Path) -> Option<SessionMeta> {
     let mut record_id: Option<String> = None;
     let mut cwd: Option<PathBuf> = None;
     let mut title = None;
+    let mut custom_title = None;
+    let mut mode = None;
     let mut preview: Option<String> = None;
     let mut last_activity: Option<String> = None;
     let mut user_messages = 0u32;
@@ -108,6 +114,14 @@ pub fn parse_session_file(path: &Path) -> Option<SessionMeta> {
         {
             title = Some(t.to_string());
         }
+        if v.get("type").and_then(|x| x.as_str()) == Some("custom-title")
+            && let Some(t) = v.get("customTitle").and_then(|x| x.as_str())
+        {
+            custom_title = Some(t.to_string());
+        }
+        if let Some(m) = v.get("permissionMode").and_then(|x| x.as_str()) {
+            mode = Some(m.to_string());
+        }
         if let Some(text) = user_text(&v) {
             user_messages += 1;
             if preview.is_none() {
@@ -119,10 +133,26 @@ pub fn parse_session_file(path: &Path) -> Option<SessionMeta> {
         id: session_id(path, record_id)?,
         cwd: cwd?,
         title,
+        custom_title,
+        mode,
         preview,
         last_activity,
         user_messages,
     })
+}
+
+/// What a chat of task `key` is called. A custom title that starts with the
+/// key is skipped: jirmux used to name every session of a task the same.
+pub fn chat_title(meta: &SessionMeta, key: &str) -> Option<String> {
+    let custom = meta.custom_title.as_ref().filter(|t| {
+        t.strip_prefix(key)
+            .is_none_or(|rest| rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
+    });
+    meta.title
+        .as_ref()
+        .or(custom)
+        .or(meta.preview.as_ref())
+        .cloned()
 }
 
 /// The worktrees root with its derived forms, computed once: the root as
@@ -150,9 +180,13 @@ impl WorktreeRoot {
         }
     }
 
-    /// The task key of a cwd inside `<root>/KEY/repo`.
+    /// The task key of a cwd that is `<root>/KEY` or inside it.
     pub fn task_key(&self, cwd: &Path) -> Option<String> {
-        link(cwd, &self.forms).map(|(key, _)| key)
+        let rel = self.forms.iter().find_map(|r| cwd.strip_prefix(r).ok())?;
+        match rel.components().next()? {
+            Component::Normal(key) => Some(key.to_string_lossy().into_owned()),
+            _ => None,
+        }
     }
 }
 
@@ -264,6 +298,32 @@ impl SessionIndex {
             .values()
             .filter_map(|(_, _, m)| m.as_ref())
             .find(|m| m.id == id)
+    }
+
+    /// The transcript of a session.
+    pub fn path_of(&self, id: &str) -> Option<PathBuf> {
+        self.cache
+            .iter()
+            .find(|(_, (_, _, m))| m.as_ref().is_some_and(|m| m.id == id))
+            .map(|(p, _)| p.clone())
+    }
+
+    /// Every chat of a task, newest first; one whose folder is gone can still
+    /// be read.
+    pub fn chats(&self, key: &str, root: &WorktreeRoot) -> Vec<SessionMeta> {
+        let mut out: Vec<SessionMeta> = self
+            .cache
+            .values()
+            .filter_map(|(_, _, m)| m.as_ref())
+            .filter(|m| root.task_key(&m.cwd).as_deref() == Some(key))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            b.last_activity
+                .cmp(&a.last_activity)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
     }
 
     pub fn for_task(&self, key: &str, root: &WorktreeRoot) -> Vec<(String, Vec<SessionMeta>)> {
@@ -502,7 +562,6 @@ mod tests {
             root.task_key(Path::new("/r/ALFAIAAS-1/repo/sub")),
             Some("ALFAIAAS-1".to_string())
         );
-        assert_eq!(root.task_key(Path::new("/r/ALFAIAAS-1")), None);
         assert_eq!(root.task_key(Path::new("/elsewhere/K/repo")), None);
     }
 
@@ -616,5 +675,70 @@ mod tests {
             encode_project_name(Path::new("/Users/a.b/.jirmux/worktrees")),
             "-Users-a-b--jirmux-worktrees"
         );
+    }
+
+    #[test]
+    fn links_task_folder_itself() {
+        let root = WorktreeRoot::new(PathBuf::from("/r"));
+        assert_eq!(root.task_key(Path::new("/r/K-1")), Some("K-1".into()));
+        assert_eq!(root.task_key(Path::new("/r/K-10")), Some("K-10".into()));
+        assert_eq!(root.task_key(Path::new("/r")), None);
+    }
+
+    #[test]
+    fn chats_are_flat_newest_first_with_deleted_folders() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("wt");
+        let task = root.join("K-1");
+        fs::create_dir_all(task.join("r1")).unwrap();
+        let proj = d.path().join("proj");
+        let pd = proj.join(encode_project_name(&task));
+        for (id, cwd, ts) in [
+            ("a", task.clone(), "2026-01-01T00:00:00Z"),
+            ("b", task.join("r1"), "2026-01-03T00:00:00Z"),
+            ("c", task.join("gone"), "2026-01-02T00:00:00Z"),
+            ("x", root.join("K-10"), "2026-01-09T00:00:00Z"),
+        ] {
+            write(&pd, &format!("{id}.jsonl"), &session_line(id, &cwd, ts));
+        }
+        let wr = WorktreeRoot::new(root);
+        let mut idx = SessionIndex::default();
+        idx.refresh(&proj, &wr);
+        let ids: Vec<String> = idx.chats("K-1", &wr).into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["b", "c", "a"]);
+        assert_eq!(idx.path_of("a"), Some(pd.join("a.jsonl")));
+        assert_eq!(idx.path_of("nope"), None);
+    }
+
+    fn meta(extra: &str) -> SessionMeta {
+        let d = tempfile::tempdir().unwrap();
+        let p = write(
+            d.path(),
+            "s.jsonl",
+            &format!("{}{extra}", session_line("s", Path::new("/w/K-1/r"), "t")),
+        );
+        parse_session_file(&p).unwrap()
+    }
+
+    #[test]
+    fn title_skips_custom_title_with_task_key() {
+        let custom = |t: &str| format!("{{\"type\":\"custom-title\",\"customTitle\":\"{t}\"}}\n");
+        let title = |extra: &str| chat_title(&meta(extra), "K-1");
+        assert_eq!(title("").as_deref(), Some("hi"));
+        assert_eq!(title(&custom("K-1 Fix it")).as_deref(), Some("hi"));
+        assert_eq!(title(&custom("K-10 other")).as_deref(), Some("K-10 other"));
+        assert_eq!(title(&custom("My chat")).as_deref(), Some("My chat"));
+        let ai = custom("My chat") + "{\"type\":\"ai-title\",\"aiTitle\":\"Quota\"}\n";
+        assert_eq!(title(&ai).as_deref(), Some("Quota"));
+    }
+
+    #[test]
+    fn last_mode_wins() {
+        assert_eq!(meta("").mode, None);
+        let m = meta(concat!(
+            "{\"type\":\"permission-mode\",\"permissionMode\":\"auto\"}\n",
+            "{\"type\":\"user\",\"permissionMode\":\"plan\",\"message\":{\"content\":\"x\"}}\n",
+        ));
+        assert_eq!(m.mode.as_deref(), Some("plan"));
     }
 }

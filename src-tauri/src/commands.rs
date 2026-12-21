@@ -224,10 +224,7 @@ fn session_summaries(
 ) -> HashMap<String, SessionSummary> {
     keys.iter()
         .map(|key| {
-            let all: Vec<SessionMeta> = task_sessions(index, key, root)
-                .into_iter()
-                .flat_map(|g| g.sessions)
-                .collect();
+            let all = index.chats(key, root);
             let latest = all.iter().filter_map(|s| s.last_activity.clone()).max();
             let summary = SessionSummary {
                 count: all.len() as u32,

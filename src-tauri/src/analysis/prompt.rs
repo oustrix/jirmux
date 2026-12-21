@@ -379,6 +379,7 @@ mod tests {
             indexed: indexed_on.is_some(),
             index_project: indexed_on.map(|_| format!("proj-{name}")),
             indexed_branch: indexed_on.map(String::from),
+            why: None,
         }
     }
 

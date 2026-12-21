@@ -82,6 +82,7 @@ pub fn repo_meta(repo: &Repo, index: &Index) -> RepoMeta {
         indexed: project.is_some(),
         index_project: project.map(|p| p.name.clone()),
         indexed_branch: project.and_then(|p| p.branch.clone()),
+        why: None,
     }
 }
 

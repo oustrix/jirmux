@@ -41,3 +41,26 @@ export function sortRepos(
       return a.name.localeCompare(b.name);
     });
 }
+
+export interface Suggestion {
+  name: string;
+  why: string | null;
+}
+
+export type SuggestedRepo = Repo & { why: string | null };
+
+// Pulls the suggested repos out of `sorted`, in suggestion order; a suggestion
+// naming a repo not in `sorted` (gone, excluded or filtered out) is dropped.
+export function splitSuggested(
+  sorted: Repo[],
+  suggestions: Suggestion[],
+): { suggested: SuggestedRepo[]; rest: Repo[] } {
+  const suggested: SuggestedRepo[] = [];
+  for (const s of suggestions) {
+    const r = sorted.find((x) => x.name === s.name);
+    if (r && !suggested.some((x) => x.path === r.path))
+      suggested.push({ ...r, why: s.why });
+  }
+  const taken = new Set(suggested.map((x) => x.path));
+  return { suggested, rest: sorted.filter((r) => !taken.has(r.path)) };
+}

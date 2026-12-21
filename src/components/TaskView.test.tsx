@@ -61,6 +61,7 @@ beforeEach(() => {
     branch: "A-1",
   });
   api.onSessionsChanged.mockResolvedValue(() => {});
+  api.getAnalysis.mockResolvedValue({ state: null });
   localStorage.clear();
 });
 afterEach(cleanup);

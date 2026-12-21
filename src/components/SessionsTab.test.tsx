@@ -18,6 +18,7 @@ const api = vi.hoisted(() => ({
   resumeSession: vi.fn(),
   openInJira: vi.fn(),
   onSessionsChanged: vi.fn(),
+  getAnalysis: vi.fn(),
 }));
 vi.mock("../api", () => api);
 
@@ -47,6 +48,7 @@ beforeEach(() => {
   api.listRepos.mockResolvedValue([repo]);
   api.planWorktree.mockResolvedValue(planned);
   api.onSessionsChanged.mockResolvedValue(() => {});
+  api.getAnalysis.mockResolvedValue({ state: null });
   localStorage.clear();
 });
 afterEach(cleanup);
@@ -142,5 +144,28 @@ describe("SessionsTab Escape", () => {
     render(<SessionsTab issue={issue} />);
     await screen.findByText("+ Add repository…");
     expect(esc().defaultPrevented).toBe(false);
+  });
+});
+
+describe("SessionsTab analysis suggestions", () => {
+  it("suggests the analysis's repositories, outdated or not", async () => {
+    api.getAnalysis.mockResolvedValue({
+      state: {
+        outdated: true,
+        repos: [{ name: "repo", why: "the client lives here" }],
+      },
+    });
+    render(<SessionsTab issue={issue} />);
+    await screen.findByText("the client lives here");
+    expect(screen.getByText("Suggested by analysis · outdated")).toBeTruthy();
+    expect(api.getAnalysis).toHaveBeenCalledWith("A-1");
+  });
+
+  it("keeps the plain picker when the analysis cannot be read", async () => {
+    api.getAnalysis.mockRejectedValue({ code: "error", message: "nope" });
+    render(<SessionsTab issue={issue} />);
+    await screen.findByRole("button", { name: "repo" });
+    expect(screen.queryByText(/Suggested by analysis/)).toBeNull();
+    expect(screen.queryByText("nope")).toBeNull();
   });
 });

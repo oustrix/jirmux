@@ -23,7 +23,7 @@ use super::context::{self, History};
 use super::prompt::{self, Selection};
 use super::render;
 use super::schedule::{self, Seen};
-use super::store::{AnalysisState, Stage, Status, Store};
+use super::store::{AnalysisState, RepoMeta, Stage, Status, Store};
 use crate::code_index::IndexedProject;
 use crate::commands::safe_component;
 use crate::config::{self, Config, lock};
@@ -687,8 +687,13 @@ impl Runner {
         let metas: Vec<_> = sel
             .repos
             .iter()
-            .filter_map(|(name, _)| repos.iter().find(|r| r.name == *name))
-            .map(|r| context::repo_meta(r, &index))
+            .filter_map(|(name, why)| {
+                let r = repos.iter().find(|r| r.name == *name)?;
+                Some(RepoMeta {
+                    why: Some(why.trim().to_string()).filter(|w| !w.is_empty()),
+                    ..context::repo_meta(r, &index)
+                })
+            })
             .collect();
         self.set_stage(env, st, Stage::Deep);
         let step = Step::Deep {
@@ -1069,6 +1074,7 @@ mod tests {
         assert_eq!(st.repos[0].name, "a");
         assert!(st.repos[0].indexed);
         assert_eq!(st.repos[0].index_project.as_deref(), Some("repos-a"));
+        assert_eq!(st.repos[0].why.as_deref(), Some("client"));
         assert_eq!(st.select_notes.as_deref(), Some("look at the client"));
         assert!(st.started_at.is_some() && st.finished_at.is_some());
 

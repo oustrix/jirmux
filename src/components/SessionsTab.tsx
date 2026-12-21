@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   createWorktreeAndStart,
+  getAnalysis,
   getTaskSessions,
   type Issue,
   planWorktree,
@@ -11,7 +12,7 @@ import {
   type WorktreePlan,
 } from "../api";
 import { toApiError } from "../errors";
-import { pushRecent } from "../recentRepos";
+import { pushRecent, type Suggestion } from "../recentRepos";
 import { relativeTime } from "../time";
 import { useSessionsChanged } from "../useSessionsChanged";
 import ConfirmWorktree from "./ConfirmWorktree";
@@ -33,6 +34,29 @@ export default function SessionsTab({ issue }: Props) {
     repo: Repo;
     plan: WorktreePlan;
   } | null>(null);
+
+  // The analysis's repositories, shown even when it is outdated: an old
+  // hint beats none. Best-effort: without it the picker works as before.
+  const [suggest, setSuggest] = useState<{
+    repos: Suggestion[];
+    outdated: boolean;
+  } | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    setSuggest(null);
+    getAnalysis(key)
+      .then((v) => {
+        if (cancelled || !v.state) return;
+        setSuggest({
+          repos: v.state.repos.map((r) => ({ name: r.name, why: r.why })),
+          outdated: v.state.outdated,
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [key]);
 
   const alive = useRef(true);
   const reqId = useRef(0);
@@ -195,6 +219,8 @@ export default function SessionsTab({ issue }: Props) {
         {showPicker && !pending && (
           <RepoPicker
             existing={existing}
+            suggested={suggest?.repos}
+            outdated={suggest?.outdated}
             disabled={busy}
             onPick={pick}
             onCancel={

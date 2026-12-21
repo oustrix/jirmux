@@ -6,6 +6,23 @@ beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
 
 describe("usePoll", () => {
+  it("asks nothing while inactive and at once when active", async () => {
+    const fn = vi.fn(async () => 1);
+    const { rerender, result } = renderHook(
+      ({ active }) => usePoll(fn, 1000, { active }),
+      { initialProps: { active: false } },
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(3000));
+    expect(fn).not.toHaveBeenCalled();
+    rerender({ active: true });
+    await act(async () => {});
+    expect(result.current.data).toBe(1);
+    rerender({ active: false });
+    await act(async () => vi.advanceTimersByTimeAsync(3000));
+    expect(fn).toHaveBeenCalledTimes(1);
+    expect(result.current.data).toBe(1);
+  });
+
   it("board poll keeps last data on error", async () => {
     const fn = vi
       .fn<() => Promise<{ n: number }>>()

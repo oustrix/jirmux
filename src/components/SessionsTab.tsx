@@ -88,6 +88,9 @@ export default function SessionsTab({ issue }: Props) {
   useEffect(load, [load]);
   useSessionsChanged(load);
 
+  // What Escape closes here, a swipe must not leave behind.
+  const pickerOpen = picking && groups !== null && groups.length > 0;
+
   // Escape closes an open dialog here; otherwise it is left to TaskView
   // (go back to the board). Capture phase: runs before TaskView's listener
   // however often either one re-subscribes.
@@ -95,13 +98,13 @@ export default function SessionsTab({ issue }: Props) {
     const h = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
       if (pending) setPending(null);
-      else if (picking && groups && groups.length > 0) setPicking(false);
+      else if (pickerOpen) setPicking(false);
       else return;
       e.preventDefault();
     };
     window.addEventListener("keydown", h, true);
     return () => window.removeEventListener("keydown", h, true);
-  }, [pending, picking, groups]);
+  }, [pending, pickerOpen]);
 
   const run = async (fn: () => Promise<unknown>, after?: () => void) => {
     setError(null);
@@ -166,7 +169,10 @@ export default function SessionsTab({ issue }: Props) {
         <ErrorBanner message={error} onDismiss={() => setError(null)} />
       )}
 
-      <div className="sessions-body">
+      <div
+        className="sessions-body"
+        data-no-swipe={pending || pickerOpen ? "" : undefined}
+      >
         {groups === null && loading && <div className="muted">Loading…</div>}
         {groups === null && !loading && (
           <button
@@ -225,9 +231,7 @@ export default function SessionsTab({ issue }: Props) {
             outdated={analysis?.outdated}
             disabled={busy}
             onPick={pick}
-            onCancel={
-              groups && groups.length > 0 ? () => setPicking(false) : undefined
-            }
+            onCancel={pickerOpen ? () => setPicking(false) : undefined}
             onError={setError}
           />
         )}

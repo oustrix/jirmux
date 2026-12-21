@@ -150,6 +150,17 @@ describe("SessionsTab Escape", () => {
   });
 });
 
+describe("SessionsTab swipe", () => {
+  it("is off while the worktree confirmation is open", async () => {
+    await openAndPickRepo();
+    expect(document.querySelector("[data-no-swipe]")).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() =>
+      expect(document.querySelector("[data-no-swipe]")).toBeNull(),
+    );
+  });
+});
+
 describe("SessionsTab analysis suggestions", () => {
   it("suggests the analysis's repositories, outdated or not", async () => {
     api.getAnalysisState.mockResolvedValue({

@@ -31,6 +31,8 @@ Tasks in a column are grouped and coloured by kind: Dev (`Change task`), Analyti
 
 The Planning tab (next to Board in the top bar) shows how your tasks of the active sprint go against a plan spread evenly over its working days: behind, on track or ahead, the pace needed against your pace so far, a forecast of when everything is done, a burn-up chart built from the issues' history, and the remaining tasks by priority. A task counts as done only in a status of the Done category. Saturdays and Sundays are never working days; add holidays and vacations there with "+ Add day off".
 
+A two-finger swipe moves between Board and Planning, and from an open task back to the view it was opened from.
+
 If Jira fails with an error like `invalid peer certificate: UnknownIssuer`, its certificate is signed by a corporate authority macOS does not trust. The best fix is to trust its root certificate system-wide:
 
 ```

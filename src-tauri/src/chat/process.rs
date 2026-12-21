@@ -190,6 +190,12 @@ pub fn allow(request_id: &str, input: &Value, permissions: Option<Value>) -> Val
     answer(request_id, response)
 }
 
+/// The answer to a request of a kind jirmux does not know.
+pub fn refuse(request_id: &str) -> Value {
+    json!({"type": "control_response", "response": {
+        "subtype": "error", "request_id": request_id, "error": "Not supported"}})
+}
+
 /// `interrupt` ends the turn as well.
 pub fn deny(request_id: &str, message: &str, interrupt: bool) -> Value {
     let response = json!({"behavior": "deny", "message": message, "interrupt": interrupt});

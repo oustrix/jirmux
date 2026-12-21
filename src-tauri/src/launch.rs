@@ -122,6 +122,14 @@ pub fn find_claude() -> Option<PathBuf> {
     ))
 }
 
+/// PATH with the directory of `bin` first: `claude` installed through npm
+/// needs the `node` beside it.
+pub fn path_with(bin: &Path) -> std::ffi::OsString {
+    let path = config::augmented_path();
+    let dirs = bin.parent().map(Path::to_path_buf).into_iter();
+    std::env::join_paths(dirs.chain(std::env::split_paths(&path))).unwrap_or(path)
+}
+
 pub fn session_name(key: &str, summary: &str) -> String {
     format!("{key} {summary}")
         .chars()

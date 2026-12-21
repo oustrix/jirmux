@@ -225,6 +225,8 @@ button {
   background: var(--kind);
 }
 .card {
+  /* Small text needs more contrast on the tinted background. */
+  --muted: color-mix(in srgb, var(--text) 68%, var(--card));
   text-align: left;
   background: color-mix(in srgb, var(--kind) var(--kind-tint), var(--card));
   border: 1px solid var(--border);
@@ -256,7 +258,7 @@ button {
 .badge {
   margin-top: 6px;
   font-size: 11px;
-  color: var(--accent);
+  color: color-mix(in srgb, var(--accent) 80%, var(--text));
 }
 .muted {
   color: var(--muted);

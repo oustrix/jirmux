@@ -22,7 +22,6 @@ pub fn run() {
         .on_menu_event(menu::on_event)
         .manage(state.clone())
         .setup(move |app| {
-            #[cfg(target_os = "macos")]
             menu::add_settings_icon();
             let handle = app.handle().clone();
             let st = state.clone();

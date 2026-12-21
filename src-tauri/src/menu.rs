@@ -1,13 +1,16 @@
 //! The app menu: Tauri's default one with "Settings…" added.
 
+use objc2::{MainThreadMarker, available};
+use objc2_app_kit::{NSApplication, NSImage};
+use objc2_foundation::ns_string;
 use tauri::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tauri::{AppHandle, Emitter, Manager, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Wry};
 
 const SETTINGS_ID: &str = "settings";
 const SETTINGS_TITLE: &str = "Settings…";
 
 /// The default menu with "Settings…" (Cmd+,) below "About" in the app submenu.
-pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
+pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let menu = Menu::default(app)?;
     if let Some(app_menu) = menu.items()?.first().and_then(|i| i.as_submenu()) {
         let settings =
@@ -22,20 +25,15 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
 /// items by itself but not next to an app's own; older versions draw none, so
 /// there the item stays plain too. Call on the main thread, once the menu is
 /// installed (`setup`).
-#[cfg(target_os = "macos")]
 pub fn add_settings_icon() {
-    use objc2::{MainThreadMarker, available};
-    use objc2_app_kit::{NSApplication, NSImage};
-    use objc2_foundation::ns_string;
-
     if !available!(macos = 26.0) {
         return;
     }
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    // Tauri's icon items take only bitmaps, which do not follow the menu's
-    // colors: the symbol is set on the native item.
+    // Tauri's icon items take bitmaps or a few named images, not SF Symbols:
+    // the gear is set on the native item.
     let item = NSApplication::sharedApplication(mtm)
         .mainMenu()
         .and_then(|menu| menu.itemAtIndex(0))
@@ -49,7 +47,7 @@ pub fn add_settings_icon() {
 }
 
 /// Asks the frontend to open settings, bringing a minimized window back first.
-pub fn on_event<R: Runtime>(app: &AppHandle<R>, event: MenuEvent) {
+pub fn on_event(app: &AppHandle, event: MenuEvent) {
     if event.id() != SETTINGS_ID {
         return;
     }

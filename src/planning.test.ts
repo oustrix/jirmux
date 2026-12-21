@@ -166,7 +166,7 @@ describe("buildPlan edge cases", () => {
     expect(m?.neededPace).toBeNull();
     expect(m?.forecast).toBeNull();
     expect(m?.workingTotal).toBeNull();
-    expect(m?.days.at(-1)?.day).toBe("2026-12-21");
+    expect(m?.days[m.days.length - 1]?.day).toBe("2026-12-21");
     expect(m?.days.every((d) => d.plan === null)).toBe(true);
   });
 

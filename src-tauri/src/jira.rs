@@ -12,6 +12,7 @@ pub struct Sprint {
     pub name: String,
     pub state: String,
     pub start_date: Option<String>,
+    pub end_date: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
@@ -224,6 +225,7 @@ fn parse_sprint_string(s: &str) -> Option<Sprint> {
     let mut name = None;
     let mut state = None;
     let mut start_date = None;
+    let mut end_date = None;
     for (n, (pos, key)) in marks.iter().enumerate() {
         let vstart = pos + key_len(body, *pos);
         let vend = marks.get(n + 1).map(|m| m.0 - 1).unwrap_or(body.len());
@@ -236,6 +238,7 @@ fn parse_sprint_string(s: &str) -> Option<Sprint> {
             "name" => name = Some(val.to_string()),
             "state" => state = Some(val.trim().to_uppercase()),
             "startDate" => start_date = opt_clean(val),
+            "endDate" => end_date = opt_clean(val),
             _ => {}
         }
     }
@@ -244,6 +247,7 @@ fn parse_sprint_string(s: &str) -> Option<Sprint> {
         name: name.unwrap_or_default(),
         state: state.unwrap_or_default(),
         start_date,
+        end_date,
     })
 }
 
@@ -272,6 +276,10 @@ pub fn parse_sprint_value(v: &serde_json::Value) -> Vec<Sprint> {
                     .to_uppercase(),
                 start_date: o
                     .get("startDate")
+                    .and_then(|x| x.as_str())
+                    .and_then(opt_clean),
+                end_date: o
+                    .get("endDate")
                     .and_then(|x| x.as_str())
                     .and_then(opt_clean),
             }),
@@ -1085,7 +1093,8 @@ mod tests {
                 id: 12,
                 name: "Sprint 42".into(),
                 state: "ACTIVE".into(),
-                start_date: Some("2026-12-01T10:00:00.000+03:00".into())
+                start_date: Some("2026-12-01T10:00:00.000+03:00".into()),
+                end_date: None,
             }]
         );
     }
@@ -1110,9 +1119,22 @@ mod tests {
                 id: 5,
                 name: "S5".into(),
                 state: "ACTIVE".into(),
-                start_date: Some("2026-12-02T09:00:00.000Z".into())
+                start_date: Some("2026-12-02T09:00:00.000Z".into()),
+                end_date: None,
             }]
         );
+    }
+
+    #[test]
+    fn parses_end_date_from_string_and_object() {
+        let end = "2026-12-26T10:00:00.000+03:00";
+        let v = json!([
+            "x.Sprint@1[id=7,rapidViewId=3,state=ACTIVE,name=S7,startDate=2026-12-14T10:00:00.000+03:00,endDate=2026-12-26T10:00:00.000+03:00,completeDate=<null>,sequence=7]",
+            {"id":5,"state":"active","endDate":end}
+        ]);
+        let s = parse_sprint_value(&v);
+        assert_eq!(s[0].end_date.as_deref(), Some(end));
+        assert_eq!(s[1].end_date.as_deref(), Some(end));
     }
 
     fn sp(id: i64, start: &str) -> Sprint {
@@ -1121,6 +1143,7 @@ mod tests {
             name: format!("S{id}"),
             state: "ACTIVE".into(),
             start_date: Some(start.into()),
+            end_date: None,
         }
     }
     fn issue(key: &str, sprints: Vec<Sprint>) -> Issue {

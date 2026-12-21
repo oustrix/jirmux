@@ -195,6 +195,28 @@ describe("buildPlan edge cases", () => {
     expect(ahead(14)).toEqual({ kind: "ahead", by: 1.3 });
   });
 
+  it("orders Jira Server priorities and flags Blocker and Critical", () => {
+    const keys = ["Trivial", "Major", "Blocker", "Minor", "Critical", "High"];
+    const m = buildPlan(
+      {
+        ...mockup,
+        issues: keys.map((priority) => issue(priority, { priority })),
+      },
+      monday,
+    );
+    expect(m?.remaining.map((r) => r.issue.key)).toEqual([
+      "Blocker",
+      "Critical",
+      "High",
+      "Major",
+      "Minor",
+      "Trivial",
+    ]);
+    expect(
+      m?.remaining.filter((r) => r.notStarted).map((r) => r.issue.key),
+    ).toEqual(["Blocker", "Critical", "High"]);
+  });
+
   it("says done when nothing is left", () => {
     const m = buildPlan(
       {

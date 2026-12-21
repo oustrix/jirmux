@@ -1,6 +1,11 @@
 import { useMemo } from "react";
 import { getPlanning } from "../api";
-import { buildPlan, type PlanModel, type RemainingRow } from "../planning";
+import {
+  buildPlan,
+  type PlanModel,
+  priorityLevel,
+  type RemainingRow,
+} from "../planning";
 import { fmtDay, fmtNum } from "../planningFormat";
 import { usePoll } from "../usePoll";
 import type { useUpdater } from "../useUpdater";
@@ -154,12 +159,11 @@ function Stats({ m }: { m: PlanModel }) {
   );
 }
 
-const prioClass = (p: string | null) => {
-  const k = (p ?? "").toLowerCase();
-  if (k === "highest" || k === "high") return "prio-high";
-  if (k === "medium") return "prio-med";
-  return "prio-low";
-};
+const PRIO_CLASS = {
+  urgent: "prio-high",
+  normal: "prio-med",
+  low: "prio-low",
+} as const;
 
 function Remaining({
   m,
@@ -225,7 +229,9 @@ function Row({
         <span className="key">{i.key}</span> {i.summary}
         {r.added && <span className="added"> added {fmtDay(r.added)}</span>}
       </td>
-      <td className={prioClass(i.priority)}>{i.priority ?? "—"}</td>
+      <td className={PRIO_CLASS[priorityLevel(i.priority)]}>
+        {i.priority ?? "—"}
+      </td>
       <td>
         <span className="status-pill">{i.status}</span>
       </td>

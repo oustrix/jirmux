@@ -24,7 +24,7 @@ export interface RemainingRow {
   issue: PlanIssue;
   /** The day the issue joined the sprint after its first working day. */
   added: Day | null;
-  /** High or Highest and not started. */
+  /** Urgent (High or above) and not started. */
   notStarted: boolean;
   noPoints: boolean;
 }
@@ -59,7 +59,28 @@ export interface PlanModel {
   daysOffInSprint: DayOff[];
 }
 
-const PRIORITIES = ["highest", "high", "medium", "low", "lowest"];
+/** Jira Cloud's and Jira Server's default priorities, most urgent first. */
+const PRIORITIES = [
+  "highest",
+  "blocker",
+  "critical",
+  "high",
+  "major",
+  "medium",
+  "minor",
+  "low",
+  "trivial",
+  "lowest",
+];
+const URGENT = PRIORITIES.indexOf("high");
+const NORMAL = PRIORITIES.indexOf("medium");
+
+/** How urgent a priority is; unknown and missing ones count as low. */
+export function priorityLevel(p: string | null): "urgent" | "normal" | "low" {
+  const k = PRIORITIES.indexOf((p ?? "").toLowerCase());
+  if (k < 0) return "low";
+  return k <= URGENT ? "urgent" : k <= NORMAL ? "normal" : "low";
+}
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const dayOf = (d: Date): Day =>
@@ -245,7 +266,9 @@ export function buildPlan(p: Planning, today: Date): PlanModel | null {
     .map(({ t }) => ({
       issue: t.issue,
       added: t.added,
-      notStarted: prio(t.issue) <= 1 && t.issue.status_category === "new",
+      notStarted:
+        priorityLevel(t.issue.priority) === "urgent" &&
+        t.issue.status_category === "new",
       noPoints: unit === "SP" && t.issue.story_points === null,
     }));
 

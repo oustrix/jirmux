@@ -27,9 +27,19 @@ pub(crate) fn exports(env: &BTreeMap<String, String>) -> String {
         .collect()
 }
 
-pub fn resume_command(cwd: &Path, session_id: &str, env: &BTreeMap<String, String>) -> String {
+/// `extra` are further arguments of `claude`.
+pub fn resume_command(
+    cwd: &Path,
+    session_id: &str,
+    env: &BTreeMap<String, String>,
+    extra: &[String],
+) -> String {
+    let extra: String = extra
+        .iter()
+        .map(|a| format!(" {}", shell_quote(a)))
+        .collect();
     format!(
-        "{}{}exec claude --resume {}",
+        "{}{}exec claude --resume {}{extra}",
         exports(env),
         guard(cwd),
         shell_quote(session_id)
@@ -196,7 +206,7 @@ mod tests {
     #[test]
     fn resume_command_shape() {
         assert_eq!(
-            resume_command(Path::new("/x y"), "abc", &BTreeMap::new()),
+            resume_command(Path::new("/x y"), "abc", &BTreeMap::new(), &[]),
             "command -v claude >/dev/null || { echo 'claude not found in PATH'; read; exit 1; }; cd '/x y' || { echo 'Cannot cd into ''/x y'; read; exit 1; }; exec claude --resume 'abc'"
         );
     }
@@ -286,9 +296,22 @@ mod tests {
 
     #[test]
     fn resume_command_exports_env() {
-        let cmd = resume_command(Path::new("/w"), "abc", &env(&[("A", "1")]));
+        let cmd = resume_command(Path::new("/w"), "abc", &env(&[("A", "1")]), &[]);
         assert!(cmd.starts_with("export A='1'; command -v claude"));
         assert!(cmd.ends_with("exec claude --resume 'abc'"));
+    }
+
+    #[test]
+    fn resume_command_quotes_extra_args() {
+        let extra = [
+            "--append-system-prompt".to_string(),
+            "K's\nnote".to_string(),
+        ];
+        let cmd = resume_command(Path::new("/w"), "abc", &BTreeMap::new(), &extra);
+        assert!(
+            cmd.ends_with("--resume 'abc' '--append-system-prompt' 'K'\\''s\nnote'"),
+            "{cmd}"
+        );
     }
 
     #[test]

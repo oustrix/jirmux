@@ -980,7 +980,7 @@ pub async fn resume_session(
         let env = lock(&st.config).agent_env.clone();
         Ok(launch::launch(
             &key,
-            &launch::resume_command(&cwd, &session_id, &env),
+            &launch::resume_command(&cwd, &session_id, &env, &[]),
         )?)
     })
     .await

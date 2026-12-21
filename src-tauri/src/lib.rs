@@ -1,4 +1,5 @@
 pub mod analysis;
+pub mod chat;
 pub mod code_index;
 pub mod commands;
 pub mod config;

@@ -28,12 +28,12 @@ src-tauri/gen/schemas
 # revmux review archive
 .revmux/tasks/
 
-# личные настройки Claude Code
+# personal Claude Code settings
 .claude/settings.local.json
 
-# спеки и планы superpowers — локальные, не в репозитории
+# superpowers specs and plans are local, not in the repository
 docs/superpowers/
 
-# локальные артефакты superpowers (макеты, журнал выполнения плана)
+# local superpowers artifacts (mockups, plan execution log)
 .superpowers/
 .claude/worktrees/

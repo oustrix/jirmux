@@ -31,7 +31,7 @@ import TaskView from "./TaskView";
 
 const issue: Issue = {
   key: "A-1",
-  summary: "Сделать штуку",
+  summary: "Do the thing",
   status: "In Progress",
   status_category: "indeterminate",
   issue_type: "Story",
@@ -88,7 +88,7 @@ describe("TaskView", () => {
   it("renders header, props and Description by default", async () => {
     show({});
     expect(screen.getByText("A-1")).toBeTruthy();
-    expect(screen.getByText("Сделать штуку")).toBeTruthy();
+    expect(screen.getByText("Do the thing")).toBeTruthy();
     expect(screen.getByText("In Progress")).toBeTruthy();
     expect(screen.getByRole("tab", { name: "Description" }).ariaSelected).toBe(
       "true",
@@ -179,7 +179,7 @@ describe("TaskView", () => {
   it("takes status, type, priority and summary from the board", async () => {
     show({});
     await screen.findByText("Ivan");
-    expect(screen.getByText("Сделать штуку")).toBeTruthy();
+    expect(screen.getByText("Do the thing")).toBeTruthy();
     expect(screen.getByText("In Progress")).toBeTruthy();
     expect(screen.getByText("Story")).toBeTruthy();
     expect(screen.getByText("High")).toBeTruthy();

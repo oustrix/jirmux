@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Использование: scripts/release.sh X.Y.Z
-# Поднимает версию, коммитит, ставит тег vX.Y.Z. Ничего не пушит.
+# Usage: scripts/release.sh X.Y.Z
+# Bumps the version, commits, tags vX.Y.Z. Pushes nothing.
 set -euo pipefail
 
 ver="${1:-}"
@@ -37,13 +37,13 @@ if (( 10#$n1 < 10#$c1 || (10#$n1 == 10#$c1 && (10#$n2 < 10#$c2 || (10#$n2 == 10#
   exit 1
 fi
 
-# при любой ошибке после первой правки откатываем всё: файлы версии и, если он уже
-# создан, коммит релиза; ловушка снимается только после успешного тега
+# on any error after the first edit, roll everything back: the version files and, if already
+# created, the release commit; the trap is removed only after a successful tag
 files=(src-tauri/tauri.conf.json package.json package-lock.json src-tauri/Cargo.toml src-tauri/Cargo.lock)
 start="$(git rev-parse HEAD)"
 rollback() {
   trap - ERR EXIT
-  echo "ошибка: откатываю релиз v$ver" >&2
+  echo "error: rolling back release v$ver" >&2
   rm -f src-tauri/tauri.conf.json.new src-tauri/Cargo.toml.new
   git tag -d "v$ver" >/dev/null 2>&1 || true
   if [[ "$(git rev-parse HEAD)" != "$start" ]]; then
@@ -58,7 +58,7 @@ trap rollback ERR EXIT
 awk -v v="$ver" '!done && /^  "version": *"/ { print "  \"version\": \"" v "\","; done = 1; next } { print }' \
   src-tauri/tauri.conf.json > src-tauri/tauri.conf.json.new
 mv src-tauri/tauri.conf.json.new src-tauri/tauri.conf.json
-# Cargo.toml: первая строка version внутри [package]
+# Cargo.toml: the first version line inside [package]
 awk -v v="$ver" '
   /^\[/ { inpkg = ($0 == "[package]") }
   inpkg && !done && /^version *=/ { print "version = \"" v "\""; done = 1; next }
@@ -76,5 +76,5 @@ git tag -a "v$ver" -m "v$ver"
 trap - ERR EXIT
 
 echo
-echo "Готово. Отправьте вручную:"
+echo "Done. Push manually:"
 echo "  git push origin main && git push origin v$ver"

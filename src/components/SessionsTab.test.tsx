@@ -28,8 +28,8 @@ import SessionsTab from "./SessionsTab";
 
 const issue: Issue = {
   key: "A-1",
-  summary: "Сделать штуку",
-  status: "В работе",
+  summary: "Do the thing",
+  status: "In Progress",
   status_category: "indeterminate",
   issue_type: "Task",
   priority: null,
@@ -71,7 +71,7 @@ describe("SessionsTab worktree confirmation", () => {
     await waitFor(() =>
       expect(api.createWorktreeAndStart).toHaveBeenCalledWith(
         "A-1",
-        "Сделать штуку",
+        "Do the thing",
         "/src/repo",
         undefined,
         planned,

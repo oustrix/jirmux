@@ -1,4 +1,4 @@
-# Еженедельные PR с обновлениями; мелкие обновления сгруппированы, чтобы не плодить PR
+# Weekly update PRs; minor updates are grouped to avoid a flood of PRs
 version: 2
 updates:
   - package-ecosystem: cargo

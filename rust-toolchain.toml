@@ -1,4 +1,4 @@
-# Одна версия Rust локально и в CI: новые правила clippy приходят только при осознанном обновлении
+# One Rust version locally and in CI: new clippy lints arrive only with a deliberate upgrade
 [toolchain]
 channel = "1.100.1"
 components = ["rustfmt", "clippy"]

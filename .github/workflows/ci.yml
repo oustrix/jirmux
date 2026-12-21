@@ -5,14 +5,14 @@ on:
     branches: [main]
   pull_request:
 
-# новый push в ту же ветку/PR отменяет устаревший прогон
+# a new push to the same branch/PR cancels the stale run
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-# Независимые job идут параллельно.
-# Checkout повторяется в каждой job: actions/checkout всегда создаёт SHA-1-репозиторий,
-# а этот репозиторий в SHA-256, локальный composite action до checkout недоступен.
+# Independent jobs run in parallel.
+# Checkout is repeated in every job: actions/checkout always creates a SHA-1 repository,
+# while this repository is SHA-256, and a local composite action is unavailable before checkout.
 jobs:
   fmt:
     runs-on: ubuntu-latest
@@ -23,7 +23,7 @@ jobs:
           git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
           git -c protocol.version=2 fetch -q --no-tags --depth=1 origin "+${GITHUB_SHA}:refs/remotes/origin/checkout"
           git checkout -q --detach "${GITHUB_SHA}"
-      # версия и компоненты берутся из rust-toolchain.toml
+      # version and components come from rust-toolchain.toml
       - run: rustup toolchain install
       - name: cargo fmt --check
         working-directory: src-tauri
@@ -56,8 +56,8 @@ jobs:
           git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
           git -c protocol.version=2 fetch -q --no-tags --depth=1 origin "+${GITHUB_SHA}:refs/remotes/origin/checkout"
           git checkout -q --detach "${GITHUB_SHA}"
-      # Tauri встраивает frontendDist при компиляции; для clippy/test достаточно заглушки,
-      # настоящий фронтенд проверяет job frontend
+      # Tauri embeds frontendDist at compile time; a stub is enough for clippy/test,
+      # the real frontend is checked by the frontend job
       - name: Stub dist/
         run: mkdir -p dist && echo '<!doctype html><title>jirmux</title>' > dist/index.html
       - run: rustup toolchain install
@@ -88,12 +88,12 @@ jobs:
       - name: cargo test
         working-directory: src-tauri
         run: cargo test
-      # cargo test перегенерирует src/bindings (ts-rs); расхождение значит, что TS-типы не закоммичены
+      # cargo test regenerates src/bindings (ts-rs); a diff means the TS types are not committed
       - name: TS bindings are up to date
         run: |
           if [ -n "$(git status --porcelain -- src/bindings)" ]; then
             git status --porcelain -- src/bindings
-            echo "src/bindings устарели: запустите cargo test и закоммитьте изменения" >&2
+            echo "src/bindings are out of date: run cargo test and commit the changes" >&2
             exit 1
           fi
 
@@ -109,7 +109,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
-      # известные уязвимости в Rust-зависимостях (RustSec)
+      # known vulnerabilities in Rust dependencies (RustSec)
       - name: cargo audit
         working-directory: src-tauri
         run: cargo audit

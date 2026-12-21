@@ -9,7 +9,7 @@ pub fn task_hash(summary: &str, description: &str) -> String {
     h.update(summary.as_bytes());
     h.update(b"\n\0\n");
     h.update(description.as_bytes());
-    format!("{:x}", h.finalize())
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -291,6 +291,15 @@ mod tests {
         s.status = Status::Done;
         s.pending_since = None;
         assert!(!due(&s, 5000, 10));
+    }
+
+    /// The hash is stored on disk: a changed format would mark every task as changed.
+    #[test]
+    fn hash_is_lowercase_hex_sha256() {
+        assert_eq!(
+            task_hash("a", "b"),
+            "024b377cb47b5a04b275ad6a6a11cedf387265de5c543777ea0a4f2dc5841925"
+        );
     }
 
     #[test]

@@ -1,15 +1,22 @@
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Board as BoardData, Issue } from "../api";
 import Board from "./Board";
 
 vi.mock("./TopBar", () => ({ default: () => null }));
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+});
 
-const mk = (key: string, issue_type: string): Issue => ({
+const mk = (
+  key: string,
+  issue_type: string,
+  status = "In Progress",
+): Issue => ({
   key,
   summary: key,
-  status: "In Progress",
+  status,
   status_category: "indeterminate",
   issue_type,
   priority: null,
@@ -17,27 +24,27 @@ const mk = (key: string, issue_type: string): Issue => ({
   sprints: [],
 });
 
+const view = (issues: Issue[]) => (
+  <Board
+    board={{ issues, status_order: [] } as unknown as BoardData}
+    error={null}
+    summaries={{}}
+    analyses={{}}
+    lastOk={null}
+    onSelect={vi.fn()}
+    updater={{} as never}
+    onView={vi.fn()}
+  />
+);
+
 it("splits a column into groups by kind", () => {
-  const board = {
-    issues: [
+  const { container } = render(
+    view([
       mk("A-1", "Process task"),
       mk("A-2", "Change task"),
       mk("A-3", "Story"),
       mk("A-4", "Change task"),
-    ],
-    status_order: [],
-  } as unknown as BoardData;
-  const { container } = render(
-    <Board
-      board={board}
-      error={null}
-      summaries={{}}
-      analyses={{}}
-      lastOk={null}
-      onSelect={vi.fn()}
-      updater={{} as never}
-      onView={vi.fn()}
-    />,
+    ]),
   );
   const texts = (sel: string) =>
     [...container.querySelectorAll(sel)].map((e) => e.textContent);
@@ -50,4 +57,44 @@ it("splits a column into groups by kind", () => {
       e.getAttribute("title"),
     ),
   ).toEqual(["Dev", "Analytics", "Other"]);
+});
+
+const header = (status: string) =>
+  screen.getByRole("button", { name: new RegExp(`^${status}`) });
+const expanded = (status: string) =>
+  header(status).getAttribute("aria-expanded");
+
+it("collapses a column to its header and expands it back", () => {
+  render(
+    view([
+      mk("A-1", "Change task"),
+      mk("A-2", "Change task", "Closed"),
+      mk("A-3", "Process task", "Closed"),
+    ]),
+  );
+  expect(expanded("Closed")).toBe("true");
+
+  fireEvent.click(header("Closed"));
+  expect(expanded("Closed")).toBe("false");
+  expect(screen.queryByText("A-2", { selector: ".card-summary" })).toBeNull();
+  expect(header("Closed").querySelector(".count")?.textContent).toBe("2");
+  expect(header("Closed").querySelectorAll(".kind-count")).toHaveLength(2);
+  expect(expanded("In Progress")).toBe("true");
+  expect(screen.getByText("A-1", { selector: ".card-summary" })).toBeTruthy();
+
+  fireEvent.click(header("Closed"));
+  expect(expanded("Closed")).toBe("true");
+  expect(screen.getByText("A-2", { selector: ".card-summary" })).toBeTruthy();
+});
+
+it("remembers a collapsed status across restarts and while it is absent", () => {
+  const closed = mk("A-2", "Change task", "Closed");
+  const { unmount } = render(view([closed]));
+  fireEvent.click(header("Closed"));
+  unmount();
+
+  const { rerender } = render(view([mk("A-1", "Change task")]));
+  fireEvent.click(header("In Progress"));
+  rerender(view([closed]));
+  expect(expanded("Closed")).toBe("false");
 });

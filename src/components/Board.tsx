@@ -5,11 +5,9 @@ import type {
   SessionSummary,
 } from "../api";
 import { toColumns } from "../board";
-import { updatedAt } from "../time";
 import type { useUpdater } from "../useUpdater";
-import ErrorDot from "./ErrorDot";
 import TaskCard from "./TaskCard";
-import UpdateButton from "./UpdateButton";
+import TopBar, { type View } from "./TopBar";
 
 interface Props {
   board: BoardData;
@@ -19,22 +17,21 @@ interface Props {
   lastOk: Date | null;
   onSelect: (issue: Issue) => void;
   updater: ReturnType<typeof useUpdater>;
+  onView: (v: View) => void;
 }
 
 export default function Board(p: Props) {
   const columns = toColumns(p.board.issues, p.board.status_order);
   return (
     <div className="board-root">
-      <header className="topbar">
-        <h1>{p.board.sprint?.name ?? "No active sprint"}</h1>
-        <div className="topbar-right">
-          {p.error && <ErrorDot message={p.error} />}
-          {p.lastOk && (
-            <span className="updated">updated {updatedAt(p.lastOk)}</span>
-          )}
-          <UpdateButton updater={p.updater} />
-        </div>
-      </header>
+      <TopBar
+        title={p.board.sprint?.name ?? "No active sprint"}
+        view="board"
+        onView={p.onView}
+        error={p.error}
+        lastOk={p.lastOk}
+        updater={p.updater}
+      />
       <div className="columns">
         {columns.map((c) => (
           <section className="column" key={c.status}>

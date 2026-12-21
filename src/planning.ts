@@ -31,6 +31,7 @@ export interface RemainingRow {
 
 export interface PlanModel {
   unit: "SP" | "tasks";
+  today: Day;
   start: Day;
   end: Day | null;
   /** start..end, or start..today without an end date. */
@@ -251,6 +252,7 @@ export function buildPlan(p: Planning, today: Date): PlanModel | null {
   const last = end ?? now;
   return {
     unit,
+    today: now,
     start,
     end,
     days,

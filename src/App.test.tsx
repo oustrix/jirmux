@@ -14,8 +14,29 @@ vi.mock("./useAnalysisStates", () => ({ useAnalysisStates: () => ({}) }));
 vi.mock("./useSessionSummaries", () => ({ useSessionSummaries: () => ({}) }));
 vi.mock("./useUpdater", () => ({ useUpdater: () => ({}) }));
 vi.mock("./components/Board", () => ({
-  default: ({ error }: { error: string | null }) => (
-    <div>board{error && <span> error: {error}</span>}</div>
+  default: ({
+    error,
+    onView,
+  }: {
+    error: string | null;
+    onView: (v: string) => void;
+  }) => (
+    <div>
+      board{error && <span> error: {error}</span>}
+      <button type="button" onClick={() => onView("planning")}>
+        To planning
+      </button>
+    </div>
+  ),
+}));
+vi.mock("./components/PlanningView", () => ({
+  default: ({ onView }: { onView: (v: string) => void }) => (
+    <div>
+      planning
+      <button type="button" onClick={() => onView("board")}>
+        To board
+      </button>
+    </div>
   ),
 }));
 vi.mock("./components/TaskPanel", () => ({ default: () => null }));
@@ -122,6 +143,16 @@ describe("App", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("switches between the board and planning", async () => {
+    api.getBoard.mockResolvedValue(board);
+    render(<App />);
+    fireEvent.click(await screen.findByText("To planning"));
+    expect(await screen.findByText("planning")).toBeTruthy();
+    expect(screen.queryByText("board")).toBeNull();
+    fireEvent.click(screen.getByText("To board"));
+    expect(await screen.findByText("board")).toBeTruthy();
   });
 
   it("Cmd+, opens settings when the board is loaded", async () => {

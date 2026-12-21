@@ -2,8 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { getBoard, type Issue } from "./api";
 import Board from "./components/Board";
 import Onboarding from "./components/Onboarding";
+import PlanningView from "./components/PlanningView";
 import SettingsScreen from "./components/settings/SettingsScreen";
 import TaskView from "./components/TaskView";
+import type { View } from "./components/TopBar";
 import type { ApiError } from "./errors";
 import { createJiraStore } from "./jiraStore";
 import { useAnalysisStates } from "./useAnalysisStates";
@@ -22,6 +24,8 @@ export default function App() {
     pauseOn: notConfigured,
   });
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  // Kept while a task is open: Back returns to the view it was opened from.
+  const [view, setView] = useState<View>("board");
   const [showSettings, setShowSettings] = useState(false);
   const showSettingsRef = useRef(showSettings);
   showSettingsRef.current = showSettings;
@@ -105,9 +109,21 @@ export default function App() {
       />
     );
   }
+  if (view === "planning") {
+    return (
+      <PlanningView
+        sprintName={data.sprint?.name ?? null}
+        boardError={boardError}
+        updater={updater}
+        onSelect={setSelectedKey}
+        onView={setView}
+      />
+    );
+  }
   return (
     <Board
       board={data}
+      onView={setView}
       error={boardError}
       summaries={summaries}
       analyses={analyses}

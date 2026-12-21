@@ -1,0 +1,240 @@
+import { useMemo } from "react";
+import { getPlanning } from "../api";
+import { buildPlan, type PlanModel, type RemainingRow } from "../planning";
+import { fmtDay, fmtNum } from "../planningFormat";
+import { usePoll } from "../usePoll";
+import type { useUpdater } from "../useUpdater";
+import BurnupChart from "./BurnupChart";
+import DaysOffPanel from "./DaysOffPanel";
+import TopBar, { type View } from "./TopBar";
+
+interface Props {
+  sprintName: string | null;
+  /** The board poll's error: the sprint name comes from it. */
+  boardError: string | null;
+  updater: ReturnType<typeof useUpdater>;
+  onSelect: (key: string) => void;
+  onView: (v: View) => void;
+}
+
+/** The changelog makes the answer heavy: poll it rarely, and only while the
+ * tab is open (the component is mounted only then). */
+const PLANNING_POLL_MS = 120_000;
+
+const plural = (n: number, one: string, many = `${one}s`) =>
+  `${n} ${n === 1 ? one : many}`;
+
+export default function PlanningView(p: Props) {
+  const { data, error, lastOk, refresh } = usePoll(
+    getPlanning,
+    PLANNING_POLL_MS,
+  );
+  // Recomputed on each answer; "today" is the time of that answer.
+  const model = useMemo(
+    () => (data ? buildPlan(data, new Date()) : null),
+    [data],
+  );
+  const shownError = error?.message ?? p.boardError;
+
+  let body: React.ReactNode;
+  if (!data) {
+    body = (
+      <div className="placeholder">
+        {error ? <span className="err-text">{error.message}</span> : "Loading…"}
+      </div>
+    );
+  } else if (!model) {
+    body = <div className="placeholder">No active sprint</div>;
+  } else {
+    body = (
+      <div className="plan">
+        <div className="sprint-line">{sprintLine(model)}</div>
+        <Stats m={model} />
+        <BurnupChart model={model} />
+        <div className="plan-row">
+          <Remaining m={model} onSelect={p.onSelect} />
+          <DaysOffPanel daysOff={model.daysOffInSprint} onChanged={refresh} />
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="board-root">
+      <TopBar
+        title={p.sprintName ?? "No active sprint"}
+        view="planning"
+        onView={p.onView}
+        error={data ? shownError : p.boardError}
+        lastOk={lastOk}
+        updater={p.updater}
+      />
+      <div className="plan-scroll">{body}</div>
+    </div>
+  );
+}
+
+function sprintLine(m: PlanModel): string {
+  if (!m.end) return `${fmtDay(m.start)} – no end date`;
+  const parts = [`${fmtDay(m.start)} – ${fmtDay(m.end)}`];
+  const total = m.workingTotal ?? 0;
+  if (m.today > m.end) parts.push("sprint ended");
+  else {
+    const todayWorks = m.days.find((d) => d.day === m.today)?.working ?? false;
+    const k = Math.min(total, m.workingElapsed + (todayWorks ? 1 : 0));
+    if (m.today >= m.start) parts.push(`working day ${k} of ${total}`);
+  }
+  if (m.offDays > 0) parts.push(plural(m.offDays, "day off", "days off"));
+  if (m.today <= m.end)
+    parts.push(`${plural(m.workingLeft ?? 0, "working day")} left`);
+  return parts.join(" · ");
+}
+
+function Stats({ m }: { m: PlanModel }) {
+  const u = m.unit;
+  const v = m.verdict;
+  const verdict =
+    v === null
+      ? "—"
+      : v.kind === "on_track"
+        ? "On track"
+        : `${v.kind === "behind" ? "Behind" : "Ahead"} by ${fmtNum(v.by)} ${u}`;
+  const added =
+    m.addedMidSprint > 0
+      ? ` · +${fmtNum(m.addedMidSprint)} ${u} added mid-sprint`
+      : "";
+  const forecast =
+    m.forecast === "done"
+      ? "Done"
+      : m.forecast
+        ? `~${fmtDay(m.forecast)}`
+        : "—";
+  return (
+    <div className="stats">
+      <div className={`stat verdict ${v?.kind ?? ""}`}>
+        <div className="lbl">Status</div>
+        <div className="val">{verdict}</div>
+        <div className="sub">
+          {m.planToday === null
+            ? "Sprint has no end date"
+            : `plan for today ${fmtNum(m.planToday)} ${u}, done ${fmtNum(m.done)} ${u}`}
+        </div>
+      </div>
+      <div className="stat">
+        <div className="lbl">Done</div>
+        <div className="val">
+          {fmtNum(m.done)} / {fmtNum(m.scope)} {u}
+        </div>
+        <div className="sub">
+          {m.doneTasks} of {plural(m.totalTasks, "task")}
+          {added}
+        </div>
+      </div>
+      <div className="stat">
+        <div className="lbl">Needed pace</div>
+        <div className="val">
+          {m.neededPace === null ? "—" : `${fmtNum(m.neededPace)} ${u}/day`}
+        </div>
+        <div className="sub">
+          {m.pace === null
+            ? "no finished working days yet"
+            : `your pace so far ${fmtNum(m.pace)} ${u}/day`}
+        </div>
+      </div>
+      <div className="stat">
+        <div className="lbl">Forecast</div>
+        <div className="val">{forecast}</div>
+        <div className="sub">
+          {m.end
+            ? `at current pace · sprint ends ${fmtDay(m.end)}`
+            : "needs the sprint's end date"}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const prioClass = (p: string | null) => {
+  const k = (p ?? "").toLowerCase();
+  if (k === "highest" || k === "high") return "prio-high";
+  if (k === "medium") return "prio-med";
+  return "prio-low";
+};
+
+function Remaining({
+  m,
+  onSelect,
+}: {
+  m: PlanModel;
+  onSelect: (key: string) => void;
+}) {
+  const u = m.unit;
+  const left = m.scope - m.done;
+  const fits =
+    m.pace !== null && m.workingLeft
+      ? ` · at your pace ~${fmtNum(m.pace * m.workingLeft)} ${u} in ${plural(m.workingLeft, "working day")}`
+      : "";
+  const noSp =
+    m.noPointsCount > 0
+      ? ` · ${plural(m.noPointsCount, "task")} without story points ${m.noPointsCount === 1 ? "isn't" : "aren't"} counted`
+      : "";
+  return (
+    <div className="panel">
+      <h3>Remaining · by priority</h3>
+      {m.remaining.length === 0 ? (
+        <div className="muted">Everything is done.</div>
+      ) : (
+        <table className="remaining">
+          <thead>
+            <tr>
+              <th>Task</th>
+              <th>Priority</th>
+              <th>Status</th>
+              <th className="num">{u}</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {m.remaining.map((r) => (
+              <Row key={r.issue.key} r={r} unit={u} onSelect={onSelect} />
+            ))}
+          </tbody>
+        </table>
+      )}
+      <div className="foot">
+        {fmtNum(left)} {u} left{fits}
+        {noSp}
+      </div>
+    </div>
+  );
+}
+
+function Row({
+  r,
+  unit,
+  onSelect,
+}: {
+  r: RemainingRow;
+  unit: "SP" | "tasks";
+  onSelect: (key: string) => void;
+}) {
+  const i = r.issue;
+  return (
+    <tr className="clickable" onClick={() => onSelect(i.key)}>
+      <td>
+        <span className="key">{i.key}</span> {i.summary}
+        {r.added && <span className="added"> added {fmtDay(r.added)}</span>}
+      </td>
+      <td className={prioClass(i.priority)}>{i.priority ?? "—"}</td>
+      <td>
+        <span className="status-pill">{i.status}</span>
+      </td>
+      <td className={`num${r.noPoints ? " warn" : ""}`}>
+        {unit === "tasks" ? "" : r.noPoints ? "—" : fmtNum(i.story_points ?? 0)}
+      </td>
+      <td className="risk">
+        {r.notStarted ? "⚠ not started" : r.noPoints ? "no SP" : ""}
+      </td>
+    </tr>
+  );
+}

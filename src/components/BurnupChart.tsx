@@ -1,5 +1,5 @@
 import { type Day, type PlanModel, toDate } from "../planning";
-import { fmtDay, fmtNum } from "../planningFormat";
+import { fmtDay, fmtNum, unitFor } from "../planningFormat";
 
 const W = 1000;
 const H = 230;
@@ -7,6 +7,8 @@ const LEFT = 36;
 const RIGHT = 12;
 const TOP = 20;
 const BOTTOM = 200;
+/** Room the gap label needs to its right, in viewBox units. */
+const GAP_LABEL_ROOM = 80;
 
 /** Done, plan and scope per day; weekends and days off shaded. */
 export default function BurnupChart({ model }: { model: PlanModel }) {
@@ -43,7 +45,8 @@ export default function BurnupChart({ model }: { model: PlanModel }) {
       ? {
           x: x(todayIdx + 0.5) + 6,
           plan: model.planToday,
-          label: `${v.kind === "behind" ? "−" : "+"}${fmtNum(v.by)} ${model.unit}`,
+          kind: v.kind,
+          label: `${v.kind === "behind" ? "−" : "+"}${fmtNum(v.by)} ${unitFor(v.by, model.unit)}`,
         }
       : null;
   const label = (d: Day, i: number) =>
@@ -125,15 +128,17 @@ export default function BurnupChart({ model }: { model: PlanModel }) {
         {gap && (
           <>
             <line
-              className="gap"
+              className={`gap ${gap.kind}`}
               x1={gap.x}
               y1={y(gap.plan)}
               x2={gap.x}
               y2={y(model.done)}
             />
+            {/* Near the right edge the label goes left of the marker. */}
             <text
-              className="gap-label"
-              x={gap.x + 6}
+              className={`gap-label ${gap.kind}`}
+              x={gap.x > W - RIGHT - GAP_LABEL_ROOM ? gap.x - 6 : gap.x + 6}
+              textAnchor={gap.x > W - RIGHT - GAP_LABEL_ROOM ? "end" : "start"}
               y={(y(gap.plan) + y(model.done)) / 2 + 4}
             >
               {gap.label}

@@ -196,6 +196,63 @@ describe("PlanningView", () => {
     expect(container.querySelector(".plan-panel")).toBeTruthy();
   });
 
+  it("shows a Jira settings failure in its own header", async () => {
+    api.getPlanning.mockResolvedValue(mockup);
+    render(
+      <PlanningView
+        cache={{ current: null }}
+        settingsError="Jira settings not saved: HTTP 500"
+        updater={updater}
+        onSelect={vi.fn()}
+        onView={vi.fn()}
+      />,
+    );
+    expect(
+      await screen.findByText("Jira settings not saved: HTTP 500"),
+    ).toBeTruthy();
+  });
+
+  it("labels the chart gap like the Status card, singular and coloured", async () => {
+    // Fri Dec 18: 4 of 8 working days done, 2 tasks planned 2 × 4/8 = 1.
+    vi.setSystemTime(at(2026, 12, 18));
+    api.getPlanning.mockResolvedValue({
+      ...mockup,
+      issues: [
+        issue("A-1", { story_points: null }),
+        issue("A-2", { story_points: null }),
+      ],
+    });
+    const { container } = render(
+      <PlanningView
+        cache={{ current: null }}
+        settingsError={null}
+        updater={updater}
+        onSelect={vi.fn()}
+        onView={vi.fn()}
+      />,
+    );
+    await screen.findByText("Behind by 1 task");
+    expect(container.querySelector(".gap-label")?.textContent).toBe("−1 task");
+    expect(container.querySelector(".gap.behind")).toBeTruthy();
+  });
+
+  it("puts the gap label left of the marker on the last day", async () => {
+    vi.setSystemTime(at(2026, 12, 25));
+    api.getPlanning.mockResolvedValue({ ...mockup, days_off: [] });
+    const { container } = render(
+      <PlanningView
+        cache={{ current: null }}
+        settingsError={null}
+        updater={updater}
+        onSelect={vi.fn()}
+        onView={vi.fn()}
+      />,
+    );
+    await screen.findAllByText(/^Behind by/);
+    const label = container.querySelector(".gap-label");
+    expect(label?.getAttribute("text-anchor")).toBe("end");
+  });
+
   it("shows a load error", async () => {
     api.getPlanning.mockRejectedValue({ code: "error", message: "boom" });
     show();

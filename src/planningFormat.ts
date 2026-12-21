@@ -13,3 +13,7 @@ export const fmtNum = (n: number) => String(round1(n));
 
 export const fmtRange = (from: Day, to: Day) =>
   from === to ? fmtDay(from) : `${fmtDay(from)} – ${fmtDay(to)}`;
+
+/** "SP" stays as is; tasks agree with the number: 1 task, 1.3 tasks. */
+export const unitFor = (n: number, unit: "SP" | "tasks") =>
+  unit === "SP" ? "SP" : n === 1 ? "task" : "tasks";

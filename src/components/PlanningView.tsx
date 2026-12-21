@@ -6,7 +6,7 @@ import {
   priorityLevel,
   type RemainingRow,
 } from "../planning";
-import { fmtDay, fmtNum, fmtRange } from "../planningFormat";
+import { fmtDay, fmtNum, fmtRange, unitFor } from "../planningFormat";
 import { usePoll } from "../usePoll";
 import type { useUpdater } from "../useUpdater";
 import BurnupChart from "./BurnupChart";
@@ -27,10 +27,6 @@ interface Props {
 /** The changelog makes the answer heavy: poll it rarely, and only while the
  * tab is open (the component is mounted only then). */
 const PLANNING_POLL_MS = 120_000;
-
-/** "SP" stays as is; tasks agree with the number: 1 task, 1.3 tasks. */
-const unitFor = (n: number, unit: "SP" | "tasks") =>
-  unit === "SP" ? "SP" : n === 1 ? "task" : "tasks";
 
 const plural = (n: number, one: string, many = `${one}s`) =>
   `${n} ${n === 1 ? one : many}`;

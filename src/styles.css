@@ -1122,6 +1122,12 @@ button {
   stroke: var(--warn);
   stroke-width: 2;
 }
+.burnup .gap.ahead {
+  stroke: var(--ok);
+}
 .burnup .gap-label {
   fill: var(--warn);
+}
+.burnup .gap-label.ahead {
+  fill: var(--ok);
 }

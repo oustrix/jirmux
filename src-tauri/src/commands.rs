@@ -59,7 +59,7 @@ impl AppState {
     }
 
     #[cfg(test)]
-    fn for_tests(worktrees: PathBuf) -> Self {
+    pub(crate) fn for_tests(worktrees: PathBuf) -> Self {
         AppState {
             config: Mutex::new(Config::default()),
             jira: tokio::sync::Mutex::new(None),

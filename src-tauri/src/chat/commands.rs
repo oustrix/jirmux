@@ -6,6 +6,7 @@ use super::manager::{
     Answer, ChatError, ChatSnapshot, ChatState, ChatSummary, ChatUpdate, Host, Known, Launch,
     LiveTask, Manager,
 };
+use super::modes::{ModeStore, SavedMode};
 use crate::analysis;
 use crate::commands::{
     AppState, CmdError, Shared, blocking, checked_plan, refresh_index, repo_from_path,
@@ -36,6 +37,7 @@ type SharedChats<'a> = State<'a, Arc<Chats>>;
 
 struct AppHost {
     state: Arc<AppState>,
+    modes: ModeStore,
     app: Arc<OnceLock<AppHandle>>,
 }
 
@@ -71,6 +73,16 @@ fn context_of(st: &AppState, issue: &Issue, cwd: &Path) -> ChatContext {
     ChatContext { note, settings }
 }
 
+impl AppHost {
+    fn launch_with(&self, bin: PathBuf, issue: &Issue, cwd: &Path) -> Launch {
+        // Apart: a guard in the literal would live until its end, and
+        // `context_of` locks the config too.
+        let env = lock(&self.state.config).agent_env.clone();
+        let context = context_of(&self.state, issue, cwd);
+        Launch { bin, env, context }
+    }
+}
+
 impl Host for AppHost {
     fn known(&self, id: &str) -> Option<Known> {
         let index = lock(&self.state.index);
@@ -95,11 +107,15 @@ impl Host for AppHost {
     fn launch(&self, issue: &Issue, cwd: &Path) -> Result<Launch, ChatError> {
         let bin = launch::find_claude()
             .ok_or_else(|| ChatError::new("not_found", analysis::agent::CLAUDE_NOT_FOUND))?;
-        Ok(Launch {
-            bin,
-            env: lock(&self.state.config).agent_env.clone(),
-            context: context_of(&self.state, issue, cwd),
-        })
+        Ok(self.launch_with(bin, issue, cwd))
+    }
+
+    fn saved_mode(&self, id: &str) -> Option<SavedMode> {
+        self.modes.get(id)
+    }
+
+    fn save_mode(&self, id: &str, mode: &SavedMode) {
+        self.modes.put(id, mode);
     }
 
     fn emit(&self, update: &ChatUpdate) {
@@ -119,6 +135,7 @@ impl Chats {
         let app = Arc::new(OnceLock::new());
         let host = AppHost {
             state,
+            modes: ModeStore::new(config::home_dir().join(".jirmux/chat-modes.json")),
             app: app.clone(),
         };
         Chats {
@@ -411,5 +428,28 @@ mod tests {
         let p = transcript_path(Path::new("/p"), &link, "id");
         assert_eq!(p, transcript_path(Path::new("/p"), &real, "id"));
         assert!(p.to_string_lossy().ends_with("-real-dir/id.jsonl"), "{p:?}");
+    }
+
+    #[test]
+    fn launch_does_not_lock_the_config_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = AppHost {
+            state: Arc::new(AppState::for_tests(dir.path().join("wt"))),
+            modes: ModeStore::new(dir.path().join("modes.json")),
+            app: Arc::default(),
+        };
+        let issue: Issue = serde_json::from_value(serde_json::json!({
+            "key": "K-1", "summary": "s", "status": "Open"
+        }))
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let l = host.launch_with(PathBuf::from("/bin/claude"), &issue, Path::new("/x"));
+            let _ = tx.send(l.bin);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Path::new("/bin/claude")
+        );
     }
 }

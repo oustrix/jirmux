@@ -104,6 +104,12 @@ describe("updates", () => {
     expect(await screen.findByText("caught up")).toBeTruthy();
   });
 
+  it("a failed chat follows its transcript too", async () => {
+    await open([], { meta: meta({ state: "failed" }) });
+    act(() => sessionsChanged());
+    await waitFor(() => expect(api.getChat).toHaveBeenCalledTimes(2));
+  });
+
   it("follows the transcript only while nothing runs", async () => {
     await open([], { meta: meta({ state: "not_running" }) });
     act(() => sessionsChanged());

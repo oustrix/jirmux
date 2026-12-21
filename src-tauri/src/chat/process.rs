@@ -158,7 +158,15 @@ impl ChatProcess {
         // can be found only while it lives.
         let stdin = self.stdin.clone();
         std::thread::spawn(move || {
-            if again || exited.load(Ordering::SeqCst) {
+            if again {
+                // The first call ends it.
+                let deadline = Instant::now() + TERM_GRACE + Duration::from_secs(3);
+                while !exited.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                return;
+            }
+            if exited.load(Ordering::SeqCst) {
                 return;
             }
             let groups = proc::descendant_groups(pid);
@@ -400,5 +408,23 @@ read -r line; printf '{"got":%s}\n' "$line""#,
                 "request":{"subtype":"set_permission_mode","mode":"plan"}})
         );
         assert_eq!(interrupt("i")["request"], json!({"subtype":"interrupt"}));
+    }
+
+    #[test]
+    fn ending_twice_waits_both_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = fake_claude(dir.path(), "trap '' TERM; read -r l; sleep 30");
+        let (p, _lines, _exit) = start(&spec(bin, dir.path()));
+        let first = p.end();
+        p.end().join().unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(1);
+        while !p.exited.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < end,
+                "the second end did not wait"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        first.join().unwrap();
     }
 }

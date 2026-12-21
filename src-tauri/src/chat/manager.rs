@@ -4,6 +4,7 @@
 
 use super::context::ChatContext;
 use super::feed::{self, Feed, Item, Request};
+use super::modes::SavedMode;
 use super::process::{self, ChatProcess, ChatSpec};
 use crate::config::lock;
 use crate::jira::Issue;
@@ -156,6 +157,8 @@ pub trait Host: Send + Sync + 'static {
     fn transcript(&self, id: &str, cwd: &Path) -> Option<PathBuf>;
     fn task_dir(&self, key: &str) -> PathBuf;
     fn launch(&self, issue: &Issue, cwd: &Path) -> Result<Launch, ChatError>;
+    fn saved_mode(&self, id: &str) -> Option<SavedMode>;
+    fn save_mode(&self, id: &str, mode: &SavedMode);
     fn emit(&self, update: &ChatUpdate);
 }
 
@@ -369,7 +372,12 @@ impl Manager {
             .known(id)
             .ok_or_else(|| ChatError::new("gone", "Chat not found"))?;
         let dir = self.host.task_dir(&known.key);
-        let chat = Chat::new(id, &known.key, known.cwd, &dir);
+        let mut chat = Chat::new(id, &known.key, known.cwd, &dir);
+        if let Some(saved) = self.host.saved_mode(id) {
+            chat.mode = saved.mode;
+            chat.before_plan = saved.before_plan;
+            chat.mode_since = saved.since;
+        }
         Ok(lock(&self.chats)
             .entry(id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(chat)))
@@ -401,6 +409,18 @@ impl Manager {
         path.and_then(|p| stamp_of(&p)).map_or(0, |(_, len)| len)
     }
 
+    /// The mode in memory is the newest: what the transcript holds so far is
+    /// older. Kept on disk, as the transcript may not show it for long.
+    fn chose_mode(&self, c: &mut Chat) {
+        c.mode_since = self.transcript_len(c);
+        let saved = SavedMode {
+            mode: c.pending_mode.clone().unwrap_or_else(|| c.mode.clone()),
+            before_plan: c.before_plan.clone(),
+            since: c.mode_since,
+        };
+        self.host.save_mode(&c.id, &saved);
+    }
+
     /// Whether Claude Code wrote down the last message sent from here.
     fn is_recorded(&self, c: &Chat) -> bool {
         let Some((uuid, _)) = &c.last else {
@@ -425,7 +445,7 @@ impl Manager {
         if c.read.as_ref().is_some_and(|r| r.stamp == stamp) {
             return;
         }
-        if c.phase == Phase::Failed && !self.is_recorded(c) {
+        if !self.is_recorded(c) {
             return;
         }
         if c.mode_since > stamp.1 {
@@ -570,6 +590,12 @@ impl Manager {
             return Err(ChatError::new(
                 "folder",
                 "The chat's folder has been deleted",
+            ));
+        }
+        if c.phase == Phase::Failed && !self.is_recorded(&c) {
+            return Err(ChatError::new(
+                "unsent",
+                "The last message did not reach Claude: try again first",
             ));
         }
         self.reload(&mut c);
@@ -798,8 +824,8 @@ impl Manager {
         } else if c.phase != Phase::Failed {
             c.end_turn(Phase::Idle);
         }
-        // The process recorded the mode it had; from here on others may.
-        c.mode_since = self.transcript_len(c);
+        // From here on others may record modes.
+        self.chose_mode(c);
         self.push(c, items);
     }
 
@@ -872,6 +898,7 @@ impl Manager {
         c.stopping |= denied;
         if let Some(m) = mode {
             c.mode = m;
+            self.chose_mode(&mut c);
         }
         let items = c.feed.resolve(item_id, Some(&text)).into_iter().collect();
         self.push(&mut c, items);
@@ -884,13 +911,12 @@ impl Manager {
         }
         let chat = self.get(id)?;
         let mut c = lock(&chat);
-        // A mode recorded so far is older than this choice.
-        c.mode_since = self.transcript_len(&c);
         if c.phase == Phase::Turn {
             c.pending_mode = (c.mode != mode).then(|| mode.to_string());
         } else {
             c.switch_mode(mode);
         }
+        self.chose_mode(&mut c);
         self.push(&mut c, Vec::new());
         Ok(())
     }
@@ -933,7 +959,10 @@ impl Manager {
             return Err(ChatError::new("busy", "Claude is still working"));
         }
         let (closed, ending) = c.drop_process();
-        wait(ending);
+        if ending.is_some() {
+            wait(ending);
+            self.chose_mode(&mut c);
+        }
         if self.is_recorded(&c) {
             c.error = None;
             c.phase = Phase::Idle;
@@ -957,7 +986,7 @@ impl Manager {
         c.error = None;
         c.end_turn(Phase::Idle);
         wait(ending);
-        c.mode_since = self.transcript_len(&c);
+        self.chose_mode(&mut c);
         self.push(&mut c, closed);
         Ok(c.cwd.clone())
     }
@@ -1039,6 +1068,7 @@ mod tests {
         bin: PathBuf,
         updates: Mutex<mpsc::Sender<ChatUpdate>>,
         known: Mutex<HashMap<String, Known>>,
+        modes: Mutex<HashMap<String, SavedMode>>,
     }
 
     impl Host for Fake {
@@ -1060,6 +1090,12 @@ mod tests {
                 env: BTreeMap::from([("OUT".into(), self.dir.to_string_lossy().into())]),
                 context: ChatContext::default(),
             })
+        }
+        fn saved_mode(&self, id: &str) -> Option<SavedMode> {
+            lock(&self.modes).get(id).cloned()
+        }
+        fn save_mode(&self, id: &str, mode: &SavedMode) {
+            lock(&self.modes).insert(id.into(), mode.clone());
         }
         fn emit(&self, u: &ChatUpdate) {
             let _ = lock(&self.updates).send(u.clone());
@@ -1098,6 +1134,7 @@ ask() { printf '{"type":"control_request","request_id":"%s","request":{"subtype"
             bin,
             updates: Mutex::new(tx),
             known: Mutex::default(),
+            modes: Mutex::default(),
         });
         let m = Arc::new(Manager::with_stop_timeout(host.clone(), stop_timeout));
         Fx {
@@ -1755,5 +1792,95 @@ printf '%s\n' '{"type":"stream_event","event":{"type":"message_start"}}'; sleep 
         f.until(ChatState::NeedsYou);
         f.m.answer(&id, "perm:t1", Answer::Deny).unwrap();
         f.until(ChatState::Failed);
+    }
+
+    /// The same chats, as after a restart of jirmux.
+    fn restart(f: &Fx, id: &str) -> Arc<Manager> {
+        let cwd = f.host.task_dir("K-1");
+        lock(&f.host.known).insert(
+            id.into(),
+            Known {
+                key: "K-1".into(),
+                cwd,
+            },
+        );
+        Arc::new(Manager::new(f.host.clone()))
+    }
+
+    const MODE_AUTO: &str = r#"{"type":"user","permissionMode":"auto","message":{"content":"x"}}"#;
+
+    #[test]
+    fn try_again_keeps_the_mode_chosen_during_the_turn() {
+        let f = fx(&format!(
+            r#"read -r l; sleep 0.3; rec "$l"; rec '{MODE_AUTO}'; echo '{{"type":"result","subtype":"success","is_error":true,"result":"boom"}}'; read -r l"#
+        ));
+        let id = f.chat();
+        f.send(&id, "x").unwrap();
+        f.m.set_mode(&id, "manual").unwrap();
+        assert_eq!(f.until(ChatState::Failed).meta.mode, "manual");
+        f.m.retry(&id).unwrap();
+        assert_eq!(f.until(ChatState::NotRunning).meta.mode, "manual");
+        assert_eq!(f.snap(&id).meta.mode, "manual");
+    }
+
+    #[test]
+    fn a_chosen_mode_survives_a_restart() {
+        let f = fx(&format!(
+            r#"while read -r l; do rec "$l"; case "$l" in *'"type":"user"'*) rec '{MODE_AUTO}'; ok;; esac; done"#
+        ));
+        let id = f.chat();
+        f.send(&id, "x").unwrap();
+        f.until(ChatState::Finished);
+        f.m.set_mode(&id, "manual").unwrap();
+        f.m.shutdown(Duration::from_millis(10));
+        let m = restart(&f, &id);
+        assert_eq!(m.snapshot(&id, 10).unwrap().meta.mode, "manual");
+        // What a terminal records later still wins.
+        append(&f, &id, &mode_line("acceptEdits"));
+        assert_eq!(m.snapshot(&id, 10).unwrap().meta.mode, "acceptEdits");
+    }
+
+    #[test]
+    fn an_approved_plan_survives_a_restart() {
+        let f = fx(PLAN);
+        let id = f.chat();
+        f.m.set_mode(&id, "manual").unwrap();
+        f.m.set_mode(&id, "plan").unwrap();
+        f.send(&id, "go").unwrap();
+        append(&f, &id, &mode_line("plan"));
+        f.until(ChatState::NeedsYou);
+        f.m.answer(&id, "p1", Answer::Approve).unwrap();
+        f.until(ChatState::Finished);
+        f.m.shutdown(Duration::from_millis(10));
+        assert_eq!(
+            restart(&f, &id).snapshot(&id, 10).unwrap().meta.mode,
+            "manual"
+        );
+    }
+
+    #[test]
+    fn a_new_message_waits_for_the_lost_one() {
+        let f = fx("read -r l; exit 1");
+        let id = f.chat();
+        f.send(&id, "do it").unwrap();
+        f.until(ChatState::Failed);
+        assert_eq!(f.send(&id, "go on").unwrap_err().code, "unsent");
+        assert_eq!(f.snap(&id).items.len(), 1);
+    }
+
+    #[test]
+    fn a_lost_message_stays_after_a_stop() {
+        let f = fx_with(
+            "trap '' TERM INT; read -r l; sleep 30",
+            Duration::from_millis(100),
+        );
+        let id = f.chat();
+        append(&f, &id, &mode_line("auto"));
+        f.send(&id, "do it").unwrap();
+        f.until(ChatState::Working);
+        f.m.stop(&id).unwrap();
+        f.until(ChatState::NotRunning);
+        append(&f, &id, &mode_line("auto"));
+        assert_eq!(f.snap(&id).items.len(), 1);
     }
 }

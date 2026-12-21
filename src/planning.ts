@@ -217,9 +217,10 @@ export function buildPlan(p: Planning, today: Date): PlanModel | null {
   const workingTotal = end ? sprintDays.filter(working).length : null;
   const workingThrough = (d: Day) =>
     sprintDays.filter((x) => x <= d && working(x)).length;
-  const workingElapsed = end
-    ? workingThrough(addDays(now, -1))
-    : range(start, addDays(now, -1)).filter(working).length;
+  // Working days before today: inside the sprint for the plan, and all of
+  // them for the pace, which goes on counting while a sprint overruns.
+  const workedDays = range(start, addDays(now, -1)).filter(working).length;
+  const workingElapsed = end ? workingThrough(addDays(now, -1)) : workedDays;
   const workingLeft = end
     ? sprintDays.filter((x) => x >= now && working(x)).length
     : null;
@@ -261,13 +262,17 @@ export function buildPlan(p: Planning, today: Date): PlanModel | null {
   }
 
   const left = scope - done;
-  const pace = workingElapsed > 0 ? done / workingElapsed : null;
+  const pace = workedDays > 0 ? done / workedDays : null;
   const neededPace = workingLeft && left > 0 ? left / workingLeft : null;
   let forecast: Day | "done" | null = null;
-  if (left <= 0) forecast = "done";
+  // Estimated work can be over while unestimated tasks are still open.
+  if (left <= 0)
+    forecast = tracked.every((t) => isDone(t.issue)) ? "done" : null;
   else if (end && pace) {
     // Bounded: days off can cover years, and then there is no forecast.
-    let need = Math.ceil(left / pace);
+    // left / pace in integers: the float quotient can land just above an
+    // exact number of days and round up a day too many.
+    let need = Math.ceil((left * workedDays) / done - 1e-9);
     let d = now;
     for (let n = 0; n < FORECAST_MAX_DAYS; n++, d = addDays(d, 1)) {
       if (working(d) && --need === 0) {

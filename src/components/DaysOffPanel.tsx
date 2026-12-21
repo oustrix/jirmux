@@ -40,7 +40,7 @@ export default function DaysOffPanel({ daysOff, onChanged }: Props) {
   };
 
   return (
-    <div className="panel">
+    <div className="plan-panel">
       <h3>
         Days off in this sprint
         {!open && (

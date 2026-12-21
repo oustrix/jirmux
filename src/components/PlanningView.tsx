@@ -17,6 +17,8 @@ interface Props {
   /** The last answer, kept by the parent across remounts (opening a task
    * unmounts the tab): shown at once while a fresh one loads. */
   cache: { current: Planning | null };
+  /** A Jira settings check that failed after Settings closed. */
+  settingsError: string | null;
   updater: ReturnType<typeof useUpdater>;
   onSelect: (key: string) => void;
   onView: (v: View) => void;
@@ -86,7 +88,7 @@ export default function PlanningView(p: Props) {
         }
         view="planning"
         onView={p.onView}
-        error={planning ? (error?.message ?? null) : null}
+        error={p.settingsError ?? (planning ? (error?.message ?? null) : null)}
         lastOk={lastOk}
         updater={p.updater}
       />
@@ -133,7 +135,9 @@ function Stats({ m }: { m: PlanModel }) {
         <div className="val">{verdict}</div>
         <div className="sub">
           {m.planToday === null
-            ? "Sprint has no end date"
+            ? m.end
+              ? "No working days in this sprint"
+              : "Sprint has no end date"
             : `plan for today ${fmtNum(m.planToday)} ${unitFor(m.planToday, u)}, done ${fmtNum(m.done)} ${unitFor(m.done, u)}`}
         </div>
       </div>
@@ -195,7 +199,7 @@ function Remaining({
       ? ` · ${plural(m.noPointsCount, "task")} without story points ${m.noPointsCount === 1 ? "isn't" : "aren't"} counted`
       : "";
   return (
-    <div className="panel">
+    <div className="plan-panel">
       <h3>Remaining · by priority</h3>
       {m.remaining.length === 0 ? (
         <div className="muted">Everything is done.</div>

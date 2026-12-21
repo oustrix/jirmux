@@ -873,14 +873,14 @@ button {
   gap: 10px;
 }
 .stat,
-.panel {
+.plan-panel {
   background: var(--card);
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 10px 12px;
 }
 .stat .lbl,
-.panel h3 {
+.plan-panel h3 {
   font-size: 11px;
   font-weight: 600;
   color: var(--muted);
@@ -908,23 +908,23 @@ button {
 .stat.verdict.on_track .val {
   color: var(--ok);
 }
-.panel h3 {
+.plan-panel h3 {
   margin: 0 0 8px;
   display: flex;
   justify-content: space-between;
   align-items: center;
 }
-.panel button {
+.plan-panel button {
   background: var(--card);
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 2px 10px;
   cursor: pointer;
 }
-.panel button:not(:disabled):hover {
+.plan-panel button:not(:disabled):hover {
   border-color: var(--accent);
 }
-.panel h3 button {
+.plan-panel h3 button {
   text-transform: none;
   letter-spacing: 0;
   font-weight: 400;
@@ -1066,7 +1066,7 @@ button {
   font-size: 11px;
   color: var(--accent);
 }
-.panel .foot {
+.plan-panel .foot {
   font-size: 12px;
   color: var(--muted);
   margin-top: 8px;
@@ -1078,7 +1078,7 @@ button {
   padding: 6px 0;
   border-bottom: 1px solid var(--border);
 }
-.panel .off .x {
+.plan-panel .off .x {
   border: none;
   background: none;
   color: var(--muted);
@@ -1113,8 +1113,15 @@ button {
   justify-content: flex-end;
   gap: 6px;
 }
-.panel .addform button.primary {
+.plan-panel .addform button.primary {
   background: var(--accent);
   border-color: var(--accent);
   color: #fff;
+}
+.burnup .gap {
+  stroke: var(--warn);
+  stroke-width: 2;
+}
+.burnup .gap-label {
+  fill: var(--warn);
 }

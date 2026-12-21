@@ -195,7 +195,10 @@ where
         .flatten()
         .filter_map(|e| {
             let label = e.get("label").and_then(|l| l.as_str()).unwrap_or("");
-            DayOff::new(&text(e.get("from"))?, &text(e.get("to"))?, label).ok()
+            let from = text(e.get("from"))?;
+            // No `to` is one day, as the form treats an empty To.
+            let to = e.get("to").map_or(Some(from.clone()), |v| text(Some(v)))?;
+            DayOff::new(&from, &to, label).ok()
         })
         .collect();
     sort_days_off(&mut days);
@@ -528,6 +531,12 @@ to = "10000-01-01"
                     from: "2026-12-24".into(),
                     to: "2026-12-25".into(),
                     label: "Vacation".into(),
+                },
+                // No `to`: one day, as the form treats an empty To.
+                DayOff {
+                    from: "2026-12-31".into(),
+                    to: "2026-12-31".into(),
+                    label: String::new(),
                 },
             ]
         );

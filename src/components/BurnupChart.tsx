@@ -13,7 +13,7 @@ export default function BurnupChart({ model }: { model: PlanModel }) {
   const { days, today } = model;
   if (days.length === 0) {
     return (
-      <div className="panel">
+      <div className="plan-panel">
         <h3>Burn-up</h3>
         <div className="muted">The sprint has not started yet.</div>
       </div>
@@ -36,13 +36,23 @@ export default function BurnupChart({ model }: { model: PlanModel }) {
     .flatMap((d, i) => [`${x(i)},${y(d.scope)}`, `${x(i + 1)},${y(d.scope)}`])
     .join(" ");
   const hasPlan = days.some((d) => d.plan !== null);
+  // Where the plan and done part at today, as the Status card counts it.
+  const v = model.verdict;
+  const gap =
+    todayIdx >= 0 && v && v.kind !== "on_track" && model.planToday !== null
+      ? {
+          x: x(todayIdx + 0.5) + 6,
+          plan: model.planToday,
+          label: `${v.kind === "behind" ? "−" : "+"}${fmtNum(v.by)} ${model.unit}`,
+        }
+      : null;
   const label = (d: Day, i: number) =>
     i === 0 || d.endsWith("-01") || toDate(d).getDay() === 1
       ? fmtDay(d)
       : d.slice(8).replace(/^0/, "");
 
   return (
-    <div className="panel">
+    <div className="plan-panel">
       <h3>Burn-up</h3>
       <div className="legend">
         <span className="l-done">Done</span>
@@ -112,6 +122,24 @@ export default function BurnupChart({ model }: { model: PlanModel }) {
           <polyline className="plan" points={line(days.map((d) => d.plan))} />
         )}
         <polyline className="done" points={line(doneVals)} />
+        {gap && (
+          <>
+            <line
+              className="gap"
+              x1={gap.x}
+              y1={y(gap.plan)}
+              x2={gap.x}
+              y2={y(model.done)}
+            />
+            <text
+              className="gap-label"
+              x={gap.x + 6}
+              y={(y(gap.plan) + y(model.done)) / 2 + 4}
+            >
+              {gap.label}
+            </text>
+          </>
+        )}
         {days.map((d, i) => (
           <text key={d.day} x={x(i) + cell / 2} y={H - 6} textAnchor="middle">
             {label(d.day, i)}

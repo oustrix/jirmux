@@ -27,6 +27,14 @@ export default function App() {
   // Kept while a task is open: Back returns to the view it was opened from.
   const [view, setView] = useState<View>("board");
   const planningCache = useRef<Planning | null>(null);
+  // Bumped when Jira settings change: the planning tab starts over, without
+  // the old connection's cached answer.
+  const [planningGen, setPlanningGen] = useState(0);
+  const jiraChanged = useCallback(() => {
+    planningCache.current = null;
+    setPlanningGen((g) => g + 1);
+    refresh();
+  }, [refresh]);
   const [showSettings, setShowSettings] = useState(false);
   const showSettingsRef = useRef(showSettings);
   showSettingsRef.current = showSettings;
@@ -43,9 +51,9 @@ export default function App() {
         setJiraFailure(
           error ? `Jira settings not saved: ${error.message}` : null,
         );
-        if (persisted) refresh();
+        if (persisted) jiraChanged();
       }),
-    [jira, refresh],
+    [jira, jiraChanged],
   );
   const openSettings = () => {
     setJiraFailure(null);
@@ -76,7 +84,7 @@ export default function App() {
           // would drop an outcome the screen has not shown yet.
           jira.endVisit();
           setShowSettings(false);
-          if (changed) refresh();
+          if (changed) jiraChanged();
         }}
       />
     );
@@ -113,7 +121,9 @@ export default function App() {
   if (view === "planning") {
     return (
       <PlanningView
+        key={planningGen}
         cache={planningCache}
+        settingsError={jiraFailure}
         updater={updater}
         onSelect={setSelectedKey}
         onView={setView}

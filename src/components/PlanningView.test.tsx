@@ -17,6 +17,7 @@ function show(onSelect = vi.fn()) {
   render(
     <PlanningView
       cache={{ current: null }}
+      settingsError={null}
       updater={updater}
       onSelect={onSelect}
       onView={vi.fn()}
@@ -151,6 +152,7 @@ describe("PlanningView", () => {
     render(
       <PlanningView
         cache={{ current: mockup }}
+        settingsError={null}
         updater={updater}
         onSelect={vi.fn()}
         onView={vi.fn()}
@@ -158,6 +160,40 @@ describe("PlanningView", () => {
     );
     expect(screen.getByText("Behind by 4 SP")).toBeTruthy();
     expect(screen.getByRole("heading", { name: "S12" })).toBeTruthy();
+  });
+
+  it("says when days off leave no working days", async () => {
+    api.getPlanning.mockResolvedValue({
+      ...mockup,
+      days_off: [{ from: "2026-12-14", to: "2026-12-25", label: "" }],
+    });
+    show();
+    expect(
+      await screen.findByText("No working days in this sprint"),
+    ).toBeTruthy();
+    expect(screen.queryByText("Sprint has no end date")).toBeNull();
+  });
+
+  it("marks the plan and done gap at today on the chart", async () => {
+    api.getPlanning.mockResolvedValue(mockup);
+    show();
+    expect(await screen.findByText("−4 SP")).toBeTruthy();
+  });
+
+  it("keeps its panels apart from Jira's own .panel blocks", async () => {
+    api.getPlanning.mockResolvedValue(mockup);
+    const { container } = render(
+      <PlanningView
+        cache={{ current: null }}
+        settingsError={null}
+        updater={updater}
+        onSelect={vi.fn()}
+        onView={vi.fn()}
+      />,
+    );
+    await screen.findAllByText("Behind by 4 SP");
+    expect(container.querySelector(".panel")).toBeNull();
+    expect(container.querySelector(".plan-panel")).toBeTruthy();
   });
 
   it("shows a load error", async () => {

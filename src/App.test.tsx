@@ -29,16 +29,31 @@ vi.mock("./components/Board", () => ({
     </div>
   ),
 }));
-vi.mock("./components/PlanningView", () => ({
-  default: ({ onView }: { onView: (v: string) => void }) => (
-    <div>
-      planning
-      <button type="button" onClick={() => onView("board")}>
-        To board
-      </button>
-    </div>
-  ),
-}));
+let planningMounts = 0;
+vi.mock("./components/PlanningView", async () => {
+  const { useEffect } = await vi.importActual<typeof import("react")>("react");
+  return {
+    default: ({
+      onView,
+      settingsError,
+    }: {
+      onView: (v: string) => void;
+      settingsError: string | null;
+    }) => {
+      useEffect(() => {
+        planningMounts++;
+      }, []);
+      return (
+        <div>
+          planning{settingsError && <span> error: {settingsError}</span>}
+          <button type="button" onClick={() => onView("board")}>
+            To board
+          </button>
+        </div>
+      );
+    },
+  };
+});
 vi.mock("./components/TaskPanel", () => ({ default: () => null }));
 vi.mock("./components/Onboarding", () => ({
   default: ({ onDone }: { onDone: () => void }) => (
@@ -253,6 +268,35 @@ describe("App", () => {
         expect(api.getBoard.mock.calls.length).toBe(before + 1),
       );
       expect(screen.queryByText(/error:/)).toBeNull();
+    });
+
+    it("shows a failure on the planning tab too", async () => {
+      const job = pendingConnect();
+      api.getBoard.mockResolvedValue(board);
+      render(<App />);
+      fireEvent.click(await screen.findByText("To planning"));
+      cmdComma();
+      fireEvent.click(await screen.findByText("Apply Jira"));
+      fireEvent.click(screen.getByText("Close unchanged"));
+      await screen.findByText("planning");
+      await act(async () => job.reject({ code: "error", message: "HTTP 500" }));
+      expect(
+        await screen.findByText(/Jira settings not saved: HTTP 500/),
+      ).toBeTruthy();
+    });
+
+    it("restarts the planning tab once new settings are saved", async () => {
+      const job = pendingConnect();
+      api.getBoard.mockResolvedValue(board);
+      render(<App />);
+      fireEvent.click(await screen.findByText("To planning"));
+      cmdComma();
+      fireEvent.click(await screen.findByText("Apply Jira"));
+      fireEvent.click(screen.getByText("Close unchanged"));
+      await screen.findByText("planning");
+      const before = planningMounts;
+      await act(async () => job.resolve());
+      await waitFor(() => expect(planningMounts).toBe(before + 1));
     });
 
     it("shows a failure on the board without refreshing", async () => {

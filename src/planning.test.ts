@@ -272,6 +272,60 @@ describe("buildPlan edge cases", () => {
     expect(m?.days).toEqual([]);
   });
 
+  it("forecasts exactly when the pace divides the rest", () => {
+    // 5 working days, 7 SP done, 21 SP left: 15 working days, not 16.
+    // 21 / (7 / 5) is 15.000000000000002 in floating point.
+    const m = buildPlan(
+      {
+        ...mockup,
+        days_off: [],
+        issues: [
+          issue("D-1", { story_points: 7, ...done("2026-12-15") }),
+          issue("L-1", { story_points: 21 }),
+        ],
+      },
+      monday,
+    );
+    // From Mon Dec 21: 15 working days end on Fri Jan 8.
+    expect(m?.forecast).toBe("2027-01-08");
+  });
+
+  it("is not done while unestimated tasks are open", () => {
+    const m = buildPlan(
+      {
+        ...mockup,
+        issues: [
+          issue("D-1", { story_points: 3, ...done("2026-12-15") }),
+          issue("N-1", { story_points: null }),
+        ],
+      },
+      monday,
+    );
+    expect(m?.forecast).toBeNull();
+    expect(m?.remaining).toHaveLength(1);
+  });
+
+  it("counts pace over every working day once the sprint overruns", () => {
+    // Sprint ended Fri Dec 25 (8 working days with the vacation); on
+    // Mon Jan 4 five more working days have passed: 11 SP over 13 days.
+    const m = buildPlan(mockup, at(2027, 1, 4));
+    expect(m?.workingElapsed).toBe(8);
+    expect(m?.pace).toBeCloseTo(11 / 13);
+  });
+
+  it("has no plan when days off cover the whole sprint", () => {
+    const m = buildPlan(
+      {
+        ...mockup,
+        days_off: [{ from: "2026-12-14", to: "2026-12-25", label: "" }],
+      },
+      monday,
+    );
+    expect(m?.workingTotal).toBe(0);
+    expect(m?.planToday).toBeNull();
+    expect(m?.verdict).toBeNull();
+  });
+
   it("says done when nothing is left", () => {
     const m = buildPlan(
       {

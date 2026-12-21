@@ -85,6 +85,13 @@ const show = (
   );
 
 describe("TaskView", () => {
+  it("labels the task's kind in the header", () => {
+    const { container } = show({});
+    const label = container.querySelector(".task-head .kind-label");
+    expect(label?.textContent).toBe("Story");
+    expect(label?.classList.contains("kind-other")).toBe(true);
+  });
+
   it("renders header, props and Description by default", async () => {
     show({});
     expect(screen.getByText("A-1")).toBeTruthy();
@@ -181,7 +188,7 @@ describe("TaskView", () => {
     await screen.findByText("Ivan");
     expect(screen.getByText("Do the thing")).toBeTruthy();
     expect(screen.getByText("In Progress")).toBeTruthy();
-    expect(screen.getByText("Story")).toBeTruthy();
+    expect(screen.getByText("Story", { selector: ".prop span" })).toBeTruthy();
     expect(screen.getByText("High")).toBeTruthy();
   });
 

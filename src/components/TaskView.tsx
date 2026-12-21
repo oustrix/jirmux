@@ -11,6 +11,7 @@ import AnalysisTab from "./AnalysisTab";
 import DescriptionTab from "./DescriptionTab";
 import ErrorBanner from "./ErrorBanner";
 import ErrorDot from "./ErrorDot";
+import KindLabel from "./KindLabel";
 import PropsStrip from "./PropsStrip";
 import SessionsTab from "./SessionsTab";
 
@@ -72,6 +73,7 @@ export default function TaskView({
         <button type="button" onClick={onBack}>
           ← Board
         </button>
+        <KindLabel issue={issue} />
         <span className="task-key">{key}</span>
         {pollError && <ErrorDot message={pollError} />}
         <button type="button" className="link" onClick={jira}>

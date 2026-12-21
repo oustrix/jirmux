@@ -27,6 +27,8 @@ Rust and Node versions are pinned in `rust-toolchain.toml` and `.nvmrc`. ts-rs g
 
 A settings screen opens: enter the Jira URL and a personal access token (PAT). The token is stored only in the macOS Keychain (service `jirmux`, account `jira-token`) and is never written to a file. Settings can be opened later with Cmd+,. The board refreshes automatically every 10 seconds.
 
+Tasks in a column are grouped and coloured by kind: Dev (`Change task`), Analytics (`Process task`, or `[Аналитика]` / `[Analytics]` in the summary), Bug (`Bug`) and Other (everything else, labelled with its Jira type). Within a group tasks keep Jira's rank order.
+
 The Planning tab (next to Board in the top bar) shows how your tasks of the active sprint go against a plan spread evenly over its working days: behind, on track or ahead, the pace needed against your pace so far, a forecast of when everything is done, a burn-up chart built from the issues' history, and the remaining tasks by priority. A task counts as done only in a status of the Done category. Saturdays and Sundays are never working days; add holidays and vacations there with "+ Add day off".
 
 If Jira fails with an error like `invalid peer certificate: UnknownIssuer`, its certificate is signed by a corporate authority macOS does not trust. The best fix is to trust its root certificate system-wide:

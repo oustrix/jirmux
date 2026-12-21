@@ -44,3 +44,29 @@ describe("TaskCard analysis dot", () => {
     expect(card()).toBeNull();
   });
 });
+
+describe("TaskCard kind", () => {
+  const show = (over: Partial<Issue>) =>
+    render(
+      <TaskCard
+        issue={{ ...issue, ...over }}
+        count={0}
+        latest={null}
+        onSelect={vi.fn()}
+      />,
+    ).container;
+
+  it("is labelled and coloured by kind", () => {
+    const c = show({ issue_type: "Change task", priority: "High" });
+    expect(c.querySelector(".card.kind-dev")).not.toBeNull();
+    expect(c.querySelector(".kind-label")?.textContent).toBe("Dev");
+    expect(c.querySelector(".card-meta")?.textContent).toBe("High");
+  });
+
+  it("names the Jira type of other kinds and skips an empty meta row", () => {
+    const c = show({ issue_type: "Story" });
+    expect(c.querySelector(".card.kind-other")).not.toBeNull();
+    expect(c.querySelector(".kind-label")?.textContent).toBe("Story");
+    expect(c.querySelector(".card-meta")).toBeNull();
+  });
+});

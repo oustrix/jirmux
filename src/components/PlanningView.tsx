@@ -26,6 +26,10 @@ interface Props {
  * tab is open (the component is mounted only then). */
 const PLANNING_POLL_MS = 120_000;
 
+/** "SP" stays as is; tasks agree with the number: 1 task, 1.3 tasks. */
+const unitFor = (n: number, unit: "SP" | "tasks") =>
+  unit === "SP" ? "SP" : n === 1 ? "task" : "tasks";
+
 const plural = (n: number, one: string, many = `${one}s`) =>
   `${n} ${n === 1 ? one : many}`;
 
@@ -87,7 +91,7 @@ function sprintLine(m: PlanModel): string {
   else {
     const todayWorks = m.days.find((d) => d.day === m.today)?.working ?? false;
     const k = Math.min(total, m.workingElapsed + (todayWorks ? 1 : 0));
-    if (m.today >= m.start) parts.push(`working day ${k} of ${total}`);
+    if (m.today >= m.start && k > 0) parts.push(`working day ${k} of ${total}`);
   }
   if (m.offDays > 0) parts.push(plural(m.offDays, "day off", "days off"));
   if (m.today <= m.end)
@@ -103,10 +107,10 @@ function Stats({ m }: { m: PlanModel }) {
       ? "—"
       : v.kind === "on_track"
         ? "On track"
-        : `${v.kind === "behind" ? "Behind" : "Ahead"} by ${fmtNum(v.by)} ${u}`;
+        : `${v.kind === "behind" ? "Behind" : "Ahead"} by ${fmtNum(v.by)} ${unitFor(v.by, u)}`;
   const added =
     m.addedMidSprint > 0
-      ? ` · +${fmtNum(m.addedMidSprint)} ${u} added mid-sprint`
+      ? ` · +${fmtNum(m.addedMidSprint)} ${unitFor(m.addedMidSprint, u)} added mid-sprint`
       : "";
   const forecast =
     m.forecast === "done"
@@ -122,13 +126,13 @@ function Stats({ m }: { m: PlanModel }) {
         <div className="sub">
           {m.planToday === null
             ? "Sprint has no end date"
-            : `plan for today ${fmtNum(m.planToday)} ${u}, done ${fmtNum(m.done)} ${u}`}
+            : `plan for today ${fmtNum(m.planToday)} ${unitFor(m.planToday, u)}, done ${fmtNum(m.done)} ${unitFor(m.done, u)}`}
         </div>
       </div>
       <div className="stat">
         <div className="lbl">Done</div>
         <div className="val">
-          {fmtNum(m.done)} / {fmtNum(m.scope)} {u}
+          {fmtNum(m.done)} / {fmtNum(m.scope)} {unitFor(m.scope, u)}
         </div>
         <div className="sub">
           {m.doneTasks} of {plural(m.totalTasks, "task")}
@@ -176,7 +180,7 @@ function Remaining({
   const left = m.scope - m.done;
   const fits =
     m.pace !== null && m.workingLeft
-      ? ` · at your pace ~${fmtNum(m.pace * m.workingLeft)} ${u} in ${plural(m.workingLeft, "working day")}`
+      ? ` · at your pace ~${fmtNum(m.pace * m.workingLeft)} ${unitFor(m.pace * m.workingLeft, u)} in ${plural(m.workingLeft, "working day")}`
       : "";
   const noSp =
     m.noPointsCount > 0
@@ -206,7 +210,7 @@ function Remaining({
         </table>
       )}
       <div className="foot">
-        {fmtNum(left)} {u} left{fits}
+        {fmtNum(left)} {unitFor(left, u)} left{fits}
         {noSp}
       </div>
     </div>

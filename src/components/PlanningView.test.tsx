@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mockup, monday, sprint } from "../planning.fixture";
+import { at, issue, mockup, monday, sprint } from "../planning.fixture";
 
 const api = vi.hoisted(() => ({
   getPlanning: vi.fn(),
@@ -85,6 +85,55 @@ describe("PlanningView", () => {
     });
     show();
     expect(await screen.findByText("Sprint has no end date")).toBeTruthy();
+  });
+
+  it("counts in tasks with singular labels", async () => {
+    api.getPlanning.mockResolvedValue({
+      ...mockup,
+      issues: [
+        issue("A-1", { story_points: null }),
+        issue("A-2", { story_points: null }),
+      ],
+    });
+    show();
+    // 2 tasks, plan for today 2 × 5/8 = 1.25: behind by 1.3 tasks.
+    expect(await screen.findByText("Behind by 1.3 tasks")).toBeTruthy();
+    expect(screen.getByText("0 / 2 tasks")).toBeTruthy();
+    expect(screen.getByText(/^2 tasks left/)).toBeTruthy();
+  });
+
+  it("uses the singular for one task", async () => {
+    vi.setSystemTime(at(2026, 12, 29));
+    api.getPlanning.mockResolvedValue({
+      ...mockup,
+      issues: [issue("A-1", { story_points: null })],
+    });
+    show();
+    expect(await screen.findByText("Behind by 1 task")).toBeTruthy();
+  });
+
+  it("does not say working day 0 on a non-working first day", async () => {
+    vi.setSystemTime(at(2026, 12, 19));
+    api.getPlanning.mockResolvedValue({
+      ...mockup,
+      sprint: { ...sprint, start_date: "2026-12-19T10:00:00.000+03:00" },
+    });
+    show();
+    const line = await screen.findByText(/^Dec 19 – Dec 25/);
+    expect(line.textContent).not.toContain("working day 0");
+  });
+
+  it("shows no chart before a sprint without an end starts", async () => {
+    vi.setSystemTime(at(2026, 12, 10));
+    api.getPlanning.mockResolvedValue({
+      ...mockup,
+      sprint: { ...sprint, end_date: null },
+    });
+    show();
+    expect(
+      await screen.findByText("The sprint has not started yet."),
+    ).toBeTruthy();
+    expect(screen.queryByRole("img", { name: "Burn-up chart" })).toBeNull();
   });
 
   it("shows a load error", async () => {

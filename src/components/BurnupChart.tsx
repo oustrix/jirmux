@@ -18,6 +18,14 @@ const weekday = (day: Day) => {
 /** Done, plan and scope per day; weekends and days off shaded. */
 export default function BurnupChart({ model }: { model: PlanModel }) {
   const { days, today } = model;
+  if (days.length === 0) {
+    return (
+      <div className="panel">
+        <h3>Burn-up</h3>
+        <div className="muted">The sprint has not started yet.</div>
+      </div>
+    );
+  }
   const cell = (W - LEFT - RIGHT) / days.length;
   const max = Math.max(1, model.scope, ...days.map((d) => d.scope));
   const x = (i: number) => LEFT + i * cell;

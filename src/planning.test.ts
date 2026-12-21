@@ -217,6 +217,61 @@ describe("buildPlan edge cases", () => {
     ).toEqual(["Blocker", "Critical", "High"]);
   });
 
+  it("keeps the previous state on a status no issue holds now", () => {
+    const closed = issue("Z-1", {
+      story_points: 2,
+      status: "Closed",
+      status_category: "done",
+      status_changes: [
+        { at: "2026-12-15T12:00:00.000+0300", to: "Done" },
+        { at: "2026-12-16T12:00:00.000+0300", to: "Resolved" },
+        { at: "2026-12-17T12:00:00.000+0300", to: "Closed" },
+      ],
+    });
+    const m = buildPlan(
+      { ...mockup, issues: [...mockup.issues, closed] },
+      monday,
+    );
+    const day = (d: string) => m?.days.find((x) => x.day === d);
+    // Done on the 15th, still done in the unknown "Resolved", done when Closed.
+    expect(day("2026-12-15")?.done).toBe(5);
+    expect(day("2026-12-16")?.done).toBe(5);
+    expect(day("2026-12-21")?.done).toBe(m?.done);
+  });
+
+  it("ends a cut-short history in the current status", () => {
+    // The changelog lost the move to Done: the last known change is In Progress.
+    const cut = issue("T-1", {
+      story_points: 2,
+      ...done("2026-12-16"),
+      status_changes: [
+        { at: "2026-12-16T12:00:00.000+0300", to: "In Progress" },
+      ],
+    });
+    const m = buildPlan({ ...mockup, issues: [...mockup.issues, cut] }, monday);
+    expect(m?.done).toBe(13);
+    expect(m?.days.find((x) => x.day === "2026-12-21")?.done).toBe(13);
+  });
+
+  it("caps the forecast when days off run for years", () => {
+    const m = buildPlan(
+      {
+        ...mockup,
+        days_off: [{ from: "2026-12-22", to: "9999-12-31", label: "" }],
+      },
+      monday,
+    );
+    expect(m?.forecast).toBeNull();
+  });
+
+  it("has no days before a sprint without an end starts", () => {
+    const m = buildPlan(
+      { ...mockup, sprint: { ...sprint, end_date: null } },
+      at(2026, 12, 10),
+    );
+    expect(m?.days).toEqual([]);
+  });
+
   it("says done when nothing is left", () => {
     const m = buildPlan(
       {

@@ -139,20 +139,26 @@ function joinedDay(i: PlanIssue, sprintId: number): Day {
   return joined;
 }
 
-/** The first day the issue is done for good up to `day`, by status history:
- * returns whether it is done at the end of each asked day. */
+/** Whether the issue is done at the end of a day, by its status history.
+ * A status no current issue holds has no known category: it keeps the
+ * previous state. The last change ends in the current status, which also
+ * covers a changelog cut short before the latest transitions. */
 function doneAt(
   i: PlanIssue,
   category: Map<string, string>,
 ): (day: Day) => boolean {
+  const doneNow = i.status_category === "done";
   if (i.status_changes.length === 0) {
     const created = localDay(i.created);
-    return (day) => i.status_category === "done" && created <= day;
+    return (day) => doneNow && created <= day;
   }
-  const changes = i.status_changes.map((c) => ({
-    day: localDay(c.at),
-    done: category.get(c.to) === "done",
-  }));
+  let state = false;
+  const changes = i.status_changes.map((c, n, all) => {
+    const cat = category.get(c.to);
+    if (n === all.length - 1) state = doneNow;
+    else if (cat !== undefined) state = cat === "done";
+    return { day: localDay(c.at), done: state };
+  });
   return (day) => {
     let done = false;
     for (const c of changes) {
@@ -162,6 +168,8 @@ function doneAt(
     return done;
   };
 }
+
+const FORECAST_MAX_DAYS = 5 * 366;
 
 const round1 = (n: number) => Math.round(n * 10) / 10;
 
@@ -246,13 +254,15 @@ export function buildPlan(p: Planning, today: Date): PlanModel | null {
   let forecast: Day | "done" | null = null;
   if (left <= 0) forecast = "done";
   else if (end && pace) {
+    // Bounded: days off can cover years, and then there is no forecast.
     let need = Math.ceil(left / pace);
     let d = now;
-    for (;;) {
-      if (working(d) && --need === 0) break;
-      d = addDays(d, 1);
+    for (let n = 0; n < FORECAST_MAX_DAYS; n++, d = addDays(d, 1)) {
+      if (working(d) && --need === 0) {
+        forecast = d;
+        break;
+      }
     }
-    forecast = d;
   }
 
   const prio = (i: PlanIssue) => {

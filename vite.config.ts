@@ -1,7 +1,7 @@
 // @ts-expect-error type error without @types/node package
 import process from "node:process";
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
 
 const host = process.env.TAURI_DEV_HOST;
 
@@ -9,7 +9,12 @@ const host = process.env.TAURI_DEV_HOST;
 export default defineConfig(() => ({
   plugins: [react()],
   // Dates in tests are local days: pin the zone so they hold on any machine.
-  test: { environment: "jsdom", env: { TZ: "Europe/Moscow" } },
+  test: {
+    environment: "jsdom",
+    env: { TZ: "Europe/Moscow" },
+    // Claude Code worktrees hold other checkouts of this repository.
+    exclude: [...configDefaults.exclude, ".claude/**"],
+  },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

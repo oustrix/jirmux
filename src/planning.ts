@@ -1,0 +1,281 @@
+import type { DayOff, PlanIssue, Planning } from "./api";
+
+/** A local calendar day, `YYYY-MM-DD`. */
+export type Day = string;
+
+export interface PlanDay {
+  day: Day;
+  working: boolean;
+  /** Label of the user's day off on a weekday; "" when it has none. */
+  offLabel: string | null;
+  /** Done and scope at the end of the day. */
+  done: number;
+  scope: number;
+  /** Where the plan is at the end of the day; null without an end date. */
+  plan: number | null;
+}
+
+export type Verdict = {
+  kind: "behind" | "on_track" | "ahead";
+  by: number;
+} | null;
+
+export interface RemainingRow {
+  issue: PlanIssue;
+  /** The day the issue joined the sprint after its first working day. */
+  added: Day | null;
+  /** High or Highest and not started. */
+  notStarted: boolean;
+  noPoints: boolean;
+}
+
+export interface PlanModel {
+  unit: "SP" | "tasks";
+  start: Day;
+  end: Day | null;
+  /** start..end, or start..today without an end date. */
+  days: PlanDay[];
+  /** N: working days of the sprint. */
+  workingTotal: number | null;
+  /** E: working days of the sprint before today. */
+  workingElapsed: number;
+  /** Working days from today (included) to the end. */
+  workingLeft: number | null;
+  /** The user's days off on weekdays inside the sprint. */
+  offDays: number;
+  scope: number;
+  done: number;
+  addedMidSprint: number;
+  doneTasks: number;
+  totalTasks: number;
+  noPointsCount: number;
+  planToday: number | null;
+  verdict: Verdict;
+  pace: number | null;
+  neededPace: number | null;
+  forecast: Day | "done" | null;
+  remaining: RemainingRow[];
+  daysOffInSprint: DayOff[];
+}
+
+const PRIORITIES = ["highest", "high", "medium", "low", "lowest"];
+
+const pad = (n: number) => String(n).padStart(2, "0");
+const dayOf = (d: Date): Day =>
+  `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+
+function parse(ts: string): Date {
+  // Jira writes offsets as +0300, which Date does not read.
+  return new Date(ts.replace(/([+-]\d{2})(\d{2})$/, "$1:$2"));
+}
+
+/** The local day of a Jira timestamp; a bare date is that day. */
+export function localDay(ts: string): Day {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(ts)) return ts;
+  return dayOf(parse(ts));
+}
+
+function addDays(day: Day, n: number): Day {
+  const [y, m, d] = day.split("-").map(Number);
+  return dayOf(new Date(y, m - 1, d + n));
+}
+
+/** The sprint's last day: an end before noon (say Monday 10:00) ends it the
+ * day before. */
+export function sprintEnd(endDate: string): Day {
+  const d = parse(endDate);
+  return d.getHours() < 12 ? addDays(dayOf(d), -1) : dayOf(d);
+}
+
+function isWeekend(day: Day): boolean {
+  const [y, m, d] = day.split("-").map(Number);
+  const wd = new Date(y, m - 1, d).getDay();
+  return wd === 0 || wd === 6;
+}
+
+const dayOff = (daysOff: DayOff[], day: Day) =>
+  daysOff.find((o) => o.from <= day && day <= o.to);
+
+const isWorking = (daysOff: DayOff[], day: Day) =>
+  !isWeekend(day) && !dayOff(daysOff, day);
+
+function range(from: Day, to: Day): Day[] {
+  const out: Day[] = [];
+  for (let d = from; d <= to; d = addDays(d, 1)) out.push(d);
+  return out;
+}
+
+/** The day the issue last joined the sprint, or its creation day. */
+function joinedDay(i: PlanIssue, sprintId: number): Day {
+  let joined = localDay(i.created);
+  let inside = false;
+  for (const c of i.sprint_changes) {
+    const now = c.sprint_ids.includes(sprintId);
+    if (now && !inside) joined = localDay(c.at);
+    inside = now;
+  }
+  return joined;
+}
+
+/** The first day the issue is done for good up to `day`, by status history:
+ * returns whether it is done at the end of each asked day. */
+function doneAt(
+  i: PlanIssue,
+  category: Map<string, string>,
+): (day: Day) => boolean {
+  if (i.status_changes.length === 0) {
+    const created = localDay(i.created);
+    return (day) => i.status_category === "done" && created <= day;
+  }
+  const changes = i.status_changes.map((c) => ({
+    day: localDay(c.at),
+    done: category.get(c.to) === "done",
+  }));
+  return (day) => {
+    let done = false;
+    for (const c of changes) {
+      if (c.day > day) break;
+      done = c.done;
+    }
+    return done;
+  };
+}
+
+const round1 = (n: number) => Math.round(n * 10) / 10;
+
+export function buildPlan(p: Planning, today: Date): PlanModel | null {
+  const sprint = p.sprint;
+  if (!sprint?.start_date) return null;
+  const start = localDay(sprint.start_date);
+  const end = sprint.end_date ? sprintEnd(sprint.end_date) : null;
+  const now = dayOf(today);
+  const off = p.days_off;
+  const working = (d: Day) => isWorking(off, d);
+
+  const unit = p.issues.some((i) => i.story_points !== null) ? "SP" : "tasks";
+  const points = (i: PlanIssue) =>
+    unit === "tasks" ? 1 : (i.story_points ?? 0);
+
+  const sprintDays = end ? range(start, end) : [];
+  const firstWorking = sprintDays.find(working) ?? start;
+  const category = new Map(p.issues.map((i) => [i.status, i.status_category]));
+  const tracked = p.issues.map((i) => {
+    const joined = joinedDay(i, sprint.id);
+    const from = joined <= firstWorking ? start : joined;
+    return {
+      issue: i,
+      from,
+      added: from === start ? null : from,
+      doneAt: doneAt(i, category),
+    };
+  });
+
+  const workingTotal = end ? sprintDays.filter(working).length : null;
+  const workingThrough = (d: Day) =>
+    sprintDays.filter((x) => x <= d && working(x)).length;
+  const workingElapsed = end
+    ? workingThrough(addDays(now, -1))
+    : range(start, addDays(now, -1)).filter(working).length;
+  const workingLeft = end
+    ? sprintDays.filter((x) => x >= now && working(x)).length
+    : null;
+
+  const scope = tracked.reduce((s, t) => s + points(t.issue), 0);
+  const isDone = (i: PlanIssue) => i.status_category === "done";
+  const done = tracked.reduce(
+    (s, t) => s + (isDone(t.issue) ? points(t.issue) : 0),
+    0,
+  );
+
+  const plan = (d: Day) =>
+    workingTotal ? (scope * workingThrough(d)) / workingTotal : null;
+  const days = (end ? sprintDays : range(start, now)).map((day) => {
+    const o = isWeekend(day) ? undefined : dayOff(off, day);
+    const inScope = tracked.filter((t) => t.from <= day);
+    return {
+      day,
+      working: working(day),
+      offLabel: o ? o.label : null,
+      done: inScope.reduce(
+        (s, t) => s + (t.doneAt(day) ? points(t.issue) : 0),
+        0,
+      ),
+      scope: inScope.reduce((s, t) => s + points(t.issue), 0),
+      plan: plan(day),
+    };
+  });
+
+  const planToday =
+    end && workingTotal
+      ? (scope * Math.min(workingElapsed, workingTotal)) / workingTotal
+      : null;
+  let verdict: Verdict = null;
+  if (planToday !== null) {
+    const diff = done - planToday;
+    verdict =
+      Math.abs(diff) < 1
+        ? { kind: "on_track", by: 0 }
+        : { kind: diff < 0 ? "behind" : "ahead", by: round1(Math.abs(diff)) };
+  }
+
+  const left = scope - done;
+  const pace = workingElapsed > 0 ? done / workingElapsed : null;
+  const neededPace = end && workingLeft && left > 0 ? left / workingLeft : null;
+  let forecast: Day | "done" | null = null;
+  if (left <= 0) forecast = "done";
+  else if (end && pace) {
+    let need = Math.ceil(left / pace);
+    let d = now;
+    for (;;) {
+      if (working(d) && --need === 0) break;
+      d = addDays(d, 1);
+    }
+    forecast = d;
+  }
+
+  const prio = (i: PlanIssue) => {
+    const k = PRIORITIES.indexOf((i.priority ?? "").toLowerCase());
+    return k < 0 ? PRIORITIES.length : k;
+  };
+  const remaining = tracked
+    .filter((t) => !isDone(t.issue))
+    .map((t, rank) => ({ t, rank }))
+    .sort((a, b) => prio(a.t.issue) - prio(b.t.issue) || a.rank - b.rank)
+    .map(({ t }) => ({
+      issue: t.issue,
+      added: t.added,
+      notStarted: prio(t.issue) <= 1 && t.issue.status_category === "new",
+      noPoints: unit === "SP" && t.issue.story_points === null,
+    }));
+
+  const last = end ?? now;
+  return {
+    unit,
+    start,
+    end,
+    days,
+    workingTotal,
+    workingElapsed,
+    workingLeft,
+    offDays: days.filter((d) => d.offLabel !== null).length,
+    scope,
+    done,
+    addedMidSprint: tracked.reduce(
+      (s, t) => s + (t.added ? points(t.issue) : 0),
+      0,
+    ),
+    doneTasks: tracked.filter((t) => isDone(t.issue)).length,
+    totalTasks: tracked.length,
+    noPointsCount:
+      unit === "SP"
+        ? p.issues.filter((i) => i.story_points === null).length
+        : 0,
+    planToday,
+    verdict,
+    pace,
+    neededPace,
+    forecast,
+    remaining,
+    daysOffInSprint: off.filter((o) => o.from <= last && o.to >= start),
+  };
+}

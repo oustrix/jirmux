@@ -8,7 +8,8 @@ const host = process.env.TAURI_DEV_HOST;
 // https://vite.dev/config/
 export default defineConfig(() => ({
   plugins: [react()],
-  test: { environment: "jsdom" },
+  // Dates in tests are local days: pin the zone so they hold on any machine.
+  test: { environment: "jsdom", env: { TZ: "Europe/Moscow" } },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

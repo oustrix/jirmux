@@ -9,6 +9,7 @@ import type { CodeIndexProgress } from "./bindings/CodeIndexProgress";
 import type { CodeIndexStatus } from "./bindings/CodeIndexStatus";
 import type { EnvVar } from "./bindings/EnvVar";
 import type { IssueDetails } from "./bindings/IssueDetails";
+import type { Planning } from "./bindings/Planning";
 import type { Repo } from "./bindings/Repo";
 import type { RepoSessions } from "./bindings/RepoSessions";
 import type { SessionSummary } from "./bindings/SessionSummary";
@@ -21,9 +22,12 @@ export type { AnalysisSummary } from "./bindings/AnalysisSummary";
 export type { AnalysisView } from "./bindings/AnalysisView";
 export type { Board } from "./bindings/Board";
 export type { CodeIndexStatus } from "./bindings/CodeIndexStatus";
+export type { DayOff } from "./bindings/DayOff";
 export type { EnvVar } from "./bindings/EnvVar";
 export type { Issue } from "./bindings/Issue";
 export type { IssueDetails } from "./bindings/IssueDetails";
+export type { PlanIssue } from "./bindings/PlanIssue";
+export type { Planning } from "./bindings/Planning";
 export type { Repo } from "./bindings/Repo";
 export type { RepoMeta } from "./bindings/RepoMeta";
 export type { RepoSessions } from "./bindings/RepoSessions";
@@ -41,6 +45,14 @@ function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 }
 
 export const getBoard = () => call<Board>("get_board");
+
+export const getPlanning = () => call<Planning>("get_planning");
+
+export const addDayOff = (from: string, to: string, label: string) =>
+  call<void>("add_day_off", { from, to, label });
+
+export const removeDayOff = (from: string, to: string) =>
+  call<void>("remove_day_off", { from, to });
 
 export const getIssueDetails = (key: string) =>
   call<IssueDetails>("get_issue_details", { key });

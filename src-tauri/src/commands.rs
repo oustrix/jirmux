@@ -3,6 +3,7 @@ use crate::analysis::runner::{
     AnalysisSummary, AnalysisView, BoardTask, ClaudeCall, Deps, Env, Runner,
 };
 use crate::analysis::store::{AnalysisState, Store};
+use crate::chat::manager::ChatError;
 use crate::code_index::{self, CodeIndexStatus, IndexedProject};
 use crate::config::{self, Config, lock};
 use crate::jira::{Board, IssueDetails, JiraClient, JiraError, PlanIssue, Sprint, TaskContext};
@@ -81,11 +82,11 @@ impl AppState {
     }
 }
 
-type Shared<'a> = State<'a, Arc<AppState>>;
+pub(crate) type Shared<'a> = State<'a, Arc<AppState>>;
 
 /// Error returned by every command. `code` is stable and branched on by the
-/// frontend: `not_configured`, `plan_changed`, `auth`, `tls`, `reserved_var`
-/// or `error`. `message` is for display; `detail` carries machine-readable
+/// frontend: `not_configured`, `plan_changed`, `auth`, `tls`, `reserved_var`,
+/// `open_elsewhere`, `running`, the codes of `ChatError`, or `error`. `message` is for display; `detail` carries machine-readable
 /// data for codes that need it (`reserved_var`: the variable name).
 #[derive(Serialize, Debug, Clone, PartialEq, TS)]
 #[ts(export, rename = "ApiError")]
@@ -98,7 +99,7 @@ pub struct CmdError {
 }
 
 impl CmdError {
-    fn new(code: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &str, message: impl Into<String>) -> Self {
         CmdError {
             code: code.into(),
             message: message.into(),
@@ -125,6 +126,12 @@ impl CmdError {
 impl From<String> for CmdError {
     fn from(message: String) -> Self {
         CmdError::new("error", message)
+    }
+}
+
+impl From<ChatError> for CmdError {
+    fn from(e: ChatError) -> Self {
+        CmdError::new(&e.code, e.message)
     }
 }
 
@@ -342,7 +349,7 @@ fn indexing_now(lock: &Mutex<()>) -> bool {
     config::try_lock(lock).is_none()
 }
 
-fn repo_from_path(repo_path: &str) -> Result<Repo, String> {
+pub(crate) fn repo_from_path(repo_path: &str) -> Result<Repo, String> {
     let path = PathBuf::from(repo_path);
     let name = path
         .file_name()
@@ -387,7 +394,7 @@ fn open_url_scheme_allowed(url: &str) -> bool {
         .any(|p| u.starts_with(p))
 }
 
-async fn blocking<T, F>(f: F) -> Result<T, CmdError>
+pub(crate) async fn blocking<T, F>(f: F) -> Result<T, CmdError>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, CmdError> + Send + 'static,
@@ -429,7 +436,7 @@ pub fn refresh_index(app: &AppHandle, state: &AppState) -> bool {
 
 /// Re-plans and refuses (`plan_changed`) unless the result is exactly the
 /// plan the user confirmed.
-fn checked_plan(
+pub(crate) fn checked_plan(
     repo: &Repo,
     key: &str,
     worktrees_root: &Path,

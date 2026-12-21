@@ -873,9 +873,10 @@ impl Manager {
         })
     }
 
-    pub fn is_working(&self, id: &str) -> bool {
+    /// Has a process, working or not.
+    pub fn is_running(&self, id: &str) -> bool {
         let chat = lock(&self.chats).get(id).cloned();
-        chat.is_some_and(|c| lock(&c).phase == Phase::Turn)
+        chat.is_some_and(|c| lock(&c).process.is_some())
     }
 
     /// Processes of all chats.
@@ -1488,9 +1489,10 @@ sleep 0.2; ok; read -r l"#);
         assert_eq!(f.m.release(&id).unwrap_err().code, "empty");
         f.send(&id, "x").unwrap();
         f.until(ChatState::Finished);
+        assert!(f.m.is_running(&id));
         let cwd = f.m.release(&id).unwrap().cwd;
         assert_eq!(cwd, f.host.dir.join("wt/K-1"));
         assert_eq!(f.snap(&id).meta.state, ChatState::NotRunning);
-        assert!(f.m.pids().is_empty());
+        assert!(f.m.pids().is_empty() && !f.m.is_running(&id));
     }
 }

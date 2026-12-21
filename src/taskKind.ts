@@ -2,8 +2,6 @@ import type { Issue } from "./api";
 
 export type TaskKind = "dev" | "analytics" | "bug" | "other";
 
-type KindFields = Pick<Issue, "summary" | "issue_type">;
-
 export const KIND_LABELS: Record<TaskKind, string> = {
   dev: "Dev",
   analytics: "Analytics",
@@ -23,13 +21,13 @@ const KIND_BY_TYPE = new Map<string, TaskKind>([
 const ANALYTICS_TAG = /\[\s*(аналитика|analytics)\s*\]/i;
 
 /** An analytics tag in the summary wins over the issue type. */
-export function taskKind(issue: KindFields): TaskKind {
+export function taskKind(issue: Issue): TaskKind {
   if (ANALYTICS_TAG.test(issue.summary)) return "analytics";
   return KIND_BY_TYPE.get(issue.issue_type.trim().toLowerCase()) ?? "other";
 }
 
 /** What a task is labelled with: `other` tasks show their Jira type. */
-export function kindLabel(issue: KindFields): string {
+export function kindLabel(issue: Issue): string {
   const kind = taskKind(issue);
   return (kind === "other" && issue.issue_type.trim()) || KIND_LABELS[kind];
 }

@@ -276,19 +276,18 @@ fn add_day_off_to(
     to: &str,
     label: &str,
 ) -> Result<(), CmdError> {
-    let date = |s: &str| {
-        chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
-            .map_err(|_| CmdError::from(format!("Invalid date: {s}")))
-    };
-    if date(from)? > date(to)? {
+    let date =
+        |s: &str| config::parse_day(s).ok_or_else(|| CmdError::from(format!("Invalid date: {s}")));
+    let (from, to) = (date(from)?.to_string(), date(to)?.to_string());
+    if from > to {
         return Err(CmdError::from(
             "\"From\" must not be after \"To\"".to_string(),
         ));
     }
-    remove_day_off_from(days, from, to);
+    remove_day_off_from(days, &from, &to);
     days.push(config::DayOff {
-        from: from.into(),
-        to: to.into(),
+        from,
+        to,
         label: label.trim().into(),
     });
     days.sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
@@ -1181,6 +1180,15 @@ mod tests {
         let e = add_day_off_to(&mut days, "2026-13-01", "2026-12-31", "").unwrap_err();
         assert_eq!(e.message, "Invalid date: 2026-13-01");
         assert!(days.is_empty());
+    }
+
+    #[test]
+    fn day_off_rejects_five_digit_years_and_pads_days() {
+        let mut days = vec![];
+        let e = add_day_off_to(&mut days, "2026-12-28", "10000-01-01", "").unwrap_err();
+        assert_eq!(e.message, "Invalid date: 10000-01-01");
+        add_day_off_to(&mut days, "2026-1-5", "2026-1-5", "").unwrap();
+        assert_eq!(days, vec![off("2026-01-05", "2026-01-05", "")]);
     }
 
     #[test]

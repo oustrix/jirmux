@@ -29,7 +29,7 @@ pub struct Config {
     pub analysis: AnalysisConfig,
     /// Holidays and vacations (`[[days_off]]`), on top of Saturdays and
     /// Sundays; dates are `YYYY-MM-DD`, `to` inclusive, sorted by `from`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_days_off")]
     pub days_off: Vec<DayOff>,
 }
 
@@ -143,6 +143,53 @@ where
             Some((k, s))
         })
         .collect())
+}
+
+/// A `YYYY-MM-DD` day (unpadded parts are accepted) with a four-digit year;
+/// day strings compare correctly only in this form.
+pub fn parse_day(s: &str) -> Option<chrono::NaiveDate> {
+    use chrono::Datelike;
+    chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+        .ok()
+        .filter(|d| (1000..=9999).contains(&d.year()))
+}
+
+/// Hand-edited `[[days_off]]` entries may use TOML dates, unpadded days or
+/// miss a field: keep the valid ones in canonical form and skip the rest, so
+/// one odd entry does not fail the whole config and reset it to defaults.
+fn lenient_days_off<'de, D>(d: D) -> Result<Vec<DayOff>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = toml::Value::deserialize(d)?;
+    let day = |v: Option<&toml::Value>| {
+        let s = match v? {
+            toml::Value::String(s) => s.clone(),
+            toml::Value::Datetime(dt) => dt.to_string(),
+            _ => return None,
+        };
+        parse_day(&s)
+    };
+    let mut days: Vec<DayOff> = raw
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let (from, to) = (day(e.get("from"))?, day(e.get("to"))?);
+            (from <= to).then(|| DayOff {
+                from: from.to_string(),
+                to: to.to_string(),
+                label: e
+                    .get("label")
+                    .and_then(|l| l.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+            })
+        })
+        .collect();
+    days.sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
+    Ok(days)
 }
 
 impl Default for Config {
@@ -425,6 +472,55 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("repo_root"), "{text}");
         assert_eq!(load_config(&path).repo_root, None);
+    }
+
+    #[test]
+    fn bad_days_off_entries_are_skipped_not_the_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"jira_url = "https://j"
+
+[[days_off]]
+from = 2026-12-24
+to = "2026-12-25"
+label = "Vacation"
+
+[[days_off]]
+from = "2026-12-31"
+
+[[days_off]]
+from = "2026-1-5"
+to = "2026-1-5"
+
+[[days_off]]
+from = "2026-12-28"
+to = "2026-12-27"
+
+[[days_off]]
+from = "2026-12-28"
+to = "10000-01-01"
+"#,
+        )
+        .unwrap();
+        let cfg = load_config(&path);
+        assert_eq!(cfg.jira_url, "https://j");
+        assert_eq!(
+            cfg.days_off,
+            vec![
+                DayOff {
+                    from: "2026-01-05".into(),
+                    to: "2026-01-05".into(),
+                    label: String::new(),
+                },
+                DayOff {
+                    from: "2026-12-24".into(),
+                    to: "2026-12-25".into(),
+                    label: "Vacation".into(),
+                },
+            ]
+        );
     }
 
     #[test]

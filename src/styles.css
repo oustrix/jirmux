@@ -10,6 +10,10 @@
   --err: #e5484d;
   --ok: #2e9e5b;
   --warn: #c98a00;
+  --kind-dev: #1f5fd0;
+  --kind-analytics: #a84a00;
+  --kind-bug: #c4262e;
+  --kind-tint: 7%;
   --mono: ui-monospace, "SF Mono", Menlo, monospace;
   font:
     13px / 1.4 -apple-system,
@@ -30,6 +34,10 @@
     --err: #ff6369;
     --ok: #4cc38a;
     --warn: #f5b83d;
+    --kind-dev: #79adff;
+    --kind-analytics: #ffa657;
+    --kind-bug: #ff8086;
+    --kind-tint: 11%;
   }
 }
 * {
@@ -149,6 +157,8 @@ button {
   flex-direction: column;
 }
 .column h2 {
+  display: flex;
+  align-items: center;
   font-size: 12px;
   font-weight: 600;
   margin: 2px 4px 8px;
@@ -166,10 +176,59 @@ button {
   gap: 6px;
   overflow-y: auto;
 }
+/* Task kinds: the class sets the colour, the parts below use it. */
+.kind-dev {
+  --kind: var(--kind-dev);
+}
+.kind-analytics {
+  --kind: var(--kind-analytics);
+}
+.kind-bug {
+  --kind: var(--kind-bug);
+}
+.kind-other {
+  --kind: var(--muted);
+}
+.kind-label {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--kind);
+}
+.kind-heading {
+  margin: 8px 4px 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--kind);
+}
+.kind-heading:first-child {
+  margin-top: 0;
+}
+.kind-counts {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+  padding-left: 8px;
+}
+.kind-count {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--kind);
+}
+.kind-count::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  background: var(--kind);
+}
 .card {
   text-align: left;
-  background: var(--card);
+  background: color-mix(in srgb, var(--kind) var(--kind-tint), var(--card));
   border: 1px solid var(--border);
+  border-left: 4px solid var(--kind);
   border-radius: 6px;
   padding: 8px 10px;
   cursor: pointer;
@@ -178,6 +237,10 @@ button {
 }
 .card:hover {
   border-color: var(--accent);
+  border-left-color: var(--kind);
+}
+.card-key .kind-label {
+  margin-right: 6px;
 }
 .card-key {
   font-size: 11px;
@@ -187,8 +250,6 @@ button {
   margin: 2px 0 6px;
 }
 .card-meta {
-  display: flex;
-  gap: 8px;
   font-size: 11px;
   color: var(--muted);
 }

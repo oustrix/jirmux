@@ -1,3 +1,4 @@
+import { Fragment } from "react";
 import type {
   AnalysisSummary,
   Board as BoardData,
@@ -5,6 +6,7 @@ import type {
   SessionSummary,
 } from "../api";
 import { toColumns } from "../board";
+import { groupByKind, KIND_LABELS } from "../taskKind";
 import type { useUpdater } from "../useUpdater";
 import TaskCard from "./TaskCard";
 import TopBar, { type View } from "./TopBar";
@@ -33,25 +35,46 @@ export default function Board(p: Props) {
         updater={p.updater}
       />
       <div className="columns">
-        {columns.map((c) => (
-          <section className="column" key={c.status}>
-            <h2>
-              {c.status} <span className="count">{c.issues.length}</span>
-            </h2>
-            <div className="cards">
-              {c.issues.map((i) => (
-                <TaskCard
-                  key={i.key}
-                  issue={i}
-                  count={p.summaries[i.key]?.count ?? 0}
-                  latest={p.summaries[i.key]?.latest ?? null}
-                  analysis={p.analyses[i.key]}
-                  onSelect={p.onSelect}
-                />
-              ))}
-            </div>
-          </section>
-        ))}
+        {columns.map((c) => {
+          const groups = groupByKind(c.issues);
+          return (
+            <section className="column" key={c.status}>
+              <h2>
+                {c.status} <span className="count">{c.issues.length}</span>
+                <span className="kind-counts">
+                  {groups.map((g) => (
+                    <span
+                      key={g.kind}
+                      className={`kind-count kind-${g.kind}`}
+                      title={KIND_LABELS[g.kind]}
+                    >
+                      {g.issues.length}
+                    </span>
+                  ))}
+                </span>
+              </h2>
+              <div className="cards">
+                {groups.map((g) => (
+                  <Fragment key={g.kind}>
+                    <h3 className={`kind-heading kind-${g.kind}`}>
+                      {KIND_LABELS[g.kind]}
+                    </h3>
+                    {g.issues.map((i) => (
+                      <TaskCard
+                        key={i.key}
+                        issue={i}
+                        count={p.summaries[i.key]?.count ?? 0}
+                        latest={p.summaries[i.key]?.latest ?? null}
+                        analysis={p.analyses[i.key]}
+                        onSelect={p.onSelect}
+                      />
+                    ))}
+                  </Fragment>
+                ))}
+              </div>
+            </section>
+          );
+        })}
       </div>
     </div>
   );

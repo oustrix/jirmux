@@ -1,6 +1,8 @@
 import { memo } from "react";
 import type { AnalysisSummary, Issue } from "../api";
+import { taskKind } from "../taskKind";
 import { relativeTime } from "../time";
+import KindLabel from "./KindLabel";
 
 interface Props {
   issue: Issue;
@@ -20,18 +22,20 @@ export default memo(function TaskCard({
   const when = latest ? relativeTime(latest) : "";
   const dot = analysis && analysisDot(analysis);
   return (
-    <button type="button" className="card" onClick={() => onSelect(issue)}>
+    <button
+      type="button"
+      className={`card kind-${taskKind(issue)}`}
+      onClick={() => onSelect(issue)}
+    >
       <div className="card-key">
+        <KindLabel issue={issue} />
         {issue.key}
         {dot && (
           <span className={`analysis-dot ${dot.cls}`} title={dot.title} />
         )}
       </div>
       <div className="card-summary">{issue.summary}</div>
-      <div className="card-meta">
-        <span>{issue.issue_type}</span>
-        {issue.priority && <span>{issue.priority}</span>}
-      </div>
+      {issue.priority && <div className="card-meta">{issue.priority}</div>}
       {count > 0 && (
         <div className="badge">
           {count} {plural(count)}

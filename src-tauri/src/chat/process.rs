@@ -413,8 +413,13 @@ read -r line; printf '{"got":%s}\n' "$line""#,
     #[test]
     fn ending_twice_waits_both_times() {
         let dir = tempfile::tempdir().unwrap();
-        let bin = fake_claude(dir.path(), "trap '' TERM; read -r l; sleep 30");
-        let (p, _lines, _exit) = start(&spec(bin, dir.path()));
+        let bin = fake_claude(
+            dir.path(),
+            r#"trap '' TERM; echo '{"type":"ready"}'; read -r l; sleep 30"#,
+        );
+        let (p, lines, _exit) = start(&spec(bin, dir.path()));
+        // Only now it ignores SIGTERM.
+        lines.recv_timeout(Duration::from_secs(5)).unwrap();
         let first = p.end();
         p.end().join().unwrap();
         let end = std::time::Instant::now() + Duration::from_secs(1);

@@ -141,8 +141,9 @@ struct Growing {
 pub struct Modes {
     /// The last one and where its record ends, in bytes.
     pub last: Option<(String, u64)>,
-    /// The last one that is not Plan: what a plan was made from.
-    pub before_plan: Option<String>,
+    /// The last one that is not Plan, what a plan was made from, and where
+    /// its record ends.
+    pub before_plan: Option<(String, u64)>,
 }
 
 pub struct Feed {
@@ -273,7 +274,7 @@ impl Feed {
                 {
                     self.modes.last = Some((mode.into(), done));
                     if mode != "plan" {
-                        self.modes.before_plan = Some(mode.into());
+                        self.modes.before_plan = Some((mode.into(), done));
                     }
                 }
                 self.apply(&v, now);

@@ -36,7 +36,7 @@ pub enum ChatState {
 }
 
 /// `code`: `not_found`, `auth`, `limit`, `died`, `folder`, `busy`, `empty`,
-/// `gone` or `error`.
+/// `unsent`, `gone` or `error`.
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
 pub struct ChatError {
@@ -199,6 +199,8 @@ struct Chat {
     mode: String,
     /// Modes recorded before this byte of the transcript are older than `mode`.
     mode_since: u64,
+    /// What was last saved of the mode.
+    saved: Option<SavedMode>,
     pending_mode: Option<String>,
     /// What approving a plan returns to.
     before_plan: String,
@@ -237,6 +239,7 @@ impl Chat {
             phase: Phase::Idle,
             mode: DEFAULT_MODE.into(),
             mode_since: 0,
+            saved: None,
             pending_mode: None,
             before_plan: DEFAULT_MODE.into(),
             error: None,
@@ -374,9 +377,10 @@ impl Manager {
         let dir = self.host.task_dir(&known.key);
         let mut chat = Chat::new(id, &known.key, known.cwd, &dir);
         if let Some(saved) = self.host.saved_mode(id) {
-            chat.mode = saved.mode;
-            chat.before_plan = saved.before_plan;
+            chat.mode = saved.mode.clone();
+            chat.before_plan = saved.before_plan.clone();
             chat.mode_since = saved.since;
+            chat.saved = Some(saved);
         }
         Ok(lock(&self.chats)
             .entry(id.to_string())
@@ -387,6 +391,7 @@ impl Manager {
     /// Numbers and sends an update. The chat stays locked, so updates leave
     /// in order.
     fn push(&self, c: &mut Chat, items: Vec<Item>) {
+        self.save_mode(c);
         c.seq += 1;
         let items = items
             .into_iter()
@@ -410,15 +415,31 @@ impl Manager {
     }
 
     /// The mode in memory is the newest: what the transcript holds so far is
-    /// older. Kept on disk, as the transcript may not show it for long.
+    /// older, written by jirmux's own process or before the user's choice.
     fn chose_mode(&self, c: &mut Chat) {
         c.mode_since = self.transcript_len(c);
+        self.save_mode(c);
+    }
+
+    /// Keeps the mode on disk when it changed: Claude Code records a mode
+    /// only with the next message.
+    fn save_mode(&self, c: &mut Chat) {
+        let mode = c.pending_mode.clone().unwrap_or_else(|| c.mode.clone());
+        // A pending Plan is made from the mode now.
+        let before_plan = if mode == PLAN && c.mode != PLAN {
+            c.mode.clone()
+        } else {
+            c.before_plan.clone()
+        };
         let saved = SavedMode {
-            mode: c.pending_mode.clone().unwrap_or_else(|| c.mode.clone()),
-            before_plan: c.before_plan.clone(),
+            mode,
+            before_plan,
             since: c.mode_since,
         };
-        self.host.save_mode(&c.id, &saved);
+        if c.saved.as_ref() != Some(&saved) {
+            self.host.save_mode(&c.id, &saved);
+            c.saved = Some(saved);
+        }
     }
 
     /// Whether Claude Code wrote down the last message sent from here.
@@ -480,7 +501,12 @@ impl Manager {
         if *at <= c.mode_since {
             return;
         }
-        if let Some(before) = &modes.before_plan {
+        // A mode recorded before the user's last choice is older than it.
+        if let Some((before, _)) = modes
+            .before_plan
+            .as_ref()
+            .filter(|(_, at)| *at > c.mode_since)
+        {
             c.before_plan = ui_mode(before).to_string();
         } else if c.mode != PLAN {
             c.before_plan = c.mode.clone();
@@ -592,7 +618,7 @@ impl Manager {
                 "The chat's folder has been deleted",
             ));
         }
-        if c.phase == Phase::Failed && !self.is_recorded(&c) {
+        if c.process.is_none() && !self.is_recorded(&c) {
             return Err(ChatError::new(
                 "unsent",
                 "The last message did not reach Claude: try again first",
@@ -984,6 +1010,8 @@ impl Manager {
         let (closed, ending) = c.drop_process();
         // Whatever happened here, the transcript is the truth from now on.
         c.error = None;
+        c.last = None;
+        c.read = None;
         c.end_turn(Phase::Idle);
         wait(ending);
         self.chose_mode(&mut c);
@@ -1046,14 +1074,20 @@ impl Manager {
         }
         let ending: Vec<_> = self
             .all()
-            .iter()
+            .into_iter()
             .filter_map(|chat| {
-                let mut c = lock(chat);
-                c.phase = Phase::Idle;
-                c.drop_process().1
+                let mut c = lock(&chat);
+                c.end_turn(Phase::Idle);
+                let ending = c.drop_process().1?;
+                drop(c);
+                Some((chat, ending))
             })
             .collect();
-        ending.into_iter().for_each(|h| wait(Some(h)));
+        for (chat, ending) in ending {
+            wait(Some(ending));
+            // What its process recorded is older than the mode it ends with.
+            self.chose_mode(&mut lock(&chat));
+        }
     }
 }
 
@@ -1882,5 +1916,89 @@ printf '%s\n' '{"type":"stream_event","event":{"type":"message_start"}}'; sleep 
         f.until(ChatState::NotRunning);
         append(&f, &id, &mode_line("auto"));
         assert_eq!(f.snap(&id).items.len(), 1);
+        assert_eq!(f.send(&id, "more").unwrap_err().code, "unsent");
+    }
+
+    #[test]
+    fn a_mode_picked_before_the_message_is_recorded_survives_a_quit() {
+        let f = fx(&format!(
+            r#"read -r l; sleep 0.3; rec "$l"; rec '{MODE_AUTO}'; ok; read -r l"#
+        ));
+        let id = f.chat();
+        f.send(&id, "x").unwrap();
+        f.m.set_mode(&id, "manual").unwrap();
+        assert_eq!(f.until(ChatState::Finished).meta.mode, "manual");
+        f.m.shutdown(Duration::from_millis(10));
+        assert_eq!(
+            restart(&f, &id).snapshot(&id, 10).unwrap().meta.mode,
+            "manual"
+        );
+    }
+
+    #[test]
+    fn plan_picked_during_a_turn_keeps_the_mode_before_it() {
+        let f = fx(&format!(
+            r#"read -r l; rec "$l"; rec '{MODE_AUTO}'; sleep 0.3; ok; while read -r l; do :; done"#
+        ));
+        let id = f.chat();
+        f.m.set_mode(&id, "manual").unwrap();
+        f.send(&id, "x").unwrap();
+        f.m.set_mode(&id, "plan").unwrap();
+        f.until(ChatState::Finished);
+        f.m.shutdown(Duration::from_millis(10));
+        let saved = lock(&f.host.modes).get(&id).cloned().unwrap();
+        assert_eq!(
+            (saved.mode.as_str(), saved.before_plan.as_str()),
+            ("plan", "manual")
+        );
+    }
+
+    #[test]
+    fn a_mode_older_than_a_choice_does_not_come_back_through_plan() {
+        let f = fx(PLAN);
+        let cwd = f.host.task_dir("K-1");
+        lock(&f.host.known).insert(
+            "old".into(),
+            Known {
+                key: "K-1".into(),
+                cwd,
+            },
+        );
+        append(&f, "old", &mode_line("auto"));
+        f.snap("old");
+        f.m.set_mode("old", "manual").unwrap();
+        f.m.set_mode("old", "plan").unwrap();
+        f.m.shutdown(Duration::from_millis(10));
+        // Sent with Plan, in a terminal or before a crash.
+        append(&f, "old", &mode_line("plan"));
+        let m = restart(&f, "old");
+        assert_eq!(m.snapshot("old", 10).unwrap().meta.mode, "plan");
+        m.send("old", &issue("K-1"), "go").unwrap();
+        f.until(ChatState::NeedsYou);
+        m.answer("old", "p1", Answer::Approve).unwrap();
+        f.until(ChatState::Finished);
+        assert!(
+            f.file("answer").contains(r#""mode":"manual""#),
+            "{}",
+            f.file("answer")
+        );
+    }
+
+    #[test]
+    fn open_in_rex_after_a_lost_message_follows_rex() {
+        let f = fx("read -r l; exit 1");
+        let id = f.chat();
+        append(&f, &id, &mode_line("auto"));
+        f.send(&id, "lost").unwrap();
+        f.until(ChatState::Failed);
+        f.m.release(&id).unwrap();
+        append(
+            &f,
+            &id,
+            r#"{"type":"user","uuid":"z","permissionMode":"default","message":{"content":"in rex"}}"#,
+        );
+        let s = f.snap(&id);
+        assert_eq!(s.meta.mode, "manual");
+        assert!(s.items.iter().any(|i| i.id() == "z"));
     }
 }

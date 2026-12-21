@@ -2,7 +2,7 @@
 
 /**
  * `code`: `not_found`, `auth`, `limit`, `died`, `folder`, `busy`, `empty`,
- * `gone` or `error`.
+ * `unsent`, `gone` or `error`.
  */
 export type ChatError = { code: string, message: string, 
 /**

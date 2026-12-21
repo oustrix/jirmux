@@ -5,7 +5,7 @@ use crate::analysis::runner::{
 use crate::analysis::store::{AnalysisState, Store};
 use crate::code_index::{self, CodeIndexStatus, IndexedProject};
 use crate::config::{self, Config, lock};
-use crate::jira::{Board, IssueDetails, JiraClient, JiraError, TaskContext};
+use crate::jira::{Board, IssueDetails, JiraClient, JiraError, PlanIssue, Sprint, TaskContext};
 use crate::launch;
 use crate::sessions::{self, SessionIndex, SessionMeta, WorktreeRoot};
 use crate::worktree::{self, Repo, WorktreePlan};
@@ -744,6 +744,27 @@ pub async fn remove_day_off(state: Shared<'_>, from: String, to: String) -> Resu
         Ok(())
     })
     .await
+}
+
+/// What the Planning tab computes from: the active sprint, its issues with
+/// their history, and the user's days off.
+#[derive(Serialize, Debug, TS)]
+#[ts(export)]
+pub struct Planning {
+    pub sprint: Option<Sprint>,
+    pub issues: Vec<PlanIssue>,
+    pub days_off: Vec<config::DayOff>,
+}
+
+#[tauri::command]
+pub async fn get_planning(state: Shared<'_>) -> Result<Planning, CmdError> {
+    let client = jira_client(&state).await?;
+    let data = client.fetch_planning().await?;
+    Ok(Planning {
+        sprint: data.sprint,
+        issues: data.issues,
+        days_off: lock(&state.config).days_off.clone(),
+    })
 }
 
 #[tauri::command]

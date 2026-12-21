@@ -46,51 +46,79 @@ The sketches below show content and behaviour, not the final look.
 A task can be discussed and developed in a chat inside jirmux.
 
 ```
-┌ ← Board   ALFAIAAS-123   ↗ Jira ─────────────────────────────┐
-│ Description │ ‹ Sessions   api-gateway · Fix quota check     │
-│ Analysis    │                                                │
-│ Sessions 2  │  You    Close the open questions first         │
-│             │                                                │
-│             │  Claude Two are left. The first one is…        │
-│             │    ▸ Read quota.go                             │
-│             │    ▾ Edited handler.go  +12 −3                 │
-│             │        - if q == nil {                         │
-│             │        + if q == nil || q.Limit == 0 {         │
-│             │    ▸ Ran go test ./…                           │
-│             │                                                │
-│             │  ┌ Claude wants to run: make generate ───────┐ │
-│             │  │ [Allow]  [Allow for this session]  [Deny] │ │
-│             │  └───────────────────────────────────────────┘ │
-│             │ ┌────────────────────────────────────────────┐ │
-│             │ │ Message…                                   │ │
-│             │ └────────────────────────────────────────────┘ │
-│             │  Mode: Auto ▾                  [Stop]  [Send]  │
-└─────────────┴────────────────────────────────────────────────┘
+┌ ← Board   ALFAIAAS-123                                ↗ Jira ┐
+│ Description │ + New chat        │ Fix quota check  ● Needs you│
+│ Analysis    │ ● Fix quota check │ You     Yes, fix it         │
+│ Chats 3     │   just now        │ Claude  The check now…      │
+│             │   Open questions  │  ▸ 3 actions · 1 file +12 −3│
+│             │   yesterday       │  ┌ Claude wants to run ───┐ │
+│             │                   │  │ make generate          │ │
+│             │                   │  │ [Allow]  [Deny]        │ │
+│             │                   │  └────────────────────────┘ │
+│             │ ───────────────── │ ┌─────────────────────────┐ │
+│             │ ▸ 3 repositories  │ │ Message…                │ │
+│             │                   │ │ Auto ▾    [Stop] [Send] │ │
+└─────────────┴───────────────────┴─┴─────────────────────────┴─┘
 ```
 
-- [ ] "New session" and "Resume" open a chat in the task; picking a repository
-      and confirming the worktree stay as they are
-- [ ] Earlier sessions, including those started in Rex, open with their history
+The stage ships in two parts, each with its own design doc, review and merge.
+
+### Part 1a: a working chat (next)
+
+- [ ] The Sessions tab becomes Chats: one list of the task's chats, not grouped
+      by repository, next to the open chat
+- [ ] "New chat" starts at once, without picking a repository; a task's
+      repositories are added separately, with the worktree confirmation as today
+- [ ] Earlier sessions, including those started in Rex, open as chats with their
+      history
 - [ ] The answer streams in; Markdown and code blocks are rendered
-- [ ] Agent actions are collapsed to one line; a click shows the output, or the
-      diff of that edit
-- [ ] Permission requests: allow, allow for this session, deny
+- [ ] Agent actions are collapsed into a group with a summary line; a click shows
+      the actions, another one the output
+- [ ] Permission requests: allow, deny
 - [ ] Questions with options, including several answers and a custom one
 - [ ] Plans: approve, or send back with a comment
 - [ ] Permission mode switch: Manual, Accept edits, Plan, Auto; Auto by default;
       deny rules from the user's settings still apply
-- [ ] Messages sent while the agent works are queued; Stop interrupts the turn
-- [ ] Slash commands and skills with completion after `/`
+- [ ] Stop interrupts the turn
 - [ ] The agent keeps working when the user goes to the board or another task
 - [ ] Quitting while an agent works asks for confirmation; an interrupted chat
       can be continued
-- [ ] A session that is still open elsewhere (Rex) is marked as such; continuing it
+- [ ] A chat that is still open elsewhere (Rex) is marked as such; continuing it
       asks for confirmation first
 - [ ] Clear errors: `claude` not found, not logged in, usage limit, process died
-- [ ] "Open in Rex" on every session
+- [ ] "Open in Rex" on every chat
 
-Done when: a task can be taken from discussion to reviewed commits without
-opening Rex, apart from viewing the whole diff and pushing.
+### Part 1b: comfort (after 1a)
+
+- [ ] A click on an edit shows its diff
+- [ ] "Allow for this session" in permission requests
+- [ ] Messages sent while the agent works are queued
+- [ ] Slash commands and skills with completion after `/`
+
+### Decisions
+
+- A new chat gets the task analysis and the repositories it suggests as context,
+  and the shared auto memory of the repository root.
+- The UI says "chat", not "session". A chat belongs to the task, not to a
+  repository.
+- Look: variant B of the mockups (2026-12-21): the chat list on the left, the
+  chat on the right, requests inside the feed.
+- Questions and plans are in 1a: without them an agent that uses the user's
+  skills soon gets stuck.
+- Known gap until 1b: an edit is one line in the chat, without its diff.
+- The backend owns the `claude` processes and the state of each chat; the UI
+  attaches to a running chat. The tab and the task page unmount when
+  left, so nothing about a running chat may live only there. This also prepares
+  the parallel chats of stage 2.
+- The backend builds the chat feed: the transcript and the live stream are parsed
+  into the same items (message, action, request); the UI gets a snapshot and
+  updates.
+- Opening a chat only reads its history; `claude` starts with the first message.
+- Escape in a chat closes a menu or moves the focus back to the chat list. It never stops
+  the agent (only Stop does) and does not jump to the board, as it does today.
+
+Done when (both parts): a task can be taken from discussion to reviewed commits
+without opening Rex, apart from viewing the whole diff and pushing.
 
 ## Stage 2: Several chats at once
 
@@ -222,6 +250,24 @@ updates.
 - A session started in a terminal resumes in the background with its context.
 - Claude Code does not object when the session is still open in the terminal, so
   the warning has to come from jirmux.
+
+### A chat for the whole task (stage 1)
+
+`claude` starts in `~/.jirmux/worktrees/<KEY>`, the folder that holds the
+worktrees. Tried with throwaway repositories:
+
+- A repository added while the chat runs can be read at once.
+- Auto memory follows the start folder, so each task would start with an empty
+  one. `--settings '{"autoMemoryDirectory": "…"}'` points it to a chosen folder.
+- `CLAUDE.md` of a repository in a subfolder was not loaded, although the docs
+  say it is. With a note in `--append-system-prompt` to read `CLAUDE.md` and
+  `AGENTS.md` before working in a repository, the agent read it.
+- By the docs, `.claude/settings.json` (permissions, hooks) is read only from the
+  start folder. No current worktree has one, or an `.mcp.json`.
+
+- The system prompt is recorded once per conversation: another
+  `--append-system-prompt` on `--resume` is ignored unless
+  `--system-prompt-snapshot off` is passed.
 
 ### Hooks (stage 1)
 

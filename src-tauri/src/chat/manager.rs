@@ -847,6 +847,10 @@ impl Manager {
             let why = stderr.unwrap_or_else(|| "claude exited".into());
             c.error = Some(ChatError::new("died", why));
             c.end_turn(Phase::Failed);
+        } else if c.phase != Phase::Failed && !self.is_recorded(c) {
+            // Stopped before it took the message: Try again sends it.
+            c.error = Some(ChatError::new("unsent", "The message did not reach Claude"));
+            c.end_turn(Phase::Failed);
         } else if c.phase != Phase::Failed {
             c.end_turn(Phase::Idle);
         }
@@ -1207,6 +1211,14 @@ ask() { printf '{"type":"control_request","request_id":"%s","request":{"subtype"
         fn snap(&self, id: &str) -> ChatSnapshot {
             self.m.snapshot(id, 200).unwrap()
         }
+        /// Waits until the file has `n` lines.
+        fn lines_of(&self, name: &str, n: usize) {
+            let end = Instant::now() + Duration::from_secs(10);
+            while self.file(name).lines().count() < n {
+                assert!(Instant::now() < end, "{name} has fewer than {n} lines");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         fn file(&self, name: &str) -> String {
             std::fs::read_to_string(self.host.dir.join(name)).unwrap_or_default()
         }
@@ -1426,14 +1438,18 @@ printf '{"type":"control_response","response":{"subtype":"error","request_id":"%
 
     #[test]
     fn stop_interrupts_and_kills_after_the_timeout() {
-        let polite = r#"while read -r l; do case "$l" in *interrupt*) stopped;; esac; done"#;
+        let polite =
+            r#"while read -r l; do rec "$l"; case "$l" in *interrupt*) stopped;; esac; done"#;
+        let deaf = r#"while read -r l; do rec "$l"; done"#;
         for (body, state, timeout) in [
             (polite, ChatState::Finished, 10_000),
-            ("while read -r l; do :; done", ChatState::NotRunning, 300),
+            (deaf, ChatState::NotRunning, 300),
         ] {
             let f = fx_with(body, Duration::from_millis(timeout));
             let id = f.chat();
             f.send(&id, "x").unwrap();
+            // Claude took the message.
+            f.lines_of(&format!("{id}.jsonl"), 1);
             f.m.stop(&id).unwrap();
             assert_eq!(f.until(state).meta.error, None);
             f.m.stop(&id).unwrap();
@@ -1912,11 +1928,16 @@ printf '%s\n' '{"type":"stream_event","event":{"type":"message_start"}}'; sleep 
         append(&f, &id, &mode_line("auto"));
         f.send(&id, "do it").unwrap();
         f.until(ChatState::Working);
+        f.lines_of("starts", 1);
         f.m.stop(&id).unwrap();
-        f.until(ChatState::NotRunning);
+        // The way out is Try again.
+        let e = f.until(ChatState::Failed).meta.error.unwrap();
+        assert_eq!(e.code, "unsent");
         append(&f, &id, &mode_line("auto"));
         assert_eq!(f.snap(&id).items.len(), 1);
         assert_eq!(f.send(&id, "more").unwrap_err().code, "unsent");
+        f.m.retry(&id).unwrap();
+        f.lines_of("starts", 2);
     }
 
     #[test]

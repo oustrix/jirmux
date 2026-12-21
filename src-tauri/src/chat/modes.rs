@@ -1,5 +1,6 @@
-//! Modes the user picked that the transcript does not show yet: Claude Code
-//! records a mode only with the next message.
+//! The mode of each chat as jirmux last had it, with the transcript byte
+//! before which recorded modes are older: Claude Code records a mode only
+//! with the next message.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

@@ -83,7 +83,9 @@ The stage ships in two parts, each with its own design doc, review and merge.
 - [x] The agent keeps working when the user goes to the board or another task
 - [x] Quitting while an agent works asks for confirmation; an interrupted chat
       can be continued. Known gap: Quit in the Dock's menu does not ask (it
-      goes past the app's menu); the chat is still stopped properly
+      goes past the app's menu); the chat is still stopped properly. After a
+      crash a mode picked during a turn may be lost. A command left running
+      in the background whose shell has exited (`cmd &`) outlives the chat
 - [x] A chat that is still open elsewhere (Rex) is marked as such; continuing it
       asks for confirmation first
 - [x] Clear errors: `claude` not found, not logged in, usage limit, process died

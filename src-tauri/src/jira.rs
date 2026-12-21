@@ -12,6 +12,7 @@ pub struct Sprint {
     pub name: String,
     pub state: String,
     pub start_date: Option<String>,
+    pub end_date: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
@@ -26,6 +27,39 @@ pub struct Issue {
     /// Jira's `updated` timestamp as is.
     pub updated: String,
     pub sprints: Vec<Sprint>,
+}
+
+/// A status transition from the changelog: `to` is the status name.
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct StatusChange {
+    pub at: String,
+    pub to: String,
+}
+
+/// A change of the Sprint field: the sprints the issue is in afterwards.
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct SprintChange {
+    pub at: String,
+    #[ts(type = "number[]")]
+    pub sprint_ids: Vec<i64>,
+}
+
+/// An issue of the active sprint with the history the Planning tab needs;
+/// changes are sorted by time, issues come in Rank order.
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct PlanIssue {
+    pub key: String,
+    pub summary: String,
+    pub status: String,
+    pub status_category: String,
+    pub priority: Option<String>,
+    pub created: String,
+    pub story_points: Option<f64>,
+    pub status_changes: Vec<StatusChange>,
+    pub sprint_changes: Vec<SprintChange>,
 }
 
 #[derive(Serialize, Clone, Debug, TS)]
@@ -224,6 +258,7 @@ fn parse_sprint_string(s: &str) -> Option<Sprint> {
     let mut name = None;
     let mut state = None;
     let mut start_date = None;
+    let mut end_date = None;
     for (n, (pos, key)) in marks.iter().enumerate() {
         let vstart = pos + key_len(body, *pos);
         let vend = marks.get(n + 1).map(|m| m.0 - 1).unwrap_or(body.len());
@@ -236,6 +271,7 @@ fn parse_sprint_string(s: &str) -> Option<Sprint> {
             "name" => name = Some(val.to_string()),
             "state" => state = Some(val.trim().to_uppercase()),
             "startDate" => start_date = opt_clean(val),
+            "endDate" => end_date = opt_clean(val),
             _ => {}
         }
     }
@@ -244,6 +280,7 @@ fn parse_sprint_string(s: &str) -> Option<Sprint> {
         name: name.unwrap_or_default(),
         state: state.unwrap_or_default(),
         start_date,
+        end_date,
     })
 }
 
@@ -274,6 +311,10 @@ pub fn parse_sprint_value(v: &serde_json::Value) -> Vec<Sprint> {
                     .get("startDate")
                     .and_then(|x| x.as_str())
                     .and_then(opt_clean),
+                end_date: o
+                    .get("endDate")
+                    .and_then(|x| x.as_str())
+                    .and_then(opt_clean),
             }),
             _ => None,
         })
@@ -292,14 +333,12 @@ fn parse_ts(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
         })
 }
 
-pub fn select_board(issues: Vec<Issue>) -> Board {
-    let mut best: Option<Sprint> = None;
-    for sp in issues
-        .iter()
-        .flat_map(|i| i.sprints.iter())
-        .filter(|s| s.state == "ACTIVE")
-    {
-        let better = match &best {
+/// The active sprint the user works in: of the ACTIVE sprints the issues
+/// are in, the one that started last.
+fn active_sprint<'a>(sprints: impl Iterator<Item = &'a Sprint>) -> Option<Sprint> {
+    let mut best: Option<&Sprint> = None;
+    for sp in sprints.filter(|s| s.state == "ACTIVE") {
+        let better = match best {
             None => true,
             Some(b) => {
                 let a = sp.start_date.as_deref().and_then(parse_ts);
@@ -308,27 +347,44 @@ pub fn select_board(issues: Vec<Issue>) -> Board {
             }
         };
         if better {
-            best = Some(sp.clone());
+            best = Some(sp);
         }
     }
-    match best {
-        None => Board {
-            sprint: None,
-            issues,
-            status_order: Vec::new(),
-        },
-        Some(sp) => {
-            let issues = issues
-                .into_iter()
-                .filter(|i| i.sprints.iter().any(|s| s.id == sp.id))
-                .collect();
-            Board {
-                sprint: Some(sp),
-                issues,
-                status_order: Vec::new(),
-            }
-        }
+    best.cloned()
+}
+
+/// The active sprint and the items in it; without one, every item.
+fn in_active_sprint<T>(
+    items: Vec<T>,
+    sprints: impl Fn(&T) -> &[Sprint],
+) -> (Option<Sprint>, Vec<T>) {
+    let sprint = active_sprint(items.iter().flat_map(|i| sprints(i).iter()));
+    let items = match &sprint {
+        None => items,
+        Some(sp) => items
+            .into_iter()
+            .filter(|i| sprints(i).iter().any(|s| s.id == sp.id))
+            .collect(),
+    };
+    (sprint, items)
+}
+
+pub fn select_board(issues: Vec<Issue>) -> Board {
+    let (sprint, issues) = in_active_sprint(issues, |i| &i.sprints);
+    Board {
+        sprint,
+        issues,
+        status_order: Vec::new(),
     }
+}
+
+/// Ids in a Sprint changelog value (`"11, 12"`); anything else is no ids.
+fn sprint_ids(v: &serde_json::Value) -> Vec<i64> {
+    v.as_str()
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|p| p.trim().parse().ok())
+        .collect()
 }
 
 pub struct JiraClient {
@@ -740,6 +796,65 @@ impl JiraClient {
         }
         Ok(select_board(issues))
     }
+
+    /// The board's issues with story points and changelog (status and
+    /// Sprint changes), limited to the active sprint.
+    pub async fn fetch_planning(&self) -> Result<(Option<Sprint>, Vec<PlanIssue>), JiraError> {
+        let ids = self.field_ids().await?;
+        let sf = ids.sprint.as_str();
+        let mut fields = format!("summary,status,priority,created,{sf}");
+        if let Some(id) = &ids.story_points {
+            fields.push(',');
+            fields.push_str(id);
+        }
+        let raw = self.search(JQL, &fields, Some("changelog")).await?;
+        let mut rows = Vec::with_capacity(raw.len());
+        for it in &raw {
+            let f = &it["fields"];
+            let mut status_changes = Vec::new();
+            let mut sprint_changes = Vec::new();
+            for h in it["changelog"]["histories"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let at = text(&h["created"]);
+                for item in h["items"].as_array().into_iter().flatten() {
+                    let field = item["field"].as_str().unwrap_or("");
+                    if field == "status" {
+                        status_changes.push(StatusChange {
+                            at: at.clone(),
+                            to: text(&item["toString"]),
+                        });
+                    } else if item["fieldId"].as_str() == Some(sf) || field == "Sprint" {
+                        sprint_changes.push(SprintChange {
+                            at: at.clone(),
+                            sprint_ids: sprint_ids(&item["to"]),
+                        });
+                    }
+                }
+            }
+            status_changes.sort_by_cached_key(|c| parse_ts(&c.at));
+            sprint_changes.sort_by_cached_key(|c| parse_ts(&c.at));
+            let issue = PlanIssue {
+                key: it["key"]
+                    .as_str()
+                    .ok_or_else(|| JiraError::Parse("missing key".into()))?
+                    .to_string(),
+                summary: text(&f["summary"]),
+                status: text(&f["status"]["name"]),
+                status_category: text(&f["status"]["statusCategory"]["key"]),
+                priority: f["priority"]["name"].as_str().and_then(opt_clean),
+                created: text(&f["created"]),
+                story_points: ids.story_points.as_deref().and_then(|id| f[id].as_f64()),
+                status_changes,
+                sprint_changes,
+            };
+            rows.push((issue, parse_sprint_value(&f[sf])));
+        }
+        let (sprint, rows) = in_active_sprint(rows, |(_, s)| s);
+        Ok((sprint, rows.into_iter().map(|(i, _)| i).collect()))
+    }
 }
 
 #[cfg(test)]
@@ -1085,7 +1200,8 @@ mod tests {
                 id: 12,
                 name: "Sprint 42".into(),
                 state: "ACTIVE".into(),
-                start_date: Some("2026-12-01T10:00:00.000+03:00".into())
+                start_date: Some("2026-12-01T10:00:00.000+03:00".into()),
+                end_date: None,
             }]
         );
     }
@@ -1110,9 +1226,22 @@ mod tests {
                 id: 5,
                 name: "S5".into(),
                 state: "ACTIVE".into(),
-                start_date: Some("2026-12-02T09:00:00.000Z".into())
+                start_date: Some("2026-12-02T09:00:00.000Z".into()),
+                end_date: None,
             }]
         );
+    }
+
+    #[test]
+    fn parses_end_date_from_string_and_object() {
+        let end = "2026-12-26T10:00:00.000+03:00";
+        let v = json!([
+            "x.Sprint@1[id=7,rapidViewId=3,state=ACTIVE,name=S7,startDate=2026-12-14T10:00:00.000+03:00,endDate=2026-12-26T10:00:00.000+03:00,completeDate=<null>,sequence=7]",
+            {"id":5,"state":"active","endDate":end}
+        ]);
+        let s = parse_sprint_value(&v);
+        assert_eq!(s[0].end_date.as_deref(), Some(end));
+        assert_eq!(s[1].end_date.as_deref(), Some(end));
     }
 
     fn sp(id: i64, start: &str) -> Sprint {
@@ -1121,6 +1250,7 @@ mod tests {
             name: format!("S{id}"),
             state: "ACTIVE".into(),
             start_date: Some(start.into()),
+            end_date: None,
         }
     }
     fn issue(key: &str, sprints: Vec<Sprint>) -> Issue {
@@ -1173,6 +1303,106 @@ mod tests {
                 {"id":"customfield_10020","schema":{"custom":"com.pyxis.greenhopper.jira:gh-sprint"}}
             ])))
             .mount(server).await;
+    }
+
+    #[tokio::test]
+    async fn fetch_planning_maps_changelog() {
+        let server = MockServer::start().await;
+        mock_fields_full(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/search"))
+            .and(query_param("expand", "changelog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"issues":[{
+                "key":"A-1",
+                "fields":{
+                    "summary":"Do it",
+                    "status":{"name":"In Progress","statusCategory":{"key":"indeterminate"}},
+                    "issuetype":{"name":"Story"},
+                    "priority":{"name":"High"},
+                    "created":"2026-12-10T09:00:00.000+0300",
+                    "customfield_10372":5.0,
+                    "customfield_10020":["x.Sprint@1[id=12,rapidViewId=3,state=ACTIVE,name=S12,startDate=2026-12-14T10:00:00.000+03:00,endDate=2026-12-26T10:00:00.000+03:00]"]
+                },
+                "changelog":{"histories":[
+                    {"created":"2026-12-18T12:00:00.000+0300","items":[
+                        {"field":"status","toString":"Done"}
+                    ]},
+                    {"created":"2026-12-17T12:00:00.000+0300","items":[
+                        {"field":"Sprint","fieldId":"customfield_10020","from":"11","to":"11, 12"},
+                        {"field":"status","toString":"In Progress"},
+                        {"field":"assignee","toString":"me"}
+                    ]}
+                ]}
+            }]})))
+            .mount(&server)
+            .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let (sprint, issues) = c.fetch_planning().await.unwrap();
+        let sp = sprint.unwrap();
+        assert_eq!(sp.id, 12);
+        assert_eq!(
+            sp.end_date.as_deref(),
+            Some("2026-12-26T10:00:00.000+03:00")
+        );
+        let i = &issues[0];
+        assert_eq!(i.key, "A-1");
+        assert_eq!(i.created, "2026-12-10T09:00:00.000+0300");
+        assert_eq!(i.story_points, Some(5.0));
+        assert_eq!(i.priority.as_deref(), Some("High"));
+        assert_eq!(
+            i.sprint_changes,
+            vec![SprintChange {
+                at: "2026-12-17T12:00:00.000+0300".into(),
+                sprint_ids: vec![11, 12]
+            }]
+        );
+        assert_eq!(
+            i.status_changes,
+            vec![
+                StatusChange {
+                    at: "2026-12-17T12:00:00.000+0300".into(),
+                    to: "In Progress".into()
+                },
+                StatusChange {
+                    at: "2026-12-18T12:00:00.000+0300".into(),
+                    to: "Done".into()
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_planning_without_changelog_or_story_points() {
+        let server = MockServer::start().await;
+        mock_field(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"issues":[{
+                "key":"A-2",
+                "fields":{
+                    "summary":"x",
+                    "status":{"name":"Done","statusCategory":{"key":"done"}},
+                    "issuetype":{"name":"Task"},
+                    "created":"2026-12-15T09:00:00.000+0300",
+                    "customfield_10020":["x.Sprint@1[id=12,rapidViewId=3,state=ACTIVE,name=S12,startDate=2026-12-14T10:00:00.000+03:00,endDate=<null>]"]
+                }
+            }]})))
+            .mount(&server)
+            .await;
+        let c = JiraClient::new(server.uri(), "t".into(), false);
+        let (_, issues) = c.fetch_planning().await.unwrap();
+        let i = &issues[0];
+        assert_eq!(i.story_points, None);
+        assert_eq!(i.status_category, "done");
+        assert!(i.status_changes.is_empty());
+        assert!(i.sprint_changes.is_empty());
+    }
+
+    #[test]
+    fn sprint_change_ids_tolerate_empty_and_spaces() {
+        assert_eq!(sprint_ids(&json!("")), Vec::<i64>::new());
+        assert_eq!(sprint_ids(&json!(null)), Vec::<i64>::new());
+        assert_eq!(sprint_ids(&json!(" 3,4 , 5")), vec![3, 4, 5]);
     }
 
     #[tokio::test]

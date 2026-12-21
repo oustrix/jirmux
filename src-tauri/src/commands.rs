@@ -5,7 +5,7 @@ use crate::analysis::runner::{
 use crate::analysis::store::{AnalysisState, Store};
 use crate::code_index::{self, CodeIndexStatus, IndexedProject};
 use crate::config::{self, Config, lock};
-use crate::jira::{Board, IssueDetails, JiraClient, JiraError, TaskContext};
+use crate::jira::{Board, IssueDetails, JiraClient, JiraError, PlanIssue, Sprint, TaskContext};
 use crate::launch;
 use crate::sessions::{self, SessionIndex, SessionMeta, WorktreeRoot};
 use crate::worktree::{self, Repo, WorktreePlan};
@@ -266,6 +266,25 @@ fn clean_status_order(rows: Vec<String>) -> Vec<String> {
         .map(|r| r.trim().to_string())
         .filter(|r| !r.is_empty())
         .collect()
+}
+
+/// Adds a day off (`YYYY-MM-DD`, `to` inclusive); one with the same range
+/// is replaced, the list stays sorted by `from`.
+fn add_day_off_to(
+    days: &mut Vec<config::DayOff>,
+    from: &str,
+    to: &str,
+    label: &str,
+) -> Result<(), CmdError> {
+    let day = config::DayOff::new(from, to, label).map_err(CmdError::from)?;
+    remove_day_off_from(days, &day.from, &day.to);
+    days.push(day);
+    config::sort_days_off(days);
+    Ok(())
+}
+
+fn remove_day_off_from(days: &mut Vec<config::DayOff>, from: &str, to: &str) {
+    days.retain(|d| !(d.from == from && d.to == to));
 }
 
 /// Settings rows to a validated map: names are trimmed (values are not),
@@ -694,6 +713,57 @@ pub async fn set_status_order(
 }
 
 #[tauri::command]
+pub async fn add_day_off(
+    state: Shared<'_>,
+    from: String,
+    to: String,
+    label: String,
+) -> Result<Vec<config::DayOff>, CmdError> {
+    update_shared(state.inner().clone(), move |c| {
+        add_day_off_to(&mut c.days_off, &from, &to, &label)
+    })
+    .await?;
+    Ok(lock(&state.config).days_off.clone())
+}
+
+/// Returns the days off left, so the Planning tab redraws without asking
+/// Jira again (as does `add_day_off`).
+#[tauri::command]
+pub async fn remove_day_off(
+    state: Shared<'_>,
+    from: String,
+    to: String,
+) -> Result<Vec<config::DayOff>, CmdError> {
+    update_shared(state.inner().clone(), move |c| {
+        remove_day_off_from(&mut c.days_off, &from, &to);
+        Ok(())
+    })
+    .await?;
+    Ok(lock(&state.config).days_off.clone())
+}
+
+/// What the Planning tab computes from: the active sprint, its issues with
+/// their history, and the user's days off.
+#[derive(Serialize, Debug, TS)]
+#[ts(export)]
+pub struct Planning {
+    pub sprint: Option<Sprint>,
+    pub issues: Vec<PlanIssue>,
+    pub days_off: Vec<config::DayOff>,
+}
+
+#[tauri::command]
+pub async fn get_planning(state: Shared<'_>) -> Result<Planning, CmdError> {
+    let client = jira_client(&state).await?;
+    let (sprint, issues) = client.fetch_planning().await?;
+    Ok(Planning {
+        sprint,
+        issues,
+        days_off: lock(&state.config).days_off.clone(),
+    })
+}
+
+#[tauri::command]
 pub async fn get_board(app: AppHandle, state: Shared<'_>) -> Result<Board, CmdError> {
     let client = jira_client(&state).await?;
     let mut board = client.fetch_board().await?;
@@ -1093,6 +1163,74 @@ mod tests {
     use super::*;
     use std::fs;
 
+    fn off(from: &str, to: &str, label: &str) -> config::DayOff {
+        config::DayOff {
+            from: from.into(),
+            to: to.into(),
+            label: label.into(),
+        }
+    }
+
+    #[test]
+    fn day_off_rejects_bad_date() {
+        let mut days = vec![];
+        let e = add_day_off_to(&mut days, "2026-13-01", "2026-12-31", "").unwrap_err();
+        assert_eq!(e.message, "Invalid date: 2026-13-01");
+        assert!(days.is_empty());
+    }
+
+    #[test]
+    fn day_off_rejects_five_digit_years_and_pads_days() {
+        let mut days = vec![];
+        let e = add_day_off_to(&mut days, "2026-12-28", "10000-01-01", "").unwrap_err();
+        assert_eq!(e.message, "Invalid date: 10000-01-01");
+        add_day_off_to(&mut days, "2026-1-5", "2026-1-5", "").unwrap();
+        assert_eq!(days, vec![off("2026-01-05", "2026-01-05", "")]);
+    }
+
+    #[test]
+    fn day_off_rejects_reversed_range() {
+        let mut days = vec![];
+        let e = add_day_off_to(&mut days, "2026-12-25", "2026-12-24", "").unwrap_err();
+        assert_eq!(e.message, "\"From\" must not be after \"To\"");
+    }
+
+    #[test]
+    fn day_off_replaces_same_range_and_sorts() {
+        let mut days = vec![
+            off("2026-12-31", "2026-12-31", "NY"),
+            off("2026-12-24", "2026-12-25", "a"),
+        ];
+        add_day_off_to(&mut days, "2026-12-24", "2026-12-25", "Vacation").unwrap();
+        add_day_off_to(&mut days, "2026-12-01", "2026-12-01", "").unwrap();
+        assert_eq!(
+            days,
+            vec![
+                off("2026-12-01", "2026-12-01", ""),
+                off("2026-12-24", "2026-12-25", "Vacation"),
+                off("2026-12-31", "2026-12-31", "NY"),
+            ]
+        );
+    }
+
+    #[test]
+    fn day_off_trims_label() {
+        let mut days = vec![];
+        add_day_off_to(&mut days, "2026-12-31", "2026-12-31", "  New Year ").unwrap();
+        assert_eq!(days, vec![off("2026-12-31", "2026-12-31", "New Year")]);
+    }
+
+    #[test]
+    fn remove_day_off_drops_matching_range_only() {
+        let mut days = vec![
+            off("2026-12-24", "2026-12-25", ""),
+            off("2026-12-31", "2026-12-31", ""),
+        ];
+        remove_day_off_from(&mut days, "2026-12-24", "2026-12-25");
+        remove_day_off_from(&mut days, "2027-01-01", "2027-01-01");
+        assert_eq!(days, vec![off("2026-12-31", "2026-12-31", "")]);
+    }
+
     #[test]
     fn failed_lookup_is_not_repeated_for_a_while() {
         let failed = FailedLookups::default();
@@ -1464,6 +1602,7 @@ mod tests {
             status_order: vec!["review".into()],
             agent_env: BTreeMap::from([("A".into(), "1".into())]),
             analysis: Default::default(),
+            days_off: vec![],
         }
     }
 

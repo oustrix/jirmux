@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use ts_rs::TS;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Config {
@@ -26,6 +27,41 @@ pub struct Config {
     /// defaults for the keys it omits.
     #[serde(default)]
     pub analysis: AnalysisConfig,
+    /// Holidays and vacations (`[[days_off]]`), on top of Saturdays and
+    /// Sundays; dates are `YYYY-MM-DD`, `to` inclusive, sorted by `from`.
+    #[serde(default, deserialize_with = "lenient_days_off")]
+    pub days_off: Vec<DayOff>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct DayOff {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+impl DayOff {
+    /// A day off in canonical form (see `parse_day`), `from <= to`, the
+    /// label trimmed; the error is the message shown to the user.
+    pub fn new(from: &str, to: &str, label: &str) -> Result<Self, String> {
+        let day = |s: &str| parse_day(s).ok_or_else(|| format!("Invalid date: {s}"));
+        let (from, to) = (day(from)?, day(to)?);
+        if from > to {
+            return Err("\"From\" must not be after \"To\"".into());
+        }
+        Ok(DayOff {
+            from: from.to_string(),
+            to: to.to_string(),
+            label: label.trim().into(),
+        })
+    }
+}
+
+/// The stored order of `Config::days_off`.
+pub fn sort_days_off(days: &mut [DayOff]) {
+    days.sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
 }
 
 /// Limits and switches of the headless `claude -p` task analysis.
@@ -131,6 +167,44 @@ where
         .collect())
 }
 
+/// A `YYYY-MM-DD` day (unpadded parts are accepted) with a four-digit year;
+/// day strings compare correctly only in this form.
+pub fn parse_day(s: &str) -> Option<chrono::NaiveDate> {
+    use chrono::Datelike;
+    chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+        .ok()
+        .filter(|d| (1000..=9999).contains(&d.year()))
+}
+
+/// Hand-edited `[[days_off]]` entries may use TOML dates, unpadded days or
+/// miss a field: keep the valid ones in canonical form and skip the rest, so
+/// one odd entry does not fail the whole config and reset it to defaults.
+fn lenient_days_off<'de, D>(d: D) -> Result<Vec<DayOff>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = toml::Value::deserialize(d)?;
+    let text = |v: Option<&toml::Value>| match v? {
+        toml::Value::String(s) => Some(s.clone()),
+        toml::Value::Datetime(dt) => Some(dt.to_string()),
+        _ => None,
+    };
+    let mut days: Vec<DayOff> = raw
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let label = e.get("label").and_then(|l| l.as_str()).unwrap_or("");
+            let from = text(e.get("from"))?;
+            // No `to` is one day, as the form treats an empty To.
+            let to = e.get("to").map_or(Some(from.clone()), |v| text(Some(v)))?;
+            DayOff::new(&from, &to, label).ok()
+        })
+        .collect();
+    sort_days_off(&mut days);
+    Ok(days)
+}
+
 impl Default for Config {
     fn default() -> Self {
         Config {
@@ -140,6 +214,7 @@ impl Default for Config {
             agent_env: BTreeMap::new(),
             status_order: default_status_order(),
             analysis: AnalysisConfig::default(),
+            days_off: Vec::new(),
         }
     }
 }
@@ -413,6 +488,71 @@ mod tests {
     }
 
     #[test]
+    fn bad_days_off_entries_are_skipped_not_the_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"jira_url = "https://j"
+
+[[days_off]]
+from = 2026-12-24
+to = "2026-12-25"
+label = "Vacation"
+
+[[days_off]]
+from = "2026-12-31"
+
+[[days_off]]
+from = "2026-1-5"
+to = "2026-1-5"
+
+[[days_off]]
+from = "2026-12-28"
+to = "2026-12-27"
+
+[[days_off]]
+from = "2026-12-28"
+to = "10000-01-01"
+"#,
+        )
+        .unwrap();
+        let cfg = load_config(&path);
+        assert_eq!(cfg.jira_url, "https://j");
+        assert_eq!(
+            cfg.days_off,
+            vec![
+                DayOff {
+                    from: "2026-01-05".into(),
+                    to: "2026-01-05".into(),
+                    label: String::new(),
+                },
+                DayOff {
+                    from: "2026-12-24".into(),
+                    to: "2026-12-25".into(),
+                    label: "Vacation".into(),
+                },
+                // No `to`: one day, as the form treats an empty To.
+                DayOff {
+                    from: "2026-12-31".into(),
+                    to: "2026-12-31".into(),
+                    label: String::new(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn config_without_days_off_loads_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "jira_url = \"https://j\"\n").unwrap();
+        let cfg = load_config(&path);
+        assert_eq!(cfg.jira_url, "https://j");
+        assert!(cfg.days_off.is_empty());
+    }
+
+    #[test]
     fn save_then_load_roundtrip() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = Config {
@@ -422,6 +562,18 @@ mod tests {
             status_order: vec!["progress".into(), "review".into()],
             agent_env: BTreeMap::new(),
             analysis: AnalysisConfig::default(),
+            days_off: vec![
+                DayOff {
+                    from: "2026-12-24".into(),
+                    to: "2026-12-25".into(),
+                    label: "Vacation".into(),
+                },
+                DayOff {
+                    from: "2026-12-31".into(),
+                    to: "2026-12-31".into(),
+                    label: String::new(),
+                },
+            ],
         };
         let path = tmp.path().join("a/b/config.toml");
         save_config(&path, &cfg).unwrap();
@@ -549,6 +701,7 @@ mod tests {
             status_order: vec![],
             agent_env: BTreeMap::new(),
             analysis: AnalysisConfig::default(),
+            days_off: vec![],
         };
         save_config(&path, &cfg).unwrap();
         assert!(load_config(&path).jira_insecure_tls);

@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getBoard, type Issue } from "./api";
+import { getBoard, type Issue, type Planning } from "./api";
 import Board from "./components/Board";
 import Onboarding from "./components/Onboarding";
+import PlanningView from "./components/PlanningView";
 import SettingsScreen from "./components/settings/SettingsScreen";
 import TaskView from "./components/TaskView";
+import type { View } from "./components/TopBar";
 import type { ApiError } from "./errors";
 import { createJiraStore } from "./jiraStore";
 import { useAnalysisStates } from "./useAnalysisStates";
@@ -22,6 +24,17 @@ export default function App() {
     pauseOn: notConfigured,
   });
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  // Kept while a task is open: Back returns to the view it was opened from.
+  const [view, setView] = useState<View>("board");
+  const planningCache = useRef<Planning | null>(null);
+  // Bumped when Jira settings change: the planning tab starts over, without
+  // the old connection's cached answer.
+  const [planningGen, setPlanningGen] = useState(0);
+  const jiraChanged = useCallback(() => {
+    planningCache.current = null;
+    setPlanningGen((g) => g + 1);
+    refresh();
+  }, [refresh]);
   const [showSettings, setShowSettings] = useState(false);
   const showSettingsRef = useRef(showSettings);
   showSettingsRef.current = showSettings;
@@ -38,9 +51,9 @@ export default function App() {
         setJiraFailure(
           error ? `Jira settings not saved: ${error.message}` : null,
         );
-        if (persisted) refresh();
+        if (persisted) jiraChanged();
       }),
-    [jira, refresh],
+    [jira, jiraChanged],
   );
   const openSettings = () => {
     setJiraFailure(null);
@@ -71,7 +84,7 @@ export default function App() {
           // would drop an outcome the screen has not shown yet.
           jira.endVisit();
           setShowSettings(false);
-          if (changed) refresh();
+          if (changed) jiraChanged();
         }}
       />
     );
@@ -105,9 +118,22 @@ export default function App() {
       />
     );
   }
+  if (view === "planning") {
+    return (
+      <PlanningView
+        key={planningGen}
+        cache={planningCache}
+        settingsError={jiraFailure}
+        updater={updater}
+        onSelect={setSelectedKey}
+        onView={setView}
+      />
+    );
+  }
   return (
     <Board
       board={data}
+      onView={setView}
       error={boardError}
       summaries={summaries}
       analyses={analyses}

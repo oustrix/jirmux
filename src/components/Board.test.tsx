@@ -1,4 +1,4 @@
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Board as BoardData, Issue } from "../api";
 import Board from "./Board";
@@ -37,6 +37,7 @@ it("splits a column into groups by kind", () => {
       onSelect={vi.fn()}
       updater={{} as never}
       onView={vi.fn()}
+      offBoard={[]}
     />,
   );
   const texts = (sel: string) =>
@@ -50,4 +51,24 @@ it("splits a column into groups by kind", () => {
       e.getAttribute("title"),
     ),
   ).toEqual(["Dev", "Analytics", "Other"]);
+});
+
+it("lists tasks with a live chat that are not on the board", () => {
+  const onSelect = vi.fn();
+  const issue = mk("A-9", "Story");
+  render(
+    <Board
+      board={{ issues: [], status_order: [] } as unknown as BoardData}
+      error={null}
+      summaries={{}}
+      analyses={{}}
+      lastOk={null}
+      onSelect={onSelect}
+      updater={{} as never}
+      onView={vi.fn()}
+      offBoard={[{ issue, state: "needs_you" }]}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "A-9 needs you" }));
+  expect(onSelect).toHaveBeenCalledWith(issue);
 });

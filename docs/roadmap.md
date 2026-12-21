@@ -63,32 +63,32 @@ A task can be discussed and developed in a chat inside jirmux.
 
 The stage ships in two parts, each with its own design doc, review and merge.
 
-### Part 1a: a working chat (next)
+### Part 1a: a working chat (done)
 
-- [ ] The Sessions tab becomes Chats: one list of the task's chats, not grouped
+- [x] The Sessions tab becomes Chats: one list of the task's chats, not grouped
       by repository, next to the open chat
-- [ ] "New chat" starts at once, without picking a repository; a task's
+- [x] "New chat" starts at once, without picking a repository; a task's
       repositories are added separately, with the worktree confirmation as today
-- [ ] Earlier sessions, including those started in Rex, open as chats with their
+- [x] Earlier sessions, including those started in Rex, open as chats with their
       history
-- [ ] The answer streams in; Markdown and code blocks are rendered
-- [ ] Agent actions are collapsed into a group with a summary line; a click shows
+- [x] The answer streams in; Markdown and code blocks are rendered
+- [x] Agent actions are collapsed into a group with a summary line; a click shows
       the actions, another one the output
-- [ ] Permission requests: allow, deny
-- [ ] Questions with options, including several answers and a custom one
-- [ ] Plans: approve, or send back with a comment
-- [ ] Permission mode switch: Manual, Accept edits, Plan, Auto; Auto by default;
+- [x] Permission requests: allow, deny
+- [x] Questions with options, including several answers and a custom one
+- [x] Plans: approve, or send back with a comment
+- [x] Permission mode switch: Manual, Accept edits, Plan, Auto; Auto by default;
       deny rules from the user's settings still apply
-- [ ] Stop interrupts the turn
-- [ ] The agent keeps working when the user goes to the board or another task
-- [ ] Quitting while an agent works asks for confirmation; an interrupted chat
+- [x] Stop interrupts the turn
+- [x] The agent keeps working when the user goes to the board or another task
+- [x] Quitting while an agent works asks for confirmation; an interrupted chat
       can be continued
-- [ ] A chat that is still open elsewhere (Rex) is marked as such; continuing it
+- [x] A chat that is still open elsewhere (Rex) is marked as such; continuing it
       asks for confirmation first
-- [ ] Clear errors: `claude` not found, not logged in, usage limit, process died
-- [ ] "Open in Rex" on every chat
+- [x] Clear errors: `claude` not found, not logged in, usage limit, process died
+- [x] "Open in Rex" on every chat
 
-### Part 1b: comfort (after 1a)
+### Part 1b: comfort (next)
 
 - [ ] A click on an edit shows its diff
 - [ ] "Allow for this session" in permission requests

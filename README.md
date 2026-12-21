@@ -1,13 +1,13 @@
 # jirmux
 
-A macOS desktop app (Tauri 2): a kanban board of your tasks in the active Jira sprint. Each task gets its own git worktree with Claude Code sessions running in it (in a new Rex tab). Jira is used read-only.
+A macOS desktop app (Tauri 2): a kanban board of your tasks in the active Jira sprint. Each task has its own git worktrees and chats with Claude Code, which discusses the task and changes the code. Jira is used read-only.
 
 ## Requirements
 
 - Rust (via [rustup](https://rustup.rs))
 - Node.js and npm
-- Rex: the `rex` CLI must be installed (the app looks for it in the standard locations)
-- Claude Code CLI (`claude`)
+- Claude Code CLI (`claude`), logged in
+- Rex, only for the "Open in Rex" button of a chat: the `rex` CLI (the app looks for it in the standard locations)
 
 ## Development and build
 
@@ -31,6 +31,10 @@ Tasks in a column are grouped and coloured by kind: Dev (`Change task`), Analyti
 
 The Planning tab (next to Board in the top bar) shows how your tasks of the active sprint go against a plan spread evenly over its working days: behind, on track or ahead, the pace needed against your pace so far, a forecast of when everything is done, a burn-up chart built from the issues' history, and the remaining tasks by priority. A task counts as done only in a status of the Done category. Saturdays and Sundays are never working days; add holidays and vacations there with "+ Add day off".
 
+The Chats tab of a task holds its chats with Claude Code. A chat belongs to the task, not to a repository: it runs in the task's folder and knows the task, its analysis and the repositories the analysis suggests. Repositories are added under the list of chats, each as a git worktree. Claude works with your own Claude Code settings, skills and MCP servers; new chats start in the Auto permission mode. Permission requests, questions and plans appear in the chat. A chat goes on when you leave its page. It is an ordinary Claude Code session, so it can be continued in a terminal, and sessions started in a terminal inside the task's folder show up here.
+
+Chats in the task's folder share the auto memory of the repository root (unless `autoMemoryDirectory` is set in `~/.claude/settings.json`); sessions started inside one repository keep that repository's memory.
+
 A two-finger swipe moves between Board and Planning, and from an open task back to the view it was opened from.
 
 If Jira fails with an error like `invalid peer certificate: UnknownIssuer`, its certificate is signed by a corporate authority macOS does not trust. The best fix is to trust its root certificate system-wide:
@@ -45,13 +49,13 @@ If that is not possible, settings have a "Skip Jira TLS certificate verification
 
 - Config: `~/Library/Application Support/jirmux/config.toml` (`jira_url`; `repo_root`, the one folder with repositories, unset by default; an old `repo_roots` list becomes its first entry on load)
 - `status_order` in the same config: the board's column order within one Jira status category (To Do / In Progress / Done). Entries match status names case-insensitively and as substrings (`progress` matches `In Progress`); the default is `["backlog", "to do", "open", "progress", "review", "test", "done"]`. Set in Settings → Column order
-- The `[agent_env]` table in the same config: environment variables for agent launches (new and resumed sessions), set in Settings; values are stored in plain text
+- The `[agent_env]` table in the same config: environment variables for agent launches (chats and task analysis), set in Settings; values are stored in plain text
 - The `[analysis]` table in the same config: task analysis (headless `claude -p`, the Analysis tab). Keys and defaults: `enabled = true` (automatic analysis), `concurrency = 2` (runs at once), `select_model = "sonnet"` (the model of the repository selection step), `select_max_turns = 20` and `select_timeout_min = 5` (turns and timeout in minutes of the selection step), `deep_max_turns = 200` and `deep_timeout_min = 45` (the same for the deep analysis), `debounce_min = 10` (how many minutes edits to a To Do task must settle before it is analysed again), `jira_mcp_server = "atlassian"` (the Jira MCP server's name in `~/.claude.json`). Automatic analysis is on by default as soon as `repo_root` is set: new board tasks (except Done) are analysed right away. Turn it off with `enabled = false` in `[analysis]`; the tab's `Run` button works without it
 - `[[days_off]]` in the same config: holidays and vacations for the Planning tab, one entry per day or range: `from = "2026-12-24"`, `to = "2026-12-25"` (inclusive; without `to` it is one day), optional `label`. Added and removed in the Planning tab; an entry that cannot be read is skipped
 - Analysis: `~/.jirmux/analysis/<KEY>.md` (result), `<KEY>.json` (state), `<KEY>.log` (log of the last run)
 - Worktrees: `~/.jirmux/worktrees/<KEY>/<repo>`, the branch is named exactly `<KEY>`
 
-Only Claude Code sessions started inside these worktrees are shown (by the session's `cwd`); sessions outside `~/.jirmux/worktrees` and sessions of removed worktrees are not.
+Chats are Claude Code sessions started in `~/.jirmux/worktrees/<KEY>` or inside it (by the session's `cwd`); other sessions are not shown. A chat whose folder was removed can only be read.
 
 ## Installation
 

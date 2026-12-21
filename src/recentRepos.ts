@@ -1,24 +1,18 @@
 import type { Repo, RepoMeta } from "./api";
+import { readList, writeList } from "./storedList";
 
 const KEY = "jirmux.recentRepos";
 const MAX = 10;
 
 export function getRecent(): string[] {
-  try {
-    const v = JSON.parse(localStorage.getItem(KEY) ?? "[]");
-    return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
-  } catch {
-    return [];
-  }
+  return readList(KEY);
 }
 
 export function pushRecent(path: string): void {
-  const next = [path, ...getRecent().filter((p) => p !== path)].slice(0, MAX);
-  try {
-    localStorage.setItem(KEY, JSON.stringify(next));
-  } catch {
-    // storage unavailable: recents are best-effort
-  }
+  writeList(
+    KEY,
+    [path, ...getRecent().filter((p) => p !== path)].slice(0, MAX),
+  );
 }
 
 // `recent` holds repo paths (a repo name is matched too); `exclude` holds repo names.

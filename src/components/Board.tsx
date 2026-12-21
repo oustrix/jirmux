@@ -6,11 +6,14 @@ import type {
   SessionSummary,
 } from "../api";
 import { toColumns } from "../board";
-import { getCollapsed, saveCollapsed } from "../collapsedStatuses";
+import { readList, writeList } from "../storedList";
 import { groupByKind, KIND_LABELS } from "../taskKind";
 import type { useUpdater } from "../useUpdater";
 import TaskCard from "./TaskCard";
 import TopBar, { type View } from "./TopBar";
+
+// Names of the statuses whose columns are collapsed.
+const COLLAPSED_KEY = "jirmux.collapsedStatuses";
 
 interface Props {
   board: BoardData;
@@ -25,13 +28,13 @@ interface Props {
 
 export default function Board(p: Props) {
   const columns = toColumns(p.board.issues, p.board.status_order);
-  const [collapsed, setCollapsed] = useState(getCollapsed);
+  const [collapsed, setCollapsed] = useState(() => readList(COLLAPSED_KEY));
   const toggle = (status: string) => {
     const next = collapsed.includes(status)
       ? collapsed.filter((s) => s !== status)
       : [...collapsed, status];
     setCollapsed(next);
-    saveCollapsed(next);
+    writeList(COLLAPSED_KEY, next);
   };
   return (
     <div className="board-root">

@@ -3,8 +3,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SESSION_NAME_MAX_CHARS: usize = 80;
-
 pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -43,26 +41,6 @@ pub fn resume_command(
         exports(env),
         guard(cwd),
         shell_quote(session_id)
-    )
-}
-
-pub fn new_command(
-    cwd: &Path,
-    session_id: &str,
-    name: &str,
-    env: &BTreeMap<String, String>,
-    analysis_note: Option<&str>,
-) -> String {
-    let note = analysis_note
-        .map(|n| format!(" --append-system-prompt {}", shell_quote(n)))
-        .unwrap_or_default();
-    format!(
-        "{}{}exec claude --session-id {} -n {}{}",
-        exports(env),
-        guard(cwd),
-        shell_quote(session_id),
-        shell_quote(name),
-        note
     )
 }
 
@@ -128,13 +106,6 @@ pub fn path_with(bin: &Path) -> std::ffi::OsString {
     let path = config::augmented_path();
     let dirs = bin.parent().map(Path::to_path_buf).into_iter();
     std::env::join_paths(dirs.chain(std::env::split_paths(&path))).unwrap_or(path)
-}
-
-pub fn session_name(key: &str, summary: &str) -> String {
-    format!("{key} {summary}")
-        .chars()
-        .take(SESSION_NAME_MAX_CHARS)
-        .collect()
 }
 
 #[derive(serde::Deserialize)]
@@ -219,20 +190,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn new_command_shape() {
-        assert_eq!(
-            new_command(
-                Path::new("/w"),
-                "u-1",
-                "ALFAIAAS-1 Удаление",
-                &BTreeMap::new(),
-                None
-            ),
-            "command -v claude >/dev/null || { echo 'claude not found in PATH'; read; exit 1; }; cd '/w' || { echo 'Cannot cd into ''/w'; read; exit 1; }; exec claude --session-id 'u-1' -n 'ALFAIAAS-1 Удаление'"
-        );
-    }
-
     fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
             .iter()
@@ -241,63 +198,18 @@ mod tests {
     }
 
     #[test]
-    fn new_command_exports_env() {
-        assert_eq!(
-            new_command(
-                Path::new("/w"),
-                "u-1",
-                "n",
-                &env(&[("A", "1"), ("B", "x y")]),
-                None
-            ),
-            "export A='1'; export B='x y'; command -v claude >/dev/null || { echo 'claude not found in PATH'; read; exit 1; }; cd '/w' || { echo 'Cannot cd into ''/w'; read; exit 1; }; exec claude --session-id 'u-1' -n 'n'"
-        );
-    }
-
-    #[test]
-    fn new_command_appends_analysis_note_quoted() {
-        let cmd = new_command(
-            Path::new("/w"),
-            "u",
-            "n",
-            &BTreeMap::new(),
-            Some("read /a/K's.md"),
-        );
-        assert!(
-            cmd.ends_with("-n 'n' --append-system-prompt 'read /a/K'\\''s.md'"),
-            "{cmd}"
-        );
-    }
-
-    #[test]
-    fn new_command_without_note_unchanged() {
-        let cmd = new_command(Path::new("/w"), "u", "n", &BTreeMap::new(), None);
-        assert!(
-            cmd.ends_with("exec claude --session-id 'u' -n 'n'"),
-            "{cmd}"
-        );
-    }
-
-    #[test]
     fn env_values_are_quoted() {
-        let cmd = new_command(
-            Path::new("/w"),
-            "u",
-            "n",
-            &env(&[("V", "it's $HOME\n")]),
-            None,
-        );
+        let cmd = resume_command(Path::new("/w"), "u", &env(&[("V", "it's $HOME\n")]), &[]);
         assert!(cmd.contains("export V='it'\\''s $HOME\n'; "), "{cmd}");
     }
 
     #[test]
     fn invalid_env_names_are_skipped() {
-        let cmd = new_command(
+        let cmd = resume_command(
             Path::new("/w"),
             "u",
-            "n",
             &env(&[("A B", "1"), ("OK", "2"), ("X;rm", "3"), ("status", "4")]),
-            None,
+            &[],
         );
         assert!(cmd.starts_with("export OK='2'; command -v claude"), "{cmd}");
     }
@@ -415,13 +327,5 @@ mod tests {
             rex_args("K-1", None, "cmd"),
             ["new", "K-1", "--interactive", "--", "zsh", "-lc", "cmd"]
         );
-    }
-
-    #[test]
-    fn session_name_truncates_by_chars() {
-        let summary = "Очень длинное описание задачи ".repeat(10);
-        let name = session_name("ALFAIAAS-1", &summary);
-        assert!(name.chars().count() <= 80);
-        assert!(name.starts_with("ALFAIAAS-1"));
     }
 }

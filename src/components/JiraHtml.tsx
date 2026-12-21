@@ -4,7 +4,13 @@ import { toApiError } from "../errors";
 import ErrorBanner from "./ErrorBanner";
 
 /** Sanitized HTML in the Jira style: links open outside, missing images get a placeholder. */
-export default function JiraHtml({ html }: { html: string }) {
+export default function JiraHtml({
+  html,
+  className = "",
+}: {
+  html: string;
+  className?: string;
+}) {
   const box = useRef<HTMLDivElement>(null);
   const [linkError, setLinkError] = useState<string | null>(null);
 
@@ -38,7 +44,7 @@ export default function JiraHtml({ html }: { html: string }) {
       {/* biome-ignore lint/a11y/useKeyWithClickEvents lint/a11y/noStaticElementInteractions: delegated clicks on links inside the HTML */}
       <div
         ref={box}
-        className="jira-content"
+        className={`jira-content ${className}`.trim()}
         onClick={onClick}
         // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized by the backend (ammonia)
         dangerouslySetInnerHTML={{ __html: html }}

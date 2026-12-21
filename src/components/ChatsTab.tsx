@@ -1,0 +1,283 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type AnalysisState,
+  type ChatSummary,
+  chatsElsewhere,
+  createWorktree,
+  getAnalysisState,
+  type Issue,
+  listChats,
+  listTaskRepos,
+  newChat,
+  onAnalysisProgress,
+  onChatUpdate,
+  planWorktree,
+  type Repo,
+  type TaskRepo,
+  type WorktreePlan,
+} from "../api";
+import { toApiError } from "../errors";
+import { pushRecent } from "../recentRepos";
+import { relativeTime } from "../time";
+import { useKept } from "../useKept";
+import { usePoll } from "../usePoll";
+import { useSessionsChanged } from "../useSessionsChanged";
+import { useTauriEvent } from "../useTauriEvent";
+import ChatView from "./ChatView";
+import ConfirmWorktree from "./ConfirmWorktree";
+import ErrorBanner from "./ErrorBanner";
+import RepoPicker from "./RepoPicker";
+
+const ELSEWHERE_POLL_MS = 5_000;
+
+const titleOf = (c: ChatSummary) => c.title ?? "New chat";
+
+/** The task's chats beside the open one, and the repositories they work in. */
+export default function ChatsTab({ issue }: { issue: Issue }) {
+  const key = issue.key;
+  const [chats, setChats] = useState<ChatSummary[] | null>(null);
+  const [repos, setRepos] = useState<TaskRepo[]>([]);
+  const [open, setOpen] = useKept<string | null>(`open/${key}`, null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [picking, setPicking] = useState(false);
+  const [pending, setPending] = useState<{
+    repo: Repo;
+    plan: WorktreePlan;
+  } | null>(null);
+  const elsewhere = usePoll(chatsElsewhere, ELSEWHERE_POLL_MS).data;
+
+  // The analysis's repositories, shown even when it is outdated: an old
+  // hint beats none. Best-effort: without it the picker works as before.
+  // A progress event carries the whole state and wins over a slower load.
+  const [analysis, setAnalysis] = useState<AnalysisState | null>(null);
+  const heard = useRef(false);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    getAnalysisState(key)
+      .then((s) => alive.current && !heard.current && setAnalysis(s))
+      .catch(() => {});
+    return () => {
+      alive.current = false;
+    };
+  }, [key]);
+  useTauriEvent(onAnalysisProgress, (s) => {
+    if (s.key !== key) return;
+    heard.current = true;
+    setAnalysis(s);
+  });
+
+  const reqId = useRef(0);
+  const load = useCallback(() => {
+    const id = ++reqId.current;
+    const current = () => alive.current && id === reqId.current;
+    listChats(key)
+      .then((c) => current() && setChats(c))
+      .catch((e) => current() && setError(toApiError(e).message));
+    listTaskRepos(key)
+      .then((r) => current() && setRepos(r))
+      .catch(() => {});
+  }, [key]);
+  useEffect(load, [load]);
+  useSessionsChanged(load);
+  useTauriEvent(onChatUpdate, (u) => {
+    const known = chats?.find((c) => c.id === u.id);
+    if (!known || known.state === u.meta.state) return;
+    setChats((all) =>
+      (all ?? []).map((c) =>
+        c.id === u.id ? { ...c, state: u.meta.state } : c,
+      ),
+    );
+    load();
+  });
+
+  const list = useRef<HTMLDivElement>(null);
+  const adding = picking || pending !== null;
+  // Escape closes what is open here, else goes from the chat to its row. It
+  // never leaves the task or stops Claude. Capture phase: runs before
+  // TaskView's listener however often either one re-subscribes.
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (pending) setPending(null);
+      else if (picking) setPicking(false);
+      else
+        list.current
+          ?.querySelector<HTMLElement>('[aria-current="true"]')
+          ?.focus();
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", h, true);
+    return () => window.removeEventListener("keydown", h, true);
+  }, [pending, picking]);
+
+  const run = async (fn: () => Promise<unknown>) => {
+    setError(null);
+    setBusy(true);
+    try {
+      await fn();
+    } catch (e) {
+      if (alive.current) setError(toApiError(e).message);
+    } finally {
+      if (alive.current) setBusy(false);
+    }
+  };
+
+  const show = (id: string) => {
+    setPicking(false);
+    setPending(null);
+    setOpen(id);
+  };
+  const create = () =>
+    run(async () => {
+      const id = await newChat(key);
+      if (!alive.current) return;
+      show(id);
+      load();
+    });
+
+  const pick = (repo: Repo) =>
+    run(async () => {
+      const plan = await planWorktree(key, repo.path);
+      if (alive.current) setPending({ repo, plan });
+    });
+
+  const confirm = (base: string | null) => {
+    if (!pending) return;
+    const { repo, plan } = pending;
+    return run(async () => {
+      try {
+        await createWorktree(key, repo.path, base ?? undefined, plan);
+      } catch (e) {
+        if (toApiError(e).code === "plan_changed") {
+          // Plan changed under us: re-plan and re-show the dialog.
+          const fresh = await planWorktree(key, repo.path);
+          if (alive.current) setPending({ repo, plan: fresh });
+        } else if (alive.current) {
+          setPending(null);
+          load();
+        }
+        throw e;
+      }
+      if (!alive.current) return;
+      pushRecent(repo.path);
+      setPending(null);
+      setPicking(false);
+      load();
+    });
+  };
+
+  const existing = useMemo(
+    () => repos.map((r) => r.repo.split("/").at(-1) ?? r.dir),
+    [repos],
+  );
+  const current = chats?.find((c) => c.id === open);
+
+  return (
+    <div className="chats" data-no-swipe={adding ? "" : undefined}>
+      <div className="chat-list" ref={list}>
+        <button
+          type="button"
+          className="new-chat"
+          disabled={busy}
+          onClick={create}
+        >
+          + New chat
+        </button>
+        {chats === null && !error && <div className="muted">Loading…</div>}
+        {chats === null && error && (
+          <button
+            type="button"
+            onClick={() => {
+              setError(null);
+              load();
+            }}
+          >
+            Retry
+          </button>
+        )}
+        {chats?.map((c) => (
+          <button
+            type="button"
+            className="chat-row"
+            key={c.id}
+            aria-current={c.id === open}
+            onClick={() => show(c.id)}
+          >
+            <div className="chat-row-title">
+              {c.state !== "not_running" && (
+                <span className={`chat-dot ${c.state}`} />
+              )}
+              {titleOf(c)}
+            </div>
+            <div className="chat-row-meta">
+              {[
+                relativeTime(c.last_activity),
+                c.user_messages > 0 && `${c.user_messages} msg`,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+              {elsewhere?.[c.id] && (
+                <span className="chat-elsewhere">
+                  {elsewhere[c.id] === "rex" ? "open in Rex" : "open elsewhere"}
+                </span>
+              )}
+            </div>
+          </button>
+        ))}
+        <details className="chat-repos">
+          <summary>
+            {repos.length} {repos.length === 1 ? "repository" : "repositories"}
+          </summary>
+          {repos.map((r) => (
+            <div key={r.dir} title={r.path}>
+              {r.dir}
+            </div>
+          ))}
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => setPicking(true)}
+          >
+            + Add…
+          </button>
+        </details>
+      </div>
+
+      <div className={`chat-pane ${adding ? "adding" : ""}`}>
+        {error && (
+          <ErrorBanner message={error} onDismiss={() => setError(null)} />
+        )}
+        {pending ? (
+          <ConfirmWorktree
+            plan={pending.plan}
+            busy={busy}
+            onConfirm={confirm}
+            onClose={() => setPending(null)}
+          />
+        ) : picking ? (
+          <RepoPicker
+            existing={existing}
+            suggested={analysis?.repos}
+            outdated={analysis?.outdated}
+            disabled={busy}
+            onPick={pick}
+            onCancel={() => setPicking(false)}
+            onError={setError}
+          />
+        ) : open ? (
+          <ChatView
+            key={open}
+            id={open}
+            issue={issue}
+            title={current ? titleOf(current) : "New chat"}
+            elsewhere={elsewhere?.[open]}
+          />
+        ) : (
+          <div className="placeholder">Pick a chat or start a new one</div>
+        )}
+      </div>
+    </div>
+  );
+}

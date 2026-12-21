@@ -4,38 +4,55 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { AnalysisState } from "./bindings/AnalysisState";
 import type { AnalysisSummary } from "./bindings/AnalysisSummary";
 import type { AnalysisView } from "./bindings/AnalysisView";
+import type { Answer } from "./bindings/Answer";
 import type { Board } from "./bindings/Board";
+import type { ChatSnapshot } from "./bindings/ChatSnapshot";
+import type { ChatSummary } from "./bindings/ChatSummary";
+import type { ChatUpdate } from "./bindings/ChatUpdate";
 import type { CodeIndexProgress } from "./bindings/CodeIndexProgress";
 import type { CodeIndexStatus } from "./bindings/CodeIndexStatus";
 import type { DayOff } from "./bindings/DayOff";
+import type { Elsewhere } from "./bindings/Elsewhere";
 import type { EnvVar } from "./bindings/EnvVar";
+import type { Issue } from "./bindings/Issue";
 import type { IssueDetails } from "./bindings/IssueDetails";
+import type { LiveTask } from "./bindings/LiveTask";
 import type { Planning } from "./bindings/Planning";
 import type { Repo } from "./bindings/Repo";
-import type { RepoSessions } from "./bindings/RepoSessions";
 import type { SessionSummary } from "./bindings/SessionSummary";
 import type { Settings } from "./bindings/Settings";
+import type { TaskRepo } from "./bindings/TaskRepo";
 import type { WorktreePlan } from "./bindings/WorktreePlan";
 import { toApiError } from "./errors";
 
 export type { AnalysisState } from "./bindings/AnalysisState";
 export type { AnalysisSummary } from "./bindings/AnalysisSummary";
 export type { AnalysisView } from "./bindings/AnalysisView";
+export type { Answer } from "./bindings/Answer";
 export type { Board } from "./bindings/Board";
+export type { ChatError } from "./bindings/ChatError";
+export type { ChatMeta } from "./bindings/ChatMeta";
+export type { ChatSnapshot } from "./bindings/ChatSnapshot";
+export type { ChatState } from "./bindings/ChatState";
+export type { ChatSummary } from "./bindings/ChatSummary";
+export type { ChatUpdate } from "./bindings/ChatUpdate";
 export type { CodeIndexStatus } from "./bindings/CodeIndexStatus";
 export type { DayOff } from "./bindings/DayOff";
+export type { Elsewhere } from "./bindings/Elsewhere";
 export type { EnvVar } from "./bindings/EnvVar";
 export type { Issue } from "./bindings/Issue";
 export type { IssueDetails } from "./bindings/IssueDetails";
+export type { Item as ChatItem } from "./bindings/Item";
+export type { LiveTask } from "./bindings/LiveTask";
 export type { PlanIssue } from "./bindings/PlanIssue";
 export type { Planning } from "./bindings/Planning";
+export type { Question } from "./bindings/Question";
 export type { Repo } from "./bindings/Repo";
 export type { RepoMeta } from "./bindings/RepoMeta";
-export type { RepoSessions } from "./bindings/RepoSessions";
-export type { SessionMeta } from "./bindings/SessionMeta";
 export type { SessionSummary } from "./bindings/SessionSummary";
 export type { Settings } from "./bindings/Settings";
 export type { Sprint } from "./bindings/Sprint";
+export type { TaskRepo } from "./bindings/TaskRepo";
 export type { WorktreePlan } from "./bindings/WorktreePlan";
 
 /** Every command rejects with a normalized `{code, message}` (see errors.ts). */
@@ -58,9 +75,6 @@ export const removeDayOff = (from: string, to: string) =>
 export const getIssueDetails = (key: string) =>
   call<IssueDetails>("get_issue_details", { key });
 
-export const getTaskSessions = (key: string) =>
-  call<RepoSessions[]>("get_task_sessions", { key });
-
 export const getSessionSummaries = (keys: string[]) =>
   call<Record<string, SessionSummary>>("get_session_summaries", { keys });
 
@@ -71,26 +85,83 @@ export const listRepos = () => call<Repo[]>("list_repos");
 export const planWorktree = (key: string, repoPath: string) =>
   call<WorktreePlan>("plan_worktree", { key, repoPath });
 
-export const createWorktreeAndStart = (
+/** Adds a repository to the task; nothing is started in it. */
+export const createWorktree = (
   key: string,
-  summary: string,
   repoPath: string,
   base: string | undefined,
   expectedPlan: WorktreePlan,
 ) =>
-  call<string>("create_worktree_and_start", {
+  call<void>("create_worktree", {
     key,
-    summary,
     repoPath,
     base: base ?? null,
     expectedPlan,
   });
 
-export const startSession = (key: string, summary: string, repo: string) =>
-  call<void>("start_session", { key, summary, repo });
+export const listChats = (key: string) =>
+  call<ChatSummary[]>("list_chats", { key });
 
-export const resumeSession = (sessionId: string) =>
-  call<void>("resume_session", { sessionId });
+export const listTaskRepos = (key: string) =>
+  call<TaskRepo[]>("list_task_repos", { key });
+
+/** Chats open outside jirmux, by id. */
+export const chatsElsewhere = () =>
+  call<Record<string, Elsewhere>>("chats_elsewhere");
+
+/** The chat with its last `limit` items. */
+export const getChat = (id: string, limit: number) =>
+  call<ChatSnapshot>("get_chat", { id, limit });
+
+/** Id of the task's empty chat; nothing runs until a message is sent. */
+export const newChat = (key: string) => call<string>("new_chat", { key });
+
+/** `anyway`: the user agreed to write to a chat that is open elsewhere. */
+export const sendChatMessage = (
+  id: string,
+  issue: Issue,
+  text: string,
+  anyway: boolean,
+) => call<void>("send_chat_message", { id, issue, text, anyway });
+
+export const answerChatRequest = (
+  id: string,
+  requestId: string,
+  answer: Answer,
+) => call<void>("answer_chat_request", { id, requestId, answer });
+
+export const setChatMode = (id: string, mode: string) =>
+  call<void>("set_chat_mode", { id, mode });
+
+export const stopChat = (id: string) => call<void>("stop_chat", { id });
+
+export const retryChat = (id: string) => call<void>("retry_chat", { id });
+
+export const chatActionOutput = (id: string, actionId: string) =>
+  call<string | null>("chat_action_output", { id, actionId });
+
+/** `anyway`: the user agreed to stop it here or to have it open twice. */
+export const openChatInRex = (id: string, issue: Issue, anyway: boolean) =>
+  call<void>("open_chat_in_rex", { id, issue, anyway });
+
+export const onChatUpdate = (
+  cb: (u: ChatUpdate) => void,
+): Promise<UnlistenFn> =>
+  listen<ChatUpdate>("chat-update", (e) => cb(e.payload));
+
+/** Tasks with a chat that works or waits for the user. */
+export const liveChatTasks = () => call<LiveTask[]>("live_chat_tasks");
+
+/** How many chats a quit would interrupt. */
+export const busyChats = () => call<number>("busy_chats");
+
+/** The user tried to quit while `busy` chats are working. */
+export const onQuitRequested = (
+  cb: (busy: number) => void,
+): Promise<UnlistenFn> =>
+  listen<number>("quit-requested", (e) => cb(e.payload));
+
+export const quitApp = () => call<void>("quit");
 
 export const openInJira = (key: string) => call<void>("open_in_jira", { key });
 

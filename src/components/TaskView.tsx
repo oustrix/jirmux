@@ -8,16 +8,16 @@ import {
 import { toApiError } from "../errors";
 import { usePoll } from "../usePoll";
 import AnalysisTab from "./AnalysisTab";
+import ChatsTab from "./ChatsTab";
 import DescriptionTab from "./DescriptionTab";
 import ErrorBanner from "./ErrorBanner";
 import ErrorDot from "./ErrorDot";
 import KindLabel from "./KindLabel";
 import PropsStrip from "./PropsStrip";
-import SessionsTab from "./SessionsTab";
 
 interface Props {
   issue: Issue;
-  sessionCount: number;
+  chatCount: number;
   /** The last board poll's error: the header fields come from the board. */
   boardError: string | null;
   onBack: () => void;
@@ -26,7 +26,7 @@ interface Props {
 const TABS = [
   { id: "description", label: "Description" },
   { id: "analysis", label: "Analysis" },
-  { id: "sessions", label: "Sessions" },
+  { id: "chats", label: "Chats" },
 ] as const;
 type TabId = (typeof TABS)[number]["id"];
 
@@ -34,7 +34,7 @@ const DETAILS_POLL_MS = 60_000;
 
 export default function TaskView({
   issue,
-  sessionCount,
+  chatCount,
   boardError,
   onBack,
 }: Props) {
@@ -46,7 +46,7 @@ export default function TaskView({
     DETAILS_POLL_MS,
   );
 
-  // Rescan once per opened task (not per switch to Sessions); the watcher
+  // Rescan once per opened task (not per switch to Chats); the watcher
   // keeps the index fresh afterwards.
   useEffect(() => {
     refreshSessions().catch(() => {});
@@ -97,8 +97,8 @@ export default function TaskView({
               onClick={() => setTab(t.id)}
             >
               <span>{t.label}</span>
-              {t.id === "sessions" && sessionCount > 0 && (
-                <span className="tab-count">{sessionCount}</span>
+              {t.id === "chats" && chatCount > 0 && (
+                <span className="tab-count">{chatCount}</span>
               )}
             </button>
           ))}
@@ -112,7 +112,7 @@ export default function TaskView({
             />
           )}
           {tab === "analysis" && <AnalysisTab issue={issue} />}
-          {tab === "sessions" && <SessionsTab issue={issue} />}
+          {tab === "chats" && <ChatsTab issue={issue} />}
         </div>
       </div>
     </div>

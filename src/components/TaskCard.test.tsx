@@ -70,3 +70,12 @@ describe("TaskCard kind", () => {
     expect(c.querySelector(".card-meta")).toBeNull();
   });
 });
+
+it("counts chats", () => {
+  const badge = (count: number) =>
+    render(
+      <TaskCard issue={issue} count={count} latest={null} onSelect={vi.fn()} />,
+    ).container.querySelector(".badge")?.textContent;
+  expect(badge(1)).toBe("1 chat");
+  expect(badge(2)).toBe("2 chats");
+});

@@ -77,7 +77,7 @@ export default function ConfirmWorktree({
           disabled={busy || (needsBase && !base)}
           onClick={() => onConfirm(needsBase ? base : null)}
         >
-          {plan.kind === "Reuse" ? "Start" : "Create and start"}
+          {plan.kind === "Reuse" ? "Use it" : "Create"}
         </button>
       </div>
     </div>

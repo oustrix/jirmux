@@ -199,19 +199,6 @@ pub fn encode_project_name(p: &Path) -> String {
         .collect()
 }
 
-/// `(KEY, repo)` when `cwd` is `<root>/KEY/repo[/...]` for any of `roots`; component-wise.
-pub fn link(cwd: &Path, roots: &[PathBuf]) -> Option<(String, String)> {
-    let rel = roots.iter().find_map(|r| cwd.strip_prefix(r).ok())?;
-    let mut it = rel.components();
-    let (Component::Normal(key), Component::Normal(repo)) = (it.next()?, it.next()?) else {
-        return None;
-    };
-    Some((
-        key.to_string_lossy().into_owned(),
-        repo.to_string_lossy().into_owned(),
-    ))
-}
-
 /// (mtime, size) of a session file.
 pub type Stamp = (SystemTime, u64);
 type CacheEntry = (SystemTime, u64, Option<SessionMeta>);
@@ -323,40 +310,6 @@ impl SessionIndex {
                 .cmp(&a.last_activity)
                 .then_with(|| a.id.cmp(&b.id))
         });
-        out
-    }
-
-    pub fn for_task(&self, key: &str, root: &WorktreeRoot) -> Vec<(String, Vec<SessionMeta>)> {
-        let worktrees_root = &root.path;
-        let mut groups: HashMap<String, Vec<SessionMeta>> = HashMap::new();
-        if let Ok(rd) = std::fs::read_dir(worktrees_root.join(key)) {
-            for e in rd.flatten() {
-                if e.path().is_dir() {
-                    groups
-                        .entry(e.file_name().to_string_lossy().into_owned())
-                        .or_default();
-                }
-            }
-        }
-        for (_, _, meta) in self.cache.values() {
-            let Some(m) = meta else { continue };
-            let Some((k, repo)) = link(&m.cwd, &root.forms) else {
-                continue;
-            };
-            if k == key && worktrees_root.join(key).join(&repo).is_dir() {
-                groups.entry(repo).or_default().push(m.clone());
-            }
-        }
-        // Newest first; sessions without activity sort last.
-        let newest_first = |a: &Option<String>, b: &Option<String>| b.cmp(a);
-        let mut out: Vec<_> = groups.into_iter().collect();
-        for (_, v) in out.iter_mut() {
-            v.sort_by(|a, b| {
-                newest_first(&a.last_activity, &b.last_activity).then_with(|| a.id.cmp(&b.id))
-            });
-        }
-        let latest = |v: &Vec<SessionMeta>| v.first().and_then(|s| s.last_activity.clone());
-        out.sort_by(|a, b| newest_first(&latest(&a.1), &latest(&b.1)).then_with(|| a.0.cmp(&b.0)));
         out
     }
 }
@@ -503,56 +456,11 @@ mod tests {
         assert!(parse_session_file(&p).is_none());
     }
 
-    #[test]
-    fn link_basic() {
-        let root = [PathBuf::from("/r")];
-        assert_eq!(
-            link(Path::new("/r/ALFAIAAS-6675/iaas-frontend-go-api"), &root),
-            Some(("ALFAIAAS-6675".into(), "iaas-frontend-go-api".into()))
-        );
-    }
-
-    #[test]
-    fn link_includes_subdirectories() {
-        let root = [PathBuf::from("/r")];
-        assert_eq!(
-            link(
-                Path::new("/r/ALFAIAAS-6675/iaas-frontend-go-api/internal/api"),
-                &root
-            ),
-            Some(("ALFAIAAS-6675".into(), "iaas-frontend-go-api".into()))
-        );
-    }
-
     fn session_line(id: &str, cwd: &Path, ts: &str) -> String {
         format!(
             "{{\"type\":\"user\",\"sessionId\":\"{id}\",\"cwd\":{},\"timestamp\":\"{ts}\",\"message\":{{\"content\":\"hi\"}}}}\n",
             serde_json::to_string(&cwd.to_string_lossy()).unwrap()
         )
-    }
-
-    #[test]
-    fn link_is_component_wise() {
-        let d = tempfile::tempdir().unwrap();
-        let root = d.path().join("wt");
-        let other = root.join("ALFAIAAS-66750/x");
-        fs::create_dir_all(&other).unwrap();
-        let proj = d.path().join("proj");
-        let pd = proj.join(encode_project_name(&other));
-        write(
-            &pd,
-            "a.jsonl",
-            &session_line("a", &other, "2026-01-01T00:00:00Z"),
-        );
-        let mut idx = SessionIndex::default();
-        idx.refresh(&proj, &WorktreeRoot::new(root.clone()));
-        assert!(
-            idx.for_task("ALFAIAAS-6675", &WorktreeRoot::new(root.clone()))
-                .is_empty()
-        );
-        let roots = [root.clone()];
-        assert_eq!(link(&root.join("ALFAIAAS-6675"), &roots), None);
-        assert_eq!(link(Path::new("/elsewhere"), &roots), None);
     }
 
     #[test]
@@ -563,51 +471,6 @@ mod tests {
             Some("ALFAIAAS-1".to_string())
         );
         assert_eq!(root.task_key(Path::new("/elsewhere/K/repo")), None);
-    }
-
-    #[test]
-    fn for_task_groups_and_hides_deleted_worktrees() {
-        let d = tempfile::tempdir().unwrap();
-        let root = d.path().join("wt");
-        let (r1, r2, empty) = (
-            root.join("K-1/r1"),
-            root.join("K-1/r2"),
-            root.join("K-1/empty"),
-        );
-        let gone = root.join("K-1/gone");
-        for p in [&r1, &r2, &empty] {
-            fs::create_dir_all(p).unwrap();
-        }
-        let proj = d.path().join("proj");
-        let pd = proj.join(encode_project_name(&r1));
-        write(
-            &pd,
-            "a.jsonl",
-            &session_line("a", &r1, "2026-01-01T00:00:00Z"),
-        );
-        write(
-            &pd,
-            "b.jsonl",
-            &session_line("b", &r2, "2026-01-03T00:00:00Z"),
-        );
-        write(
-            &pd,
-            "c.jsonl",
-            &session_line("c", &r2.join("sub"), "2026-01-02T00:00:00Z"),
-        );
-        write(
-            &pd,
-            "d.jsonl",
-            &session_line("d", &gone, "2026-01-09T00:00:00Z"),
-        );
-        let mut idx = SessionIndex::default();
-        idx.refresh(&proj, &WorktreeRoot::new(root.clone()));
-        let g = idx.for_task("K-1", &WorktreeRoot::new(root.clone()));
-        let names: Vec<&str> = g.iter().map(|(r, _)| r.as_str()).collect();
-        assert_eq!(names, vec!["r2", "r1", "empty"]);
-        let ids: Vec<&str> = g[0].1.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, vec!["b", "c"]);
-        assert!(g[2].1.is_empty());
     }
 
     #[test]

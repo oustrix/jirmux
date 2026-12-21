@@ -47,7 +47,7 @@ export default memo(function TaskCard({
 });
 
 function plural(n: number): string {
-  return n === 1 ? "session" : "sessions";
+  return n === 1 ? "chat" : "chats";
 }
 
 function analysisDot(

@@ -7,8 +7,7 @@ use crate::chat::manager::ChatError;
 use crate::code_index::{self, CodeIndexStatus, IndexedProject};
 use crate::config::{self, Config, lock};
 use crate::jira::{Board, IssueDetails, JiraClient, JiraError, PlanIssue, Sprint, TaskContext};
-use crate::launch;
-use crate::sessions::{self, SessionIndex, SessionMeta, WorktreeRoot};
+use crate::sessions::{self, SessionIndex, WorktreeRoot};
 use crate::worktree::{self, Repo, WorktreePlan};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -184,46 +183,9 @@ pub struct CodeIndexProgress {
     pub error: Option<String>,
 }
 
-#[derive(Serialize, Debug, TS)]
-#[ts(export)]
-pub struct RepoSessions {
-    pub repo: String,
-    pub path: String,
-    pub sessions: Vec<SessionMeta>,
-}
-
 // ---- plain, Tauri-free logic ----
 
-/// cwd of a session, taken from the index only; the folder must still exist.
-fn resolve_resume(index: &SessionIndex, session_id: &str) -> Result<PathBuf, String> {
-    let meta = index
-        .find_session(session_id)
-        .ok_or_else(|| "Session not found".to_string())?;
-    if meta.cwd.is_dir() {
-        Ok(meta.cwd.clone())
-    } else {
-        Err("The session folder has been deleted".to_string())
-    }
-}
-
-fn task_sessions(index: &SessionIndex, key: &str, root: &WorktreeRoot) -> Vec<RepoSessions> {
-    index
-        .for_task(key, root)
-        .into_iter()
-        .map(|(repo, sessions)| RepoSessions {
-            path: root
-                .path
-                .join(key)
-                .join(&repo)
-                .to_string_lossy()
-                .into_owned(),
-            repo,
-            sessions,
-        })
-        .collect()
-}
-
-/// Session count and newest activity across all repos of each task.
+/// Chat count and newest activity of each task.
 fn session_summaries(
     index: &SessionIndex,
     keys: &[String],
@@ -364,17 +326,6 @@ pub(crate) fn safe_component(s: &str) -> Result<(), String> {
         return Err(format!("invalid name: {s}"));
     }
     Ok(())
-}
-
-fn existing_worktree(root: &Path, key: &str, repo: &str) -> Result<PathBuf, String> {
-    safe_component(key)?;
-    safe_component(repo)?;
-    let dir = root.join(key).join(repo);
-    if dir.is_dir() {
-        Ok(dir)
-    } else {
-        Err(format!("Worktree not found: {}", dir.display()))
-    }
 }
 
 fn jira_browse_url(jira_url: &str, key: &str) -> Result<String, CmdError> {
@@ -839,15 +790,6 @@ pub async fn get_issue_details(state: Shared<'_>, key: String) -> Result<IssueDe
 }
 
 #[tauri::command]
-pub async fn get_task_sessions(
-    state: Shared<'_>,
-    key: String,
-) -> Result<Vec<RepoSessions>, CmdError> {
-    let st = state.inner().clone();
-    blocking(move || Ok(task_sessions(&lock(&st.index), &key, &st.worktrees))).await
-}
-
-#[tauri::command]
 pub async fn get_session_summaries(
     state: Shared<'_>,
     keys: Vec<String>,
@@ -914,80 +856,6 @@ pub async fn plan_worktree(key: String, repo_path: String) -> Result<WorktreePla
             &repo_from_path(&repo_path)?,
             &key,
             &config::worktrees_root(),
-        )?)
-    })
-    .await
-}
-
-#[tauri::command]
-pub async fn create_worktree_and_start(
-    state: Shared<'_>,
-    key: String,
-    summary: String,
-    repo_path: String,
-    base: Option<String>,
-    expected_plan: WorktreePlan,
-) -> Result<String, CmdError> {
-    let st = state.inner().clone();
-    blocking(move || {
-        let repo = repo_from_path(&repo_path)?;
-        let plan = checked_plan(&repo, &key, &config::worktrees_root(), &expected_plan)?;
-        let path = worktree::create(&repo, &plan, base.as_deref())?;
-        start_claude(&st, &key, &summary, &path)?;
-        Ok(path.to_string_lossy().into_owned())
-    })
-    .await
-}
-
-#[tauri::command]
-pub async fn start_session(
-    state: Shared<'_>,
-    key: String,
-    summary: String,
-    repo: String,
-) -> Result<(), CmdError> {
-    let st = state.inner().clone();
-    blocking(move || {
-        let dir = existing_worktree(&config::worktrees_root(), &key, &repo)?;
-        Ok(start_claude(&st, &key, &summary, &dir)?)
-    })
-    .await
-}
-
-/// A new Claude Code session in `dir`, told about the task's analysis.
-fn start_claude(st: &AppState, key: &str, summary: &str, dir: &Path) -> Result<(), String> {
-    let id = uuid::Uuid::new_v4().to_string();
-    let env = lock(&st.config).agent_env.clone();
-    let note = crate::analysis::analysis_note(st.analysis.store(), key);
-    launch::launch(
-        key,
-        &launch::new_command(
-            dir,
-            &id,
-            &launch::session_name(key, summary),
-            &env,
-            note.as_deref(),
-        ),
-    )
-}
-
-#[tauri::command]
-pub async fn resume_session(
-    app: AppHandle,
-    state: Shared<'_>,
-    session_id: String,
-) -> Result<(), CmdError> {
-    let st = state.inner().clone();
-    blocking(move || {
-        refresh_index(&app, &st);
-        let cwd = resolve_resume(&lock(&st.index), &session_id)?;
-        let key = WorktreeRoot::new(config::worktrees_root())
-            .task_key(&cwd)
-            .ok_or_else(|| "The session is not linked to a task".to_string())?;
-        let env = lock(&st.config).agent_env.clone();
-        Ok(launch::launch(
-            &key,
-            &launch::resume_command(&cwd, &session_id, &env, &[]),
         )?)
     })
     .await
@@ -1301,35 +1169,6 @@ mod tests {
         assert_eq!(
             jira_browse_url(" ", "K-1").unwrap_err().code,
             "not_configured"
-        );
-    }
-
-    #[test]
-    fn resume_uses_indexed_cwd() {
-        let t = tempfile::tempdir().unwrap();
-        let wt = t.path().join("worktrees/K-1/r");
-        fs::create_dir_all(&wt).unwrap();
-        let proj = t
-            .path()
-            .join("projects")
-            .join(sessions::encode_project_name(&wt));
-        fs::create_dir_all(&proj).unwrap();
-        let line = format!(
-            r#"{{"type":"user","sessionId":"id","cwd":"{}","timestamp":"2026-01-01T10:00:00.000Z","message":{{"content":"hi"}}}}"#,
-            wt.display()
-        );
-        fs::write(proj.join("id.jsonl"), line + "\n").unwrap();
-        let mut idx = SessionIndex::default();
-        idx.refresh(
-            &t.path().join("projects"),
-            &WorktreeRoot::new(t.path().join("worktrees")),
-        );
-        assert_eq!(resolve_resume(&idx, "id").unwrap(), wt);
-        assert!(resolve_resume(&idx, "nope").is_err());
-        fs::remove_dir_all(&wt).unwrap();
-        assert_eq!(
-            resolve_resume(&idx, "id").unwrap_err(),
-            "The session folder has been deleted"
         );
     }
 

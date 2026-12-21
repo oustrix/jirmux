@@ -179,7 +179,7 @@ export default function App() {
                   <TaskView
                     key={selected.key}
                     issue={selected}
-                    sessionCount={summaries[selected.key]?.count ?? 0}
+                    chatCount={summaries[selected.key]?.count ?? 0}
                     boardError={boardError}
                     onBack={closeTask}
                   />

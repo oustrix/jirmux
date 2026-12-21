@@ -27,11 +27,8 @@ and draws the conversation itself.
 - Not a chat with a terminal next to it: two interfaces to maintain, and review
   comments would not reach the chat.
 
-Tried by hand on Claude Code 2.1.353: messages over stdin, partial output,
-permission requests and `AskUserQuestion` answered by the host
-(`--permission-prompt-tool stdio`), `--resume` of such a session.
-Not tried yet: plan approval, interrupting a turn, switching the permission mode
-in a running chat, slash commands, resuming a session started in Rex.
+Everything stage 1 needs from the protocol was tried by hand, see
+[Findings](#findings).
 
 Principles:
 
@@ -87,8 +84,8 @@ A task can be discussed and developed in a chat inside jirmux.
 - [ ] The agent keeps working when the user goes to the board or another task
 - [ ] Quitting while an agent works asks for confirmation; an interrupted chat
       can be continued
-- [ ] A warning when the session is still open elsewhere (Rex), so its history
-      does not fork
+- [ ] A session that is still open elsewhere (Rex) is marked as such; continuing it
+      asks for confirmation first
 - [ ] Clear errors: `claude` not found, not logged in, usage limit, process died
 - [ ] "Open in Rex" on every session
 
@@ -142,7 +139,7 @@ The code is reviewed in jirmux; revdiff is not needed.
 
 - [ ] A Diff tab in the task, per repository
 - [ ] What to compare: the whole branch against its base, uncommitted changes,
-      a single commit
+      a single commit; the base is found automatically and can be changed
 - [ ] File list, syntax highlighting, unified and side-by-side views
 - [ ] New, deleted, renamed, binary and very large files are handled
 - [ ] Comments on lines and ranges; they are collected and sent to a chat as one
@@ -166,7 +163,7 @@ The last steps happen in jirmux, and Rex is no longer a requirement.
 
 - [ ] Branch state per repository: commits to push, uncommitted changes
 - [ ] Push only by the user's click, never by the agent; never a force push
-- [ ] Push errors are readable: authentication, VPN, rejected by the remote
+- [ ] Push errors are readable: SSH key not loaded, VPN, rejected by the remote
 - [ ] The agent opens the pull request through the Bitbucket MCP server; its link
       is shown in the task
 - [ ] Remove the Rex launch code, "Open in Rex" and the Rex requirement from the
@@ -180,17 +177,84 @@ Done when: a task gets from the board to a pull request with Rex not installed.
 
 - Stage 1: launching is no longer only through `rex run`; the chat is a second,
   writing way to run `claude`, separate from the read-only analysis
-- Stage 3: more read-only git commands in production code (`diff`, `log`,
-  `status`)
+- Stage 3: "the branch is named exactly `<KEY>`" is not true in practice, see
+  [Findings](#findings); more read-only git commands in production code (`diff`, `log`,
+  `status`, `reflog`, `merge-base`)
 - Stage 4: `git push`, only on the user's click
+
+## Findings
+
+Checked on 2026-12-21 with Claude Code 2.1.353 and the Haiku model, in throwaway
+sessions. The protocol is not documented as stable: recheck after Claude Code
+updates.
+
+### Chat protocol
+
+`claude -p --input-format stream-json --output-format stream-json --verbose
+--permission-prompt-tool stdio`; requests in both directions are
+`control_request` / `control_response`.
+
+- One process serves many turns. A message sent during a turn waits and runs as
+  its own turn.
+- `interrupt` stops a running command at once; the turn ends with
+  `error_during_execution`, and the same process takes the next message.
+- `set_permission_mode` works between turns (`acceptEdits` and `auto` tried).
+- `AskUserQuestion` and `ExitPlanMode` arrive as permission requests
+  (`can_use_tool`). Answers to questions go into `updatedInput.answers`.
+- Comments on a plan must be worded as the user's words. A bare text in the
+  denial was taken for a tool error and ignored. Both of these worked: the
+  wording "The user doesn't want to proceed with this tool use. … the user
+  said:", and a denial with `interrupt` followed by an ordinary message.
+- "Allow for this session" is `updatedPermissions`. The suggested rules default
+  to `localSettings`, which is a file in the worktree: send them with the
+  destination `session`. Apply only the `addRules` ones: the same list also
+  suggests switching the whole chat to `acceptEdits`.
+- `initialize` returns the commands and skills for completion after `/`. A
+  project command and `/context` ran as ordinary messages. Commands that only
+  make sense in a terminal (`/color`, `/focus`) are in the list too and need
+  filtering.
+
+### Sessions open elsewhere (stage 1)
+
+- `claude agents --json` lists live sessions with `pid`, `sessionId`, `cwd` and
+  `status` (`idle`, `busy`), those in Rex included. A session leaves the list
+  when its process ends. jirmux tells its own processes apart by pid.
+- A session started in a terminal resumes in the background with its context.
+- Claude Code does not object when the session is still open in the terminal, so
+  the warning has to come from jirmux.
+
+### Hooks (stage 1)
+
+- The user's hooks, skills and plugins load in a background process; every hook
+  that ran exited with 0.
+- The Rex and agterm hooks do nothing outside their terminal. jirmux must remove
+  `REX_*`, `AGTERM_*` and `CLAUDE*` session variables from the environment of a
+  chat, or a jirmux started from a terminal would report to that terminal.
+
+### Base branch (stage 3)
+
+- The first reflog entry of the branch names it ("Created from origin/test") and
+  survives renaming the branch. It was there in all 9 current worktrees.
+- Order: reflog, then origin's HEAD, then `master` or `main`; the diff starts at
+  the merge base. The user can pick another base.
+- 6 of the 9 worktrees are not on a branch named `<KEY>`: they are on
+  `feature/<KEY>` or `feature/<KEY>-master`. A task can also hold two worktrees
+  of one repository with different bases. Stages 3 and 4 must read the actual
+  branch and never derive it from the task key or the folder name.
+
+### Push from the app (stage 4)
+
+- The remotes use SSH. The key is in the system `ssh-agent`, whose socket apps
+  started from Finder get too, so no credentials need to be stored.
+- The key's file name is not a default one and `~/.ssh/config` does not mention
+  the corporate host. If the agent loses the key, push fails until it is added
+  again; jirmux must say so instead of hanging on a prompt (`BatchMode=yes`,
+  `GIT_TERMINAL_PROMPT=0`).
 
 ## Open questions
 
-- Stage 1: how to detect that a session is still open in Rex
-- Stage 1: how the user's hooks and status notifications, written for a terminal,
-  behave in a background process
-- Stage 3: the base branch of a worktree that was created earlier or by hand
-- Stage 4: whether `git push` started from Finder can use the user's credentials
+- Stage 4: a real push from an environment like Finder's was not tried, only the
+  key and the agent were checked
 
 ## Not planned
 

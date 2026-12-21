@@ -23,7 +23,7 @@ use super::context::{self, History};
 use super::prompt::{self, Selection};
 use super::render;
 use super::schedule::{self, Seen};
-use super::store::{AnalysisState, RepoMeta, Stage, Status, Store};
+use super::store::{AnalysisState, Stage, Status, Store};
 use crate::code_index::IndexedProject;
 use crate::commands::safe_component;
 use crate::config::{self, Config, lock};
@@ -566,6 +566,12 @@ impl Runner {
             .collect()
     }
 
+    /// The stored state alone, without rendering the result.
+    pub fn state(&self, key: &str) -> Result<Option<AnalysisState>, String> {
+        safe_component(key)?;
+        Ok(self.store.load(key))
+    }
+
     pub fn view(&self, key: &str, cfg: &Config) -> Result<AnalysisView, String> {
         safe_component(key)?;
         let queue_position = queue_pos(&lock(&self.inner).queue, key).map(|i| i as u32);
@@ -689,10 +695,7 @@ impl Runner {
             .iter()
             .filter_map(|(name, why)| {
                 let r = repos.iter().find(|r| r.name == *name)?;
-                Some(RepoMeta {
-                    why: Some(why.trim().to_string()).filter(|w| !w.is_empty()),
-                    ..context::repo_meta(r, &index)
-                })
+                Some(context::repo_meta(r, &index, why))
             })
             .collect();
         self.set_stage(env, st, Stage::Deep);

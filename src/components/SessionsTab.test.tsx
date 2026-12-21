@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -18,7 +19,8 @@ const api = vi.hoisted(() => ({
   resumeSession: vi.fn(),
   openInJira: vi.fn(),
   onSessionsChanged: vi.fn(),
-  getAnalysis: vi.fn(),
+  getAnalysisState: vi.fn(),
+  onAnalysisProgress: vi.fn(),
 }));
 vi.mock("../api", () => api);
 
@@ -48,7 +50,8 @@ beforeEach(() => {
   api.listRepos.mockResolvedValue([repo]);
   api.planWorktree.mockResolvedValue(planned);
   api.onSessionsChanged.mockResolvedValue(() => {});
-  api.getAnalysis.mockResolvedValue({ state: null });
+  api.getAnalysisState.mockResolvedValue(null);
+  api.onAnalysisProgress.mockResolvedValue(() => {});
   localStorage.clear();
 });
 afterEach(cleanup);
@@ -149,23 +152,58 @@ describe("SessionsTab Escape", () => {
 
 describe("SessionsTab analysis suggestions", () => {
   it("suggests the analysis's repositories, outdated or not", async () => {
-    api.getAnalysis.mockResolvedValue({
-      state: {
-        outdated: true,
-        repos: [{ name: "repo", why: "the client lives here" }],
-      },
+    api.getAnalysisState.mockResolvedValue({
+      outdated: true,
+      repos: [{ name: "repo", why: "the client lives here" }],
     });
     render(<SessionsTab issue={issue} />);
     await screen.findByText("the client lives here");
     expect(screen.getByText("Suggested by analysis · outdated")).toBeTruthy();
-    expect(api.getAnalysis).toHaveBeenCalledWith("A-1");
+    expect(api.getAnalysisState).toHaveBeenCalledWith("A-1");
   });
 
   it("keeps the plain picker when the analysis cannot be read", async () => {
-    api.getAnalysis.mockRejectedValue({ code: "error", message: "nope" });
+    api.getAnalysisState.mockRejectedValue({ code: "error", message: "nope" });
     render(<SessionsTab issue={issue} />);
     await screen.findByRole("button", { name: "repo" });
     expect(screen.queryByText(/Suggested by analysis/)).toBeNull();
     expect(screen.queryByText("nope")).toBeNull();
+  });
+
+  it("picks up an analysis that finishes while the tab is open", async () => {
+    let emit: (s: unknown) => void = () => {};
+    api.onAnalysisProgress.mockImplementation(async (cb) => {
+      emit = cb;
+      return () => {};
+    });
+    render(<SessionsTab issue={issue} />);
+    await screen.findByRole("button", { name: "repo" });
+    act(() =>
+      emit({
+        key: "A-1",
+        outdated: false,
+        repos: [{ name: "repo", why: "fresh reason" }],
+      }),
+    );
+    await screen.findByText("fresh reason");
+    expect(screen.getByText("Suggested by analysis")).toBeTruthy();
+  });
+
+  it("ignores progress of another task", async () => {
+    let emit: (s: unknown) => void = () => {};
+    api.onAnalysisProgress.mockImplementation(async (cb) => {
+      emit = cb;
+      return () => {};
+    });
+    render(<SessionsTab issue={issue} />);
+    await screen.findByRole("button", { name: "repo" });
+    act(() =>
+      emit({
+        key: "B-2",
+        outdated: false,
+        repos: [{ name: "repo", why: "x" }],
+      }),
+    );
+    expect(screen.queryByText(/Suggested by analysis/)).toBeNull();
   });
 });

@@ -199,11 +199,7 @@ pub fn deep_prompt(
         repo_root.display()
     );
     for m in metas {
-        let why = sel
-            .repos
-            .iter()
-            .find(|(n, _)| *n == m.name)
-            .map_or("", |(_, w)| w.as_str());
+        let why = m.why.as_deref().unwrap_or("");
         let _ = writeln!(
             s,
             "- {} (path {}): checked out {} at {}{}",
@@ -436,11 +432,14 @@ mod tests {
     #[test]
     fn deep_prompt_contains_template_sections_in_order() {
         let sel = Selection {
-            repos: vec![("a".into(), "owns the client".into())],
+            repos: vec![("a".into(), String::new())],
             search_terms: vec!["RetryPolicy".into()],
             notes: "see the http package".into(),
         };
-        let metas = [meta("a", "feature/X", Some("master"))];
+        let metas = [RepoMeta {
+            why: Some("owns the client".into()),
+            ..meta("a", "feature/X", Some("master"))
+        }];
         let p = deep_prompt(&ctx(), &metas, Path::new("/r"), &sel);
         let tmpl = &p[p.find("## Template").unwrap()..];
         let mut at = 0;

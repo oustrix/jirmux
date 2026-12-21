@@ -71,7 +71,8 @@ pub fn index_project<'a>(repo: &Repo, index: &'a Index) -> Option<&'a IndexedPro
 }
 
 /// The repository as it is checked out now, with its index project.
-pub fn repo_meta(repo: &Repo, index: &Index) -> RepoMeta {
+/// `why`: the selection step's reason (already trimmed); empty means none.
+pub fn repo_meta(repo: &Repo, index: &Index, why: &str) -> RepoMeta {
     let (branch, head) = worktree::head_info(&repo.path);
     let project = index_project(repo, index);
     RepoMeta {
@@ -82,7 +83,7 @@ pub fn repo_meta(repo: &Repo, index: &Index) -> RepoMeta {
         indexed: project.is_some(),
         index_project: project.map(|p| p.name.clone()),
         indexed_branch: project.and_then(|p| p.branch.clone()),
-        why: None,
+        why: Some(why.to_string()).filter(|w| !w.is_empty()),
     }
 }
 
@@ -143,14 +144,14 @@ mod tests {
             root_path: a.path.clone(),
             branch: Some("feature/X".into()),
         }]);
-        let ma = repo_meta(&a, &index);
+        let ma = repo_meta(&a, &index, "");
         assert_eq!(ma.branch, "master");
         assert_eq!(ma.head.len(), 40);
         assert_eq!(ma.default_branch.as_deref(), Some("master"));
         assert!(ma.indexed);
         assert_eq!(ma.index_project.as_deref(), Some("tmp-a"));
         assert_eq!(ma.indexed_branch.as_deref(), Some("feature/X"));
-        let mb = repo_meta(&b, &index);
+        let mb = repo_meta(&b, &index, "");
         assert!(!mb.indexed);
         assert_eq!(mb.index_project, None);
         assert_eq!(mb.indexed_branch, None);

@@ -1,4 +1,4 @@
-import type { Repo } from "./api";
+import type { Repo, RepoMeta } from "./api";
 
 const KEY = "jirmux.recentRepos";
 const MAX = 10;
@@ -42,12 +42,9 @@ export function sortRepos(
     });
 }
 
-export interface Suggestion {
-  name: string;
-  why: string | null;
-}
+export type Suggestion = Pick<RepoMeta, "name" | "why">;
 
-export type SuggestedRepo = Repo & { why: string | null };
+type SuggestedRepo = Repo & Pick<RepoMeta, "why">;
 
 // Pulls the suggested repos out of `sorted`, in suggestion order; a suggestion
 // naming a repo not in `sorted` (gone, excluded or filtered out) is dropped.
@@ -56,11 +53,12 @@ export function splitSuggested(
   suggestions: Suggestion[],
 ): { suggested: SuggestedRepo[]; rest: Repo[] } {
   const suggested: SuggestedRepo[] = [];
+  const taken = new Set<string>();
   for (const s of suggestions) {
     const r = sorted.find((x) => x.name === s.name);
-    if (r && !suggested.some((x) => x.path === r.path))
-      suggested.push({ ...r, why: s.why });
+    if (!r || taken.has(r.path)) continue;
+    taken.add(r.path);
+    suggested.push({ ...r, why: s.why });
   }
-  const taken = new Set(suggested.map((x) => x.path));
   return { suggested, rest: sorted.filter((r) => !taken.has(r.path)) };
 }

@@ -97,9 +97,7 @@ export default function RepoPicker({
       {shown.suggested.length > 0 && (
         <>
           <div className="repo-section muted">
-            {outdated
-              ? "Suggested by analysis · outdated"
-              : "Suggested by analysis"}
+            Suggested by analysis{outdated && " · outdated"}
           </div>
           <ul className="repo-list suggested">
             {shown.suggested.map((r) => item(r, r.why))}

@@ -25,6 +25,7 @@ export type { EnvVar } from "./bindings/EnvVar";
 export type { Issue } from "./bindings/Issue";
 export type { IssueDetails } from "./bindings/IssueDetails";
 export type { Repo } from "./bindings/Repo";
+export type { RepoMeta } from "./bindings/RepoMeta";
 export type { RepoSessions } from "./bindings/RepoSessions";
 export type { SessionMeta } from "./bindings/SessionMeta";
 export type { SessionSummary } from "./bindings/SessionSummary";
@@ -125,6 +126,9 @@ export const onCodeIndexProgress = (
 
 export const getAnalysisStates = (keys: string[]) =>
   call<Record<string, AnalysisSummary>>("get_analysis_states", { keys });
+
+export const getAnalysisState = (key: string) =>
+  call<AnalysisState | null>("get_analysis_state", { key });
 
 export const getAnalysis = (key: string) =>
   call<AnalysisView>("get_analysis", { key });

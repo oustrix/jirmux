@@ -717,6 +717,15 @@ pub async fn get_analysis_states(
 }
 
 #[tauri::command]
+pub async fn get_analysis_state(
+    state: Shared<'_>,
+    key: String,
+) -> Result<Option<AnalysisState>, CmdError> {
+    let st = state.inner().clone();
+    blocking(move || Ok(st.analysis.state(&key)?)).await
+}
+
+#[tauri::command]
 pub async fn get_analysis(state: Shared<'_>, key: String) -> Result<AnalysisView, CmdError> {
     let st = state.inner().clone();
     blocking(move || {

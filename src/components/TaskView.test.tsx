@@ -21,6 +21,7 @@ const api = vi.hoisted(() => ({
   openInJira: vi.fn(),
   onSessionsChanged: vi.fn(),
   getAnalysis: vi.fn(),
+  getAnalysisState: vi.fn(),
   onAnalysisProgress: vi.fn(),
   onAnalysisQueue: vi.fn(),
 }));
@@ -61,7 +62,8 @@ beforeEach(() => {
     branch: "A-1",
   });
   api.onSessionsChanged.mockResolvedValue(() => {});
-  api.getAnalysis.mockResolvedValue({ state: null });
+  api.getAnalysisState.mockResolvedValue(null);
+  api.onAnalysisProgress.mockResolvedValue(() => {});
   localStorage.clear();
 });
 afterEach(cleanup);

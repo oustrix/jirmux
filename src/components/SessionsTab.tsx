@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   type AnalysisState,
   createWorktreeAndStart,
@@ -93,8 +100,9 @@ export default function SessionsTab({ issue }: Props) {
 
   // Escape closes an open dialog here; otherwise it is left to TaskView
   // (go back to the board). Capture phase: runs before TaskView's listener
-  // however often either one re-subscribes.
-  useEffect(() => {
+  // however often either one re-subscribes. Layout effect: a passive one runs
+  // after the dialog is on screen, and an Escape in between would miss it.
+  useLayoutEffect(() => {
     const h = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
       if (pending) setPending(null);

@@ -140,6 +140,22 @@ describe("SessionsTab Escape", () => {
     );
   });
 
+  it("handles the key as soon as the confirmation is on screen", async () => {
+    render(<SessionsTab issue={issue} />);
+    const repoButton = await screen.findByRole("button", { name: "repo" });
+    // The observer runs right after React's commit, before passive effects.
+    const consumed = new Promise<boolean>((resolve) => {
+      const seen = new MutationObserver(() => {
+        if (!document.querySelector(".confirm")) return;
+        seen.disconnect();
+        resolve(esc().defaultPrevented);
+      });
+      seen.observe(document.body, { childList: true, subtree: true });
+    });
+    fireEvent.click(repoButton);
+    expect(await consumed).toBe(true);
+  });
+
   it("leaves the key alone without open dialogs", async () => {
     api.getTaskSessions.mockResolvedValue([
       { repo: "repo", path: "/wt/A-1/repo", sessions: [] },

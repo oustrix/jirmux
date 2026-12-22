@@ -157,6 +157,12 @@ function RepoDiff({ taskKey, repo, visible, children }: RepoProps) {
     .flatMap((f) => f.files);
   const file = shown.find((f) => f.path === picked) ?? shown[0];
 
+  // What is being read stays open when a file that sorts before it appears.
+  const opened = file?.path;
+  useEffect(() => {
+    if (opened !== undefined && opened !== picked) setPicked(opened);
+  }, [opened, picked, setPicked]);
+
   const step = (by: 1 | -1) => {
     const next = shown[file ? shown.indexOf(file) + by : 0];
     if (next) setPicked(next.path);
@@ -232,6 +238,11 @@ function RepoDiff({ taskKey, repo, visible, children }: RepoProps) {
       )}
       {!changes && poll.error && <ErrorBanner message={poll.error.message} />}
       {!changes && !poll.error && <div className="review-note">Loading…</div>}
+      {changes?.cut && (
+        <div className="review-note">
+          Too many files: only the first {changes.files.length} are listed
+        </div>
+      )}
       {changes?.files.length === 0 && (
         <div className="review-note">No changes</div>
       )}
@@ -422,6 +433,7 @@ function OpenFile(p: OpenProps) {
   const [data, setData] = useState<FileDiff | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
   const wait = isLarge(file) && !agreed;
+  const [attempt, setAttempt] = useState(0);
 
   // The list is polled; the file is read again only when one of these changes.
   const version = [changes.from, changes.to, file.stamp, file.status].join();
@@ -429,6 +441,7 @@ function OpenFile(p: OpenProps) {
   useEffect(() => {
     if (wait) return;
     let current = true;
+    let again: ReturnType<typeof setTimeout>;
     getFileDiff(taskKey, dir, changes, file).then(
       (d) => {
         if (!current) return;
@@ -438,12 +451,17 @@ function OpenFile(p: OpenProps) {
         );
         setError(null);
       },
-      (e) => current && setError(toApiError(e)),
+      (e) => {
+        if (!current) return;
+        setError(toApiError(e));
+        again = setTimeout(() => setAttempt((n) => n + 1), POLL_MS);
+      },
     );
     return () => {
       current = false;
+      clearTimeout(again);
     };
-  }, [taskKey, dir, version, wait]);
+  }, [taskKey, dir, version, wait, attempt]);
 
   const lines = data?.diff.hunks.reduce((n, h) => n + h.lines.length, 0) ?? 0;
   const long = lines > LONG_FILE;

@@ -6,6 +6,7 @@ import {
   countChanges,
   diffLines,
   foldLines,
+  followLine,
   isGap,
   type Line,
   pairLines,
@@ -78,6 +79,32 @@ describe("foldLines", () => {
     ]);
     // The input is not touched.
     expect(lines[0]).toEqual({ gap: 10 });
+  });
+});
+
+describe("what is left out", () => {
+  it("does not count a note, nor lines of a file that is gone", () => {
+    const end = "\\ No newline at end of file";
+    const noted = diffLines(diff([1, 1, ["+a", " b", " c", end]]));
+    expect(foldLines(noted, 1).map(show)).toEqual([":1:a", "1:2:b", "~1"]);
+    expect(foldLines(noted, 2).map(show)).toHaveLength(3);
+    const link = diffLines(diff([1, 0, ["-a", "-b"]], [0, 1, ["+to"]]));
+    expect(link.map(show)).toEqual(["1::a", "2::b", ":1:to"]);
+  });
+});
+
+describe("followLine", () => {
+  const of = (...lines: string[]) => diffLines(diff([1, 1, lines]));
+  const old = of(" a", " }", " b", "+c", " }", " d");
+  it("finds the line again after edits above, below and on both sides", () => {
+    expect(followLine(old, of("+n", "+m", ...[" a", " }", " b"]), 2)).toBe(4);
+    const both = of("+n", " a", " }", " b", "+c", " }", "+x", " d");
+    expect(followLine(old, both, 4)).toBe(5);
+    expect(followLine(old, both, 1)).toBe(2);
+    expect(followLine(old, old, 4)).toBe(4);
+  });
+  it("stays near when the line itself is gone", () => {
+    expect(followLine(old, of(" a", " }", " b"), 3)).toBe(2);
   });
 });
 

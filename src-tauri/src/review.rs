@@ -107,7 +107,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
     let mut cmd = Command::new("git");
     cmd.env("PATH", config::augmented_path())
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(["--literal-pathspecs", "-C"])
+        .arg("-C")
         .arg(repo)
         // The user's settings must neither write the index nor start programs.
         .args(["-c", "diff.autoRefreshIndex=false"])
@@ -146,6 +146,11 @@ const DIFF: [&str; 7] = [
     "--submodule=short",
     "-M",
 ];
+
+/// A path, whatever characters it has, as git's pathspec.
+fn literal(path: &str) -> String {
+    format!(":(literal){path}")
+}
 
 fn is_object(id: &str) -> bool {
     (40..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())
@@ -194,6 +199,7 @@ fn find_base(repo: &Path, branch: &str, all: &Branches) -> Option<String> {
         &[
             "reflog",
             "show",
+            "--no-show-signature",
             "--format=%gs",
             &format!("refs/heads/{branch}"),
             "--",
@@ -206,6 +212,17 @@ fn find_base(repo: &Path, branch: &str, all: &Branches) -> Option<String> {
     made_from
         .filter(|n| fits(n))
         .or_else(|| worktree::default_branch_of(repo, fits))
+}
+
+/// The branch a stopped rebase will come back to; HEAD is detached until then.
+fn rebased_branch(repo: &Path) -> Option<String> {
+    ["rebase-merge/head-name", "rebase-apply/head-name"]
+        .into_iter()
+        .find_map(|name| {
+            let path = line(repo, &["rev-parse", "--git-path", name])?;
+            let head = fs::read_to_string(repo.join(path)).ok()?;
+            head.trim().strip_prefix("refs/heads/").map(String::from)
+        })
 }
 
 /// Where the branch left `base`. Of the local and the `origin` branch the
@@ -258,7 +275,7 @@ fn commits_since(repo: &Path, from: &str) -> Vec<CommitInfo> {
 }
 
 /// Output of `diff --raw --numstat -z`: every raw record, then the counts.
-fn parse_files(out: &[u8]) -> Vec<ChangedFile> {
+fn parse_files(out: &[u8], unmerged: &HashSet<String>) -> Vec<ChangedFile> {
     let mut files: Vec<ChangedFile> = Vec::new();
     let mut fields = out
         .split(|b| *b == 0)
@@ -311,8 +328,19 @@ fn parse_files(out: &[u8]) -> Vec<ChangedFile> {
         }
     }
     // Without counts only the file's time differs: the index, which is not
-    // refreshed here, does not know that the content is the same.
-    files.retain(|f| f.status != FileStatus::Modified || f.binary || f.added.is_some());
+    // refreshed here, does not know that the content is the same. A conflict
+    // may have none either: changed here and deleted there.
+    files.retain(|f| {
+        f.status != FileStatus::Modified
+            || f.binary
+            || f.added.is_some()
+            || unmerged.contains(&f.path)
+    });
+    for f in files.iter_mut().filter(|f| unmerged.contains(&f.path)) {
+        f.status = FileStatus::Conflict;
+        f.added = f.added.or(Some(0));
+        f.removed = f.removed.or(Some(0));
+    }
     files
 }
 
@@ -331,7 +359,8 @@ fn unmerged(repo: &Path) -> Result<HashSet<String>, String> {
 /// Files git does not know and does not ignore, within `path` if given.
 fn untracked(repo: &Path, path: Option<&str>) -> Result<Vec<String>, String> {
     let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
-    args.extend(path);
+    let only = path.map(literal);
+    args.extend(only.as_deref());
     Ok(stdout(repo, &args)?
         .split(|b| *b == 0)
         .map(|p| String::from_utf8_lossy(p).into_owned())
@@ -359,6 +388,13 @@ fn new_content(path: &Path, max: u64) -> Option<Vec<u8>> {
 
 fn is_binary(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(BINARY_PROBE)].contains(&0)
+}
+
+/// Code of dependencies, which the UI folds away.
+fn is_foreign(path: &str) -> bool {
+    Path::new(path)
+        .parent()
+        .is_some_and(|dir| dir.iter().any(|p| p == "vendor" || p == "node_modules"))
 }
 
 fn new_file(repo: &Path, path: String) -> ChangedFile {
@@ -401,7 +437,12 @@ fn stamp(path: &Path) -> String {
 /// base branch; one that is gone is ignored.
 pub fn changes(repo: &Path, scope: &Scope, base: Option<&str>) -> Result<Changes, String> {
     let all = Branches::read(repo);
-    let (branch, head) = worktree::head_info(repo);
+    let (mut branch, head) = worktree::head_info(repo);
+    if branch == "detached"
+        && let Some(rebased) = rebased_branch(repo)
+    {
+        branch = rebased;
+    }
     let head = Some(head).filter(|h| !h.is_empty());
     let base = base
         .filter(|b| *b != branch && all.has(b))
@@ -448,20 +489,21 @@ pub fn changes(repo: &Path, scope: &Scope, base: Option<&str>) -> Result<Changes
             unmerged.join().expect("does not panic"),
         )
     });
-    let mut files = parse_files(&diff?);
     let mut new = new?.unwrap_or_default();
-    let unmerged = unmerged?.unwrap_or_default();
+    let mut files = parse_files(&diff?, &unmerged?.unwrap_or_default());
     if on_disk {
         // Taken out of the index but still on disk: it is there, not deleted.
         let there: HashSet<&String> = new.iter().collect();
         files.retain(|f| !there.contains(&f.path));
-        for f in files.iter_mut().filter(|f| unmerged.contains(&f.path)) {
-            f.status = FileStatus::Conflict;
-        }
     }
     let cut = files.len() + new.len() > FILES_MAX;
-    files.truncate(FILES_MAX);
-    new.truncate(FILES_MAX - files.len());
+    if cut {
+        // The task's own files must not give way to somebody else's.
+        files.sort_by_key(|f| is_foreign(&f.path));
+        new.sort_by_key(|p| is_foreign(p));
+        new.truncate(FILES_MAX / 2);
+        files.truncate(FILES_MAX - new.len());
+    }
     files.extend(new.into_iter().map(|p| new_file(repo, p)));
     if on_disk {
         for f in &mut files {
@@ -501,11 +543,13 @@ fn hunk_header(line: &str) -> Option<((u32, u32), (u32, u32))> {
     Some((range(old)?, range(rest.split_once(" @@")?.0)?))
 }
 
+/// The lines of a patch; when a part of it is a rename, only of that part.
 fn parse_patch(out: &str) -> FileDiff {
     let mut result = FileDiff::default();
     // Lines the current hunk still has: only so many are its own, whatever
     // they look like.
     let (mut old_left, mut new_left) = (0, 0);
+    let mut renamed = false;
     for line in out.split_terminator('\n') {
         if old_left > 0 || new_left > 0 || line.starts_with('\\') {
             let Some(h) = result.diff.hunks.last_mut() else {
@@ -530,6 +574,11 @@ fn parse_patch(out: &str) -> FileDiff {
             });
         } else if line.starts_with("Binary files ") {
             result.binary = true;
+        } else if line.starts_with("rename from ") {
+            result = FileDiff::default();
+            renamed = true;
+        } else if renamed && line.starts_with("diff --git ") {
+            break;
         }
     }
     result
@@ -562,13 +611,18 @@ pub fn file_diff(
             binary: false,
         });
     }
+    // A path is also everything under a folder of that name, which is there
+    // when a file became a folder. A renamed file may itself have gone there.
+    let paths = match old_path {
+        Some(old) => [literal(old), literal(path)],
+        None => [literal(path), format!(":(exclude,literal){path}/")],
+    };
     let patch = |context: &str| {
         let mut args = DIFF.to_vec();
         args.extend(["--patch", context, from]);
         args.extend(to);
         args.push("--");
-        args.extend(old_path);
-        args.push(path);
+        args.extend(paths.iter().map(String::as_str));
         stdout(repo, &args)
     };
     let mut out = patch("--unified=1000000")?;
@@ -809,20 +863,7 @@ mod tests {
         write(d, "a.go", "theirs\n");
         commit(d, "theirs");
         run(d, &["checkout", "-q", "K-1"]);
-        let merge = Command::new("git")
-            .arg("-C")
-            .arg(d)
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "merge",
-                "master",
-            ])
-            .output()
-            .unwrap();
-        assert!(!merge.status.success());
+        try_merge(d, "merge", "master");
         let c = changes(d, &Scope::Uncommitted, None).unwrap();
         assert_eq!(paths(&c), ["a.go"]);
         assert_eq!(c.files[0].status, FileStatus::Conflict);
@@ -831,6 +872,101 @@ mod tests {
                 .iter()
                 .any(|l| l.starts_with("+<<<<<<<"))
         );
+    }
+
+    fn try_merge(d: &Path, verb: &str, other: &str) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(d)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args([verb, other])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+    }
+
+    #[test]
+    fn a_conflict_with_a_deletion_is_listed() {
+        let t = fixture();
+        let d = t.path();
+        write(d, "a.go", "ours\n");
+        run(d, &["rm", "-q", "gone.go"]);
+        commit(d, "ours");
+        run(d, &["checkout", "-q", "master"]);
+        run(d, &["rm", "-q", "a.go"]);
+        write(d, "gone.go", "theirs\n");
+        commit(d, "theirs");
+        run(d, &["checkout", "-q", "K-1"]);
+        try_merge(d, "merge", "master");
+        let c = changes(d, &Scope::Uncommitted, None).unwrap();
+        assert_eq!(paths(&c), ["a.go", "gone.go"]);
+        assert!(c.files.iter().all(|f| f.status == FileStatus::Conflict));
+        assert_eq!(c.files[0].added, Some(0));
+        assert_eq!(lines(d, &c, "gone.go"), ["+theirs"]);
+    }
+
+    #[test]
+    fn a_stopped_rebase_keeps_the_branch_and_its_base() {
+        let t = fixture();
+        let d = t.path();
+        run(d, &["checkout", "-q", "-b", "test", "master"]);
+        write(d, "t.go", "t\n");
+        commit(d, "on test");
+        run(d, &["checkout", "-q", "-b", "K-2", "refs/heads/test"]);
+        write(d, "a.go", "mine\n");
+        commit(d, "mine");
+        run(d, &["checkout", "-q", "test"]);
+        write(d, "a.go", "foreign\n");
+        commit(d, "more on test");
+        run(d, &["checkout", "-q", "K-2"]);
+        try_merge(d, "rebase", "test");
+        let c = whole(d);
+        assert_eq!(
+            (c.branch.as_str(), c.base.as_deref()),
+            ("K-2", Some("test"))
+        );
+        assert!(!c.bases.contains(&"K-2".to_string()));
+        assert_eq!(paths(&c), ["a.go"]);
+        assert!(c.commits.is_empty());
+    }
+
+    #[test]
+    fn a_file_that_became_a_folder_shows_only_its_own_lines() {
+        let t = fixture();
+        let d = t.path();
+        run(d, &["rm", "-q", "a.go", "gone.go"]);
+        write(d, "a.go/x.go", "x1\n");
+        write(d, "a.go/y.go", "y1\n");
+        // And a file that moved into a folder of its own name.
+        run(d, &["mv", "old name.go", "tmp"]);
+        write(d, "old name.go/other.go", "other\n");
+        run(d, &["mv", "tmp", "old name.go/main.go"]);
+        write(d, "old name.go/main.go", "1\n2\n3\n4\n5\n6\n7\neight\n");
+        commit(d, "folders");
+        let c = whole(d);
+        assert_eq!(lines(d, &c, "a.go"), ["-one", "-two", "-three"]);
+        assert_eq!(lines(d, &c, "a.go/x.go"), ["+x1"]);
+        let f = file(&c, "old name.go/main.go");
+        assert_eq!(f.status, FileStatus::Renamed);
+        let got = lines(d, &c, "old name.go/main.go");
+        assert_eq!(got.len(), 9);
+        assert!(got.contains(&"+eight".to_string()));
+    }
+
+    #[test]
+    fn own_files_come_before_vendor_when_there_are_too_many() {
+        let t = fixture();
+        let d = t.path();
+        for i in 0..FILES_MAX {
+            write(d, &format!("vendor/{i}.go"), "v\n");
+        }
+        write(d, "web/own.go", "o\n");
+        commit(d, "many");
+        write(d, "zz.go", "new\n");
+        let c = whole(d);
+        assert!(c.cut);
+        assert_eq!(c.files.len(), FILES_MAX);
+        assert!(paths(&c).contains(&"web/own.go") && paths(&c).contains(&"zz.go"));
     }
 
     #[test]

@@ -6,6 +6,8 @@ export interface Row {
   old: number | null;
   now: number | null;
   text: string;
+  /** Its place among all lines of the diff. */
+  index: number;
   /** Which change of the file it belongs to; null for an unchanged line. */
   change: number | null;
 }
@@ -44,10 +46,12 @@ export function diffLines(diff: Diff): Line[] {
         old: kind === "same" || kind === "del" ? old++ : null,
         now: kind === "same" || kind === "add" ? now++ : null,
         text: line.slice(1),
+        index: out.length,
         change: inside ? changes - 1 : null,
       });
     }
-    next = now;
+    // 0 when the file is gone.
+    next = Math.max(now, 1);
   }
   return out;
 }
@@ -71,12 +75,47 @@ export function foldLines(lines: Line[], context = 5): Line[] {
       out.push(l);
       return;
     }
-    const hidden = isGap(l) ? l.gap : 1;
+    const hidden = isGap(l) ? l.gap : l.kind === "note" ? 0 : 1;
+    if (!hidden) return;
     const last = out.at(-1);
     if (last && isGap(last)) last.gap += hidden;
     else out.push({ gap: hidden });
   });
   return out;
+}
+
+/** How many lines around the reader are compared to find the place again. */
+const PLACE = 15;
+
+/**
+ * Where line `at` of `old` is in `now`, an update of the same diff: the place
+ * whose surroundings are most alike, the nearest one of equals.
+ */
+export function followLine(old: Line[], now: Line[], at: number): number {
+  const alike = (a?: Line, b?: Line) =>
+    !!a &&
+    !!b &&
+    !isGap(a) &&
+    !isGap(b) &&
+    a.kind === b.kind &&
+    a.text === b.text;
+  let best = Math.min(at, now.length - 1);
+  let most = 0;
+  for (let to = 0; to < now.length; to++) {
+    if (!alike(old[at], now[to])) continue;
+    let run = 1;
+    while (run < PLACE && alike(old[at + run], now[to + run])) run++;
+    let before = 0;
+    while (before < PLACE && alike(old[at - before - 1], now[to - before - 1]))
+      before++;
+    const score = run + before;
+    const nearer = Math.abs(to - at) < Math.abs(best - at);
+    if (score > most || (score === most && nearer)) {
+      most = score;
+      best = to;
+    }
+  }
+  return best;
 }
 
 /** Old and new side by side; a gap takes the whole width. */

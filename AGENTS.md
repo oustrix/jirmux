@@ -25,7 +25,7 @@ A macOS desktop app (Tauri 2): a kanban of the active Jira sprint's tasks; each 
 - The board, Planning and the open task are pages of one strip (`Pager`, CSS scroll snapping), switched with a two-finger swipe; a task sits to the right of the view it was opened from and is unmounted once it has slid away. Both views stay mounted; Planning polls only while on screen (`usePoll`'s `active`), the board's poll in `App` always runs, as the open task depends on it. Whatever a swipe would lose (a dialog in a task) puts `data-no-swipe` on its element
 - There is one repository root (`Config.repo_root`), with no default
 - A chat belongs to a task when its cwd is `~/.jirmux/worktrees/<KEY>` (chats started in jirmux) or anything inside it (older sessions, one repository each); the UI says "chat", never "session"
-- jirmux creates worktrees at `~/.jirmux/worktrees/<KEY>/<repo>` with a branch named exactly `<KEY>`, but folders and branches made by hand differ: `chat::context::task_repos` finds a worktree's repository through its `.git` file
+- jirmux creates worktrees at `~/.jirmux/worktrees/<KEY>/<repo>` with a branch named exactly `<KEY>`, but folders and branches made by hand differ: `worktree::task_repos` finds a worktree's repository through its `.git` file
 - The backend owns running chats: a snapshot (`get_chat`), then numbered `chat-update` events (`useChat`). A message sent during a turn goes to Claude Code's own queue; `ChatMeta.queue` is jirmux's copy, followed through `command_lifecycle` (`held`: given back after a stop, a denial or a dead process, sent again only by the user). Nothing about a running chat may live only in the UI; drafts and half-given answers are kept by `useKept`
 
 ## Rules

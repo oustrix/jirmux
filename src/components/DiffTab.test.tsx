@@ -178,6 +178,60 @@ describe("DiffTab", () => {
     expect(api.getFileDiff).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps the open file and the line that is read while files change", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    // jsdom has no layout: every row is 10 px high.
+    const rect = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        const box = this.closest(".review-lines");
+        const row = this.dataset.row;
+        const top = row && box ? Number(row) * 10 - box.scrollTop : 0;
+        return { top, height: row ? 10 : 100 } as DOMRect;
+      });
+    const text = Array.from({ length: 50 }, (_, i) => ` line${i}`);
+    api.getChanges.mockResolvedValue(changes([file("b/c.txt")]));
+    api.getFileDiff.mockResolvedValue(diff("+first", ...text));
+    render(<DiffTab taskKey="A-1" />);
+    await waitFor(() => expect(opened()).toBe("b/c.txt"));
+    const box = screen.getByRole("region");
+    box.scrollTop = 203;
+    fireEvent.scroll(box);
+    await act(() => vi.advanceTimersByTimeAsync(50));
+    // A file that sorts first appears, and three lines above the reader.
+    api.getFileDiff.mockResolvedValue(
+      diff("+x", "+y", "+z", "+first", ...text),
+    );
+    api.getChanges.mockResolvedValue(
+      changes([file("a.go"), file("b/c.txt", { stamp: "2" })]),
+    );
+    await act(() => vi.advanceTimersByTimeAsync(3_500));
+    expect(screen.getByText("z")).toBeTruthy();
+    expect(opened()).toBe("b/c.txt");
+    expect(screen.getByRole("region").scrollTop).toBe(233);
+    rect.mockRestore();
+  });
+
+  it("reads a file again after a failure", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    api.getFileDiff.mockRejectedValueOnce({ code: "error", message: "busy" });
+    render(<DiffTab taskKey="A-1" />);
+    expect(await screen.findByText("busy")).toBeTruthy();
+    await act(() => vi.advanceTimersByTimeAsync(3_500));
+    await waitFor(() => expect(opened()).toBe("a.go"));
+    expect(screen.queryByText("busy")).toBeNull();
+  });
+
+  it("says when the lines are too long to show", async () => {
+    api.getFileDiff.mockResolvedValue({
+      diff: { hunks: [], cut: true },
+      binary: false,
+    });
+    render(<DiffTab taskKey="A-1" />);
+    expect(await screen.findByText("Too long to show")).toBeTruthy();
+    expect(screen.queryByText(/No changed lines/)).toBeNull();
+  });
+
   it("waits with a large diff and tells a binary file", async () => {
     api.getChanges.mockResolvedValue(
       changes([

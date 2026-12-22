@@ -12,6 +12,7 @@ import {
   countChanges,
   diffLines,
   foldLines,
+  followLine,
   isGap,
   type Line,
   type Pair,
@@ -80,6 +81,7 @@ function Half({
 const UnifiedRow = ({ row, look }: { row: Row; look: Look }) => (
   <div
     className={`diff-line ${row.kind}`}
+    data-row={row.index}
     data-change={row.change ?? undefined}
   >
     <span className="diff-num">{row.old ?? ""}</span>
@@ -103,6 +105,7 @@ const Block = memo(({ rows, look }: { rows: (Line | Pair)[]; look: Look }) => (
           // biome-ignore lint/suspicious/noArrayIndexKey: lines never move
           key={i}
           className="diff-pair"
+          data-row={(r.right ?? r.left)?.index}
           data-change={(r.left ?? r.right)?.change ?? undefined}
         >
           <Half row={r.left} side="old" look={look} />
@@ -118,6 +121,23 @@ function blocks<T>(rows: T[]): T[][] {
   for (let i = 0; i < rows.length; i += BLOCK)
     out.push(rows.slice(i, i + BLOCK));
   return out;
+}
+
+/** The last of the elements, which go down the page, that starts above `y`. */
+function lastAbove(
+  el: HTMLElement,
+  selector: string,
+  y: number,
+): HTMLElement | null {
+  const rows = el.querySelectorAll<HTMLElement>(selector);
+  // Halving: a new file may have thousands of changed lines.
+  let [from, to] = [0, rows.length];
+  while (from < to) {
+    const mid = (from + to) >> 1;
+    if (rows[mid].getBoundingClientRect().top > y) to = mid;
+    else from = mid + 1;
+  }
+  return rows[from - 1] ?? null;
 }
 
 interface Props {
@@ -172,10 +192,12 @@ export default function FileDiffView(p: Props) {
     const el = box.current;
     if (!el) return;
     if (first.current !== null) el.scrollTop = first.current;
-    else
+    else {
+      jumped.current = Date.now();
       el.querySelector('[data-change="0"]')?.scrollIntoView({
         block: "center",
       });
+    }
   }, []);
 
   // Another view has other heights: stay at the change.
@@ -189,25 +211,53 @@ export default function FileDiffView(p: Props) {
     showCurrent.current();
   }, [view]);
 
+  // The line at the top of the screen and how far below the edge it starts.
+  const place = useRef<{ lines: Line[]; index: number; top: number } | null>(
+    null,
+  );
+  const measure = (keepCurrent: boolean) => {
+    const el = box.current;
+    if (!el) return;
+    const { top, height } = el.getBoundingClientRect();
+    if (!keepCurrent) {
+      const changed = lastAbove(el, "[data-change]", top + height / 2);
+      setCurrent(Number(changed?.dataset.change ?? 0));
+    }
+    const row = lastAbove(el, "[data-row]", top);
+    place.current = row && {
+      lines: all,
+      index: Number(row.dataset.row),
+      top: row.getBoundingClientRect().top - top,
+    };
+  };
+  const latestMeasure = useRef(measure);
+  latestMeasure.current = measure;
+
+  // An edit above the reader moves the text: follow the line that was read.
+  useLayoutEffect(() => {
+    const el = box.current;
+    const was = place.current;
+    if (el && was && was.lines !== all) {
+      const index = followLine(was.lines, all, was.index);
+      const row = el.querySelector(`[data-row="${index}"]`);
+      if (row) {
+        const { top } = el.getBoundingClientRect();
+        el.scrollTop += row.getBoundingClientRect().top - top - was.top;
+      }
+    }
+    latestMeasure.current(!was);
+  }, [all]);
+
   const frame = useRef(0);
   useEffect(() => () => cancelAnimationFrame(frame.current), []);
   const onScroll = () => {
     const el = box.current;
     if (!el) return;
     p.onScroll(el.scrollTop);
-    if (Date.now() - jumped.current < JUMP_MS) return;
     cancelAnimationFrame(frame.current);
     frame.current = requestAnimationFrame(() => {
-      const middle = el.getBoundingClientRect().top + el.clientHeight / 2;
-      const rows = el.querySelectorAll<HTMLElement>("[data-change]");
-      // Halving: a new file may have thousands of changed lines.
-      let [from, to] = [0, rows.length];
-      while (from < to) {
-        const mid = (from + to) >> 1;
-        if (rows[mid].getBoundingClientRect().top > middle) to = mid;
-        else from = mid + 1;
-      }
-      setCurrent(Number(rows[from - 1]?.dataset.change ?? 0));
+      // A jump near an end cannot bring its change to the middle.
+      latestMeasure.current(Date.now() - jumped.current < JUMP_MS);
     });
   };
 
@@ -221,11 +271,15 @@ export default function FileDiffView(p: Props) {
         tabIndex={0}
         aria-label={path}
       >
-        {changes === 0 && (
+        {changes === 0 && !diff.cut && (
           <div className="review-note">No changed lines in this file</div>
         )}
         {body}
-        {diff.cut && <div className="review-note">… the rest is cut off</div>}
+        {diff.cut && (
+          <div className="review-note">
+            {lines.length ? "… the rest is cut off" : "Too long to show"}
+          </div>
+        )}
       </section>
       <footer className="review-status">
         {p.children}

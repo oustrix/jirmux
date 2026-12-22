@@ -536,6 +536,7 @@ impl Manager {
         let chat = self.get(id)?;
         self.forget_others(id);
         let mut c = lock(&chat);
+        c.check_alive()?;
         self.reload(&mut c);
         let items = c.feed.items();
         let from = items.len().saturating_sub(limit);
@@ -1730,7 +1731,11 @@ sleep 0.2; ok; read -r l"#);
         };
         lock(&f.host.known).insert(id.clone(), known);
         let held = f.m.get(&id).unwrap();
+        let pid = f.m.pids()[0] as i32;
         f.m.delete(&id).unwrap();
+        assert!(lock(&held).process.is_none());
+        // Waited for: no such process any more.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
         assert!(f.m.pids().is_empty() && !f.m.is_running(&id));
         assert!(f.m.list("K-1", vec![]).is_empty());
         assert_eq!(f.m.snapshot(&id, 10).unwrap_err().code, "gone");

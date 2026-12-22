@@ -42,7 +42,7 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
   const [chats, setChats] = useState<ChatSummary[] | null>(null);
   const [repos, setRepos] = useState<TaskRepo[]>([]);
   const [open, setOpen] = useKept<string | null>(`open/${key}`, null);
-  // For a delete that ends after another chat was opened.
+  // What is open when a delete or a load ends.
   const openNow = useRef(open);
   openNow.current = open;
   const [error, setError] = useState<string | null>(null);
@@ -82,12 +82,18 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
     const id = ++reqId.current;
     const current = () => alive.current && id === reqId.current;
     listChats(key)
-      .then((c) => current() && setChats(c))
+      .then((c) => {
+        if (!current()) return;
+        setChats(c);
+        // Deleted, here or while the tab was left.
+        const open = openNow.current;
+        if (open !== null && !c.some((x) => x.id === open)) setOpen(null);
+      })
       .catch((e) => current() && setError(toApiError(e).message));
     listTaskRepos(key)
       .then((r) => current() && setRepos(r))
       .catch(() => {});
-  }, [key]);
+  }, [key, setOpen]);
   useEffect(load, [load]);
   useSessionsChanged(load);
   useTauriEvent(onChatUpdate, (u) => {
@@ -155,9 +161,8 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
       const running = c.state !== "not_running";
       if (!(await confirmDeleteChat(titleOf(c), running))) return;
       await deleteChat(c.id);
-      // Also after leaving the tab: what is open outlives it.
-      if (openNow.current === c.id) setOpen(null);
       if (!alive.current) return;
+      if (openNow.current === c.id) setOpen(null);
       setChats((all) => all?.filter((x) => x.id !== c.id) ?? null);
     });
   const menu = (c: ChatSummary) =>

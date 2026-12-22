@@ -27,10 +27,14 @@ impl<V: Serialize + DeserializeOwned + Clone + PartialEq> JsonMap<V> {
     fn with<T>(&self, f: impl FnOnce(&mut HashMap<String, V>) -> T) -> T {
         let mut all = lock(&self.all);
         let all = all.get_or_insert_with(|| {
-            fs::read(&self.path)
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_default()
+            let Ok(bytes) = fs::read(&self.path) else {
+                return HashMap::new();
+            };
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                // Set aside: the next `put` would write over what it held.
+                let _ = fs::rename(&self.path, self.path.with_extension("bad"));
+                HashMap::new()
+            })
         });
         f(all)
     }
@@ -86,6 +90,10 @@ mod tests {
         assert!(!again.contains("c2"));
         let perms = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(perms & 0o777, 0o600);
+        fs::write(&path, "{").unwrap();
+        let broken = JsonMap::<u64>::new(path.clone());
+        assert_eq!(broken.get("c1"), None);
+        assert_eq!(fs::read_to_string(path.with_extension("bad")).unwrap(), "{");
         fs::write(&path, "{").unwrap();
         let blocked = JsonMap::<u64>::new(path.join("x"));
         assert!(blocked.put("c1", &1).is_err());

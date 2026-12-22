@@ -56,6 +56,7 @@ const planned: WorktreePlan = {
   branch: "A-1",
 };
 let emit: (u: ChatUpdate) => void;
+let sessionsChanged: () => void;
 
 beforeEach(() => {
   for (const f of Object.values(api))
@@ -76,7 +77,10 @@ beforeEach(() => {
     { name: "repo", path: "/src/repo" },
   ]);
   api.planWorktree.mockResolvedValue(planned);
-  api.onSessionsChanged.mockResolvedValue(() => {});
+  api.onSessionsChanged.mockImplementation(async (cb) => {
+    sessionsChanged = cb;
+    return () => {};
+  });
   api.onAnalysisProgress.mockResolvedValue(() => {});
   api.getAnalysisState.mockResolvedValue(null);
   api.onChatUpdate.mockImplementation(async (cb) => {
@@ -160,6 +164,16 @@ describe("deleting", () => {
     expect(dialog.confirmDeleteChat).toHaveBeenCalledWith("Title c1", false);
     await waitFor(() => expect(rows()).toHaveLength(1));
     expect(screen.getByText("Pick a chat or start a new one")).toBeTruthy();
+  });
+
+  it("closes the open chat once the list no longer has it", async () => {
+    render(<ChatsTab issue={issue} />);
+    await click(/Title c1/);
+    api.listChats.mockResolvedValue([chat("c2")]);
+    act(() => sessionsChanged());
+    expect(
+      await screen.findByText("Pick a chat or start a new one"),
+    ).toBeTruthy();
   });
 
   it("closes the deleted chat also when the tab was left meanwhile", async () => {

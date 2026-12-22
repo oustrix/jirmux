@@ -626,13 +626,13 @@ describe("quitting with chats at work", () => {
     const ask = await start();
     ask(2);
     expect(screen.getByRole("dialog").textContent).toContain(
-      "Claude is still working in 2 chats.",
+      "2 chats not finished.",
     );
     fireEvent.click(screen.getByRole("button", { name: "Keep working" }));
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(api.quitApp).not.toHaveBeenCalled();
     ask(1);
-    expect(screen.getByRole("dialog").textContent).toContain("in 1 chat.");
+    expect(screen.getByRole("dialog").textContent).toContain("1 chat not");
     fireEvent.click(screen.getByRole("button", { name: "Quit anyway" }));
     expect(api.quitApp).toHaveBeenCalledTimes(1);
   });

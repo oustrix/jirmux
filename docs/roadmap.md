@@ -99,12 +99,19 @@ The stage ships in two parts, each with its own design doc, review and merge.
 - [x] "Allow in this chat" in permission requests: the rules Claude Code
       suggests, shown under the buttons. Known gap: they last until the chat's
       process ends; a continued chat asks again
-- [ ] Messages sent while the agent works are queued
+- [x] Messages sent while the agent works: Claude reads them after its current
+      step; until then they can be edited or removed. After Stop, Deny or a dead
+      process they stay as "Not sent"
 - [ ] Slash commands and skills with completion after `/`
+- [ ] Voice typing: speech becomes text in the composer, where it can be
+      corrected; it is never sent by itself. To find out before the design:
+      whether macOS dictation already works in the composer and is enough, how
+      well Russian with English terms is recognised, and whether it can stay on
+      the device
 
 Small fixes left from the review of part 1a:
 
-- [ ] Leaving a chat while Send is in flight and coming back keeps the sent
+- [x] Leaving a chat while Send is in flight and coming back keeps the sent
       text in the composer: the draft is cleared only by the composer that sent it
 - [ ] A Send made while Open in Rex is starting can start a second process on
       the same chat: only the Open in Rex button is disabled meanwhile
@@ -141,6 +148,11 @@ Left from the review of "Allow in this chat":
   settings file is written, and a suggestion to switch the mode is dropped.
   The rules live in the `claude` process and end with it. Without suggested
   rules (an edit suggests only a mode) the button is not shown.
+- Messages sent during a turn go to Claude Code's own queue, with its default
+  priority: Claude reads them in the same turn, so it can be corrected on the
+  go. A queue in jirmux, or the priority `later`, would hold them until the turn
+  ends. jirmux keeps a copy, because the queue dies with the process. "Not sent"
+  messages live in memory only; quitting asks first.
 - The backend owns the `claude` processes and the state of each chat; the UI
   attaches to a running chat. The tab and the task page unmount when
   left, so nothing about a running chat may live only there. This also prepares
@@ -257,8 +269,21 @@ updates.
 --permission-prompt-tool stdio`; requests in both directions are
 `control_request` / `control_response`.
 
-- One process serves many turns. A message sent during a turn waits and runs as
-  its own turn.
+- One process serves many turns. A message sent during a turn is read after the
+  current tool call, in the same turn; if the turn ends first, it starts the
+  next one. Several waiting messages are read together. With `priority: "later"`
+  they wait for the end of the turn. Slash commands always do.
+  (Rechecked on 2026-12-22 with 2.1.355.)
+- `command_lifecycle` events tell what happens to each message, by its uuid:
+  `queued`, `started`, `completed`, `cancelled`. `cancel_async_message` takes one
+  back until it is read. Both are undocumented.
+- `interrupt`, and a denial with `interrupt`, start the waiting messages at once.
+  `cancel_queued: true` in the `interrupt` cancels them; before a denial they are
+  cancelled one by one.
+- A message read in the middle of a turn is an `attachment` of the type
+  `queued_command` in the transcript, with its uuid in `source_uuid`. Reports of
+  agents (`isMeta`) and of background commands look the same.
+- Messages still waiting when the process dies are gone, also after `--resume`.
 - `interrupt` stops a running command at once; the turn ends with
   `error_during_execution`, and the same process takes the next message.
 - `set_permission_mode` works between turns (`acceptEdits` and `auto` tried).
@@ -342,4 +367,4 @@ worktrees. Tried with throwaway repositories:
 - An embedded terminal
 - Editing code by hand in jirmux
 - Writing to Jira
-- Attachments, images and voice input in the chat
+- Attachments and images in the chat

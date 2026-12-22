@@ -50,6 +50,7 @@ export type { LiveTask } from "./bindings/LiveTask";
 export type { PlanIssue } from "./bindings/PlanIssue";
 export type { Planning } from "./bindings/Planning";
 export type { Question } from "./bindings/Question";
+export type { QueuedMessage } from "./bindings/QueuedMessage";
 export type { Repo } from "./bindings/Repo";
 export type { RepoMeta } from "./bindings/RepoMeta";
 export type { SessionSummary } from "./bindings/SessionSummary";
@@ -129,6 +130,14 @@ export const sendChatMessage = (
   text: string,
   anyway: boolean,
 ) => call<void>("send_chat_message", { id, issue, text, anyway });
+
+/** Sends the messages Claude Code gave back. */
+export const sendHeldMessages = (id: string, issue: Issue, anyway: boolean) =>
+  call<void>("send_held_messages", { id, issue, anyway });
+
+/** Takes back a message; fails when Claude has read it. */
+export const unqueueChatMessage = (id: string, messageId: string) =>
+  call<void>("unqueue_chat_message", { id, messageId });
 
 export const answerChatRequest = (
   id: string,

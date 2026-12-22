@@ -85,14 +85,10 @@ impl AppHost {
 
 impl Host for AppHost {
     fn known(&self, id: &str) -> Option<Known> {
-        if self.state.hidden_chats.contains(id) {
-            return None;
-        }
-        let index = lock(&self.state.index);
-        let meta = index.find_session(id)?;
+        let meta = self.state.find_chat(id)?;
         Some(Known {
             key: self.state.worktrees.task_key(&meta.cwd)?,
-            cwd: meta.cwd.clone(),
+            cwd: meta.cwd,
         })
     }
 
@@ -122,10 +118,7 @@ impl Host for AppHost {
     }
 
     fn hide(&self, id: &str) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        self.state.hidden_chats.put(id, &now);
+        self.state.hidden_chats.put(id, &());
     }
 
     fn emit(&self, update: &ChatUpdate) {

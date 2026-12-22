@@ -36,9 +36,9 @@ pub struct AppState {
     pub refresh: Mutex<()>,
     pub worktrees: WorktreeRoot,
     pub analysis: Arc<Runner>,
-    /// Chats the user deleted, with when: jirmux no longer shows them, Claude
-    /// Code keeps their transcripts.
-    pub hidden_chats: JsonMap<u64>,
+    /// Chats the user deleted: jirmux no longer shows them, Claude Code
+    /// keeps their transcripts. Only read through `chats_of` and `find_chat`.
+    pub hidden_chats: JsonMap<()>,
     /// Board-poll Jira lookups for the analysis that failed lately.
     failed_lookups: FailedLookups,
 }
@@ -92,8 +92,16 @@ impl AppState {
     /// The task's chats the user did not delete, newest first.
     pub fn chats_of(&self, key: &str) -> Vec<SessionMeta> {
         let mut all = lock(&self.index).chats(key, &self.worktrees);
-        all.retain(|m| !self.hidden_chats.contains(&m.id));
+        self.hidden_chats.retain_absent(&mut all, |m| &m.id);
         all
+    }
+
+    /// A chat the user did not delete.
+    pub fn find_chat(&self, id: &str) -> Option<SessionMeta> {
+        if self.hidden_chats.contains(id) {
+            return None;
+        }
+        lock(&self.index).find_session(id).cloned()
     }
 }
 
@@ -1205,7 +1213,7 @@ mod tests {
         session_file(&projects, &wt.join("K-1/r"), "b");
         let st = AppState::for_tests(wt);
         lock(&st.index).refresh(&projects, &st.worktrees);
-        st.hidden_chats.put("a", &1);
+        st.hidden_chats.put("a", &());
         let ids: Vec<String> = st.chats_of("K-1").into_iter().map(|m| m.id).collect();
         assert_eq!(ids, ["b"]);
         assert_eq!(session_summaries(&st, &["K-1".into()])["K-1"].count, 1);

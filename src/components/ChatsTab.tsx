@@ -34,8 +34,6 @@ import RepoPicker from "./RepoPicker";
 
 const ELSEWHERE_POLL_MS = 5_000;
 
-const STOP_FIRST = "Stop the chat before deleting it";
-
 const titleOf = (c: ChatSummary) => c.title ?? "New chat";
 
 /** The task's chats beside the open one, and the repositories they work in. */
@@ -153,13 +151,12 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
   const remove = (c: ChatSummary) =>
     run(async () => {
       if (c.state === "working" || c.state === "needs_you")
-        throw new Error(STOP_FIRST);
+        throw new Error("Stop the chat before deleting it");
       if (!(await confirmDeleteChat(titleOf(c)))) return;
       await deleteChat(c.id);
       if (!alive.current) return;
       if (openNow.current === c.id) setOpen(null);
       setChats((all) => all?.filter((x) => x.id !== c.id) ?? null);
-      load();
     });
   const menu = (c: ChatSummary) =>
     showChatMenu(() => void remove(c)).catch(

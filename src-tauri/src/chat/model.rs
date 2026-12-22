@@ -248,6 +248,8 @@ impl ModelState {
                 if refused {
                     let why = str_of(r, "error").unwrap_or("The model was refused");
                     out.error = Some(why.into());
+                    // What was asked before would pass for `/effort`.
+                    self.choices += 1;
                 } else if let (Some(live), Some(m)) = (&mut self.live, str_of(answer, "model")) {
                     live.model = Some(m.into());
                 }
@@ -281,26 +283,31 @@ impl ModelState {
         out
     }
 
-    /// The answer to a switch. A refused value goes back to the last one the
-    /// process took, wherever it is still wanted.
+    /// The answer to a switch. The last one of its kind settles the choice:
+    /// it is what the process took, in whatever order they were answered.
     fn switched(&mut self, asked: &Asked, refused: bool) {
-        fn field<'a>(c: &'a mut ModelChoice, asked: &Asked) -> &'a mut Option<String> {
-            if asked.id.starts_with("model:") {
+        let kind = |a: &Asked| a.id.starts_with("model:");
+        let is_model = kind(asked);
+        let last = !self.asked.iter().any(|a| kind(a) == is_model);
+        fn field(c: &mut ModelChoice, is_model: bool) -> &mut Option<String> {
+            if is_model {
                 &mut c.model
             } else {
                 &mut c.effort
             }
         }
         if !refused {
-            *field(&mut self.taken, asked) = Some(asked.value.clone());
-            return;
+            *field(&mut self.taken, is_model) = Some(asked.value.clone());
         }
-        let back = field(&mut self.taken, asked).clone();
-        for choice in [Some(&mut self.kept.choice), self.pending.as_mut()] {
-            if let Some(value) = choice.map(|c| field(c, asked))
-                && value.as_ref() == Some(&asked.value)
-            {
-                *value = back.clone();
+        let taken = field(&mut self.taken, is_model).clone();
+        if last {
+            *field(&mut self.kept.choice, is_model) = taken.clone();
+        }
+        // Chosen on top of what is refused now.
+        if refused && let Some(pending) = &mut self.pending {
+            let value = field(pending, is_model);
+            if value.as_ref() == Some(&asked.value) {
+                *value = taken;
             }
         }
     }
@@ -414,6 +421,48 @@ mod tests {
         m.answered(id(&second, 1), &refused);
         assert_eq!(*m.choice(), pick("a", "max"));
         assert_eq!(m.saved().choice, pick("a", "high"));
+    }
+
+    #[test]
+    fn the_choice_is_what_the_process_took_in_any_order() {
+        let refused = json!({"subtype":"error","error":"no"});
+        let ok = json!({"subtype":"success"});
+        // The picks, and the order of their answers.
+        for (picks, order) in [
+            (vec!["good", "bad"], vec![1, 0]),
+            (vec!["bad", "good", "bad"], vec![0, 1, 2]),
+        ] {
+            let mut m = ModelState::default();
+            m.choose(pick("a", "low"), false, false);
+            m.started();
+            let asked: Vec<_> = picks
+                .iter()
+                .map(|p| m.choose(pick(p, "low"), false, true))
+                .collect();
+            for i in order {
+                let answer = if picks[i] == "bad" { &refused } else { &ok };
+                m.answered(id(&asked[i], 0), answer);
+            }
+            assert_eq!(*m.choice(), pick("good", "low"));
+        }
+    }
+
+    #[test]
+    fn a_refused_effort_leaves_no_choice() {
+        let mut m = ModelState::default();
+        m.started();
+        m.answered("settings:ours:0", &applied("m", "medium"));
+        let effort = ModelChoice {
+            model: None,
+            effort: Some("odd".into()),
+        };
+        m.choose(effort, true, true);
+        let asked = m.turn_ended(true);
+        let settings = m.after_turn();
+        let refused = json!({"subtype":"error","error":"no"});
+        m.answered(id(&asked, 0), &refused);
+        m.answered(id(&settings, 0), &applied("m", "medium"));
+        assert_eq!(*m.choice(), ModelChoice::default());
     }
 
     #[test]

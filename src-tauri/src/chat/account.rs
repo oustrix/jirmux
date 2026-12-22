@@ -53,6 +53,15 @@ pub struct Limits {
 }
 
 impl Limits {
+    /// Without the windows that were over by `now`.
+    fn at(self, now: i64) -> Limits {
+        let on = |l: &Limit| l.resets_at.is_none_or(|at| at > now);
+        Limits {
+            five_hour: self.five_hour.filter(on),
+            seven_day: self.seven_day.filter(on),
+        }
+    }
+
     /// What is not told stays as it was.
     fn or(self, old: Limits) -> Limits {
         Limits {
@@ -213,7 +222,7 @@ impl Kept {
     fn answer(&self) -> Option<Result<ClaudeInfo, String>> {
         let info = self.info.clone().map(|info| {
             Ok(ClaudeInfo {
-                limits: self.limits.clone(),
+                limits: self.limits.clone().at(chrono::Utc::now().timestamp()),
                 ..info
             })
         });
@@ -417,6 +426,16 @@ not json
         let got = a.ask(|| Ok(info("low"))).unwrap().limits;
         assert_eq!(got.five_hour, limits.five_hour);
         assert_eq!(got.seven_day, limits.five_hour);
+        // A window that is over tells nothing.
+        a.set_limits(Limits {
+            five_hour: Some(Limit {
+                percent: 81,
+                resets_at: Some(1),
+            }),
+            seven_day: None,
+        });
+        let got = a.get(asked, || ()).unwrap().limits;
+        assert_eq!((got.five_hour, got.seven_day), (None, limits.five_hour));
         lock(&a.kept).asked = ago(FRESH);
         assert!(lock(&a.kept).is_old());
     }

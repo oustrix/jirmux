@@ -258,6 +258,7 @@ const permission: ChatItem = {
     tool: "Bash",
     detail: "make generate",
     description: "Mocks",
+    rules: [],
   },
 };
 
@@ -320,6 +321,28 @@ describe("requests", () => {
     );
     expect(screen.getByText("Allowed: make generate")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Allow" })).toBeNull();
+  });
+
+  it("allow in this chat: only with suggested rules, which it shows", async () => {
+    const withRules = {
+      ...permission,
+      id: "perm:r",
+      request: {
+        ...permission.request,
+        rules: ["Bash(make generate)", "Read(//tmp/**)"],
+      },
+    } as ChatItem;
+    await open([permission], needs);
+    expect(
+      screen.queryByRole("button", { name: "Allow in this chat" }),
+    ).toBeNull();
+    act(() => emit(update(2, [[0, withRules]])));
+    expect(screen.getByText("Bash(make generate)")).toBeTruthy();
+    expect(screen.getByText("Read(//tmp/**)")).toBeTruthy();
+    fireEvent.click(button("Allow in this chat"));
+    expect(api.answerChatRequest).toHaveBeenCalledWith("c1", "perm:r", {
+      kind: "allow_in_chat",
+    });
   });
 
   it("does not repeat a description that says the same", async () => {

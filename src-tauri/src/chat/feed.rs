@@ -74,6 +74,9 @@ pub enum Request {
         /// The whole command, the path, or all arguments.
         detail: String,
         description: String,
+        /// What "Allow in this chat" adds, such as `Bash(npm test)`; empty
+        /// when Claude Code suggests no rules (an edit suggests only a mode).
+        rules: Vec<String>,
     },
     Questions {
         questions: Vec<Question>,
@@ -557,6 +560,7 @@ impl Feed {
         tool: &str,
         input: &Value,
         description: Option<&str>,
+        rules: Vec<String>,
     ) -> Item {
         let (id, request) = match (self.get(tool_use_id), asking(tool, input)) {
             (Some(Item::Request { request, .. }), _) => (tool_use_id.into(), request.clone()),
@@ -575,6 +579,7 @@ impl Feed {
                     tool: tool.to_string(),
                     detail,
                     description: description.unwrap_or("").to_string(),
+                    rules,
                 };
                 (format!("perm:{tool_use_id}"), request)
             }
@@ -979,14 +984,20 @@ mod tests {
             tool("m", "t1", "Bash", json!({"command":"make x"})),
         ]);
         assert!(matches!(
-            f.open_request("q1", "AskUserQuestion", &json!({}), None),
+            f.open_request("q1", "AskUserQuestion", &json!({}), None, vec![]),
             Item::Request {
                 open: true,
                 request: Request::Questions { .. },
                 ..
             }
         ));
-        let p = f.open_request("t1", "Bash", &json!({"command":"make x"}), Some("Generate"));
+        let p = f.open_request(
+            "t1",
+            "Bash",
+            &json!({"command":"make x"}),
+            Some("Generate"),
+            vec!["Bash(make x)".into()],
+        );
         assert_eq!(
             p,
             Item::Request {
@@ -995,6 +1006,7 @@ mod tests {
                     tool: "Bash".into(),
                     detail: "make x".into(),
                     description: "Generate".into(),
+                    rules: vec!["Bash(make x)".into()],
                 },
                 open: true,
                 answer: None,
@@ -1011,13 +1023,13 @@ mod tests {
     #[test]
     fn permission_shows_the_whole_command() {
         let cmd = format!("cd x\nrm -rf {}", "y".repeat(500));
-        let item = feed().open_request("t", "Bash", &json!({"command":cmd}), None);
+        let item = feed().open_request("t", "Bash", &json!({"command":cmd}), None, vec![]);
         assert!(matches!(
             item,
             Item::Request { request: Request::Permission { detail, .. }, .. } if detail == cmd
         ));
         // A tool without a known argument shows all of them.
-        let item = feed().open_request("t", "mcp__x__y", &json!({"n":1,"s":"v"}), None);
+        let item = feed().open_request("t", "mcp__x__y", &json!({"n":1,"s":"v"}), None, vec![]);
         assert!(matches!(
             item,
             Item::Request { request: Request::Permission { detail, .. }, .. }
@@ -1083,7 +1095,7 @@ mod tests {
     #[test]
     fn permission_of_an_unknown_tool_shows_all_arguments() {
         let input = json!({"command":"rm -rf build","path":"/x"});
-        let detail = |tool: &str| match feed().open_request("t", tool, &input, None) {
+        let detail = |tool: &str| match feed().open_request("t", tool, &input, None, vec![]) {
             Item::Request {
                 request: Request::Permission { detail, .. },
                 ..

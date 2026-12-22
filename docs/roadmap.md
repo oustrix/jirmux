@@ -96,7 +96,9 @@ The stage ships in two parts, each with its own design doc, review and merge.
 - [x] Delete a chat from its menu (right click in the list): jirmux hides it,
       Claude Code keeps the transcript
 - [x] A click on an edit shows its diff
-- [ ] "Allow for this session" in permission requests
+- [x] "Allow in this chat" in permission requests: the rules Claude Code
+      suggests, shown under the buttons. Known gap: they last until the chat's
+      process ends; a continued chat asks again
 - [ ] Messages sent while the agent works are queued
 - [ ] Slash commands and skills with completion after `/`
 
@@ -112,6 +114,14 @@ Small fixes left from the review of part 1a:
       groups of its commands are killed
 - [ ] Quit from the Dock's menu should ask too (`applicationShouldTerminate:`)
 
+Left from the review of "Allow in this chat":
+
+- [ ] A suggested rule without a `toolName` is sent with the answer but not
+      shown under the buttons, and an `addRules` without rules is accepted by
+      the backend though the button is hidden: `chat_rules` should keep only
+      what `rule_texts` can show. Claude Code's format requires `toolName`, so
+      this needs a malformed suggestion
+
 ### Decisions
 
 - A new chat gets the task analysis and the repositories it suggests as context,
@@ -126,6 +136,11 @@ Small fixes left from the review of part 1a:
   line numbers; until the result arrives (a pending permission) it is built
   from the call's arguments, without them. A failed or denied edit shows its
   output instead.
+- "Allow in this chat" (Claude Code's "for this session") applies only the
+  suggested `addRules` that allow, always with the destination `session`: no
+  settings file is written, and a suggestion to switch the mode is dropped.
+  The rules live in the `claude` process and end with it. Without suggested
+  rules (an edit suggests only a mode) the button is not shown.
 - The backend owns the `claude` processes and the state of each chat; the UI
   attaches to a running chat. The tab and the task page unmount when
   left, so nothing about a running chat may live only there. This also prepares

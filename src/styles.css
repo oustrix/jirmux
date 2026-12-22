@@ -1432,7 +1432,8 @@ button {
   color: var(--text);
 }
 .chat-action pre,
-.chat-request pre {
+.chat-request pre,
+.diff {
   max-height: 340px;
   overflow: auto;
   margin: 4px 0;
@@ -1634,4 +1635,47 @@ button {
 .quit-dialog button.danger {
   border-color: var(--err);
   color: var(--err);
+}
+.diff {
+  padding: 4px 0;
+}
+.diff-hunk + .diff-hunk {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+}
+.diff-line {
+  display: grid;
+  grid-template-columns: 6ch 6ch 2ch 1fr;
+  gap: 0 6px;
+  padding-right: 10px;
+}
+.diff-line.add {
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+}
+.diff-line.del {
+  background: color-mix(in srgb, var(--err) 14%, transparent);
+}
+.diff-line.note {
+  color: var(--muted);
+  font-style: italic;
+}
+.diff-num {
+  color: var(--muted);
+  text-align: right;
+  white-space: nowrap;
+  overflow-wrap: normal;
+  user-select: none;
+}
+.diff-mark {
+  color: var(--muted);
+  user-select: none;
+}
+.diff-code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.diff-cut {
+  padding: 4px 10px 0;
+  color: var(--muted);
 }

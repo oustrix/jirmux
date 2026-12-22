@@ -3,7 +3,7 @@
 //! here, so it goes on when its page is closed.
 
 use super::context::ChatContext;
-use super::feed::{self, Feed, Item, Request};
+use super::feed::{self, ActionOutput, Feed, Item, Request};
 use super::modes::SavedMode;
 use super::process::{self, ChatProcess, ChatSpec};
 use crate::config::lock;
@@ -549,7 +549,7 @@ impl Manager {
         }
     }
 
-    pub fn output(&self, id: &str, action: &str) -> Result<Option<String>, ChatError> {
+    pub fn output(&self, id: &str, action: &str) -> Result<ActionOutput, ChatError> {
         Ok(lock(&*self.get(id)?).feed.output(action))
     }
 

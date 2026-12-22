@@ -263,6 +263,13 @@ impl ModelState {
                 } else if let (Some(live), Some(m)) = (&mut self.live, str_of(answer, "model")) {
                     live.model = Some(m.into());
                 }
+                if kind == "model" && !refused {
+                    // During a turn the new one is told only at its end.
+                    let model = str_of(answer, "model");
+                    self.kept
+                        .window
+                        .take_if(|w| Some(w.model.as_str()) != model);
+                }
                 self.switched(&asked, refused);
                 if kind == "model" || refused {
                     // Nothing while another model is on its way.
@@ -495,6 +502,13 @@ mod tests {
         assert_eq!(m.window(), None);
         m.answered("context", &context);
         m.choose(pick("c", "low"), false, false);
+        assert_eq!(m.window(), None);
+        // The process took it, but did not tell its window yet.
+        m.answered("context", &context);
+        let asked = m.choose(pick("b", "low"), false, true);
+        assert_eq!(m.window(), Some(1000));
+        let ok = json!({"subtype":"success","response":{"model":"m-b"}});
+        m.answered(id(&asked, 0), &ok);
         assert_eq!(m.window(), None);
         // The process ends before it took the model.
         m.answered("context", &context);

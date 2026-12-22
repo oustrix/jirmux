@@ -343,7 +343,9 @@ impl Chat {
 
     /// Something a quit would interrupt or lose.
     fn unfinished(&self) -> bool {
-        let unsent = self.dropped() || self.error.as_ref().is_some_and(|e| e.code == "unsent");
+        let unread = self.last.as_ref().is_some_and(|l| l.fate != Fate::Read);
+        let unsent = self.phase == Phase::Failed && unread
+            || self.error.as_ref().is_some_and(|e| e.code == "unsent");
         self.at_work() || !self.queue.is_empty() || unsent
     }
 
@@ -1312,7 +1314,12 @@ impl Manager {
         let (closed, ending) = c.drop_process();
         // Whatever happened here, the transcript is the truth from now on.
         c.error = None;
-        c.last = None;
+        // `wait_for` drops it if the transcript has it after all.
+        if let Some(l) = c.last.take().filter(|l| l.fate != Fate::Read) {
+            let (id, text) = (l.uuid, l.text);
+            let held = true;
+            c.queue.insert(0, QueuedMessage { id, text, held });
+        }
         c.read = None;
         c.end_turn(Phase::Idle);
         self.wait_for(&mut c, ending);
@@ -1820,6 +1827,38 @@ read -r l; uuid_of "$l" uuid; life $u queued; read -r l; life $u cancelled; stop
     }
 
     #[test]
+    fn a_message_that_never_got_there_outlives_the_move_to_rex() {
+        let f = fx(&format!(
+            r#"{}
+read -r l; rec "$l"; uuid_of "$l" uuid; life $u started; ok
+read -r l; uuid_of "$l" uuid; life $u queued; read -r l; life $u cancelled; stopped; read -r l"#,
+            queue_lib()
+        ));
+        let id = f.chat();
+        f.send(&id, "one").unwrap();
+        f.until(ChatState::Finished);
+        f.send(&id, "two").unwrap();
+        f.m.stop(&id).unwrap();
+        f.until(ChatState::Failed);
+        f.m.release(&id).unwrap();
+        assert_eq!(f.queue(&id), [held("two")]);
+        assert_eq!(f.sent(&id), ["one"]);
+    }
+
+    #[test]
+    fn a_failed_start_counts_as_unfinished() {
+        let f = fx("");
+        std::fs::remove_file(&f.host.bin).unwrap();
+        let id = f.chat();
+        f.send(&id, "one").unwrap();
+        assert_eq!(
+            f.until(ChatState::Failed).meta.error.unwrap().code,
+            "not_found"
+        );
+        assert_eq!((f.m.busy(), f.m.unfinished()), (0, 1));
+    }
+
+    #[test]
     fn deny_in_claudes_own_turn_takes_back_what_was_just_sent() {
         let f = fx(&format!(
             r#"{}
@@ -1862,7 +1901,9 @@ read -r l; uuid_of "$l" uuid; a=$u; read -r l; uuid_of "$l" uuid; life $u starte
             f.send(&id, "two").unwrap();
             let read = || f.sent(&id).len() == 2;
             f.eventually("read", read);
-            f.m.stop(&id).unwrap();
+            if state == ChatState::Finished {
+                f.m.stop(&id).unwrap();
+            }
             f.until(ChatState::Finished);
             f.eventually("settled", || f.snap(&id).meta.state == state);
             f.eventually("settled", || f.queue(&id) == left);

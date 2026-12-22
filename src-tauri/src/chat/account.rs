@@ -1,5 +1,5 @@
 //! What Claude Code tells about itself before any chat runs: the models, the
-//! user's defaults and the account's limits. It is asked by a short
+//! user's defaults, the commands and the account's limits. It is asked by a short
 //! `claude -p` that gets no message, so nothing is spent.
 
 use super::feed::str_of;
@@ -34,6 +34,18 @@ pub struct ModelInfo {
     pub efforts: Vec<String>,
     /// One of the older models, listed apart.
     pub more: bool,
+}
+
+/// A slash command or a skill.
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct CommandInfo {
+    /// Without the slash.
+    pub name: String,
+    pub description: String,
+    /// What its arguments are; may be empty.
+    pub hint: String,
+    pub aliases: Vec<String>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
@@ -78,7 +90,47 @@ pub struct ClaudeInfo {
     /// What a chat without a choice starts with.
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub commands: Vec<CommandInfo>,
     pub limits: Limits,
+}
+
+fn texts(v: &Value, key: &str) -> Vec<String> {
+    let list = v.get(key).and_then(Value::as_array);
+    list.into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str().map(String::from))
+        .collect()
+}
+
+/// Claude Code lists them, but they are of no use in a chat: they change the
+/// look of a terminal, are internal or removed, or (`clear`) are refused by
+/// `Manager::send`.
+const HIDDEN: [&str; 7] = [
+    "agents",
+    "clear",
+    "color",
+    "extra-usage",
+    "focus",
+    "heapdump",
+    "workflow-launch-exec",
+];
+
+fn command_info(v: &Value) -> Option<CommandInfo> {
+    let name = str_of(v, "name")?;
+    if HIDDEN.contains(&name) || name.starts_with("__") {
+        return None;
+    }
+    let full = str_of(v, "description").unwrap_or_default();
+    // Where it comes from, such as " (user)".
+    let source = str_of(v, "descriptionEnding").unwrap_or_default();
+    let description =
+        str_of(v, "menuDescription").unwrap_or_else(|| full.strip_suffix(source).unwrap_or(full));
+    Some(CommandInfo {
+        name: name.into(),
+        description: description.into(),
+        hint: str_of(v, "argumentHint").unwrap_or_default().into(),
+        aliases: texts(v, "aliases"),
+    })
 }
 
 fn model_info(v: &Value) -> Option<ModelInfo> {
@@ -88,13 +140,7 @@ fn model_info(v: &Value) -> Option<ModelInfo> {
         id: text("resolvedModel").unwrap_or_else(|| value.clone()),
         name: text("displayName").unwrap_or_else(|| value.clone()),
         description: text("description").unwrap_or_default(),
-        efforts: v
-            .get("supportedEffortLevels")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.as_str().map(String::from))
-            .collect(),
+        efforts: texts(v, "supportedEffortLevels"),
         more: v.get("overflow").and_then(Value::as_bool) == Some(true),
         value,
     })
@@ -144,12 +190,9 @@ fn parse(stdout: &[u8]) -> Option<ClaudeInfo> {
         };
         match id {
             "initialize" => {
-                let models = r.get("models").and_then(Value::as_array);
-                info.models = models
-                    .into_iter()
-                    .flatten()
-                    .filter_map(model_info)
-                    .collect();
+                let list = |k: &str| r.get(k).and_then(Value::as_array).into_iter().flatten();
+                info.models = list("models").filter_map(model_info).collect();
+                info.commands = list("commands").filter_map(command_info).collect();
             }
             "get_settings" => {
                 let applied = |k: &str| r.pointer(&format!("/applied/{k}"))?.as_str();
@@ -268,6 +311,22 @@ impl Account {
         known
     }
 
+    /// Asks in the background however new the answer is, unless it is being
+    /// asked already.
+    pub fn refresh(
+        self: &Arc<Self>,
+        fetch: impl FnOnce() -> Result<ClaudeInfo, String> + Send + 'static,
+        changed: impl FnOnce() + Send + 'static,
+    ) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            if let Ok(_one) = me.asking.try_lock() {
+                let _ = me.ask_now(fetch);
+                changed();
+            }
+        });
+    }
+
     /// With `asking` held: another may have asked meanwhile.
     fn ask(
         &self,
@@ -279,6 +338,14 @@ impl Account {
                 return known;
             }
         }
+        self.ask_now(fetch)
+    }
+
+    /// With `asking` held.
+    fn ask_now(
+        &self,
+        fetch: impl FnOnce() -> Result<ClaudeInfo, String>,
+    ) -> Result<ClaudeInfo, String> {
         let answer = fetch();
         let mut kept = lock(&self.kept);
         kept.asked = Some(Instant::now());
@@ -304,7 +371,7 @@ mod tests {
     use serde_json::json;
 
     const ANSWERS: &str = r#"{"type":"system","subtype":"status"}
-{"type":"control_response","response":{"subtype":"success","request_id":"initialize","response":{"models":[{"value":"default","resolvedModel":"o5"},{"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus 5.6","description":"Complex","supportedEffortLevels":["low","max"]},{"value":"claude-old","overflow":true}]}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"initialize","response":{"models":[{"value":"default","resolvedModel":"o5"},{"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus 5.6","description":"Complex","supportedEffortLevels":["low","max"]},{"value":"claude-old","overflow":true}],"commands":[{"name":"rex","description":"Drive Rex (user)","descriptionEnding":" (user)","argumentHint":"","source":"user"},{"name":"clear","description":"New session"},{"name":"__remote-workflow","description":"Internal"},{"name":"code-review","description":"Long","menuDescription":"Short","argumentHint":"[low|max]","aliases":["review"]}]}}}
 not json
 {"type":"control_response","response":{"subtype":"success","request_id":"get_settings","response":{"applied":{"model":"claude-opus-5-6","effort":"medium"}}}}
 {"type":"control_response","response":{"subtype":"success","request_id":"get_usage","response":{"rate_limits":{"five_hour":{"utilization":25.5,"resets_at":"2026-12-22T11:20:00+00:00"},"seven_day":null}}}}"#;
@@ -334,6 +401,19 @@ not json
         let five = info.limits.five_hour.unwrap();
         assert_eq!((five.percent, five.resets_at), (26, Some(1_797_938_400)));
         assert_eq!(info.limits.seven_day, None);
+        let command = |name: &str, description: &str, hint: &str, aliases: &[&str]| CommandInfo {
+            name: name.into(),
+            description: description.into(),
+            hint: hint.into(),
+            aliases: aliases.iter().map(|a| a.to_string()).collect(),
+        };
+        assert_eq!(
+            info.commands,
+            [
+                command("rex", "Drive Rex", "", &[]),
+                command("code-review", "Short", "[low|max]", &["review"]),
+            ]
+        );
         assert_eq!(parse(b"{}\n"), None);
     }
 
@@ -438,6 +518,23 @@ not json
         assert_eq!((got.five_hour, got.seven_day), (None, limits.five_hour));
         lock(&a.kept).asked = ago(FRESH);
         assert!(lock(&a.kept).is_old());
+    }
+
+    #[test]
+    fn refreshes_a_new_answer() {
+        let a = Arc::new(Account::default());
+        a.get(|| Ok(info("low")), || ()).unwrap();
+        for answer in [Ok(info("max")), Err("no".to_string())] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            a.refresh(move || answer, move || tx.send(()).unwrap());
+            rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(a.get(|| panic!("asked again"), || ()), Ok(info("max")));
+        }
+        // Being asked already: not once more.
+        let _one = lock(&a.asking);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        a.refresh(|| panic!("asked twice"), move || tx.send(()).unwrap());
+        assert!(rx.recv_timeout(Duration::from_secs(10)).is_err());
     }
 
     #[test]

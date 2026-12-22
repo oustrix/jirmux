@@ -1,8 +1,10 @@
-import { useRef, useState } from "react";
-import type { ChatMeta, ClaudeInfo, ModelChoice } from "../api";
+import { type KeyboardEvent, useId, useRef, useState } from "react";
+import type { ChatMeta, ClaudeInfo, CommandInfo, ModelChoice } from "../api";
+import { findCommands, namesOf, slashQuery } from "../slash";
 import { useKept } from "../useKept";
 import MessageQueue from "./MessageQueue";
 import ModelMenu from "./ModelMenu";
+import SlashList, { optionId } from "./SlashList";
 
 const MODES = [
   ["auto", "Auto"],
@@ -26,6 +28,8 @@ interface Props {
   onMode: (mode: string) => void;
   info: ClaudeInfo | null;
   infoError: string | null;
+  /** A command is about to be typed: newer ones are wanted. */
+  onSlash: () => void;
   onModel: (choice: Partial<ModelChoice>) => void;
 }
 
@@ -45,6 +49,7 @@ export default function Composer({
   onMode,
   info,
   infoError,
+  onSlash,
   onModel,
 }: Props) {
   const [text, setText] = useKept(`draft/${chatId}`, "");
@@ -54,6 +59,56 @@ export default function Composer({
   const box = useRef<HTMLTextAreaElement>(null);
   const busy = meta.state === "working" || meta.state === "needs_you";
   const canSend = !sending && !disabled && text.trim() !== "";
+
+  const listId = useId();
+  // Typing opens the list of commands; Escape and leaving the message close it.
+  const [listing, setListing] = useState(false);
+  // By name: the list may be replaced by a newer one while it is open.
+  const [chosenName, setChosenName] = useState<string | null>(null);
+  const query = listing ? slashQuery(text) : null;
+  const found = query === null ? [] : findCommands(info?.commands ?? [], query);
+  const chosen = found.find((c) => c.name === chosenName) ?? found[0];
+
+  const type = (next: string) => {
+    if (slashQuery(next) !== null && slashQuery(text) === null) onSlash();
+    setText(next);
+    setListing(true);
+    setChosenName(null);
+  };
+  const pick = (c: CommandInfo) => {
+    setText(`/${c.name} `);
+    setListing(false);
+  };
+  /** Whether the key was for the list. */
+  const listKey = (e: KeyboardEvent): boolean => {
+    if (!chosen || query === null) return false;
+    const move = (by: number) => {
+      const at = found.indexOf(chosen) + by + found.length;
+      setChosenName(found[at % found.length].name);
+    };
+    switch (e.key) {
+      case "ArrowDown":
+        move(1);
+        return true;
+      case "ArrowUp":
+        move(-1);
+        return true;
+      case "Escape":
+        setListing(false);
+        return true;
+      case "Enter":
+        // Typed in full: there is nothing to complete.
+        if (e.shiftKey || namesOf(chosen).includes(query)) return false;
+        pick(chosen);
+        return true;
+      case "Tab":
+        if (e.shiftKey) return false;
+        pick(chosen);
+        return true;
+      default:
+        return false;
+    }
+  };
 
   const send = async () => {
     if (!canSend || inFlight.current) return;
@@ -80,6 +135,14 @@ export default function Composer({
         onSendHeld={onSendHeld}
       />
       <div className="composer">
+        {chosen && (
+          <SlashList
+            id={listId}
+            commands={found}
+            chosen={chosen}
+            onPick={pick}
+          />
+        )}
         <textarea
           ref={box}
           aria-label="Message"
@@ -87,10 +150,18 @@ export default function Composer({
           autoFocus={autoFocus}
           disabled={disabled}
           value={text}
-          onChange={(e) => setText(e.target.value)}
+          aria-autocomplete="list"
+          aria-controls={chosen && listId}
+          aria-activedescendant={chosen && optionId(listId, chosen)}
+          onChange={(e) => type(e.target.value)}
+          onBlur={() => setListing(false)}
           onKeyDown={(e) => {
-            if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing)
+            if (e.nativeEvent.isComposing) return;
+            if (listKey(e)) {
+              e.preventDefault();
               return;
+            }
+            if (e.key !== "Enter" || e.shiftKey) return;
             e.preventDefault();
             void send();
           }}

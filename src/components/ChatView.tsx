@@ -5,6 +5,7 @@ import {
   type Elsewhere,
   type Issue,
   openChatInRex,
+  refreshClaudeInfo,
   retryChat,
   sendChatMessage,
   sendHeldMessages,
@@ -263,6 +264,8 @@ export default function ChatView({ id, issue, title, ...props }: Props) {
         onMode={(mode) => void run(() => setChatMode(id, mode))}
         info={claude.info}
         infoError={claude.error}
+        // The known list is still good when this fails.
+        onSlash={() => void refreshClaudeInfo().catch(() => {})}
         onModel={(choice) => void run(() => setChatModel(id, choice))}
       />
       <ChatStatus context={meta.context} limits={claude.info?.limits} />

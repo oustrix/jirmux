@@ -28,6 +28,7 @@ const api = vi.hoisted(() => ({
   setChatModel: vi.fn(),
   getClaudeInfo: vi.fn(),
   onClaudeInfoChanged: vi.fn(),
+  refreshClaudeInfo: vi.fn(),
   stopChat: vi.fn(),
   retryChat: vi.fn(),
   chatActionOutput: vi.fn(),
@@ -53,7 +54,19 @@ const model = (value: string, name: string, over = {}) => ({
   more: false,
   ...over,
 });
+const command = (name: string, over = {}) => ({
+  name,
+  description: `About ${name}`,
+  hint: "",
+  aliases: [],
+  ...over,
+});
 const info: ClaudeInfo = {
+  commands: [
+    command("compact", { hint: "<instructions>" }),
+    command("code-review", { aliases: ["review"] }),
+    command("revmux:revmux", { aliases: ["revmux"] }),
+  ],
   models: [
     model("opus", "Opus 5.6"),
     model("haiku", "Haiku 5.5", { efforts: [] }),
@@ -823,5 +836,123 @@ describe("model and status", () => {
     act(() => infoChanged());
     await screen.findByText("33%");
     screen.getByText("7d —");
+  });
+});
+
+describe("slash commands", () => {
+  // The mode's select has options too.
+  const options = () =>
+    [...document.querySelectorAll(".slash-list [role=option] span")].map(
+      (o) => o.textContent,
+    );
+  const chosenOption = () =>
+    within(screen.getByRole("listbox", { name: "Commands" })).getByRole(
+      "option",
+      { selected: true },
+    );
+  const chosen = () => chosenOption().querySelector("span")?.textContent;
+  const key = (key: string, over = {}) =>
+    fireEvent.keyDown(box(), { key, ...over });
+  const openTyped = async (text: string) => {
+    await open([]);
+    await screen.findByText(/Opus 5\.6/);
+    type(text);
+  };
+
+  it("lists them and puts the chosen one into the message", async () => {
+    await openTyped("/");
+    expect(options()).toEqual(["/compact", "/code-review", "/revmux:revmux"]);
+    screen.getByText("<instructions>");
+    screen.getByText("About compact");
+    key("ArrowUp");
+    expect(chosen()).toBe("/revmux:revmux");
+    expect(box().getAttribute("aria-activedescendant")).toBe(chosenOption().id);
+    key("ArrowDown");
+    key("ArrowDown");
+    expect(chosen()).toBe("/code-review");
+    key("Enter");
+    expect(box().value).toBe("/code-review ");
+    expect(options()).toEqual([]);
+    expect(api.sendChatMessage).not.toHaveBeenCalled();
+    key("Enter");
+    await waitFor(() => expect(api.sendChatMessage).toHaveBeenCalledTimes(1));
+    expect(api.sendChatMessage.mock.calls[0][2]).toBe("/code-review ");
+  });
+
+  it("picks with Tab and with a click", async () => {
+    await openTyped("/revm");
+    key("Tab", { shiftKey: true });
+    expect(box().value).toBe("/revm");
+    key("Tab");
+    expect(box().value).toBe("/revmux:revmux ");
+    type("/com");
+    const option = chosenOption();
+    // The message keeps the focus.
+    expect(fireEvent.mouseDown(option)).toBe(false);
+    fireEvent.click(option);
+    expect(box().value).toBe("/compact ");
+  });
+
+  it("sends a command typed in full, and what is not a command", async () => {
+    await openTyped("/review");
+    for (const text of ["/review", "/Users/x", "/unknown"]) {
+      type(text);
+      key("Enter");
+      await waitFor(() =>
+        expect(api.sendChatMessage.mock.lastCall?.[2]).toBe(text),
+      );
+      await waitFor(() => expect(box().value).toBe(""));
+    }
+  });
+
+  it("leaves Enter to an input method", async () => {
+    await openTyped("/com");
+    key("Enter", { isComposing: true });
+    expect(box().value).toBe("/com");
+  });
+
+  it("closes on Escape and when the message is left", async () => {
+    await openTyped("/co");
+    expect(key("Escape")).toBe(false);
+    expect(options()).toEqual([]);
+    expect(box().value).toBe("/co");
+    // With no list it is for the page.
+    expect(key("Escape")).toBe(true);
+    type("/com");
+    expect(options()).toEqual(["/compact"]);
+    fireEvent.blur(box());
+    expect(options()).toEqual([]);
+  });
+
+  it("asks for new ones once per opening and keeps the choice", async () => {
+    await openTyped("/");
+    type("/c");
+    type("/co");
+    expect(api.refreshClaudeInfo).toHaveBeenCalledTimes(1);
+    key("ArrowDown");
+    expect(chosen()).toBe("/code-review");
+    api.getClaudeInfo.mockResolvedValue({
+      ...info,
+      commands: [command("cook"), ...info.commands],
+    });
+    act(() => infoChanged());
+    await screen.findByText("/cook");
+    expect(chosen()).toBe("/code-review");
+    type("");
+    type("/");
+    expect(api.refreshClaudeInfo).toHaveBeenCalledTimes(2);
+  });
+
+  it("sends without an answer from Claude Code", async () => {
+    api.getClaudeInfo.mockRejectedValue({
+      code: "error",
+      message: "No claude",
+    });
+    api.refreshClaudeInfo.mockRejectedValue({ code: "error", message: "no" });
+    await open([]);
+    type("/com");
+    expect(options()).toEqual([]);
+    key("Enter");
+    await waitFor(() => expect(api.sendChatMessage).toHaveBeenCalled());
   });
 });

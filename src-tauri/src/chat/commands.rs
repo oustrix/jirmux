@@ -2,7 +2,7 @@
 
 use super::account::{self, Account, ClaudeInfo, Limits};
 use super::agents::{self, Elsewhere};
-use super::context::{self, ChatContext, ContextInput, TaskRepo};
+use super::context::{self, ChatContext, ContextInput};
 use super::feed::ActionOutput;
 use super::manager::{
     Answer, ChatError, ChatSnapshot, ChatState, ChatSummary, ChatUpdate, Host, Known, Launch,
@@ -70,7 +70,7 @@ fn context_of(st: &AppState, issue: &Issue, cwd: &Path) -> ChatContext {
         repo_root: repo_root.as_deref(),
         analysis_note: analysis::analysis_note(store, &issue.key),
         suggested: &suggested,
-        repos: &context::task_repos(&task_dir),
+        repos: &worktree::task_repos(&task_dir),
         projects_dir: &projects,
     });
     let user = std::fs::read_to_string(config::home_dir().join(".claude/settings.json"))
@@ -247,15 +247,6 @@ pub async fn list_chats(
             })
             .collect();
         Ok(m.list(&key, indexed))
-    })
-    .await
-}
-
-#[tauri::command]
-pub async fn list_task_repos(key: String) -> Result<Vec<TaskRepo>, CmdError> {
-    blocking(move || {
-        safe_component(&key)?;
-        Ok(context::task_repos(&config::worktrees_root().join(&key)))
     })
     .await
 }

@@ -7,6 +7,8 @@ import type { AnalysisSummary } from "./bindings/AnalysisSummary";
 import type { AnalysisView } from "./bindings/AnalysisView";
 import type { Answer } from "./bindings/Answer";
 import type { Board } from "./bindings/Board";
+import type { ChangedFile } from "./bindings/ChangedFile";
+import type { Changes } from "./bindings/Changes";
 import type { ChatSnapshot } from "./bindings/ChatSnapshot";
 import type { ChatSummary } from "./bindings/ChatSummary";
 import type { ChatUpdate } from "./bindings/ChatUpdate";
@@ -16,12 +18,14 @@ import type { CodeIndexStatus } from "./bindings/CodeIndexStatus";
 import type { DayOff } from "./bindings/DayOff";
 import type { Elsewhere } from "./bindings/Elsewhere";
 import type { EnvVar } from "./bindings/EnvVar";
+import type { FileDiff } from "./bindings/FileDiff";
 import type { Issue } from "./bindings/Issue";
 import type { IssueDetails } from "./bindings/IssueDetails";
 import type { LiveTask } from "./bindings/LiveTask";
 import type { ModelChoice } from "./bindings/ModelChoice";
 import type { Planning } from "./bindings/Planning";
 import type { Repo } from "./bindings/Repo";
+import type { Scope } from "./bindings/Scope";
 import type { SessionSummary } from "./bindings/SessionSummary";
 import type { Settings } from "./bindings/Settings";
 import type { TaskRepo } from "./bindings/TaskRepo";
@@ -34,6 +38,8 @@ export type { AnalysisSummary } from "./bindings/AnalysisSummary";
 export type { AnalysisView } from "./bindings/AnalysisView";
 export type { Answer } from "./bindings/Answer";
 export type { Board } from "./bindings/Board";
+export type { ChangedFile } from "./bindings/ChangedFile";
+export type { Changes } from "./bindings/Changes";
 export type { ChatError } from "./bindings/ChatError";
 export type { ChatMeta } from "./bindings/ChatMeta";
 export type { ChatSnapshot } from "./bindings/ChatSnapshot";
@@ -48,6 +54,8 @@ export type { DayOff } from "./bindings/DayOff";
 export type { Diff } from "./bindings/Diff";
 export type { Elsewhere } from "./bindings/Elsewhere";
 export type { EnvVar } from "./bindings/EnvVar";
+export type { FileDiff } from "./bindings/FileDiff";
+export type { FileStatus } from "./bindings/FileStatus";
 export type { Issue } from "./bindings/Issue";
 export type { IssueDetails } from "./bindings/IssueDetails";
 export type { Item as ChatItem } from "./bindings/Item";
@@ -62,6 +70,7 @@ export type { Question } from "./bindings/Question";
 export type { QueuedMessage } from "./bindings/QueuedMessage";
 export type { Repo } from "./bindings/Repo";
 export type { RepoMeta } from "./bindings/RepoMeta";
+export type { Scope } from "./bindings/Scope";
 export type { SessionSummary } from "./bindings/SessionSummary";
 export type { Settings } from "./bindings/Settings";
 export type { Sprint } from "./bindings/Sprint";
@@ -117,6 +126,29 @@ export const listChats = (key: string) =>
 
 export const listTaskRepos = (key: string) =>
   call<TaskRepo[]>("list_task_repos", { key });
+
+/** `base`: the user's choice of the base branch, if any. */
+export const getChanges = (
+  key: string,
+  dir: string,
+  scope: Scope,
+  base: string | null,
+) => call<Changes>("get_changes", { key, dir, scope, base });
+
+export const getFileDiff = (
+  key: string,
+  dir: string,
+  changes: Changes,
+  file: ChangedFile,
+) =>
+  call<FileDiff>("get_file_diff", {
+    key,
+    dir,
+    from: changes.from,
+    to: changes.to,
+    path: file.path,
+    oldPath: file.old_path,
+  });
 
 /** Hides the chat from jirmux; Claude Code keeps its transcript. */
 export const deleteChat = (id: string) => call<void>("delete_chat", { id });

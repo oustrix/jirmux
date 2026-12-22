@@ -71,6 +71,43 @@ pub fn list_repos(root: &Path) -> Vec<Repo> {
     repos
 }
 
+/// A worktree in the task's folder. `dir` may differ from the repository's
+/// name, and one repository may have several.
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct TaskRepo {
+    pub dir: String,
+    pub path: PathBuf,
+    /// The repository it was made from.
+    pub repo: PathBuf,
+}
+
+/// `<repo>` of a worktree's `.git` file (`gitdir: <repo>/.git/worktrees/<id>`).
+fn parent_repo(worktree: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(worktree.join(".git")).ok()?;
+    let gitdir = Path::new(text.trim().strip_prefix("gitdir:")?.trim());
+    let git = gitdir.parent()?.parent()?;
+    (git.file_name()? == ".git").then(|| git.parent().map(Path::to_path_buf))?
+}
+
+/// The worktrees in `task_dir`, by folder name.
+pub fn task_repos(task_dir: &Path) -> Vec<TaskRepo> {
+    let mut out: Vec<TaskRepo> = fs::read_dir(task_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            Some(TaskRepo {
+                dir: e.file_name().to_string_lossy().into_owned(),
+                repo: parent_repo(&e.path())?,
+                path: e.path(),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.dir.cmp(&b.dir));
+    out
+}
+
 /// (path, branch ref) of every entry in `git worktree list --porcelain`.
 fn worktree_entries(repo: &Path) -> Result<Vec<(PathBuf, Option<String>)>, String> {
     let o = git(repo, &["worktree", "list", "--porcelain"])?;
@@ -122,18 +159,20 @@ fn branch_exists(repo: &Path, name: &str) -> bool {
 /// The branch new work starts from: origin's HEAD if it exists locally, else
 /// `master` or `main`.
 pub fn default_branch(repo: &Path) -> Option<String> {
-    if let Some(head) = git_stdout(
+    default_branch_of(repo, |b| branch_exists(repo, b))
+}
+
+/// The same among the branches that `fits` lets through.
+pub fn default_branch_of(repo: &Path, fits: impl Fn(&str) -> bool) -> Option<String> {
+    let head = git_stdout(
         repo,
         &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
-    ) {
-        let local = head.strip_prefix("origin/").unwrap_or(&head);
-        if branch_exists(repo, local) {
-            return Some(local.to_string());
-        }
-    }
-    ["master", "main"]
+    );
+    head.as_deref()
+        .map(|h| h.strip_prefix("origin/").unwrap_or(h))
         .into_iter()
-        .find(|b| branch_exists(repo, b))
+        .chain(["master", "main"])
+        .find(|b| fits(b))
         .map(String::from)
 }
 

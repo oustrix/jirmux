@@ -8,7 +8,7 @@
 
 ## What a real failure is here
 - Anything that writes to Jira (only `GET /rest/api/2/search` and `/rest/api/2/field` are allowed).
-- Git doing anything beyond `worktree list --porcelain`, `worktree add`, `rev-parse`, `show-ref`, `symbolic-ref` in production code; touching the user's main checkout (checkout/reset/fetch/push).
+- Git doing anything beyond `worktree list --porcelain`, `worktree add`, `rev-parse`, `show-ref`, `symbolic-ref`, and the read-only `diff`, `log`, `reflog show`, `merge-base`, `ls-files` of the Diff tab in production code; the Diff tab writing anything in a checkout, `.git/index` included; touching the user's main checkout (checkout/reset/fetch/push).
 - A worktree created without the user's confirmation, or different from the plan the user confirmed.
 - The Jira token stored anywhere but the macOS Keychain, logged, or echoed.
 - A chat linked to the wrong task (linking is by cwd: `~/.jirmux/worktrees/<KEY>` or inside it), or resumed in the wrong directory.

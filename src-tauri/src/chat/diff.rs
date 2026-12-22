@@ -66,6 +66,15 @@ impl Diff {
         Diff { hunks, cut: false }
     }
 
+    /// A new file.
+    pub fn created(content: &str) -> Diff {
+        Diff::of(vec![Hunk {
+            old_start: Some(0),
+            new_start: Some(1),
+            ..all_added(content)
+        }])
+    }
+
     /// What an `Edit`, `MultiEdit` or `Write` call asks for; `None` for other
     /// tools.
     pub fn from_call(tool: &str, input: &Value) -> Option<Diff> {
@@ -93,12 +102,7 @@ impl Diff {
     /// not say.
     pub fn from_result(result: &Value) -> Option<Diff> {
         if str_of(result, "type") == Some("create") {
-            let created = Hunk {
-                old_start: Some(0),
-                new_start: Some(1),
-                ..all_added(str_of(result, "content")?)
-            };
-            return Some(Diff::of(vec![created]));
+            return Some(Diff::created(str_of(result, "content")?));
         }
         let patch = result.get("structuredPatch")?.as_array()?;
         let num = |h: &Value, k: &str| h.get(k).and_then(Value::as_u64).map(|n| n as u32);

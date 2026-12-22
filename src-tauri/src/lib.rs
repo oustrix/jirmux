@@ -8,6 +8,7 @@ pub mod jira;
 pub mod launch;
 mod menu;
 pub mod proc;
+pub mod review;
 pub mod sessions;
 pub mod worktree;
 
@@ -74,6 +75,9 @@ pub fn run() {
             commands::code_index_status,
             commands::code_index_repos,
             commands::plan_worktree,
+            commands::list_task_repos,
+            commands::get_changes,
+            commands::get_file_diff,
             commands::open_in_jira,
             commands::open_url,
             commands::get_analysis_states,
@@ -83,7 +87,6 @@ pub fn run() {
             commands::cancel_analysis,
             chat::commands::list_chats,
             chat::commands::delete_chat,
-            chat::commands::list_task_repos,
             chat::commands::chats_elsewhere,
             chat::commands::get_chat,
             chat::commands::new_chat,

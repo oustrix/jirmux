@@ -132,7 +132,7 @@ Left from the review of the message queue:
       the queue too): the local mock server resets a connection
 - [ ] The chat tests fail now and then when many run at once (18 threads):
       each starts login shells, and some miss their timeouts. With
-      `RUST_TEST_THREADS=8` they pass, and sooner
+      `RUST_TEST_THREADS=8` it is rarer, but still happens on a busy machine
 
 Left from the review of "Allow in this chat":
 
@@ -229,16 +229,33 @@ The code is reviewed in jirmux; revdiff is not needed.
 └─────────────┴──────────────────────────────────────────────────────┘
 ```
 
-- [ ] A Diff tab in the task, per repository
-- [ ] What to compare: the whole branch against its base, uncommitted changes,
+The stage ships in two parts.
+
+### Part 3a: looking through (done)
+
+- [x] A Diff tab in the task, per repository
+- [x] What to compare: the whole branch against its base, uncommitted changes,
       a single commit; the base is found automatically and can be changed
-- [ ] File list, syntax highlighting, unified and side-by-side views
-- [ ] New, deleted, renamed, binary and very large files are handled
+- [x] File list, syntax highlighting, unified and side-by-side views
+- [x] New, deleted, renamed, binary and very large files are handled
+- [x] The diff refreshes as the agent edits. Known gap: a tracked binary file
+      whose time alone changed is listed as modified
+
+### Part 3b: review
+
 - [ ] Comments on lines and ranges; they are collected and sent to a chat as one
       message with file and line references
-- [ ] The diff refreshes as the agent edits; unsent comments are not lost
+- [ ] Unsent comments are not lost when the diff refreshes
 - [ ] Files can be marked as viewed; a changed file loses the mark
 - [ ] A link from an edit in the chat to the file in the diff
+
+### Decisions
+
+- Looks and works like revdiff: one file on screen, shown whole, with jumps
+  between hunks; changed words are brighter.
+- The diff starts at the merge base with the local or the `origin` base branch,
+  whichever is closer to HEAD: after a merge of a fresh `origin/master` a local
+  `master` left behind would bring other people's changes in.
 
 Done when: a branch can be reviewed and its comments fixed without revdiff.
 
@@ -270,8 +287,8 @@ Done when: a task gets from the board to a pull request with Rex not installed.
 - Stage 1: launching is no longer only through `rex run`; the chat is a second,
   writing way to run `claude`, separate from the read-only analysis
 - Stage 3: "the branch is named exactly `<KEY>`" is not true in practice, see
-  [Findings](#findings); more read-only git commands in production code (`diff`, `log`,
-  `status`, `reflog`, `merge-base`)
+  [Findings](#findings); more read-only git commands in production code (done:
+  `diff`, `log`, `reflog`, `merge-base`, `ls-files`)
 - Stage 4: `git push`, only on the user's click
 
 ## Findings

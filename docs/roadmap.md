@@ -98,6 +98,18 @@ The stage ships in two parts, each with its own design doc, review and merge.
 - [ ] Messages sent while the agent works are queued
 - [ ] Slash commands and skills with completion after `/`
 
+Small fixes left from the review of part 1a:
+
+- [ ] Leaving a chat while Send is in flight and coming back keeps the sent
+      text in the composer: the draft is cleared only by the composer that sent it
+- [ ] A Send made while Open in Rex is starting can start a second process on
+      the same chat: only the Open in Rex button is disabled meanwhile
+- [ ] Open in Rex on a failed chat whose process is dead asks "Stop here and
+      open in Rex", as if it were running (`running` counts every `failed`)
+- [ ] Ending a process a second time returns once `claude` exits, before the
+      groups of its commands are killed
+- [ ] Quit from the Dock's menu should ask too (`applicationShouldTerminate:`)
+
 ### Decisions
 
 - A new chat gets the task analysis and the repositories it suggests as context,

@@ -168,10 +168,10 @@ export const onChatUpdate = (
 /** Tasks with a chat that works or waits for the user. */
 export const liveChatTasks = () => call<LiveTask[]>("live_chat_tasks");
 
-/** How many chats a quit would interrupt. */
+/** How many chats a quit would interrupt, or lose messages of. */
 export const busyChats = () => call<number>("busy_chats");
 
-/** The user tried to quit while `busy` chats are working. */
+/** The user tried to quit while `busy` chats work or have unsent messages. */
 export const onQuitRequested = (
   cb: (busy: number) => void,
 ): Promise<UnlistenFn> =>

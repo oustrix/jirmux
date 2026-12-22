@@ -293,7 +293,9 @@ updates.
 - Messages still waiting when the process dies are gone, also after `--resume`.
 - `interrupt` stops a running command at once; the turn ends with
   `error_during_execution`, and the same process takes the next message.
-- `set_permission_mode` works between turns (`acceptEdits` and `auto` tried).
+- `set_permission_mode` works between turns (`acceptEdits` and `auto` tried) and
+  at once during one (`plan` tried). A mode picked for "after this turn" reaches
+  Claude just after a waiting message has started the next turn.
 - `AskUserQuestion` and `ExitPlanMode` arrive as permission requests
   (`can_use_tool`). Answers to questions go into `updatedInput.answers`.
 - Comments on a plan must be worded as the user's words. A bare text in the

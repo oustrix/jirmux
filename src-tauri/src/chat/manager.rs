@@ -198,6 +198,25 @@ struct Pending {
     rules: Vec<Value>,
 }
 
+/// What became of a message given to Claude Code.
+#[derive(Clone, Copy, PartialEq)]
+enum Fate {
+    /// Nothing is known yet: Claude may be in a turn of its own, which jirmux
+    /// sees only once the answer starts.
+    Sent,
+    Read,
+    /// Cancelled before Claude read it.
+    Dropped,
+}
+
+#[derive(Clone)]
+struct Last {
+    /// The id of its record.
+    uuid: String,
+    text: String,
+    fate: Fate,
+}
+
 struct Read {
     stamp: (SystemTime, u64),
     /// The end of the last complete line.
@@ -238,9 +257,13 @@ struct Chat {
     turns: u64,
     /// The user ended the turn: its failure is not an error.
     stopping: bool,
+    /// Claude Code has not answered the interrupt yet: it ends whatever turn
+    /// runs by then.
+    interrupting: bool,
     limit: Option<Option<i64>>,
-    /// The last message sent from here: record id and text.
-    last: Option<(String, String)>,
+    /// The last message that started a turn or was read in one; those that
+    /// wait are in `queue`.
+    last: Option<Last>,
     /// Deleted: whoever still holds it may not start it again.
     deleted: bool,
 }
@@ -278,6 +301,7 @@ impl Chat {
             generation: 0,
             turns: 0,
             stopping: false,
+            interrupting: false,
             limit: None,
             last: None,
             deleted: false,
@@ -320,6 +344,14 @@ impl Chat {
     /// Claude Code no longer has the message: the user decides what to do
     /// with it, unless they were just taking it back.
     fn give_back(&mut self, id: &str) {
+        if let Some(l) = self.last.as_mut().filter(|l| l.uuid == id) {
+            // It is in the feed already: Try again sends it.
+            if l.fate == Fate::Sent {
+                l.fate = Fate::Dropped;
+                self.error = Some(unsent());
+            }
+            return;
+        }
         if let Some(asked) = self.taking_back.remove(id) {
             self.queue.retain(|q| q.id != id);
             let _ = asked.send(true);
@@ -331,20 +363,32 @@ impl Chat {
     /// Before a denial that ends the turn: else its end would start the waiting
     /// messages. An interrupt cancels them itself.
     fn cancel_waiting(&self, p: &ChatProcess) {
-        for q in self.queue.iter().filter(|q| !q.held) {
-            let _ = p.send(&process::cancel_message(&q.id));
+        let waiting = self.queue.iter().filter(|q| !q.held).map(|q| &q.id);
+        let sent = self.last.iter().filter(|l| l.fate == Fate::Sent);
+        for id in waiting.chain(sent.map(|l| &l.uuid)) {
+            let _ = p.send(&process::cancel_message(id));
         }
     }
 
-    /// Claude reads a waiting message, in this turn or as the next one.
-    fn take_queued(&mut self, id: &str) -> Option<Item> {
+    /// Claude reads a message, in this turn or as the next one. Returns what
+    /// is new in the feed.
+    fn take(&mut self, id: &str) -> Option<Item> {
+        if let Some(l) = self.last.as_mut().filter(|l| l.uuid == id) {
+            l.fate = Fate::Read;
+            self.begin_turn();
+            return None;
+        }
         let at = self.queue.iter().position(|q| q.id == id)?;
         let QueuedMessage { id, text, .. } = self.queue.remove(at);
         if let Some(asked) = self.taking_back.remove(&id) {
             let _ = asked.send(false);
         }
         self.begin_turn();
-        self.last = Some((id.clone(), text.clone()));
+        self.last = Some(Last {
+            uuid: id.clone(),
+            text: text.clone(),
+            fate: Fate::Read,
+        });
         Some(self.feed.put(Item::User { id, text }))
     }
 
@@ -355,8 +399,11 @@ impl Chat {
         }
         self.phase = Phase::Turn;
         self.limit = None;
-        self.turns += 1;
-        self.stopping = false;
+        // A stop that is still on its way ends this turn, not the one before.
+        self.stopping = self.interrupting;
+        if !self.interrupting {
+            self.turns += 1;
+        }
         self.error = None;
     }
 
@@ -379,7 +426,8 @@ impl Chat {
         self.mode = mode.to_string();
     }
 
-    /// Switches a process that is between turns, or the next one to start.
+    /// Switches the running process, or the next one to start. A waiting
+    /// message may have started a turn already; the mode counts from there on.
     fn switch_mode(&mut self, mode: &str) {
         if self.mode == mode {
             return;
@@ -405,6 +453,7 @@ impl Chat {
     /// wait until nothing of it is left.
     fn drop_process(&mut self) -> (Vec<Item>, Option<JoinHandle<()>>) {
         self.generation += 1;
+        self.interrupting = false;
         let ending = self.process.take().map(|p| p.end());
         let waiting: Vec<_> = self.queue.iter().map(|q| q.id.clone()).collect();
         for id in waiting {
@@ -422,11 +471,21 @@ impl Chat {
     }
 }
 
+fn unsent() -> ChatError {
+    ChatError::new("unsent", "The message did not reach Claude")
+}
+
 /// Waits for a process that was told to end.
 fn wait(ending: Option<JoinHandle<()>>) {
     if let Some(h) = ending {
         let _ = h.join();
     }
+}
+
+/// Whether the transcript has the message: as a record's `uuid`, or as the
+/// `source_uuid` of one read in the middle of a turn.
+fn mentions(transcript: &str, uuid: &str) -> bool {
+    transcript.contains(&format!("uuid\":\"{uuid}\""))
 }
 
 fn stamp_of(path: &Path) -> Option<(SystemTime, u64)> {
@@ -533,19 +592,28 @@ impl Manager {
         }
     }
 
-    /// Whether Claude Code wrote down the last message sent from here.
+    /// Waits for the chat's process; what Claude read while it was ending does
+    /// not wait any more.
+    fn wait_for(&self, c: &mut Chat, ending: Option<JoinHandle<()>>) {
+        wait(ending);
+        if c.queue.is_empty() {
+            return;
+        }
+        let text = self.transcript_text(c);
+        c.queue.retain(|q| !mentions(&text, &q.id));
+    }
+
+    fn transcript_text(&self, c: &Chat) -> String {
+        let path = self.host.transcript(&c.id, &c.cwd);
+        let bytes = path.and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Whether Claude Code wrote down the last message it was to read.
     fn is_recorded(&self, c: &Chat) -> bool {
-        let Some((uuid, _)) = &c.last else {
-            return true;
-        };
-        self.host
-            .transcript(&c.id, &c.cwd)
-            .and_then(|p| std::fs::read(p).ok())
-            .is_some_and(|b| {
-                let text = String::from_utf8_lossy(&b);
-                // Also `source_uuid`: read in the middle of a turn.
-                text.contains(&format!("uuid\":\"{uuid}\""))
-            })
+        c.last
+            .as_ref()
+            .is_none_or(|l| mentions(&self.transcript_text(c), &l.uuid))
     }
 
     /// Reads the transcript again if it changed. Not while there is a process,
@@ -797,7 +865,8 @@ impl Manager {
             self.push(c, Vec::new());
             return Ok(());
         }
-        if c.process.is_none() && !self.is_recorded(c) {
+        let dropped = c.last.as_ref().is_some_and(|l| l.fate == Fate::Dropped);
+        if dropped || c.process.is_none() && !self.is_recorded(c) {
             return Err(ChatError::new(
                 "unsent",
                 "The last message did not reach Claude: try again first",
@@ -811,7 +880,11 @@ impl Manager {
             id: uuid.clone(),
             text: text.into(),
         });
-        c.last = Some((uuid, text.into()));
+        c.last = Some(Last {
+            uuid,
+            text: text.into(),
+            fate: Fate::Sent,
+        });
         self.start_turn(chat, c, vec![item]);
         Ok(())
     }
@@ -823,6 +896,8 @@ impl Manager {
         c: &mut MutexGuard<Chat>,
         items: Vec<Item>,
     ) {
+        // An interrupt sent before the message does not concern its turn.
+        c.interrupting = false;
         c.begin_turn();
         self.push(c, items);
         if let Err(e) = self.deliver(chat, c) {
@@ -835,7 +910,7 @@ impl Manager {
         chat: &Arc<Mutex<Chat>>,
         c: &mut MutexGuard<Chat>,
     ) -> Result<(), ChatError> {
-        let Some((uuid, text)) = c.last.clone() else {
+        let Some(Last { uuid, text, .. }) = c.last.clone() else {
             return Ok(());
         };
         let message = process::user_message(&uuid, &text);
@@ -845,7 +920,7 @@ impl Manager {
             }
             // It died between turns.
             let (_, ending) = c.drop_process();
-            wait(ending);
+            self.wait_for(c, ending);
         }
         let issue = c.issue.clone().unwrap_or_default();
         if c.cwd == self.host.task_dir(&c.key) {
@@ -923,6 +998,9 @@ impl Manager {
                     let why = text("error").unwrap_or("The mode was refused");
                     c.error = Some(ChatError::new("error", why));
                 }
+                if text("request_id").is_some_and(|i| i.starts_with("stop:")) {
+                    c.interrupting = false;
+                }
                 if let Some(id) = text("request_id").and_then(|i| i.strip_prefix("cancel:")) {
                     if r.pointer("/response/cancelled") == Some(&Value::Bool(true)) {
                         c.give_back(id);
@@ -944,7 +1022,7 @@ impl Manager {
             "command_lifecycle" => {
                 let text = |k: &str| v.get(k).and_then(Value::as_str);
                 match (text("state"), text("command_uuid")) {
-                    (Some("started"), Some(id)) => items.extend(c.take_queued(id)),
+                    (Some("started"), Some(id)) => items.extend(c.take(id)),
                     (Some("cancelled"), Some(id)) => c.give_back(id),
                     _ => {}
                 }
@@ -1007,6 +1085,11 @@ impl Manager {
         } else {
             Vec::new()
         };
+        if c.last.as_ref().is_some_and(|l| l.fate == Fate::Dropped) {
+            c.error = Some(unsent());
+            c.end_turn(Phase::Failed);
+            return closed;
+        }
         if !failed {
             c.end_turn(Phase::Finished);
             return closed;
@@ -1038,7 +1121,7 @@ impl Manager {
             c.end_turn(Phase::Failed);
         } else if c.phase != Phase::Failed && !self.is_recorded(c) {
             // Stopped before it took the message: Try again sends it.
-            c.error = Some(ChatError::new("unsent", "The message did not reach Claude"));
+            c.error = Some(unsent());
             c.end_turn(Phase::Failed);
         } else if c.phase != Phase::Failed {
             c.end_turn(Phase::Idle);
@@ -1154,8 +1237,12 @@ impl Manager {
             return Ok(());
         }
         c.stopping = true;
+        c.interrupting = c.process.is_some();
         if let Some(p) = &c.process {
-            let _ = p.send(&process::interrupt(&uuid::Uuid::new_v4().to_string()));
+            let _ = p.send(&process::interrupt(&format!(
+                "stop:{}",
+                uuid::Uuid::new_v4()
+            )));
         }
         let (turn, timeout) = (c.turns, self.stop_timeout);
         let weak = Arc::downgrade(&chat);
@@ -1175,8 +1262,8 @@ impl Manager {
         Ok(())
     }
 
-    /// After a failure: starts over with a new process. The last message is
-    /// sent again only if Claude Code never recorded it.
+    /// After a failure: starts over with a new process. The message that started
+    /// the turn or was read in it is sent again only if Claude Code never recorded it.
     pub fn retry(self: &Arc<Self>, id: &str) -> Result<(), ChatError> {
         let chat = self.get(id)?;
         let mut c = lock(&chat);
@@ -1186,7 +1273,7 @@ impl Manager {
         }
         let (closed, ending) = c.drop_process();
         if ending.is_some() {
-            wait(ending);
+            self.wait_for(&mut c, ending);
             self.chose_mode(&mut c);
         }
         if self.is_recorded(&c) {
@@ -1194,6 +1281,9 @@ impl Manager {
             c.phase = Phase::Idle;
             self.push(&mut c, closed);
         } else {
+            if let Some(l) = &mut c.last {
+                l.fate = Fate::Sent;
+            }
             self.start_turn(&chat, &mut c, closed);
         }
         Ok(())
@@ -1213,7 +1303,7 @@ impl Manager {
         c.last = None;
         c.read = None;
         c.end_turn(Phase::Idle);
-        wait(ending);
+        self.wait_for(&mut c, ending);
         self.chose_mode(&mut c);
         self.push(&mut c, closed);
         Ok(c.cwd.clone())
@@ -1524,8 +1614,10 @@ ask() { printf '{"type":"control_request","request_id":"%s","request":{"subtype"
         assert_eq!(f.m.busy(), 1);
     }
 
-    /// Announces what happens to queued messages like Claude Code does. A turn
-    /// lasts until the file `go` appears; `$q` holds the ids that wait.
+    /// Announces what happens to queued messages like Claude Code does; `$q`
+    /// holds the ids that wait. The texts of messages direct it: `ask` asks for
+    /// a permission, `step` reads what waits, `end` ends the turn, `die` exits.
+    /// With the file `mute` cancels get no answer, with `refuse` a refusal.
     const QUEUE: &str = r#"
 life() { printf '{"type":"command_lifecycle","command_uuid":"%s","state":"%s"}\n' "$1" "$2"; }
 uuid_of() { u=${1#*\"$2\":\"}; u=${u%%\"*}; }
@@ -1689,7 +1781,102 @@ esac; done"#;
         assert_eq!(f.m.unqueue(&id, &four).unwrap_err().code, "taken");
     }
 
+    /// `life` and `uuid_of` of the fake above.
+    fn queue_lib() -> &'static str {
+        QUEUE.split_once("q=\"\"").unwrap().0
+    }
+
+    #[test]
+    fn a_message_dropped_before_claude_read_it_can_be_sent_again() {
+        // Claude was in a turn of its own, so the message had to wait.
+        let f = fx(&format!(
+            r#"{}
+read -r l; uuid_of "$l" uuid; life $u queued; read -r l; life $u cancelled; stopped; read -r l"#,
+            queue_lib()
+        ));
+        let id = f.chat();
+        f.send(&id, "one").unwrap();
+        f.m.stop(&id).unwrap();
+        let u = f.until(ChatState::Failed);
+        assert_eq!(u.meta.error.unwrap().code, "unsent");
+        assert_eq!(f.send(&id, "two").unwrap_err().code, "unsent");
+        f.m.retry(&id).unwrap();
+        f.lines_of("starts", 2);
+        assert_eq!(f.sent(&id), ["one"]);
+        assert_eq!(f.snap(&id).meta.error, None);
+    }
+
+    #[test]
+    fn a_message_that_waited_for_claudes_own_turn_is_shown_as_working() {
+        let f = fx(&format!(
+            r#"{}
+read -r l; uuid_of "$l" uuid; life $u queued; ok; life $u started; read -r l"#,
+            queue_lib()
+        ));
+        let id = f.chat();
+        f.send(&id, "/context").unwrap();
+        f.until(ChatState::Finished);
+        f.until(ChatState::Working);
+    }
+
+    #[test]
+    fn a_late_stop_ends_the_turn_of_the_waiting_message() {
+        let f = fx(&format!(
+            r#"{}
+read -r l; read -r l; uuid_of "$l" uuid; w=$u; read -r l; uuid_of "$l" request_id
+ok; life $w started
+printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{}}}}}}\n' "$u"
+stopped; read -r l; ok; read -r l"#,
+            queue_lib()
+        ));
+        let id = f.chat();
+        f.send(&id, "one").unwrap();
+        f.send(&id, "two").unwrap();
+        f.m.stop(&id).unwrap();
+        f.until(ChatState::Finished);
+        f.until(ChatState::Working);
+        let u = f.until(ChatState::Finished);
+        assert_eq!(u.meta.error, None);
+        assert_eq!(f.sent(&id), ["one", "two"]);
+    }
+
+    #[test]
+    fn try_again_does_not_repeat_a_message_read_during_a_turn() {
+        let f = fx(&format!(
+            r#"{}
+read -r l; rec "$l"; read -r l; uuid_of "$l" uuid; life $u started
+rec '{{"type":"attachment","uuid":"x","attachment":{{"source_uuid":"'$u'"}}}}'; exit 3"#,
+            queue_lib()
+        ));
+        let id = f.chat();
+        f.send(&id, "one").unwrap();
+        f.send(&id, "two").unwrap();
+        f.until(ChatState::Failed);
+        f.m.retry(&id).unwrap();
+        assert_eq!(f.snap(&id).meta.state, ChatState::NotRunning);
+        assert_eq!(f.file("starts").lines().count(), 1);
+    }
+
+    #[test]
+    fn a_message_read_while_the_process_ends_does_not_wait() {
+        let f = fx(&format!(
+            r#"{}
+read -r l; rec "$l"; read -r l; uuid_of "$l" uuid; read -r l
+trap 'rec "{{\"type\":\"attachment\",\"attachment\":{{\"source_uuid\":\"$u\"}}}}"; exit' TERM
+echo x > "$OUT/ready"; while :; do sleep 0.05; done"#,
+            queue_lib()
+        ));
+        let id = f.chat();
+        for text in ["one", "two", "three"] {
+            f.send(&id, text).unwrap();
+        }
+        f.lines_of("ready", 1);
+        f.m.release(&id).unwrap();
+        assert_eq!(f.queue(&id), [held("three")]);
+    }
+
     const ASK_BASH: &str = r#"read -r l; rec "$l"
+u=${l#*\"uuid\":\"}; echo '{"type":"command_lifecycle","state":"started","command_uuid":"'${u%%\"*}'"}'
 ask r1 Bash t1 '{"command":"make x"}'; read -r a; printf '%s\n' "$a" > "$OUT/answer"
 case "$a" in *'"allow"'*) ok;; *) stopped;; esac; read -r l"#;
 

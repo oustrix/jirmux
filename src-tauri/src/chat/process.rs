@@ -195,7 +195,8 @@ impl Drop for ChatProcess {
     }
 }
 
-/// `uuid` becomes the id of the record in the transcript.
+/// `uuid` becomes the id of the record in the transcript, or its `source_uuid`
+/// when Claude reads the message in the middle of a turn.
 pub fn user_message(uuid: &str, text: &str) -> Value {
     json!({"type": "user", "uuid": uuid, "message": {"role": "user", "content": text}})
 }

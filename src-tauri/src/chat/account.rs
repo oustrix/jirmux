@@ -3,6 +3,7 @@
 //! `claude -p` that gets no message, so nothing is spent.
 
 use super::feed::str_of;
+use super::manager::NEW_SESSION;
 use super::process::{ask, command};
 use crate::config::{self, lock};
 use crate::proc;
@@ -103,11 +104,9 @@ fn texts(v: &Value, key: &str) -> Vec<String> {
 }
 
 /// Claude Code lists them, but they are of no use in a chat: they change the
-/// look of a terminal, are internal or removed, or (`clear`) are refused by
-/// `Manager::send`.
-const HIDDEN: [&str; 7] = [
+/// look of a terminal, are internal or removed.
+const HIDDEN: [&str; 6] = [
     "agents",
-    "clear",
     "color",
     "extra-usage",
     "focus",
@@ -117,7 +116,7 @@ const HIDDEN: [&str; 7] = [
 
 fn command_info(v: &Value) -> Option<CommandInfo> {
     let name = str_of(v, "name")?;
-    if HIDDEN.contains(&name) || name.starts_with("__") {
+    if HIDDEN.contains(&name) || NEW_SESSION.contains(&name) || name.starts_with("__") {
         return None;
     }
     let full = str_of(v, "description").unwrap_or_default();
@@ -301,13 +300,7 @@ impl Account {
             let _one = lock(&self.asking);
             return self.ask(fetch);
         };
-        let me = self.clone();
-        std::thread::spawn(move || {
-            if let Ok(_one) = me.asking.try_lock() {
-                let _ = me.ask(fetch);
-                changed();
-            }
-        });
+        self.refresh(fetch, changed);
         known
     }
 

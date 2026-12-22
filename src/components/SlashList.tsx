@@ -13,8 +13,7 @@ export const optionId = (listId: string, c: CommandInfo) =>
 
 /**
  * Commands to complete, over the composer. The focus stays in the message,
- * which also gets the keys. While it is shown Escape is for it: `ChatsTab`
- * looks for its class.
+ * which also gets the keys.
  */
 export default function SlashList({ id, commands, chosen, onPick }: Props) {
   const list = useRef<HTMLDivElement>(null);

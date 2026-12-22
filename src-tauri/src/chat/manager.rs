@@ -20,6 +20,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 use ts_rs::TS;
 
+/// Commands that go on in another session, which the chat would lose track of.
+pub(super) const NEW_SESSION: [&str; 3] = ["clear", "reset", "new"];
+
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long Claude Code may take to give a message back.
 const UNQUEUE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -909,9 +912,11 @@ impl Manager {
         if text.is_empty() {
             return Err(ChatError::new("error", "The message is empty"));
         }
-        // They go on in another session, which this chat would lose track of.
         let first = text.split_whitespace().next().unwrap_or("");
-        if ["/clear", "/reset", "/new"].contains(&first) {
+        if first
+            .strip_prefix('/')
+            .is_some_and(|c| NEW_SESSION.contains(&c))
+        {
             return Err(ChatError::new(
                 "new_chat",
                 format!("{first} starts another session: start a new chat instead"),

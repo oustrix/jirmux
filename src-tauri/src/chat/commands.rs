@@ -2,7 +2,7 @@
 
 use super::account::{self, Account, ClaudeInfo, Limits};
 use super::agents::{self, Elsewhere};
-use super::context::{self, ChatContext, ContextInput, TaskRepo};
+use super::context::{self, ChatContext, ContextInput};
 use super::feed::ActionOutput;
 use super::manager::{
     Answer, ChatError, ChatSnapshot, ChatState, ChatSummary, ChatUpdate, Host, Known, Launch,
@@ -17,7 +17,6 @@ use crate::commands::{
 };
 use crate::config::{self, lock};
 use crate::jira::Issue;
-use crate::review::{self, Changes, FileDiff, Scope};
 use crate::worktree::{self, WorktreePlan};
 use crate::{launch, sessions};
 use std::collections::HashMap;
@@ -71,7 +70,7 @@ fn context_of(st: &AppState, issue: &Issue, cwd: &Path) -> ChatContext {
         repo_root: repo_root.as_deref(),
         analysis_note: analysis::analysis_note(store, &issue.key),
         suggested: &suggested,
-        repos: &context::task_repos(&task_dir),
+        repos: &worktree::task_repos(&task_dir),
         projects_dir: &projects,
     });
     let user = std::fs::read_to_string(config::home_dir().join(".claude/settings.json"))
@@ -248,57 +247,6 @@ pub async fn list_chats(
             })
             .collect();
         Ok(m.list(&key, indexed))
-    })
-    .await
-}
-
-#[tauri::command]
-pub async fn list_task_repos(key: String) -> Result<Vec<TaskRepo>, CmdError> {
-    blocking(move || {
-        safe_component(&key)?;
-        Ok(context::task_repos(&config::worktrees_root().join(&key)))
-    })
-    .await
-}
-
-/// The worktree `dir` of the task `key`.
-fn task_worktree(key: &str, dir: &str) -> Result<PathBuf, CmdError> {
-    safe_component(key)?;
-    context::task_repos(&config::worktrees_root().join(key))
-        .into_iter()
-        .find(|r| r.dir == dir)
-        .map(|r| r.path)
-        .ok_or_else(|| CmdError::from(format!("{dir} is no longer in the task's folder")))
-}
-
-#[tauri::command]
-pub async fn get_changes(
-    key: String,
-    dir: String,
-    scope: Scope,
-    base: Option<String>,
-) -> Result<Changes, CmdError> {
-    blocking(move || {
-        let repo = task_worktree(&key, &dir)?;
-        Ok(review::changes(&repo, &scope, base.as_deref())?)
-    })
-    .await
-}
-
-/// `from` and `to` as `get_changes` gave them.
-#[tauri::command]
-pub async fn get_file_diff(
-    key: String,
-    dir: String,
-    from: String,
-    to: Option<String>,
-    path: String,
-    old_path: Option<String>,
-) -> Result<FileDiff, CmdError> {
-    blocking(move || {
-        let repo = task_worktree(&key, &dir)?;
-        let (to, old) = (to.as_deref(), old_path.as_deref());
-        Ok(review::file_diff(&repo, &from, to, &path, old)?)
     })
     .await
 }

@@ -3,9 +3,8 @@
 
 use crate::analysis::store::RepoMeta;
 use crate::sessions::encode_project_name;
-use serde::Serialize;
+use crate::worktree::TaskRepo;
 use std::path::{Path, PathBuf};
-use ts_rs::TS;
 
 const WHY_MAX_CHARS: usize = 200;
 
@@ -30,43 +29,6 @@ impl ChatContext {
         }
         args.into_iter().map(String::from).collect()
     }
-}
-
-/// A worktree in the task's folder. `dir` may differ from the repository's
-/// name, and one repository may have several.
-#[derive(Serialize, Clone, Debug, PartialEq, TS)]
-#[ts(export)]
-pub struct TaskRepo {
-    pub dir: String,
-    pub path: PathBuf,
-    /// The repository it was made from.
-    pub repo: PathBuf,
-}
-
-/// `<repo>` of a worktree's `.git` file (`gitdir: <repo>/.git/worktrees/<id>`).
-fn parent_repo(worktree: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(worktree.join(".git")).ok()?;
-    let gitdir = Path::new(text.trim().strip_prefix("gitdir:")?.trim());
-    let git = gitdir.parent()?.parent()?;
-    (git.file_name()? == ".git").then(|| git.parent().map(Path::to_path_buf))?
-}
-
-/// The worktrees in `task_dir`, by folder name.
-pub fn task_repos(task_dir: &Path) -> Vec<TaskRepo> {
-    let mut out: Vec<TaskRepo> = std::fs::read_dir(task_dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            Some(TaskRepo {
-                dir: e.file_name().to_string_lossy().into_owned(),
-                repo: parent_repo(&e.path())?,
-                path: e.path(),
-            })
-        })
-        .collect();
-    out.sort_by(|a, b| a.dir.cmp(&b.dir));
-    out
 }
 
 /// Claude Code's auto memory folder of a project.
@@ -213,6 +175,7 @@ pub fn memory_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worktree::task_repos;
     use std::fs;
 
     struct Fx {

@@ -1,7 +1,6 @@
 import {
   memo,
   type ReactNode,
-  type RefObject,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -23,6 +22,7 @@ import {
 } from "../diffRows";
 import { colourLines, markTokens, type Token } from "../highlight";
 import { plural } from "../plural";
+import { useKeys } from "../useKeys";
 
 /** Rows drawn as one block, which the browser may skip while off screen. */
 const BLOCK = 100;
@@ -77,47 +77,39 @@ function Half({
   );
 }
 
-const Unified = memo(({ lines, look }: { lines: Line[]; look: Look }) => (
-  <div className="diff-block">
-    {lines.map((l, i) =>
-      isGap(l) ? (
-        // biome-ignore lint/suspicious/noArrayIndexKey: lines never move
-        <Gap key={i} lines={l.gap} />
-      ) : (
-        <div
-          // biome-ignore lint/suspicious/noArrayIndexKey: lines never move
-          key={i}
-          className={`diff-line ${l.kind}`}
-          data-change={l.change ?? undefined}
-        >
-          <span className="diff-num">{l.old ?? ""}</span>
-          <span className="diff-num">{l.now ?? ""}</span>
-          <span className="diff-mark">{MARK[l.kind]}</span>
-          <Code row={l} look={look} />
-        </div>
-      ),
-    )}
+const UnifiedRow = ({ row, look }: { row: Row; look: Look }) => (
+  <div
+    className={`diff-line ${row.kind}`}
+    data-change={row.change ?? undefined}
+  >
+    <span className="diff-num">{row.old ?? ""}</span>
+    <span className="diff-num">{row.now ?? ""}</span>
+    <span className="diff-mark">{MARK[row.kind]}</span>
+    <Code row={row} look={look} />
   </div>
-));
+);
 
-const Split = memo(({ pairs, look }: { pairs: Pair[]; look: Look }) => (
+const Block = memo(({ rows, look }: { rows: (Line | Pair)[]; look: Look }) => (
   <div className="diff-block">
-    {pairs.map((p, i) =>
-      isGap(p) ? (
+    {rows.map((r, i) => {
+      if (isGap(r))
         // biome-ignore lint/suspicious/noArrayIndexKey: lines never move
-        <Gap key={i} lines={p.gap} />
-      ) : (
+        return <Gap key={i} lines={r.gap} />;
+      if (!("left" in r))
+        // biome-ignore lint/suspicious/noArrayIndexKey: lines never move
+        return <UnifiedRow key={i} row={r} look={look} />;
+      return (
         <div
           // biome-ignore lint/suspicious/noArrayIndexKey: lines never move
           key={i}
           className="diff-pair"
-          data-change={(p.left ?? p.right)?.change ?? undefined}
+          data-change={(r.left ?? r.right)?.change ?? undefined}
         >
-          <Half row={p.left} side="old" look={look} />
-          <Half row={p.right} side="now" look={look} />
+          <Half row={r.left} side="old" look={look} />
+          <Half row={r.right} side="now" look={look} />
         </div>
-      ),
-    )}
+      );
+    })}
   </div>
 ));
 
@@ -128,9 +120,6 @@ function blocks<T>(rows: T[]): T[][] {
   return out;
 }
 
-/** Moves between the changes of the file on screen. */
-export type Jump = (by: 1 | -1) => void;
-
 interface Props {
   diff: Diff;
   path: string;
@@ -140,7 +129,6 @@ interface Props {
   /** Where the reader was; null opens the file at its first change. */
   scroll: number | null;
   onScroll: (top: number) => void;
-  jump: RefObject<Jump | null>;
   /** Shown on the left of the status line. */
   children?: ReactNode;
 }
@@ -160,15 +148,10 @@ export default function FileDiffView(p: Props) {
   const lines = useMemo(() => (fold ? foldLines(all) : all), [all, fold]);
   const body = useMemo(
     () =>
-      split
-        ? blocks(pairLines(lines)).map((b, i) => (
-            // biome-ignore lint/suspicious/noArrayIndexKey: blocks never move
-            <Split key={i} pairs={b} look={look} />
-          ))
-        : blocks(lines).map((b, i) => (
-            // biome-ignore lint/suspicious/noArrayIndexKey: blocks never move
-            <Unified key={i} lines={b} look={look} />
-          )),
+      blocks<Line | Pair>(split ? pairLines(lines) : lines).map((b, i) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: blocks never move
+        <Block key={i} rows={b} look={look} />
+      )),
     [lines, split, look],
   );
 
@@ -179,8 +162,9 @@ export default function FileDiffView(p: Props) {
     row.scrollIntoView({ block: "center" });
     setCurrent(change);
   };
-  p.jump.current = (by) =>
+  const jump = (by: 1 | -1) =>
     show(Math.min(Math.max(current + by, 0), changes - 1));
+  useKeys({ BracketRight: () => jump(1), BracketLeft: () => jump(-1) });
 
   // Once per file: later updates of the diff leave the reader in place.
   const first = useRef(p.scroll);
@@ -215,12 +199,15 @@ export default function FileDiffView(p: Props) {
     cancelAnimationFrame(frame.current);
     frame.current = requestAnimationFrame(() => {
       const middle = el.getBoundingClientRect().top + el.clientHeight / 2;
-      let at = 0;
-      for (const row of el.querySelectorAll<HTMLElement>("[data-change]")) {
-        if (row.getBoundingClientRect().top > middle) break;
-        at = Number(row.dataset.change);
+      const rows = el.querySelectorAll<HTMLElement>("[data-change]");
+      // Halving: a new file may have thousands of changed lines.
+      let [from, to] = [0, rows.length];
+      while (from < to) {
+        const mid = (from + to) >> 1;
+        if (rows[mid].getBoundingClientRect().top > middle) to = mid;
+        else from = mid + 1;
       }
-      setCurrent(at);
+      setCurrent(Number(rows[from - 1]?.dataset.change ?? 0));
     });
   };
 

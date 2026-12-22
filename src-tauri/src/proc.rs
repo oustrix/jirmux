@@ -47,6 +47,8 @@ pub fn output_of(
         None => child.wait().map_err(|e| e.to_string())?,
         Some(t) => {
             let deadline = Instant::now() + t;
+            // Git answers in a few milliseconds: look often at first.
+            let mut pause = Duration::from_millis(1);
             loop {
                 match child.try_wait().map_err(|e| e.to_string())? {
                     Some(s) => break s,
@@ -55,7 +57,10 @@ pub fn output_of(
                         let _ = child.wait();
                         return Err(format!("{name} did not answer in time"));
                     }
-                    None => std::thread::sleep(Duration::from_millis(20)),
+                    None => {
+                        std::thread::sleep(pause);
+                        pause = (pause * 2).min(Duration::from_millis(20));
+                    }
                 }
             }
         }

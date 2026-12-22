@@ -2,7 +2,7 @@
 //! only read, and nothing in the checkout is written, its index included.
 
 use crate::chat::diff::{Diff, Hunk};
-use crate::{config, proc};
+use crate::{config, proc, worktree};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
@@ -72,8 +72,6 @@ pub struct ChangedFile {
 pub struct CommitInfo {
     pub sha: String,
     pub subject: String,
-    /// ISO 8601.
-    pub date: String,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
@@ -205,20 +203,9 @@ fn find_base(repo: &Path, branch: &str, all: &Branches) -> Option<String> {
         .as_deref()
         .and_then(|r| r.lines().last()?.split_once("Created from "))
         .map(|(_, from)| short_name(from.trim()).to_string());
-    let origin_head = || line(repo, &["symbolic-ref", "refs/remotes/origin/HEAD"]);
     made_from
         .filter(|n| fits(n))
-        .or_else(|| {
-            origin_head()
-                .map(|h| short_name(&h).to_string())
-                .filter(|n| fits(n))
-        })
-        .or_else(|| {
-            ["master", "main"]
-                .into_iter()
-                .find(|n| fits(n))
-                .map(String::from)
-        })
+        .or_else(|| worktree::default_branch_of(repo, fits))
 }
 
 /// Where the branch left `base`. Of the local and the `origin` branch the
@@ -253,7 +240,7 @@ fn commits_since(repo: &Path, from: &str) -> Vec<CommitInfo> {
             "--no-show-signature",
             "--no-color",
             COMMITS_MAX,
-            "--format=%H%x1f%cI%x1f%s",
+            "--format=%H%x1f%s",
             &range,
             "--",
         ],
@@ -261,11 +248,10 @@ fn commits_since(repo: &Path, from: &str) -> Vec<CommitInfo> {
     .unwrap_or_default();
     text.lines()
         .filter_map(|l| {
-            let mut parts = l.splitn(3, '\x1f');
+            let (sha, subject) = l.split_once('\x1f')?;
             Some(CommitInfo {
-                sha: parts.next()?.to_string(),
-                date: parts.next()?.to_string(),
-                subject: parts.next()?.to_string(),
+                sha: sha.to_string(),
+                subject: subject.to_string(),
             })
         })
         .collect()
@@ -274,7 +260,6 @@ fn commits_since(repo: &Path, from: &str) -> Vec<CommitInfo> {
 /// Output of `diff --raw --numstat -z`: every raw record, then the counts.
 fn parse_files(out: &[u8]) -> Vec<ChangedFile> {
     let mut files: Vec<ChangedFile> = Vec::new();
-    let mut counted = HashSet::new();
     let mut fields = out
         .split(|b| *b == 0)
         .map(|f| String::from_utf8_lossy(f).into_owned());
@@ -323,12 +308,11 @@ fn parse_files(out: &[u8]) -> Vec<ChangedFile> {
             f.binary = added == "-";
             f.added = added.parse().ok();
             f.removed = removed.parse().ok();
-            counted.insert(path);
         }
     }
     // Without counts only the file's time differs: the index, which is not
     // refreshed here, does not know that the content is the same.
-    files.retain(|f| f.status != FileStatus::Modified || counted.contains(&f.path));
+    files.retain(|f| f.status != FileStatus::Modified || f.binary || f.added.is_some());
     files
 }
 
@@ -417,9 +401,8 @@ fn stamp(path: &Path) -> String {
 /// base branch; one that is gone is ignored.
 pub fn changes(repo: &Path, scope: &Scope, base: Option<&str>) -> Result<Changes, String> {
     let all = Branches::read(repo);
-    let head = line(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]);
-    let branch = line(repo, &["symbolic-ref", "--short", "--quiet", "HEAD"])
-        .unwrap_or_else(|| "detached".to_string());
+    let (branch, head) = worktree::head_info(repo);
+    let head = Some(head).filter(|h| !h.is_empty());
     let base = base
         .filter(|b| *b != branch && all.has(b))
         .map(String::from)
@@ -455,14 +438,23 @@ pub fn changes(repo: &Path, scope: &Scope, base: Option<&str>) -> Result<Changes
     args.extend(["--raw", "--numstat", "-z", from.as_str()]);
     args.extend(to.as_deref());
     args.push("--");
-    let mut files = parse_files(&stdout(repo, &args)?);
-    let mut new = Vec::new();
-    if to.is_none() {
-        new = untracked(repo, None)?;
+    let on_disk = to.is_none();
+    let (diff, new, unmerged) = std::thread::scope(|s| {
+        let new = s.spawn(|| on_disk.then(|| untracked(repo, None)).transpose());
+        let unmerged = s.spawn(|| on_disk.then(|| unmerged(repo)).transpose());
+        (
+            stdout(repo, &args),
+            new.join().expect("does not panic"),
+            unmerged.join().expect("does not panic"),
+        )
+    });
+    let mut files = parse_files(&diff?);
+    let mut new = new?.unwrap_or_default();
+    let unmerged = unmerged?.unwrap_or_default();
+    if on_disk {
         // Taken out of the index but still on disk: it is there, not deleted.
-        let on_disk: HashSet<&String> = new.iter().collect();
-        files.retain(|f| !on_disk.contains(&f.path));
-        let unmerged = unmerged(repo)?;
+        let there: HashSet<&String> = new.iter().collect();
+        files.retain(|f| !there.contains(&f.path));
         for f in files.iter_mut().filter(|f| unmerged.contains(&f.path)) {
             f.status = FileStatus::Conflict;
         }
@@ -471,7 +463,7 @@ pub fn changes(repo: &Path, scope: &Scope, base: Option<&str>) -> Result<Changes
     files.truncate(FILES_MAX);
     new.truncate(FILES_MAX - files.len());
     files.extend(new.into_iter().map(|p| new_file(repo, p)));
-    if to.is_none() {
+    if on_disk {
         for f in &mut files {
             f.stamp = stamp(&repo.join(&f.path));
         }
@@ -565,21 +557,8 @@ pub fn file_diff(
             });
         };
         let text = String::from_utf8_lossy(&bytes);
-        let lines: Vec<String> = text
-            .split_terminator('\n')
-            .map(|l| format!("+{l}"))
-            .collect();
-        let hunks = if lines.is_empty() {
-            Vec::new()
-        } else {
-            vec![Hunk {
-                old_start: Some(0),
-                new_start: Some(1),
-                lines,
-            }]
-        };
         return Ok(FileDiff {
-            diff: Diff { hunks, cut: false }.cut(DIFF_MAX),
+            diff: Diff::created(&text).cut(DIFF_MAX),
             binary: false,
         });
     }

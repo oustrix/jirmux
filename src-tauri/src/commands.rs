@@ -8,8 +8,9 @@ use crate::chat::store::JsonMap;
 use crate::code_index::{self, CodeIndexStatus, IndexedProject};
 use crate::config::{self, Config, lock};
 use crate::jira::{Board, IssueDetails, JiraClient, JiraError, PlanIssue, Sprint, TaskContext};
+use crate::review::{self, Changes, FileDiff, Scope};
 use crate::sessions::{self, SessionIndex, SessionMeta, WorktreeRoot};
-use crate::worktree::{self, Repo, WorktreePlan};
+use crate::worktree::{self, Repo, TaskRepo, WorktreePlan};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -877,6 +878,57 @@ pub async fn plan_worktree(key: String, repo_path: String) -> Result<WorktreePla
             &key,
             &config::worktrees_root(),
         )?)
+    })
+    .await
+}
+
+fn task_repos(key: &str) -> Result<Vec<TaskRepo>, CmdError> {
+    safe_component(key)?;
+    Ok(worktree::task_repos(&config::worktrees_root().join(key)))
+}
+
+/// The worktree `dir` of the task `key`.
+fn task_worktree(key: &str, dir: &str) -> Result<PathBuf, CmdError> {
+    task_repos(key)?
+        .into_iter()
+        .find(|r| r.dir == dir)
+        .map(|r| r.path)
+        .ok_or_else(|| CmdError::from(format!("{dir} is no longer in the task's folder")))
+}
+
+#[tauri::command]
+pub async fn list_task_repos(key: String) -> Result<Vec<TaskRepo>, CmdError> {
+    blocking(move || task_repos(&key)).await
+}
+
+#[tauri::command]
+pub async fn get_changes(
+    key: String,
+    dir: String,
+    scope: Scope,
+    base: Option<String>,
+) -> Result<Changes, CmdError> {
+    blocking(move || {
+        let repo = task_worktree(&key, &dir)?;
+        Ok(review::changes(&repo, &scope, base.as_deref())?)
+    })
+    .await
+}
+
+/// `from` and `to` as `get_changes` gave them.
+#[tauri::command]
+pub async fn get_file_diff(
+    key: String,
+    dir: String,
+    from: String,
+    to: Option<String>,
+    path: String,
+    old_path: Option<String>,
+) -> Result<FileDiff, CmdError> {
+    blocking(move || {
+        let repo = task_worktree(&key, &dir)?;
+        let (to, old) = (to.as_deref(), old_path.as_deref());
+        Ok(review::file_diff(&repo, &from, to, &path, old)?)
     })
     .await
 }

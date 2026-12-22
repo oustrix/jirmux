@@ -39,7 +39,7 @@ const changes = (files: ChangedFile[], more: Partial<Changes> = {}) => ({
   base: "master",
   bases: ["master", "test"],
   forked: true,
-  commits: [{ sha: "c".repeat(40), subject: "Fix it", date: "" }],
+  commits: [{ sha: "c".repeat(40), subject: "Fix it" }],
   from: "f".repeat(40),
   to: null,
   files,

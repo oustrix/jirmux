@@ -1816,13 +1816,13 @@ button {
   gap: 0 6px;
   padding-right: 10px;
 }
-.diff-line.add {
+:is(.diff-line, .diff-half).add {
   background: color-mix(in srgb, var(--ok) 14%, transparent);
 }
-.diff-line.del {
+:is(.diff-line, .diff-half).del {
   background: color-mix(in srgb, var(--err) 14%, transparent);
 }
-.diff-line.note {
+:is(.diff-line, .diff-half).note {
   color: var(--muted);
   font-style: italic;
 }
@@ -1912,7 +1912,7 @@ button {
   white-space: nowrap;
   color: var(--muted);
 }
-.review-counts {
+.review .line-counts {
   display: inline-flex;
   gap: 5px;
   font: 11px var(--mono);
@@ -2031,16 +2031,6 @@ div.review-dir {
 }
 .diff-half.none {
   background: var(--col);
-}
-.diff-half.add {
-  background: color-mix(in srgb, var(--ok) 14%, transparent);
-}
-.diff-half.del {
-  background: color-mix(in srgb, var(--err) 14%, transparent);
-}
-.diff-half.note {
-  color: var(--muted);
-  font-style: italic;
 }
 :is(.diff-line, .diff-half).add .diff-mark {
   color: var(--ok);

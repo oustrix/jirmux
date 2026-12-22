@@ -10,6 +10,7 @@ import { plural } from "../plural";
 import ChatRequest from "./ChatRequest";
 import DiffView from "./DiffView";
 import JiraHtml from "./JiraHtml";
+import LineCounts from "./LineCounts";
 
 type Action = Extract<ChatItem, { kind: "action" }>;
 type Row = Exclude<ChatItem, { kind: "action" }> | Action[];
@@ -48,15 +49,6 @@ function toRows(items: ChatItem[]): Row[] {
   return rows;
 }
 
-function Changes({ added, removed }: { added: number; removed: number }) {
-  return (
-    <>
-      {added > 0 && <span className="lines-added"> +{added}</span>}
-      {removed > 0 && <span className="lines-removed"> −{removed}</span>}
-    </>
-  );
-}
-
 const ActionRow = memo(function ActionRow({
   chatId,
   action: a,
@@ -92,7 +84,7 @@ const ActionRow = memo(function ActionRow({
     >
       <summary>
         <span>{verb(a, doing)}</span> <code>{a.detail}</code>
-        <Changes added={a.added} removed={a.removed} />
+        <LineCounts added={a.added} removed={a.removed} />
         {BAD[a.status] && <span className="action-bad">{BAD[a.status]}</span>}
       </summary>
       {open &&
@@ -136,7 +128,7 @@ const ActionGroup = memo(function ActionGroup({
           <>
             {plural(actions.length, "action")}
             {files > 0 && ` · ${plural(files, "file")} edited`}
-            <Changes added={sum("added")} removed={sum("removed")} />
+            <LineCounts added={sum("added")} removed={sum("removed")} />
           </>
         )}
       </summary>

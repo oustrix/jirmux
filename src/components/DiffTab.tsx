@@ -22,11 +22,13 @@ import { type ApiError, toApiError } from "../errors";
 import { plural } from "../plural";
 import { readText, writeText } from "../storedText";
 import { useKept } from "../useKept";
+import { useKeys } from "../useKeys";
 import { usePoll } from "../usePoll";
 import { useVisible } from "../useVisible";
 import ErrorBanner from "./ErrorBanner";
 import ErrorDot from "./ErrorDot";
-import FileDiffView, { type Jump } from "./FileDiffView";
+import FileDiffView from "./FileDiffView";
+import LineCounts from "./LineCounts";
 
 const POLL_MS = 3_000;
 /** A diff with more changed lines waits for a click. */
@@ -50,15 +52,6 @@ const isLarge = (f: ChangedFile) =>
 
 /** Where the reader was in each file; lives as long as the app. */
 const scrolls = new Map<string, number>();
-
-function Counts({ added, removed }: { added: number; removed: number }) {
-  return (
-    <span className="review-counts">
-      {added > 0 && <span className="lines-added">+{added}</span>}
-      {removed > 0 && <span className="lines-removed">−{removed}</span>}
-    </span>
-  );
-}
 
 /** The task's changes, one repository at a time. */
 export default function DiffTab({ taskKey }: { taskKey: string }) {
@@ -164,34 +157,18 @@ function RepoDiff({ taskKey, repo, visible, children }: RepoProps) {
     .flatMap((f) => f.files);
   const file = shown.find((f) => f.path === picked) ?? shown[0];
 
-  const jump = useRef<Jump | null>(null);
   const step = (by: 1 | -1) => {
     const next = shown[file ? shown.indexOf(file) + by : 0];
     if (next) setPicked(next.path);
   };
-  const actions: Record<string, () => void> = {
+  useKeys({
     KeyJ: () => step(1),
     KeyK: () => step(-1),
-    BracketRight: () => jump.current?.(1),
-    BracketLeft: () => jump.current?.(-1),
     KeyS: toggleSplit,
     KeyC: toggleFolded,
-  };
-  const keys = useRef(actions);
-  keys.current = actions;
-  useEffect(() => {
-    const h = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented) return;
-      if ((e.target as Element).closest?.("input, textarea, select")) return;
-      // By position: the same keys in any layout.
-      const action = keys.current[e.code];
-      if (!action) return;
-      e.preventDefault();
-      action();
-    };
-    window.addEventListener("keydown", h);
-    return () => window.removeEventListener("keydown", h);
-  }, []);
+  });
+
+  const place = `${repo.path} ${asked} ${file?.path}`;
 
   const pickBase = (name: string) => {
     writeText(baseKey, name);
@@ -228,7 +205,7 @@ function RepoDiff({ taskKey, repo, visible, children }: RepoProps) {
           <span className="review-total">
             {plural(changes.files.length, "file")}
             {changes.cut && "+"}{" "}
-            <Counts added={total("added")} removed={total("removed")} />
+            <LineCounts added={total("added")} removed={total("removed")} />
           </span>
         )}
         <Toggle
@@ -277,15 +254,14 @@ function RepoDiff({ taskKey, repo, visible, children }: RepoProps) {
             {file && (
               <OpenFile
                 // Its own state and scroll position for each.
-                key={`${asked} ${file.path}`}
-                place={`${repo.path} ${asked} ${file.path}`}
+                key={place}
+                place={place}
                 taskKey={taskKey}
                 dir={repo.dir}
                 changes={changes}
                 file={file}
                 split={split}
                 folded={folded}
-                jump={jump}
               />
             )}
           </div>
@@ -419,7 +395,7 @@ function FileList({ folders, unfolded, current, onPick, onFold }: ListProps) {
                         ? f.path.slice(dir.length)
                         : splitPath(f.path)[1]}
                     </span>
-                    <Counts added={f.added ?? 0} removed={f.removed ?? 0} />
+                    <LineCounts added={f.added} removed={f.removed} />
                   </button>
                 );
               })}
@@ -438,7 +414,6 @@ interface OpenProps {
   file: ChangedFile;
   split: boolean;
   folded: boolean;
-  jump: React.RefObject<Jump | null>;
 }
 
 function OpenFile(p: OpenProps) {
@@ -447,8 +422,6 @@ function OpenFile(p: OpenProps) {
   const [data, setData] = useState<FileDiff | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
   const wait = isLarge(file) && !agreed;
-  const latest = useRef({ changes, file });
-  latest.current = { changes, file };
 
   // The list is polled; the file is read again only when one of these changes.
   const version = [changes.from, changes.to, file.stamp, file.status].join();
@@ -456,7 +429,6 @@ function OpenFile(p: OpenProps) {
   useEffect(() => {
     if (wait) return;
     let current = true;
-    const { changes, file } = latest.current;
     getFileDiff(taskKey, dir, changes, file).then(
       (d) => {
         if (!current) return;
@@ -473,12 +445,8 @@ function OpenFile(p: OpenProps) {
     };
   }, [taskKey, dir, version, wait]);
 
-  const long = useMemo(
-    () =>
-      (data?.diff.hunks.reduce((n, h) => n + h.lines.length, 0) ?? 0) >
-      LONG_FILE,
-    [data],
-  );
+  const lines = data?.diff.hunks.reduce((n, h) => n + h.lines.length, 0) ?? 0;
+  const long = lines > LONG_FILE;
   const [whole, setWhole] = useState(false);
 
   return (
@@ -511,9 +479,8 @@ function OpenFile(p: OpenProps) {
           fold={p.folded || (long && !whole)}
           scroll={scrolls.get(p.place) ?? null}
           onScroll={(top) => void scrolls.set(p.place, top)}
-          jump={p.jump}
         >
-          <Counts added={file.added ?? 0} removed={file.removed ?? 0} />
+          <LineCounts added={file.added} removed={file.removed} />
           {long && !p.folded && (
             <button
               type="button"

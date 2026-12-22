@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import type { ClaudeInfo, ModelChoice, ModelInfo } from "../api";
+import { usePopup } from "../usePopup";
 
 interface Props {
   /** What answers now or after this turn; null where not chosen or known. */
@@ -18,30 +19,7 @@ const find = (models: ModelInfo[], model: string | null) =>
 export default function ModelMenu({ current, info, error, onPick }: Props) {
   const [open, setOpen] = useState(false);
   const [more, setMore] = useState(false);
-  const root = useRef<HTMLDivElement>(null);
-  const button = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: Event) => {
-      if (!root.current?.contains(e.target as Node)) setOpen(false);
-    };
-    const esc = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      setOpen(false);
-      button.current?.focus();
-    };
-    document.addEventListener("pointerdown", away);
-    document.addEventListener("focusin", away);
-    // Capture phase: before `ChatsTab`, which would move the focus away.
-    document.addEventListener("keydown", esc, true);
-    return () => {
-      document.removeEventListener("pointerdown", away);
-      document.removeEventListener("focusin", away);
-      document.removeEventListener("keydown", esc, true);
-    };
-  }, [open]);
+  const { root, button } = usePopup(open, () => setOpen(false));
 
   const models = info?.models ?? [];
   const id = current.model ?? info?.model ?? null;

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useState } from "react";
 import {
   getIssueDetails,
   type Issue,
@@ -8,6 +8,7 @@ import {
 import { toApiError } from "../errors";
 import { usePoll } from "../usePoll";
 import AnalysisTab from "./AnalysisTab";
+import ChatSwitcher from "./ChatSwitcher";
 import ChatsTab from "./ChatsTab";
 import DescriptionTab from "./DescriptionTab";
 import DiffTab from "./DiffTab";
@@ -21,6 +22,8 @@ interface Props {
   chatCount: number;
   /** The last board poll's error: the header fields come from the board. */
   boardError: string | null;
+  /** Changes when a chat of the task is to be shown; 0: none was. */
+  jump: number;
   onBack: () => void;
 }
 
@@ -38,10 +41,14 @@ export default function TaskView({
   issue,
   chatCount,
   boardError,
+  jump,
   onBack,
 }: Props) {
   const key = issue.key;
   const [tab, setTab] = useState<TabId>("description");
+  useLayoutEffect(() => {
+    if (jump > 0) setTab("chats");
+  }, [jump]);
   const [error, setError] = useState<string | null>(null);
   const details = usePoll(
     useCallback(() => getIssueDetails(key), [key]),
@@ -78,6 +85,7 @@ export default function TaskView({
         <KindLabel issue={issue} />
         <span className="task-key">{key}</span>
         {pollError && <ErrorDot message={pollError} />}
+        <ChatSwitcher />
         <button type="button" className="link" onClick={jira}>
           ↗ Jira
         </button>
@@ -114,7 +122,7 @@ export default function TaskView({
             />
           )}
           {tab === "analysis" && <AnalysisTab issue={issue} />}
-          {tab === "chats" && <ChatsTab issue={issue} />}
+          {tab === "chats" && <ChatsTab key={jump} issue={issue} />}
           {tab === "diff" && <DiffTab taskKey={key} />}
         </div>
       </div>

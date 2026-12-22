@@ -103,7 +103,8 @@ pub fn run() {
             chat::commands::chat_action_output,
             chat::commands::open_chat_in_rex,
             chat::commands::create_worktree,
-            chat::commands::live_chat_tasks,
+            chat::commands::active_chats,
+            chat::commands::watch_chat,
             chat::commands::busy_chats,
             chat::commands::quit,
         ])

@@ -1,12 +1,13 @@
 import { Fragment, useState } from "react";
 import type {
+  ActiveChat,
   AnalysisSummary,
   Board as BoardData,
   Issue,
-  LiveTask,
   SessionSummary,
 } from "../api";
 import { toColumns } from "../board";
+import { chatLabel } from "../chats";
 import { readList, writeList } from "../storedList";
 import { groupByKind, KIND_LABELS } from "../taskKind";
 import type { useUpdater } from "../useUpdater";
@@ -25,8 +26,10 @@ interface Props {
   onSelect: (issue: Issue) => void;
   updater: ReturnType<typeof useUpdater>;
   onView: (v: View) => void;
-  /** Tasks with a live chat that the board does not show. */
-  offBoard: LiveTask[];
+  /** The most urgent active chat of each task. */
+  chats: Map<string, ActiveChat>;
+  /** Those at work in tasks that the board does not show. */
+  offBoard: ActiveChat[];
 }
 
 export default function Board(p: Props) {
@@ -60,7 +63,7 @@ export default function Board(p: Props) {
               onClick={() => p.onSelect(t.issue)}
             >
               <span className={`chat-dot ${t.state}`} />
-              {t.issue.key} {t.state === "needs_you" ? "needs you" : "working"}
+              {t.issue.key} {chatLabel(t.state, t.asks)}
             </button>
           ))}
         </div>
@@ -113,6 +116,8 @@ export default function Board(p: Props) {
                           count={p.summaries[i.key]?.count ?? 0}
                           latest={p.summaries[i.key]?.latest ?? null}
                           analysis={p.analyses[i.key]}
+                          chatState={p.chats.get(i.key)?.state}
+                          asks={p.chats.get(i.key)?.asks}
                           onSelect={p.onSelect}
                         />
                       ))}

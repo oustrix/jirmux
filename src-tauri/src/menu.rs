@@ -56,6 +56,14 @@ pub fn add_settings_icon() {
     }
 }
 
+pub fn raise_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
 /// Quits unless chats at work or unsent messages make it ask first. Asks the frontend to open
 /// settings, bringing a minimized window back first.
 pub fn on_event(app: &AppHandle, event: MenuEvent) {
@@ -68,9 +76,6 @@ pub fn on_event(app: &AppHandle, event: MenuEvent) {
     if event.id() != SETTINGS_ID {
         return;
     }
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-    }
+    raise_window(app);
     let _ = app.emit("open-settings", ());
 }

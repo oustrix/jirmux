@@ -1,5 +1,6 @@
 import { memo } from "react";
-import type { AnalysisSummary, Issue } from "../api";
+import type { AnalysisSummary, Ask, ChatState, Issue } from "../api";
+import { chatLabel } from "../chats";
 import { plural } from "../plural";
 import { taskKind } from "../taskKind";
 import { relativeTime } from "../time";
@@ -10,6 +11,9 @@ interface Props {
   count: number;
   latest: string | null;
   analysis?: AnalysisSummary;
+  /** Of the most urgent active chat. */
+  chatState?: ChatState;
+  asks?: Ask | null;
   onSelect: (issue: Issue) => void;
 }
 
@@ -18,6 +22,8 @@ export default memo(function TaskCard({
   count,
   latest,
   analysis,
+  chatState,
+  asks,
   onSelect,
 }: Props) {
   const when = latest ? relativeTime(latest) : "";
@@ -37,11 +43,18 @@ export default memo(function TaskCard({
       </div>
       <div className="card-summary">{issue.summary}</div>
       {issue.priority && <div className="card-meta">{issue.priority}</div>}
-      {count > 0 && (
-        <div className="badge">
-          {plural(count, "chat")}
-          {when && ` · ${when}`}
+      {chatState ? (
+        <div className={`card-chat ${chatState}`}>
+          <span className={`chat-dot ${chatState}`} />
+          {chatLabel(chatState, asks ?? null)}
         </div>
+      ) : (
+        count > 0 && (
+          <div className="badge">
+            {plural(count, "chat")}
+            {when && ` · ${when}`}
+          </div>
+        )
       )}
     </button>
   );

@@ -1,5 +1,6 @@
 import { type KeyboardEvent, useId, useRef, useState } from "react";
 import type { ChatMeta, ClaudeInfo, CommandInfo, ModelChoice } from "../api";
+import { atWork } from "../chats";
 import { findCommands, namesOf, slashQuery } from "../slash";
 import { useKept } from "../useKept";
 import MessageQueue from "./MessageQueue";
@@ -57,7 +58,7 @@ export default function Composer({
   // State alone would let a second Enter through before the next render.
   const inFlight = useRef(false);
   const box = useRef<HTMLTextAreaElement>(null);
-  const busy = meta.state === "working" || meta.state === "needs_you";
+  const busy = atWork(meta.state);
   const canSend = !sending && !disabled && text.trim() !== "";
 
   const listId = useId();

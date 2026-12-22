@@ -5,6 +5,7 @@ import {
   type ChatState,
   chatActionOutput,
 } from "../api";
+import { atWork } from "../chats";
 import { toApiError } from "../errors";
 import { plural } from "../plural";
 import ChatRequest from "./ChatRequest";
@@ -160,7 +161,7 @@ export default function ChatFeed({
   items: ChatItem[];
   state: ChatState;
 }) {
-  const live = state === "working" || state === "needs_you";
+  const live = atWork(state);
   const rows = toRows(items);
   let speaker = "";
   return (

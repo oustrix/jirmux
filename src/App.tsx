@@ -6,15 +6,19 @@ import {
   useState,
 } from "react";
 import {
+  type ActiveChat,
   busyChats,
   getBoard,
   type Issue,
+  onOpenChat,
   onOpenSettings,
   onQuitRequested,
   type Planning,
   quitApp,
 } from "./api";
+import { atWork, openChatKey } from "./chats";
 import Board from "./components/Board";
+import { ChatSwitch } from "./components/ChatSwitcher";
 import Onboarding from "./components/Onboarding";
 import Pager from "./components/Pager";
 import PlanningView from "./components/PlanningView";
@@ -24,8 +28,9 @@ import TaskView from "./components/TaskView";
 import type { View } from "./components/TopBar";
 import type { ApiError } from "./errors";
 import { createJiraStore } from "./jiraStore";
+import { useActiveChats } from "./useActiveChats";
 import { useAnalysisStates } from "./useAnalysisStates";
-import { useLiveTasks } from "./useLiveTasks";
+import { keep } from "./useKept";
 import { usePoll } from "./usePoll";
 import { useSessionSummaries } from "./useSessionSummaries";
 import { useTauriEvent } from "./useTauriEvent";
@@ -41,8 +46,15 @@ export default function App() {
     pauseOn: notConfigured,
   });
   // The task's page stays mounted until it has slid off the screen; `from`
-  // keeps its left neighbour, the view it was opened from.
-  const [task, setTask] = useState<{ key: string; from: View } | null>(null);
+  // keeps its left neighbour, the view it was opened from; `jump` is new each
+  // time one of its chats is to be shown; `pinned` is the issue as it was, for
+  // a task that stays open although the board does not have it.
+  const [task, setTask] = useState<{
+    key: string;
+    from: View;
+    jump: number;
+    pinned: Issue | null;
+  } | null>(null);
   const [taskOpen, setTaskOpen] = useState(false);
   // Kept while a task is open: Back returns to the view it was opened from.
   const [view, setView] = useState<View>("board");
@@ -88,6 +100,13 @@ export default function App() {
     dropClosedTask();
     setJiraFailure(null);
     setShowSettings(true);
+  };
+  const closeSettings = (changed: boolean) => {
+    // Here, not in the screen's unmount: StrictMode's mock unmount
+    // would drop an outcome the screen has not shown yet.
+    jira.endVisit();
+    setShowSettings(false);
+    if (changed) jiraChanged();
   };
   const [quitting, setQuitting] = useState<{
     busy: number;
@@ -138,45 +157,56 @@ export default function App() {
   const closeTask = useCallback(() => setTaskOpen(false), []);
   // Stable: a new identity would render every card in the middle of a swipe.
   const openTask = useCallback((key: string, from: View) => {
-    setTask({ key, from });
+    setTask({ key, from, jump: 0, pinned: null });
     setTaskOpen(true);
   }, []);
   const selectIssue = useCallback(
     (i: Issue) => openTask(i.key, "board"),
     [openTask],
   );
-  const live = useLiveTasks();
+  const active = useActiveChats();
   // The task view closes by itself when the issue leaves the sprint, unless a
-  // chat is at work in it: then it stays until the user leaves, with the
+  // chat is active in it or was opened: then it stays until the user leaves, with the
   // issue as it was.
   const onBoard = data?.issues.find((i) => i.key === task?.key);
-  const liveIssue = live.find((t) => t.issue.key === task?.key)?.issue;
-  const [stays, setStays] = useState<Issue | null>(null);
-  if (liveIssue && !onBoard && stays?.key !== liveIssue.key)
-    setStays(liveIssue);
-  const selected =
-    onBoard ?? liveIssue ?? (stays && stays.key === task?.key ? stays : null);
-  const offBoard = live.filter(
-    (t) => !data?.issues.some((i) => i.key === t.issue.key),
+  const liveIssue = active.find((t) => t.issue.key === task?.key)?.issue;
+  if (task && liveIssue && !onBoard && task.pinned?.key !== task.key)
+    setTask({ ...task, pinned: liveIssue });
+  const selected = onBoard ?? liveIssue ?? task?.pinned ?? null;
+  // Sorted, so the first one of a task is its most urgent.
+  const chatByTask = new Map<string, ActiveChat>();
+  for (const c of active)
+    if (!chatByTask.has(c.issue.key)) chatByTask.set(c.issue.key, c);
+  // Not from `chatByTask`: there an unseen end hides a chat still at work.
+  const offBoard = active.filter(
+    (c, at) =>
+      atWork(c.state) &&
+      !data?.issues.some((i) => i.key === c.issue.key) &&
+      active.findIndex(
+        (o) => atWork(o.state) && o.issue.key === c.issue.key,
+      ) === at,
   );
-  useEffect(() => {
-    if (!task) setStays(null);
-  }, [task]);
+
+  const openChat = ({ id, issue }: { id: string; issue: Issue }) => {
+    // What was saved there is not known here: the board asks again.
+    if (showSettings) closeSettings(true);
+    keep(openChatKey(issue.key), id);
+    setTask((t) => ({
+      key: issue.key,
+      // An open task leaves `view` as it was.
+      from: view,
+      jump: (t?.jump ?? 0) + 1,
+      // The task may have left the sprint, and the chat may be at rest.
+      pinned: issue,
+    }));
+    setTaskOpen(true);
+  };
+  useTauriEvent(onOpenChat, openChat);
 
   if (onboarding) return withDialog(<Onboarding onDone={refresh} />);
   if (showSettings) {
     return withDialog(
-      <SettingsScreen
-        updater={updater}
-        jira={jira}
-        onClose={(changed) => {
-          // Here, not in the screen's unmount: StrictMode's mock unmount
-          // would drop an outcome the screen has not shown yet.
-          jira.endVisit();
-          setShowSettings(false);
-          if (changed) jiraChanged();
-        }}
-      />,
+      <SettingsScreen updater={updater} jira={jira} onClose={closeSettings} />,
     );
   }
   if (!data) {
@@ -199,64 +229,68 @@ export default function App() {
   const boardError = jiraFailure ?? error?.message ?? null;
   const page = selected && taskOpen ? "task" : view;
   return withDialog(
-    <Pager
-      current={page}
-      onChange={(id) => {
-        setTaskOpen(id === "task");
-        if (id !== "task") setView(id);
-      }}
-      onSettle={(id) => {
-        if (id !== "task") setTask(null);
-      }}
-      pages={[
-        {
-          id: "board",
-          node: (
-            <Board
-              board={data}
-              onView={showView}
-              error={boardError}
-              summaries={summaries}
-              analyses={analyses}
-              lastOk={lastOk}
-              onSelect={selectIssue}
-              offBoard={offBoard}
-              updater={updater}
-            />
-          ),
-        },
-        {
-          id: "planning",
-          hidden: selected !== null && task?.from === "board",
-          node: (
-            <PlanningView
-              key={planningGen}
-              active={page === "planning"}
-              cache={planningCache}
-              settingsError={jiraFailure}
-              updater={updater}
-              onSelect={(key) => openTask(key, "planning")}
-              onView={showView}
-            />
-          ),
-        },
-        ...(selected
-          ? [
-              {
-                id: "task" as const,
-                node: (
-                  <TaskView
-                    key={selected.key}
-                    issue={selected}
-                    chatCount={summaries[selected.key]?.count ?? 0}
-                    boardError={boardError}
-                    onBack={closeTask}
-                  />
-                ),
-              },
-            ]
-          : []),
-      ]}
-    />,
+    <ChatSwitch value={{ chats: active, open: openChat }}>
+      <Pager
+        current={page}
+        onChange={(id) => {
+          setTaskOpen(id === "task");
+          if (id !== "task") setView(id);
+        }}
+        onSettle={(id) => {
+          if (id !== "task") setTask(null);
+        }}
+        pages={[
+          {
+            id: "board",
+            node: (
+              <Board
+                board={data}
+                onView={showView}
+                error={boardError}
+                summaries={summaries}
+                analyses={analyses}
+                lastOk={lastOk}
+                onSelect={selectIssue}
+                chats={chatByTask}
+                offBoard={offBoard}
+                updater={updater}
+              />
+            ),
+          },
+          {
+            id: "planning",
+            hidden: selected !== null && task?.from === "board",
+            node: (
+              <PlanningView
+                key={planningGen}
+                active={page === "planning"}
+                cache={planningCache}
+                settingsError={jiraFailure}
+                updater={updater}
+                onSelect={(key) => openTask(key, "planning")}
+                onView={showView}
+              />
+            ),
+          },
+          ...(selected
+            ? [
+                {
+                  id: "task" as const,
+                  node: (
+                    <TaskView
+                      key={selected.key}
+                      issue={selected}
+                      chatCount={summaries[selected.key]?.count ?? 0}
+                      boardError={boardError}
+                      jump={task?.jump ?? 0}
+                      onBack={closeTask}
+                    />
+                  ),
+                },
+              ]
+            : []),
+        ]}
+      />
+    </ChatSwitch>,
   );
 }

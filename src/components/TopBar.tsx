@@ -1,5 +1,6 @@
 import { updatedAt } from "../time";
 import type { useUpdater } from "../useUpdater";
+import ChatSwitcher from "./ChatSwitcher";
 import ErrorDot from "./ErrorDot";
 import UpdateButton from "./UpdateButton";
 
@@ -44,6 +45,7 @@ export default function TopBar(p: Props) {
         {p.lastOk && (
           <span className="updated">updated {updatedAt(p.lastOk)}</span>
         )}
+        <ChatSwitcher />
         <UpdateButton updater={p.updater} />
       </div>
     </header>

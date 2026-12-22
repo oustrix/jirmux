@@ -200,14 +200,22 @@ It is always clear which task needs attention.
 └────────────────────────────┘
 ```
 
-- [ ] Several chats run in parallel, in one task and across tasks
-- [ ] Chat states: working, needs you (permission, question, plan), finished,
-      failed
-- [ ] The state is shown on the board card, in the Chats tab and in the chat
-- [ ] macOS notifications for "needs you" and "finished"; a click opens the chat
-- [ ] Quick switching between active chats
-- [ ] An app update does not restart jirmux while an agent works
+- [x] Several chats run in parallel, in one task and across tasks
+- [x] Chat states: working, needs you (permission, question, plan), finished,
+      failed. Finished and failed stay on the board until the chat is opened
+- [x] The state is shown on the board card, in the Chats tab and in the chat
+- [x] macOS notifications for "needs you", "finished" and "failed"; a click opens
+      the chat
+- [x] Quick switching between active chats: `Chats ▾` in every header, Cmd+J
+- [x] An app update does not restart jirmux while an agent works: it asks first
 - [ ] Idle `claude` processes are stopped and started again on the next message
+- [ ] The end of a turn is told also after a background agent's request was denied
+      in it: the denial marks the whole turn as stopped. First find out whether
+      Claude Code goes on with the turn then
+- [ ] `%` in a chat's title is shown in the notification: Apple documents `%%` for
+      it, check on a real one
+- [ ] A click on a notification after jirmux has quit opens the chat, not only
+      jirmux
 
 Done when: two tasks can be developed side by side without checking each one by
 hand.

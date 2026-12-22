@@ -88,6 +88,8 @@ pub fn run() {
             chat::commands::get_chat,
             chat::commands::new_chat,
             chat::commands::send_chat_message,
+            chat::commands::send_held_messages,
+            chat::commands::unqueue_chat_message,
             chat::commands::answer_chat_request,
             chat::commands::set_chat_mode,
             chat::commands::stop_chat,

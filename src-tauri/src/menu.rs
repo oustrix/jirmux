@@ -56,7 +56,7 @@ pub fn add_settings_icon() {
     }
 }
 
-/// Quits unless chats at work make it ask first. Asks the frontend to open
+/// Quits unless chats at work or unsent messages make it ask first. Asks the frontend to open
 /// settings, bringing a minimized window back first.
 pub fn on_event(app: &AppHandle, event: MenuEvent) {
     if event.id() == QUIT_ID {

@@ -35,7 +35,13 @@ export const action = (
 export const snapshot = (over: Partial<ChatSnapshot> = {}): ChatSnapshot => ({
   id: "c1",
   seq: 1,
-  meta: { state: "finished", mode: "auto", pending_mode: null, error: null },
+  meta: {
+    state: "finished",
+    mode: "auto",
+    pending_mode: null,
+    error: null,
+    queue: [],
+  },
   items: [],
   from: 0,
   writable: true,
@@ -50,12 +56,6 @@ export const update = (
 ): ChatUpdate => ({
   id: "c1",
   seq,
-  meta: {
-    state: "working",
-    mode: "auto",
-    pending_mode: null,
-    error: null,
-    ...meta,
-  },
+  meta: { ...snapshot().meta, state: "working", ...meta },
   items: items.map(([at, item]) => ({ at, item })),
 });

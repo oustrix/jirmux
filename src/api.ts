@@ -50,6 +50,7 @@ export type { LiveTask } from "./bindings/LiveTask";
 export type { PlanIssue } from "./bindings/PlanIssue";
 export type { Planning } from "./bindings/Planning";
 export type { Question } from "./bindings/Question";
+export type { QueuedMessage } from "./bindings/QueuedMessage";
 export type { Repo } from "./bindings/Repo";
 export type { RepoMeta } from "./bindings/RepoMeta";
 export type { SessionSummary } from "./bindings/SessionSummary";
@@ -130,6 +131,14 @@ export const sendChatMessage = (
   anyway: boolean,
 ) => call<void>("send_chat_message", { id, issue, text, anyway });
 
+/** Sends the messages Claude Code gave back. */
+export const sendHeldMessages = (id: string, issue: Issue, anyway: boolean) =>
+  call<void>("send_held_messages", { id, issue, anyway });
+
+/** Takes back a message; fails when Claude has read it. */
+export const unqueueChatMessage = (id: string, messageId: string) =>
+  call<void>("unqueue_chat_message", { id, messageId });
+
 export const answerChatRequest = (
   id: string,
   requestId: string,
@@ -159,10 +168,10 @@ export const onChatUpdate = (
 /** Tasks with a chat that works or waits for the user. */
 export const liveChatTasks = () => call<LiveTask[]>("live_chat_tasks");
 
-/** How many chats a quit would interrupt. */
+/** How many chats a quit would interrupt, or lose messages of. */
 export const busyChats = () => call<number>("busy_chats");
 
-/** The user tried to quit while `busy` chats are working. */
+/** The user tried to quit while `busy` chats work or have unsent messages. */
 export const onQuitRequested = (
   cb: (busy: number) => void,
 ): Promise<UnlistenFn> =>

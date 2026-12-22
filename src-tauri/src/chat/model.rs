@@ -87,7 +87,7 @@ pub struct Answered {
 #[derive(Default)]
 pub struct ModelState {
     kept: SavedModel,
-    /// Chosen during a turn.
+    /// Chosen during a turn; only what was chosen then.
     pending: Option<ModelChoice>,
     /// What the process runs, once it told.
     live: Option<ModelChoice>,
@@ -109,7 +109,7 @@ impl ModelState {
     /// What to keep on disk.
     pub fn saved(&self) -> SavedModel {
         SavedModel {
-            choice: self.wanted().clone(),
+            choice: self.wanted(),
             ..self.kept.clone()
         }
     }
@@ -119,8 +119,9 @@ impl ModelState {
         &self.kept.choice
     }
 
-    fn wanted(&self) -> &ModelChoice {
-        self.pending.as_ref().unwrap_or(&self.kept.choice)
+    fn wanted(&self) -> ModelChoice {
+        let pending = self.pending.clone().unwrap_or_default();
+        pending.or(self.kept.choice.clone())
     }
 
     pub fn is_pending(&self) -> bool {
@@ -155,19 +156,24 @@ impl ModelState {
     /// What `want` leaves out stays as it is. Waits for `turn_ended` when
     /// `in_turn`; `running`: there is a process to switch.
     pub fn choose(&mut self, want: ModelChoice, in_turn: bool, running: bool) -> Vec<Value> {
-        let want = want.or(self.wanted().clone());
         if in_turn {
-            self.pending = (self.kept.choice != want).then_some(want);
+            self.pending = Some(want.or(self.pending.take().unwrap_or_default()));
+            if self.wanted() == self.kept.choice {
+                // Back to what it was.
+                self.pending = None;
+            }
             return Vec::new();
         }
-        self.switch(want, running)
+        self.switch(want.or(self.wanted()), running)
     }
 
     pub fn turn_ended(&mut self, running: bool) -> Vec<Value> {
-        match self.pending.take() {
-            Some(want) => self.switch(want, running),
-            None => Vec::new(),
+        if !self.is_pending() {
+            return Vec::new();
         }
+        let want = self.wanted();
+        self.pending = None;
+        self.switch(want, running)
     }
 
     fn switch(&mut self, want: ModelChoice, running: bool) -> Vec<Value> {
@@ -228,6 +234,10 @@ impl ModelState {
 
     /// The process is gone.
     pub fn stopped(&mut self) {
+        if self.is_switching() {
+            // Nobody will tell the new model's.
+            self.kept.window = None;
+        }
         self.live = None;
         self.asked.clear();
     }
@@ -299,16 +309,9 @@ impl ModelState {
         if !refused {
             *field(&mut self.taken, is_model) = Some(asked.value.clone());
         }
-        let taken = field(&mut self.taken, is_model).clone();
         if last {
-            *field(&mut self.kept.choice, is_model) = taken.clone();
-        }
-        // Chosen on top of what is refused now.
-        if refused && let Some(pending) = &mut self.pending {
-            let value = field(pending, is_model);
-            if value.as_ref() == Some(&asked.value) {
-                *value = taken;
-            }
+            let taken = field(&mut self.taken, is_model).clone();
+            *field(&mut self.kept.choice, is_model) = taken;
         }
     }
 
@@ -413,7 +416,11 @@ mod tests {
         let first = m.choose(pick("bad1", "bad1"), false, true);
         let second = m.choose(pick("bad2", "max"), false, true);
         // Chosen in the next turn, on top of the model that will be refused.
-        m.choose(pick("bad2", "high"), true, true);
+        let high = ModelChoice {
+            model: None,
+            effort: Some("high".into()),
+        };
+        m.choose(high, true, true);
         m.answered(id(&second, 0), &ok);
         m.answered(id(&first, 0), &refused);
         m.answered(id(&first, 1), &refused);
@@ -439,11 +446,18 @@ mod tests {
                 .iter()
                 .map(|p| m.choose(pick(p, "low"), false, true))
                 .collect();
+            // In the next turn, before the answers.
+            let high = ModelChoice {
+                model: None,
+                effort: Some("high".into()),
+            };
+            m.choose(high, true, true);
             for i in order {
                 let answer = if picks[i] == "bad" { &refused } else { &ok };
                 m.answered(id(&asked[i], 0), answer);
             }
             assert_eq!(*m.choice(), pick("good", "low"));
+            assert_eq!(m.saved().choice, pick("good", "high"));
         }
     }
 
@@ -481,6 +495,11 @@ mod tests {
         assert_eq!(m.window(), None);
         m.answered("context", &context);
         m.choose(pick("c", "low"), false, false);
+        assert_eq!(m.window(), None);
+        // The process ends before it took the model.
+        m.answered("context", &context);
+        m.choose(pick("d", "low"), false, true);
+        m.stopped();
         assert_eq!(m.window(), None);
     }
 

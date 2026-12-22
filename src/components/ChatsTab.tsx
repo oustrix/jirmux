@@ -110,8 +110,9 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
   const list = useRef<HTMLDivElement>(null);
   const adding = picking || pending !== null;
   // Escape closes what is open here, else goes from the chat to its row. It
-  // never leaves the task or stops Claude. Capture phase: runs before
-  // TaskView's listener however often either one re-subscribes.
+  // never leaves the task or stops Claude. On the document: runs after the
+  // components inside, which may take the key, and before TaskView's listener
+  // on the window.
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
@@ -125,8 +126,8 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
           ?.focus();
       e.preventDefault();
     };
-    window.addEventListener("keydown", h, true);
-    return () => window.removeEventListener("keydown", h, true);
+    document.addEventListener("keydown", h);
+    return () => document.removeEventListener("keydown", h);
   }, [pending, picking]);
 
   const run = async (fn: () => Promise<unknown>) => {

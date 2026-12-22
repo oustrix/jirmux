@@ -102,7 +102,8 @@ The stage ships in two parts, each with its own design doc, review and merge.
 - [x] Messages sent while the agent works: Claude reads them after its current
       step; until then they can be edited or removed. After Stop, Deny or a dead
       process they stay as "Not sent"
-- [ ] Slash commands and skills with completion after `/`
+- [x] Slash commands and skills with completion after `/`. Known gap: the
+      prompts of MCP servers are not offered
 - [ ] Voice typing: speech becomes text in the composer, where it can be
       corrected; it is never sent by itself. To find out before the design:
       whether macOS dictation already works in the composer and is enough, how
@@ -129,6 +130,9 @@ Left from the review of the message queue:
       together, only the last one is checked now
 - [ ] The Jira tests fail now and then (about 1 run of the suite in 10, before
       the queue too): the local mock server resets a connection
+- [ ] The chat tests fail now and then when many run at once (18 threads):
+      each starts login shells, and some miss their timeouts. With
+      `RUST_TEST_THREADS=8` it is rarer, but still happens on a busy machine
 
 Left from the review of "Allow in this chat":
 
@@ -152,6 +156,10 @@ Left from the review of "Allow in this chat":
   line numbers; until the result arrives (a pending permission) it is built
   from the call's arguments, without them. A failed or denied edit shows its
   output instead.
+- The commands offered after `/` come from the short `claude -p` that tells the
+  models, not from the chat's process: there is none before the first message.
+  Typing `/` asks for them again, so a skill just written is offered at once.
+  A picked command is put into the message, not sent: it may take arguments.
 - "Allow in this chat" (Claude Code's "for this session") applies only the
   suggested `addRules` that allow, always with the destination `session`: no
   settings file is written, and a suggestion to switch the mode is dropped.
@@ -335,7 +343,9 @@ updates.
 - `initialize` returns the commands and skills for completion after `/`. A
   project command and `/context` ran as ordinary messages. Commands that only
   make sense in a terminal (`/color`, `/focus`) are in the list too and need
-  filtering.
+  filtering. The list is the same in the home folder and in a task's folder. A
+  running process notices a new skill itself and tells it with
+  `commands_changed` (2.1.355).
 
 ### Sessions open elsewhere (stage 1)
 

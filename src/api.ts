@@ -48,6 +48,7 @@ export type { ChatSummary } from "./bindings/ChatSummary";
 export type { ChatUpdate } from "./bindings/ChatUpdate";
 export type { ClaudeInfo } from "./bindings/ClaudeInfo";
 export type { CodeIndexStatus } from "./bindings/CodeIndexStatus";
+export type { CommandInfo } from "./bindings/CommandInfo";
 export type { ContextUse } from "./bindings/ContextUse";
 export type { DayOff } from "./bindings/DayOff";
 export type { Diff } from "./bindings/Diff";
@@ -196,8 +197,11 @@ export const setChatModel = (id: string, choice: Partial<ModelChoice>) =>
     effort: choice.effort ?? null,
   });
 
-/** Models, the user's defaults and the account's limits. */
+/** Models, the user's defaults, the commands and the account's limits. */
 export const getClaudeInfo = () => call<ClaudeInfo>("get_claude_info");
+
+/** Asks Claude Code again now; `onClaudeInfoChanged` tells when it is done. */
+export const refreshClaudeInfo = () => call<void>("refresh_claude_info");
 
 /** What `getClaudeInfo` answers has changed. */
 export const onClaudeInfoChanged = (cb: () => void): Promise<UnlistenFn> =>

@@ -1584,6 +1584,7 @@ button {
   white-space: nowrap;
 }
 .composer {
+  position: relative;
   flex: none;
   max-width: 900px;
   margin: 10px 20px 14px;
@@ -1607,6 +1608,56 @@ button {
   background: none;
   color: inherit;
   font: inherit;
+}
+.model-pop,
+.slash-list {
+  position: absolute;
+  z-index: 5;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+  box-shadow: 0 8px 28px #0003;
+}
+.slash-list {
+  bottom: calc(100% + 6px);
+  left: -1px;
+  right: -1px;
+  max-height: 300px;
+  overflow-y: auto;
+}
+.tab-content .slash-list button {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  font-size: 13px;
+  text-align: left;
+  white-space: nowrap;
+}
+.tab-content .slash-list button:hover,
+.tab-content .slash-list button[aria-selected="true"] {
+  background: var(--col);
+}
+.slash-list code {
+  flex: none;
+  max-width: 35%;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+}
+.slash-list small {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
 }
 .composer-bar {
   display: flex;
@@ -1647,16 +1698,9 @@ button {
   background: var(--col);
 }
 .model-pop {
-  position: absolute;
-  z-index: 5;
   bottom: calc(100% + 8px);
   left: 0;
   width: 330px;
-  padding: 6px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--card);
-  box-shadow: 0 8px 28px #0003;
 }
 .model-pop p {
   margin: 6px 8px;

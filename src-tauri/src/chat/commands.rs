@@ -359,8 +359,19 @@ pub async fn set_chat_model(
     blocking(move || Ok(m.set_model(&id, ModelChoice { model, effort })?)).await
 }
 
-/// The models, the user's defaults and the account's limits. Newer ones are
-/// announced by `claude-info-changed`.
+/// Asks Claude Code about itself, with the user's variables.
+fn fetch_info(st: &AppState) -> Result<ClaudeInfo, String> {
+    let bin = launch::find_claude().ok_or(analysis::agent::CLAUDE_NOT_FOUND)?;
+    let env = lock(&st.config).agent_env.clone();
+    account::fetch(&bin, &env)
+}
+
+fn info_changed(app: AppHandle) -> impl FnOnce() + Send + 'static {
+    move || drop(app.emit("claude-info-changed", ()))
+}
+
+/// The models, the user's defaults, the commands and the account's limits.
+/// Newer ones are announced by `claude-info-changed`.
 #[tauri::command]
 pub async fn get_claude_info(
     app: AppHandle,
@@ -369,17 +380,20 @@ pub async fn get_claude_info(
 ) -> Result<ClaudeInfo, CmdError> {
     let (st, account) = (state.inner().clone(), chats.account.clone());
     blocking(move || {
-        let fetch = move || {
-            let bin = launch::find_claude().ok_or(analysis::agent::CLAUDE_NOT_FOUND)?;
-            let env = lock(&st.config).agent_env.clone();
-            account::fetch(&bin, &env)
-        };
-        let changed = move || drop(app.emit("claude-info-changed", ()));
         account
-            .get(fetch, changed)
+            .get(move || fetch_info(&st), info_changed(app))
             .map_err(|e| CmdError::new("error", e))
     })
     .await
+}
+
+/// Asks for them again now; `claude-info-changed` tells when it is done.
+#[tauri::command]
+pub fn refresh_claude_info(app: AppHandle, state: Shared<'_>, chats: SharedChats<'_>) {
+    let st = state.inner().clone();
+    chats
+        .account
+        .refresh(move || fetch_info(&st), info_changed(app));
 }
 
 #[tauri::command]

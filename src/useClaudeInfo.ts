@@ -6,7 +6,7 @@ import { useVisible } from "./useVisible";
 /** The backend asks Claude Code less often; this also moves the time left. */
 const EVERY_MS = 60_000;
 
-/** The models, the user's defaults and the account's limits. */
+/** The models, the user's defaults, the commands and the account's limits. */
 export function useClaudeInfo(): {
   info: ClaudeInfo | null;
   error: string | null;

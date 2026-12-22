@@ -331,6 +331,18 @@ describe("Escape", () => {
     expect(screen.getByPlaceholderText("Search repositories…")).toBeTruthy();
   });
 
+  it("is left to what takes it inside the chat", async () => {
+    render(<ChatsTab issue={issue} />);
+    await click(/Title c1/);
+    const box = screen.getByRole("textbox", { name: "Message" });
+    box.focus();
+    box.addEventListener("keydown", (e) => e.preventDefault(), { once: true });
+    esc();
+    expect(document.activeElement).toBe(box);
+    esc();
+    expect(document.activeElement).not.toBe(box);
+  });
+
   it("moves the focus from the chat to its row", async () => {
     render(<ChatsTab issue={issue} />);
     await click(/Title c1/);

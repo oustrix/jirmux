@@ -156,7 +156,7 @@ describe("TaskView", () => {
     show({ onBack });
     fireEvent.click(screen.getByRole("tab", { name: /Chats/ }));
     await screen.findByRole("button", { name: "+ New chat" });
-    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.keyDown(document.body, { key: "Escape" });
     expect(onBack).not.toHaveBeenCalled();
   });
 

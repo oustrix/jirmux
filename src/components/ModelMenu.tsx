@@ -28,14 +28,18 @@ export default function ModelMenu({ current, info, error, onPick }: Props) {
     };
     const esc = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      e.preventDefault();
       setOpen(false);
       button.current?.focus();
     };
     document.addEventListener("pointerdown", away);
-    document.addEventListener("keydown", esc);
+    document.addEventListener("focusin", away);
+    // Capture phase: before `ChatsTab`, which would move the focus away.
+    document.addEventListener("keydown", esc, true);
     return () => {
       document.removeEventListener("pointerdown", away);
-      document.removeEventListener("keydown", esc);
+      document.removeEventListener("focusin", away);
+      document.removeEventListener("keydown", esc, true);
     };
   }, [open]);
 

@@ -159,6 +159,8 @@ pub trait Host: Send + Sync + 'static {
     fn launch(&self, issue: &Issue, cwd: &Path) -> Result<Launch, ChatError>;
     fn saved_mode(&self, id: &str) -> Option<SavedMode>;
     fn save_mode(&self, id: &str, mode: &SavedMode);
+    /// From now on the chat is not `known`.
+    fn hide(&self, id: &str) -> Result<(), ChatError>;
     fn emit(&self, update: &ChatUpdate);
 }
 
@@ -215,6 +217,8 @@ struct Chat {
     limit: Option<Option<i64>>,
     /// The last message sent from here: record id and text.
     last: Option<(String, String)>,
+    /// Deleted: whoever still holds it may not start it again.
+    deleted: bool,
 }
 
 /// Claude Code's name of a mode to the UI's; one the UI does not offer
@@ -250,6 +254,7 @@ impl Chat {
             stopping: false,
             limit: None,
             last: None,
+            deleted: false,
         }
     }
 
@@ -278,6 +283,13 @@ impl Chat {
             pending_mode: self.pending_mode.clone(),
             error: self.error.clone(),
         }
+    }
+
+    fn check_alive(&self) -> Result<(), ChatError> {
+        if self.deleted {
+            return Err(ChatError::new("gone", "Chat not found"));
+        }
+        Ok(())
     }
 
     /// Nothing was ever sent, here or elsewhere.
@@ -524,6 +536,7 @@ impl Manager {
         let chat = self.get(id)?;
         self.forget_others(id);
         let mut c = lock(&chat);
+        c.check_alive()?;
         self.reload(&mut c);
         let items = c.feed.items();
         let from = items.len().saturating_sub(limit);
@@ -605,6 +618,7 @@ impl Manager {
     pub fn send(self: &Arc<Self>, id: &str, issue: &Issue, text: &str) -> Result<(), ChatError> {
         let chat = self.get(id)?;
         let mut c = lock(&chat);
+        c.check_alive()?;
         if c.at_work() {
             return Err(ChatError::new("busy", "Claude is still working"));
         }
@@ -993,6 +1007,7 @@ impl Manager {
     pub fn retry(self: &Arc<Self>, id: &str) -> Result<(), ChatError> {
         let chat = self.get(id)?;
         let mut c = lock(&chat);
+        c.check_alive()?;
         if c.at_work() {
             return Err(ChatError::new("busy", "Claude is still working"));
         }
@@ -1029,6 +1044,29 @@ impl Manager {
         self.chose_mode(&mut c);
         self.push(&mut c, closed);
         Ok(c.cwd.clone())
+    }
+
+    /// Hides the chat for good and ends its process; refused while Claude
+    /// works or waits for the user.
+    pub fn delete(&self, id: &str) -> Result<(), ChatError> {
+        let chat = lock(&self.chats).get(id).cloned();
+        let Some(chat) = chat else {
+            return self.host.hide(id);
+        };
+        let mut c = lock(&chat);
+        if c.at_work() {
+            return Err(ChatError::new("busy", "Stop the chat before deleting it"));
+        }
+        // Hidden before it leaves the map: `get` must not bring it back.
+        self.host.hide(id)?;
+        c.deleted = true;
+        let (_, ending) = c.drop_process();
+        // Gone from the map only once nothing of it runs: `shutdown` waits
+        // for what the map holds.
+        wait(ending);
+        drop(c);
+        lock(&self.chats).remove(id);
+        Ok(())
     }
 
     /// Has a process, working or not.
@@ -1115,6 +1153,8 @@ mod tests {
         updates: Mutex<mpsc::Sender<ChatUpdate>>,
         known: Mutex<HashMap<String, Known>>,
         modes: Mutex<HashMap<String, SavedMode>>,
+        /// `hide` fails.
+        stuck: std::sync::atomic::AtomicBool,
     }
 
     impl Host for Fake {
@@ -1142,6 +1182,13 @@ mod tests {
         }
         fn save_mode(&self, id: &str, mode: &SavedMode) {
             lock(&self.modes).insert(id.into(), mode.clone());
+        }
+        fn hide(&self, id: &str) -> Result<(), ChatError> {
+            if self.stuck.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ChatError::new("error", "disk full"));
+            }
+            lock(&self.known).remove(id);
+            Ok(())
         }
         fn emit(&self, u: &ChatUpdate) {
             let _ = lock(&self.updates).send(u.clone());
@@ -1181,6 +1228,7 @@ ask() { printf '{"type":"control_request","request_id":"%s","request":{"subtype"
             updates: Mutex::new(tx),
             known: Mutex::default(),
             modes: Mutex::default(),
+            stuck: Default::default(),
         });
         let m = Arc::new(Manager::with_stop_timeout(host.clone(), stop_timeout));
         Fx {
@@ -1667,6 +1715,71 @@ sleep 0.2; ok; read -r l"#);
             ChatState::Finished
         );
         assert!(f.m.list("K-2", vec![]).is_empty());
+    }
+
+    #[test]
+    fn delete_hides_the_chat_and_ends_its_process() {
+        let f = fx(LOOP_OK);
+        let id = f.chat();
+        f.send(&id, "x").unwrap();
+        f.until(ChatState::Finished);
+        assert!(f.m.is_running(&id));
+        // As the index would know it once Claude Code wrote the transcript.
+        let known = Known {
+            key: "K-1".into(),
+            cwd: f.host.dir.join("wt/K-1"),
+        };
+        lock(&f.host.known).insert(id.clone(), known);
+        let held = f.m.get(&id).unwrap();
+        let pid = f.m.pids()[0] as i32;
+        f.m.delete(&id).unwrap();
+        assert!(lock(&held).process.is_none());
+        // Waited for: no such process any more.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+        assert!(f.m.pids().is_empty() && !f.m.is_running(&id));
+        assert!(f.m.list("K-1", vec![]).is_empty());
+        assert_eq!(f.m.snapshot(&id, 10).unwrap_err().code, "gone");
+        // Someone who got it before the delete may not start it again.
+        lock(&f.m.chats).insert(id.clone(), held);
+        assert_eq!(f.send(&id, "y").unwrap_err().code, "gone");
+        assert_eq!(f.m.retry(&id).unwrap_err().code, "gone");
+        assert_eq!(f.file("starts").lines().count(), 1);
+    }
+
+    #[test]
+    fn a_delete_not_saved_leaves_the_chat_as_it_was() {
+        let f = fx(LOOP_OK);
+        let id = f.chat();
+        f.send(&id, "x").unwrap();
+        f.until(ChatState::Finished);
+        f.host
+            .stuck
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(f.m.delete(&id).unwrap_err().message, "disk full");
+        assert!(f.m.is_running(&id));
+        f.send(&id, "y").unwrap();
+        f.until(ChatState::Finished);
+    }
+
+    #[test]
+    fn delete_waits_for_claude() {
+        let f = fx(r#"while read -r l; do rec "$l"; done"#);
+        let id = f.chat();
+        f.send(&id, "x").unwrap();
+        assert_eq!(f.m.delete(&id).unwrap_err().code, "busy");
+        assert_eq!(f.snap(&id).meta.state, ChatState::Working);
+    }
+
+    #[test]
+    fn delete_hides_a_chat_nothing_opened() {
+        let f = fx(LOOP_OK);
+        let known = Known {
+            key: "K-1".into(),
+            cwd: f.host.dir.join("wt/K-1"),
+        };
+        lock(&f.host.known).insert("old".into(), known);
+        f.m.delete("old").unwrap();
+        assert_eq!(f.m.snapshot("old", 10).unwrap_err().code, "gone");
     }
 
     #[test]

@@ -16,6 +16,7 @@ const api = vi.hoisted(() => ({
   listTaskRepos: vi.fn(),
   chatsElsewhere: vi.fn(),
   newChat: vi.fn(),
+  deleteChat: vi.fn(),
   listRepos: vi.fn(),
   planWorktree: vi.fn(),
   createWorktree: vi.fn(),
@@ -25,6 +26,11 @@ const api = vi.hoisted(() => ({
   onAnalysisProgress: vi.fn(),
 }));
 vi.mock("../api", () => api);
+const dialog = vi.hoisted(() => ({
+  showChatMenu: vi.fn(),
+  confirmDeleteChat: vi.fn(),
+}));
+vi.mock("../dialog", () => dialog);
 vi.mock("./ChatView", () => ({
   default: ({ id, elsewhere }: { id: string; elsewhere?: string }) => (
     <div>
@@ -50,10 +56,14 @@ const planned: WorktreePlan = {
   branch: "A-1",
 };
 let emit: (u: ChatUpdate) => void;
+let sessionsChanged: () => void;
 
 beforeEach(() => {
   for (const f of Object.values(api))
     f.mockReset().mockResolvedValue(undefined);
+  // The menu's only item is picked at once.
+  dialog.showChatMenu.mockReset().mockImplementation(async (del) => del());
+  dialog.confirmDeleteChat.mockReset().mockResolvedValue(true);
   forgetKept();
   localStorage.clear();
   api.listChats.mockResolvedValue([chat("c1"), chat("c2")]);
@@ -67,7 +77,10 @@ beforeEach(() => {
     { name: "repo", path: "/src/repo" },
   ]);
   api.planWorktree.mockResolvedValue(planned);
-  api.onSessionsChanged.mockResolvedValue(() => {});
+  api.onSessionsChanged.mockImplementation(async (cb) => {
+    sessionsChanged = cb;
+    return () => {};
+  });
   api.onAnalysisProgress.mockResolvedValue(() => {});
   api.getAnalysisState.mockResolvedValue(null);
   api.onChatUpdate.mockImplementation(async (cb) => {
@@ -135,6 +148,91 @@ describe("list", () => {
     api.listChats.mockRejectedValue({ code: "error", message: "nope" });
     render(<ChatsTab issue={issue} />);
     expect((await screen.findByRole("alert")).textContent).toContain("nope");
+  });
+});
+
+describe("deleting", () => {
+  const rightClick = async (name: RegExp) =>
+    fireEvent.contextMenu(await screen.findByRole("button", { name }));
+
+  it("deletes the open chat after asking", async () => {
+    render(<ChatsTab issue={issue} />);
+    await click(/Title c1/);
+    api.listChats.mockResolvedValue([chat("c2")]);
+    await rightClick(/Title c1/);
+    await waitFor(() => expect(api.deleteChat).toHaveBeenCalledWith("c1"));
+    expect(dialog.confirmDeleteChat).toHaveBeenCalledWith("Title c1", false);
+    await waitFor(() => expect(rows()).toHaveLength(1));
+    expect(screen.getByText("Pick a chat or start a new one")).toBeTruthy();
+  });
+
+  it("closes the open chat once the list no longer has it", async () => {
+    render(<ChatsTab issue={issue} />);
+    await click(/Title c1/);
+    api.listChats.mockResolvedValue([chat("c2")]);
+    act(() => sessionsChanged());
+    expect(
+      await screen.findByText("Pick a chat or start a new one"),
+    ).toBeTruthy();
+  });
+
+  it("closes the deleted chat also when the tab was left meanwhile", async () => {
+    let done = () => {};
+    api.deleteChat.mockReturnValue(
+      new Promise<void>((r) => {
+        done = r;
+      }),
+    );
+    const { unmount } = render(<ChatsTab issue={issue} />);
+    await click(/Title c1/);
+    await rightClick(/Title c1/);
+    await waitFor(() => expect(api.deleteChat).toHaveBeenCalled());
+    unmount();
+    await act(async () => done());
+    api.listChats.mockResolvedValue([chat("c2")]);
+    render(<ChatsTab issue={issue} />);
+    expect(
+      await screen.findByText("Pick a chat or start a new one"),
+    ).toBeTruthy();
+  });
+
+  it("says a running chat is stopped", async () => {
+    api.listChats.mockResolvedValue([chat("c1", { state: "finished" })]);
+    render(<ChatsTab issue={issue} />);
+    await rightClick(/Title c1/);
+    await waitFor(() =>
+      expect(dialog.confirmDeleteChat).toHaveBeenCalledWith("Title c1", true),
+    );
+  });
+
+  it("keeps the chat when the user says no", async () => {
+    dialog.confirmDeleteChat.mockResolvedValue(false);
+    render(<ChatsTab issue={issue} />);
+    await click(/Title c1/);
+    await rightClick(/Title c2/);
+    await waitFor(() => expect(dialog.confirmDeleteChat).toHaveBeenCalled());
+    expect(api.deleteChat).not.toHaveBeenCalled();
+    expect(rows()).toHaveLength(2);
+    expect(screen.getByText(/chat c1/)).toBeTruthy();
+  });
+
+  it("asks to stop a working chat first", async () => {
+    api.listChats.mockResolvedValue([chat("c1", { state: "working" })]);
+    render(<ChatsTab issue={issue} />);
+    await rightClick(/Title c1/);
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "Stop the chat",
+    );
+    expect(dialog.confirmDeleteChat).not.toHaveBeenCalled();
+    expect(api.deleteChat).not.toHaveBeenCalled();
+  });
+
+  it("says why it could not delete", async () => {
+    api.deleteChat.mockRejectedValue({ code: "busy", message: "Stop it" });
+    render(<ChatsTab issue={issue} />);
+    await rightClick(/Title c2/);
+    expect((await screen.findByRole("alert")).textContent).toContain("Stop it");
+    expect(rows()).toHaveLength(2);
   });
 });
 

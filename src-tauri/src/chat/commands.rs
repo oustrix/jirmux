@@ -86,11 +86,10 @@ impl AppHost {
 
 impl Host for AppHost {
     fn known(&self, id: &str) -> Option<Known> {
-        let index = lock(&self.state.index);
-        let meta = index.find_session(id)?;
+        let meta = self.state.find_chat(id)?;
         Some(Known {
             key: self.state.worktrees.task_key(&meta.cwd)?,
-            cwd: meta.cwd.clone(),
+            cwd: meta.cwd,
         })
     }
 
@@ -116,7 +115,15 @@ impl Host for AppHost {
     }
 
     fn save_mode(&self, id: &str, mode: &SavedMode) {
-        self.modes.put(id, mode);
+        // Best effort: a mode not saved is the transcript's after a restart.
+        let _ = self.modes.put(id, mode);
+    }
+
+    fn hide(&self, id: &str) -> Result<(), ChatError> {
+        self.state
+            .hidden_chats
+            .put(id, &())
+            .map_err(|e| ChatError::new("error", format!("Could not delete the chat: {e}")))
     }
 
     fn emit(&self, update: &ChatUpdate) {
@@ -203,8 +210,8 @@ pub async fn list_chats(
 ) -> Result<Vec<ChatSummary>, CmdError> {
     let (st, m) = (state.inner().clone(), chats.manager.clone());
     blocking(move || {
-        let metas = lock(&st.index).chats(&key, &st.worktrees);
-        let indexed = metas
+        let indexed = st
+            .chats_of(&key)
             .into_iter()
             .map(|s| ChatSummary {
                 title: sessions::chat_title(&s, &key),
@@ -300,6 +307,23 @@ pub async fn set_chat_mode(
 pub async fn stop_chat(chats: SharedChats<'_>, id: String) -> Result<(), CmdError> {
     let m = chats.manager.clone();
     blocking(move || Ok(m.stop(&id)?)).await
+}
+
+/// Hides the chat from jirmux for good; Claude Code keeps its transcript.
+#[tauri::command]
+pub async fn delete_chat(
+    app: AppHandle,
+    chats: SharedChats<'_>,
+    id: String,
+) -> Result<(), CmdError> {
+    let m = chats.manager.clone();
+    blocking(move || {
+        m.delete(&id)?;
+        // The board's chat counts.
+        let _ = app.emit("sessions-changed", ());
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]

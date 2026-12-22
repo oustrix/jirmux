@@ -225,22 +225,24 @@ impl Store {
         Ok(())
     }
 
-    /// Temp file in the same directory, then `rename`.
     fn write_atomic(&self, dest: &Path, bytes: &[u8]) -> io::Result<()> {
         self.ensure_dir()?;
-        let name = dest.file_name().unwrap_or_default().to_string_lossy();
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = self
-            .root
-            .join(format!(".{name}.{}.{n}.tmp", std::process::id()));
-        private_file(&tmp, true)
-            .and_then(|mut f| f.write_all(bytes))
-            .and_then(|()| std::fs::rename(&tmp, dest))
-            .inspect_err(|_| {
-                let _ = std::fs::remove_file(&tmp);
-            })
+        write_atomic(dest, bytes)
     }
+}
+
+/// A `0600` temp file in the same directory, then `rename`.
+pub fn write_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dest.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
+    private_file(&tmp, true)
+        .and_then(|mut f| f.write_all(bytes))
+        .and_then(|()| std::fs::rename(&tmp, dest))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 /// Opens `path` for writing, created `0600`.

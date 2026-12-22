@@ -4,6 +4,7 @@ import {
   type ChatSummary,
   chatsElsewhere,
   createWorktree,
+  deleteChat,
   getAnalysisState,
   type Issue,
   listChats,
@@ -16,6 +17,7 @@ import {
   type TaskRepo,
   type WorktreePlan,
 } from "../api";
+import { confirmDeleteChat, showChatMenu } from "../dialog";
 import { toApiError } from "../errors";
 import { plural } from "../plural";
 import { pushRecent } from "../recentRepos";
@@ -40,6 +42,9 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
   const [chats, setChats] = useState<ChatSummary[] | null>(null);
   const [repos, setRepos] = useState<TaskRepo[]>([]);
   const [open, setOpen] = useKept<string | null>(`open/${key}`, null);
+  // What is open when a delete or a load ends.
+  const openNow = useRef(open);
+  openNow.current = open;
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [picking, setPicking] = useState(false);
@@ -77,12 +82,18 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
     const id = ++reqId.current;
     const current = () => alive.current && id === reqId.current;
     listChats(key)
-      .then((c) => current() && setChats(c))
+      .then((c) => {
+        if (!current()) return;
+        setChats(c);
+        // Deleted, here or while the tab was left.
+        const open = openNow.current;
+        if (open !== null && !c.some((x) => x.id === open)) setOpen(null);
+      })
       .catch((e) => current() && setError(toApiError(e).message));
     listTaskRepos(key)
       .then((r) => current() && setRepos(r))
       .catch(() => {});
-  }, [key]);
+  }, [key, setOpen]);
   useEffect(load, [load]);
   useSessionsChanged(load);
   useTauriEvent(onChatUpdate, (u) => {
@@ -142,6 +153,22 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
       show(id);
       load();
     });
+
+  const remove = (c: ChatSummary) =>
+    run(async () => {
+      if (c.state === "working" || c.state === "needs_you")
+        throw new Error("Stop the chat before deleting it");
+      const running = c.state !== "not_running";
+      if (!(await confirmDeleteChat(titleOf(c), running))) return;
+      await deleteChat(c.id);
+      if (!alive.current) return;
+      if (openNow.current === c.id) setOpen(null);
+      setChats((all) => all?.filter((x) => x.id !== c.id) ?? null);
+    });
+  const menu = (c: ChatSummary) =>
+    showChatMenu(() => void remove(c)).catch(
+      (e) => alive.current && setError(toApiError(e).message),
+    );
 
   const pick = (repo: Repo) =>
     run(async () => {
@@ -210,6 +237,10 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
             key={c.id}
             aria-current={c.id === open}
             onClick={() => show(c.id)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              void menu(c);
+            }}
           >
             <div className="chat-row-title">
               {c.state !== "not_running" && (

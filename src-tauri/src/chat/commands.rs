@@ -1,5 +1,6 @@
 //! Tauri commands of the chats, and what the chats need from the app.
 
+use super::account::{self, Account, ClaudeInfo, Limits};
 use super::agents::{self, Elsewhere};
 use super::context::{self, ChatContext, ContextInput, TaskRepo};
 use super::feed::ActionOutput;
@@ -7,6 +8,7 @@ use super::manager::{
     Answer, ChatError, ChatSnapshot, ChatState, ChatSummary, ChatUpdate, Host, Known, Launch,
     LiveTask, Manager,
 };
+use super::model::{ModelChoice, ModelStore, SavedModel};
 use super::modes::{ModeStore, SavedMode};
 use crate::analysis;
 use crate::commands::{
@@ -30,6 +32,7 @@ const QUIT_GRACE: Duration = Duration::from_secs(2);
 /// The chats, managed by Tauri. Made before the app is, hence the late handle.
 pub struct Chats {
     pub manager: Arc<Manager>,
+    account: Arc<Account>,
     app: Arc<OnceLock<AppHandle>>,
     quitting: AtomicBool,
 }
@@ -39,6 +42,8 @@ type SharedChats<'a> = State<'a, Arc<Chats>>;
 struct AppHost {
     state: Arc<AppState>,
     modes: ModeStore,
+    models: ModelStore,
+    account: Arc<Account>,
     app: Arc<OnceLock<AppHandle>>,
 }
 
@@ -119,6 +124,22 @@ impl Host for AppHost {
         let _ = self.modes.put(id, mode);
     }
 
+    fn saved_model(&self, id: &str) -> Option<SavedModel> {
+        self.models.get(id)
+    }
+
+    fn save_model(&self, id: &str, model: &SavedModel) {
+        // Best effort, like the mode.
+        let _ = self.models.put(id, model);
+    }
+
+    fn limits(&self, limits: Limits) {
+        self.account.set_limits(limits);
+        if let Some(app) = self.app.get() {
+            let _ = app.emit("claude-info-changed", ());
+        }
+    }
+
     fn hide(&self, id: &str) -> Result<(), ChatError> {
         self.state
             .hidden_chats
@@ -141,13 +162,17 @@ fn must_ask(busy: usize, confirmed: bool) -> bool {
 impl Chats {
     pub fn new(state: Arc<AppState>) -> Self {
         let app = Arc::new(OnceLock::new());
+        let account = Arc::new(Account::default());
         let host = AppHost {
             state,
             modes: ModeStore::new(config::home_dir().join(".jirmux/chat-modes.json")),
+            models: ModelStore::new(config::home_dir().join(".jirmux/chat-models.json")),
+            account: account.clone(),
             app: app.clone(),
         };
         Chats {
             manager: Arc::new(Manager::new(Arc::new(host))),
+            account,
             app,
             quitting: AtomicBool::new(false),
         }
@@ -331,6 +356,41 @@ pub async fn set_chat_mode(
     blocking(move || Ok(m.set_mode(&id, &mode)?)).await
 }
 
+/// What is left out stays as it is.
+#[tauri::command]
+pub async fn set_chat_model(
+    chats: SharedChats<'_>,
+    id: String,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<(), CmdError> {
+    let m = chats.manager.clone();
+    blocking(move || Ok(m.set_model(&id, ModelChoice { model, effort })?)).await
+}
+
+/// The models, the user's defaults and the account's limits. Newer ones are
+/// announced by `claude-info-changed`.
+#[tauri::command]
+pub async fn get_claude_info(
+    app: AppHandle,
+    state: Shared<'_>,
+    chats: SharedChats<'_>,
+) -> Result<ClaudeInfo, CmdError> {
+    let (st, account) = (state.inner().clone(), chats.account.clone());
+    blocking(move || {
+        let fetch = move || {
+            let bin = launch::find_claude().ok_or(analysis::agent::CLAUDE_NOT_FOUND)?;
+            let env = lock(&st.config).agent_env.clone();
+            account::fetch(&bin, &env)
+        };
+        let changed = move || drop(app.emit("claude-info-changed", ()));
+        account
+            .get(fetch, changed)
+            .map_err(|e| CmdError::new("error", e))
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn stop_chat(chats: SharedChats<'_>, id: String) -> Result<(), CmdError> {
     let m = chats.manager.clone();
@@ -489,6 +549,8 @@ mod tests {
         let host = AppHost {
             state: Arc::new(AppState::for_tests(dir.path().join("wt"))),
             modes: ModeStore::new(dir.path().join("modes.json")),
+            models: ModelStore::new(dir.path().join("models.json")),
+            account: Arc::default(),
             app: Arc::default(),
         };
         let issue: Issue = serde_json::from_value(serde_json::json!({

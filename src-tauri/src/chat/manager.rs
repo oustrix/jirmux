@@ -2,8 +2,10 @@
 //! snapshot and then numbered updates; everything about a running chat lives
 //! here, so it goes on when its page is closed.
 
+use super::account::{self, Limits};
 use super::context::ChatContext;
 use super::feed::{self, ActionOutput, Feed, Item, Request};
+use super::model::{ContextUse, ModelChoice, ModelState, SavedModel};
 use super::modes::SavedMode;
 use super::process::{self, ChatProcess, ChatSpec};
 use crate::config::lock;
@@ -77,6 +79,11 @@ pub struct ChatMeta {
     pub mode: String,
     /// Chosen during a turn, applied when it ends.
     pub pending_mode: Option<String>,
+    /// What answers now, or will after this turn.
+    pub model: ModelChoice,
+    /// Chosen during a turn, applied when it ends.
+    pub model_pending: bool,
+    pub context: Option<ContextUse>,
     pub error: Option<ChatError>,
     pub queue: Vec<QueuedMessage>,
 }
@@ -174,6 +181,10 @@ pub trait Host: Send + Sync + 'static {
     fn launch(&self, issue: &Issue, cwd: &Path) -> Result<Launch, ChatError>;
     fn saved_mode(&self, id: &str) -> Option<SavedMode>;
     fn save_mode(&self, id: &str, mode: &SavedMode);
+    fn saved_model(&self, id: &str) -> Option<SavedModel>;
+    fn save_model(&self, id: &str, model: &SavedModel);
+    /// A turn told how much of the account's limits is used.
+    fn limits(&self, limits: Limits);
     /// From now on the chat is not `known`.
     fn hide(&self, id: &str) -> Result<(), ChatError>;
     fn emit(&self, update: &ChatUpdate);
@@ -241,6 +252,9 @@ struct Chat {
     /// What was last saved of the mode.
     saved: Option<SavedMode>,
     pending_mode: Option<String>,
+    model: ModelState,
+    /// What was last saved of the model.
+    saved_model: SavedModel,
     /// What approving a plan returns to.
     before_plan: String,
     error: Option<ChatError>,
@@ -292,6 +306,8 @@ impl Chat {
             mode_since: 0,
             saved: None,
             pending_mode: None,
+            model: ModelState::default(),
+            saved_model: SavedModel::default(),
             before_plan: DEFAULT_MODE.into(),
             error: None,
             pending: Vec::new(),
@@ -331,6 +347,12 @@ impl Chat {
             state: self.state(),
             mode: self.mode.clone(),
             pending_mode: self.pending_mode.clone(),
+            model: self.model.shown(&self.feed.reply),
+            model_pending: self.model.is_pending(),
+            context: self.feed.reply.tokens.map(|tokens| ContextUse {
+                tokens,
+                window: self.model.window(),
+            }),
             error: self.error.clone(),
             queue: self.queue.clone(),
         }
@@ -455,6 +477,16 @@ impl Chat {
         self.enter_mode(mode);
     }
 
+    /// To the process, if there is one: a request that is lost is not worth
+    /// an error.
+    fn tell(&self, requests: impl IntoIterator<Item = Value>) {
+        if let Some(p) = &self.process {
+            for r in requests {
+                let _ = p.send(&r);
+            }
+        }
+    }
+
     /// Closes the requests nobody will answer any more.
     fn close_requests(&mut self) -> Vec<Item> {
         let pending = std::mem::take(&mut self.pending);
@@ -468,6 +500,7 @@ impl Chat {
     /// wait until nothing of it is left.
     fn drop_process(&mut self) -> (Vec<Item>, Option<JoinHandle<()>>) {
         self.generation += 1;
+        self.model.stopped();
         self.interrupting = false;
         let ending = self.process.take().map(|p| p.end());
         let waiting: Vec<_> = self.queue.iter().map(|q| q.id.clone()).collect();
@@ -483,6 +516,8 @@ impl Chat {
         if let Some(mode) = self.pending_mode.take() {
             self.switch_mode(&mode);
         }
+        let requests = self.model.turn_ended(self.process.is_some());
+        self.tell(requests);
     }
 }
 
@@ -547,6 +582,10 @@ impl Manager {
             chat.mode_since = saved.since;
             chat.saved = Some(saved);
         }
+        if let Some(saved) = self.host.saved_model(id) {
+            chat.model = ModelState::load(saved.clone());
+            chat.saved_model = saved;
+        }
         Ok(lock(&self.chats)
             .entry(id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(chat)))
@@ -557,6 +596,7 @@ impl Manager {
     /// in order.
     fn push(&self, c: &mut Chat, items: Vec<Item>) {
         self.save_mode(c);
+        self.save_model(c);
         c.seq += 1;
         let items = items
             .into_iter()
@@ -604,6 +644,22 @@ impl Manager {
         if c.saved.as_ref() != Some(&saved) {
             self.host.save_mode(&c.id, &saved);
             c.saved = Some(saved);
+        }
+    }
+
+    /// The same as `chose_mode`, for a process that is gone: the mode and the
+    /// model in memory are the newest.
+    fn settle(&self, c: &mut Chat) {
+        self.chose_mode(c);
+        c.model.settle(c.mode_since);
+        self.save_model(c);
+    }
+
+    fn save_model(&self, c: &mut Chat) {
+        let saved = c.model.saved();
+        if c.saved_model != saved {
+            self.host.save_model(&c.id, &saved);
+            c.saved_model = saved;
         }
     }
 
@@ -668,6 +724,7 @@ impl Manager {
         c.read = Some(Read { stamp, end });
         c.seq += 1;
         self.adopt_mode(c);
+        c.model.adopt(&c.feed.reply, stamp.1);
     }
 
     /// Takes over the mode the chat was given elsewhere.
@@ -949,6 +1006,7 @@ impl Manager {
             id: c.id.clone(),
             resume: self.host.transcript(&c.id, &c.cwd).is_some(),
             mode: c.mode.clone(),
+            model: c.model.choice().clone(),
             context: launch.context,
         };
         c.generation += 1;
@@ -977,8 +1035,12 @@ impl Manager {
             },
         )
         .map_err(|e| ChatError::new("error", e))?;
-        p.send(&message).map_err(|e| ChatError::new("died", e))?;
+        // Before the message: during a turn it may be answered late.
         c.process = Some(p);
+        let request = c.model.started();
+        c.tell(request);
+        let p = c.process.as_ref().expect("just set");
+        p.send(&message).map_err(|e| ChatError::new("died", e))?;
         Ok(())
     }
 
@@ -1011,6 +1073,15 @@ impl Manager {
                     c.mode = old.split(':').next().unwrap_or(DEFAULT_MODE).into();
                     let why = text("error").unwrap_or("The mode was refused");
                     c.error = Some(ChatError::new("error", why));
+                } else if let Some(id) = text("request_id") {
+                    let answered = c.model.answered(id, r);
+                    c.tell(answered.next);
+                    if let Some(tokens) = answered.tokens {
+                        c.feed.reply.tokens = Some(tokens);
+                    }
+                    if let Some(why) = answered.error {
+                        c.error = Some(ChatError::new("error", why));
+                    }
                 }
                 if text("request_id").is_some_and(|i| i.starts_with("stop:")) {
                     c.interrupting = false;
@@ -1024,6 +1095,9 @@ impl Manager {
                 }
             }
             "rate_limit_event" => {
+                if let Some(limits) = account::event_limits(v) {
+                    self.host.limits(limits);
+                }
                 if v.pointer("/rate_limit_info/status").and_then(Value::as_str) == Some("rejected")
                 {
                     let at = v.pointer("/rate_limit_info/resetsAt");
@@ -1031,7 +1105,14 @@ impl Manager {
                 }
             }
             "result" => {
+                let picked = c.model.is_pending();
                 items.extend(self.on_result(c, v));
+                if picked {
+                    // The turn's answers are older than the choice.
+                    let len = self.transcript_len(c);
+                    c.model.settle(len);
+                }
+                c.tell(c.model.after_turn());
             }
             "command_lifecycle" => {
                 let text = |k: &str| v.get(k).and_then(Value::as_str);
@@ -1140,8 +1221,8 @@ impl Manager {
         } else if c.phase != Phase::Failed {
             c.end_turn(Phase::Idle);
         }
-        // From here on others may record modes.
-        self.chose_mode(c);
+        // From here on others may record modes and models.
+        self.settle(c);
         self.push(c, items);
     }
 
@@ -1243,6 +1324,26 @@ impl Manager {
         Ok(())
     }
 
+    /// What `want` leaves out stays as it is.
+    pub fn set_model(&self, id: &str, want: ModelChoice) -> Result<(), ChatError> {
+        if !want.is_valid() {
+            return Err(ChatError::new("error", "Unknown model or effort"));
+        }
+        let chat = self.get(id)?;
+        let mut c = lock(&chat);
+        let (in_turn, running) = (c.phase == Phase::Turn, c.process.is_some());
+        let requests = c.model.choose(want, in_turn, running);
+        c.tell(requests);
+        if !in_turn && c.phase != Phase::Failed {
+            // A refusal of the model before.
+            c.error = None;
+        }
+        let len = self.transcript_len(&c);
+        c.model.settle(len);
+        self.push(&mut c, Vec::new());
+        Ok(())
+    }
+
     /// Interrupts the turn; a process that does not react is killed.
     pub fn stop(&self, id: &str) -> Result<(), ChatError> {
         let chat = self.get(id)?;
@@ -1288,7 +1389,7 @@ impl Manager {
         let (closed, ending) = c.drop_process();
         if ending.is_some() {
             self.wait_for(&mut c, ending);
-            self.chose_mode(&mut c);
+            self.settle(&mut c);
         }
         if self.is_recorded(&c) {
             c.error = None;
@@ -1323,7 +1424,7 @@ impl Manager {
         c.read = None;
         c.end_turn(Phase::Idle);
         self.wait_for(&mut c, ending);
-        self.chose_mode(&mut c);
+        self.settle(&mut c);
         self.push(&mut c, closed);
         Ok(c.cwd.clone())
     }
@@ -1424,7 +1525,7 @@ impl Manager {
         for (chat, ending) in ending {
             wait(Some(ending));
             // What its process recorded is older than the mode it ends with.
-            self.chose_mode(&mut lock(&chat));
+            self.settle(&mut lock(&chat));
         }
     }
 }
@@ -1432,6 +1533,7 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::model::Window;
     use crate::chat::process::tests::fake_claude;
 
     struct Fake {
@@ -1440,6 +1542,8 @@ mod tests {
         updates: Mutex<mpsc::Sender<ChatUpdate>>,
         known: Mutex<HashMap<String, Known>>,
         modes: Mutex<HashMap<String, SavedMode>>,
+        models: Mutex<HashMap<String, SavedModel>>,
+        limits: Mutex<Vec<Limits>>,
         /// `hide` fails.
         stuck: std::sync::atomic::AtomicBool,
     }
@@ -1470,6 +1574,15 @@ mod tests {
         fn save_mode(&self, id: &str, mode: &SavedMode) {
             lock(&self.modes).insert(id.into(), mode.clone());
         }
+        fn saved_model(&self, id: &str) -> Option<SavedModel> {
+            lock(&self.models).get(id).cloned()
+        }
+        fn save_model(&self, id: &str, model: &SavedModel) {
+            lock(&self.models).insert(id.into(), model.clone());
+        }
+        fn limits(&self, limits: Limits) {
+            lock(&self.limits).push(limits);
+        }
         fn hide(&self, id: &str) -> Result<(), ChatError> {
             if self.stuck.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(ChatError::new("error", "disk full"));
@@ -1490,10 +1603,12 @@ mod tests {
     }
 
     /// Helpers for the fake: `rec` records the message like Claude Code does,
-    /// `ok`/`ask` print the usual events.
+    /// `ok`/`ask` print the usual events. `read` skips what jirmux asks about the
+    /// model and the context; `command read` does not.
     const LIB: &str = r#"
 echo "$@" >> "$OUT/args"; echo x >> "$OUT/starts"
 all="$*"; id=${all##* }
+read() { while command read -r line; do case "$line" in *get_settings*|*get_context_usage*) ;; *) eval "$2=\$line"; return 0;; esac; done; eval "$2="; return 1; }
 rec() { printf '%s\n' "$1" >> "$OUT/$id.jsonl"; }
 ok() { echo '{"type":"result","subtype":"success","is_error":false}'; }
 stopped() { echo '{"type":"result","subtype":"error_during_execution","is_error":true}'; }
@@ -1515,6 +1630,8 @@ ask() { printf '{"type":"control_request","request_id":"%s","request":{"subtype"
             updates: Mutex::new(tx),
             known: Mutex::default(),
             modes: Mutex::default(),
+            models: Mutex::default(),
+            limits: Mutex::default(),
             stuck: Default::default(),
         });
         let m = Arc::new(Manager::with_stop_timeout(host.clone(), stop_timeout));
@@ -2160,6 +2277,203 @@ case "$l" in *'"type":"user"'*) while [ ! -f "$OUT/go" ]; do sleep 0.02; done; o
         let sent = f.file("in");
         assert!(sent.contains(r#""mode":"manual""#), "{sent}");
         assert!(f.m.set_mode(&id, "bypassPermissions").is_err());
+    }
+
+    /// Runs `$model` with `$effort` and answers about both like Claude Code;
+    /// a model called `bad` is refused. `/model x` as a message switches too.
+    const MODELS: &str = r#"
+model=m-default; effort=medium
+while [ $# -gt 0 ]; do case "$1" in --model) model="m-$2";; --effort) effort="$2";; esac; shift; done
+reply() { printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$i" "$1"; }
+while command read -r l; do echo "$l" >> "$OUT/in"
+i=${l#*request_id\":\"}; i=${i%%\"*}
+case "$l" in
+*get_settings*) reply "{\"applied\":{\"model\":\"$model\",\"effort\":\"$effort\"}}";;
+*get_context_usage*) reply '{"totalTokens":500,"rawMaxTokens":1000}';;
+*apply_flag_settings*) effort=${l#*effortLevel\":\"}; effort=${effort%%\"*}; reply null;;
+*set_model*) w=${l#*\"model\":\"}; w=${w%%\"*}
+if [ "$w" = bad ]; then printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"no such model"}}\n' "$i"
+else model="m-$w"; reply "{\"model\":\"$model\"}"; fi;;
+*'"type":"user"'*) case "$l" in *"/model x"*) model=m-x;; *wait*) while [ ! -f "$OUT/go" ]; do sleep 0.02; done;; esac
+printf '{"type":"assistant","message":{"id":"a","model":"%s","content":[],"usage":{"input_tokens":40}}}\n' "$model"; ok;;
+esac; done"#;
+
+    fn pick(model: &str, effort: &str) -> ModelChoice {
+        let some = |s: &str| (!s.is_empty()).then(|| s.to_string());
+        ModelChoice {
+            model: some(model),
+            effort: some(effort),
+        }
+    }
+
+    impl Fx {
+        /// Waits until the chat's details are as `want` says.
+        fn meta_when(&self, id: &str, want: impl Fn(&ChatMeta) -> bool) -> ChatMeta {
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                let meta = self.snap(id).meta;
+                if want(&meta) {
+                    return meta;
+                }
+                assert!(Instant::now() < end, "still {meta:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    #[test]
+    fn a_chat_without_a_choice_runs_the_users_model() {
+        let f = fx(MODELS);
+        let id = f.chat();
+        assert_eq!(f.snap(&id).meta.model, ModelChoice::default());
+        f.send(&id, "x").unwrap();
+        let meta = f.meta_when(&id, |m| {
+            m.context.as_ref().is_some_and(|c| c.window.is_some())
+        });
+        assert_eq!(meta.model, pick("m-default", "medium"));
+        assert_eq!(
+            meta.context,
+            Some(ContextUse {
+                tokens: 500,
+                window: Some(1000)
+            })
+        );
+        let args = f.file("args");
+        assert!(!args.contains("--model") && !args.contains("--effort"));
+        f.m.shutdown(Duration::ZERO);
+        assert_eq!(lock(&f.host.models)[&id].choice, ModelChoice::default());
+    }
+
+    #[test]
+    fn model_is_chosen_before_and_between_turns() {
+        let f = fx(MODELS);
+        let id = f.chat();
+        f.m.set_model(&id, pick("a", "")).unwrap();
+        f.m.set_model(&id, pick("", "low")).unwrap();
+        assert_eq!(f.snap(&id).meta.model, pick("a", "low"));
+        f.send(&id, "x").unwrap();
+        f.meta_when(&id, |m| m.model == pick("m-a", "low"));
+        assert!(f.file("args").contains("--model a --effort low"));
+        f.until(ChatState::Finished);
+        f.m.set_model(&id, pick("b", "")).unwrap();
+        // The alias at once, the full id with the answer.
+        f.meta_when(&id, |m| m.model == pick("m-b", "low"));
+        f.m.set_model(&id, pick("", "max")).unwrap();
+        f.meta_when(&id, |m| m.model == pick("m-b", "max"));
+        assert_eq!(f.file("in").matches("set_model").count(), 1);
+        assert_eq!(f.file("starts").lines().count(), 1);
+        // The alias is kept: it means the newest model tomorrow too.
+        assert_eq!(lock(&f.host.models)[&id].choice, pick("b", "max"));
+        for bad in [pick("--x", ""), pick("a b", ""), pick("", "-1")] {
+            assert!(f.m.set_model(&id, bad).is_err());
+        }
+    }
+
+    #[test]
+    fn model_waits_for_the_turn_end() {
+        let f = fx(MODELS);
+        let id = f.chat();
+        f.send(&id, "wait").unwrap();
+        f.meta_when(&id, |m| m.model.model.is_some());
+        f.m.set_model(&id, pick("b", "")).unwrap();
+        f.m.set_model(&id, pick("", "low")).unwrap();
+        let meta = f.snap(&id).meta;
+        assert!(meta.model_pending);
+        assert_eq!(meta.model, pick("b", "low"));
+        assert_eq!(lock(&f.host.models)[&id].choice, pick("b", "low"));
+        assert!(!f.file("in").contains("set_model"));
+        // The turn goes on writing.
+        let path = f.host.dir.join(format!("{id}.jsonl"));
+        std::fs::write(&path, "{}\n".repeat(9)).unwrap();
+        std::fs::write(f.host.dir.join("go"), "").unwrap();
+        let meta = f.meta_when(&id, |m| m.model == pick("m-b", "low"));
+        assert!(!meta.model_pending);
+        assert_eq!(lock(&f.host.models)[&id].since, 27);
+    }
+
+    #[test]
+    fn refused_model_goes_back() {
+        let f = fx(MODELS);
+        let id = f.chat();
+        f.m.set_model(&id, pick("a", "low")).unwrap();
+        f.send(&id, "x").unwrap();
+        f.until(ChatState::Finished);
+        f.m.set_model(&id, pick("bad", "")).unwrap();
+        let meta = f.meta_when(&id, |m| m.error.is_some());
+        assert_eq!(meta.error.unwrap().message, "no such model");
+        assert_eq!(meta.model, pick("m-a", "low"));
+        assert_eq!(lock(&f.host.models)[&id].choice, pick("a", "low"));
+        f.m.set_model(&id, pick("b", "")).unwrap();
+        assert_eq!(f.snap(&id).meta.error, None);
+    }
+
+    #[test]
+    fn a_model_typed_in_the_chat_is_kept() {
+        let f = fx(MODELS);
+        let id = f.chat();
+        f.m.set_model(&id, pick("a", "low")).unwrap();
+        f.send(&id, "/model x").unwrap();
+        f.meta_when(&id, |m| m.model == pick("m-x", "low"));
+        assert_eq!(lock(&f.host.models)[&id].choice, pick("m-x", "low"));
+    }
+
+    #[test]
+    fn a_model_used_elsewhere_is_taken_over() {
+        let f = fx(MODELS);
+        let known = Known {
+            key: "K-1".into(),
+            cwd: f.host.dir.clone(),
+        };
+        lock(&f.host.known).insert("old".into(), known);
+        let reply = |model: &str, effort: &str| {
+            json!({"type":"assistant","requestedModel":model,"effort":effort,"message":
+                {"id":"m","model":model,"content":[],"usage":{"input_tokens":70}}})
+            .to_string()
+                + "\n"
+        };
+        let path = f.host.dir.join("old.jsonl");
+        std::fs::write(&path, reply("r1", "high")).unwrap();
+        let since = path.metadata().unwrap().len();
+        lock(&f.host.models).insert(
+            "old".into(),
+            SavedModel {
+                choice: pick("mine", "low"),
+                window: Some(Window {
+                    model: "r1".into(),
+                    size: 200,
+                }),
+                since,
+            },
+        );
+        // What was chosen here is newer than the record.
+        let meta = f.snap("old").meta;
+        assert_eq!(meta.model, pick("mine", "low"));
+        assert_eq!(
+            meta.context,
+            Some(ContextUse {
+                tokens: 70,
+                window: Some(200)
+            })
+        );
+        let both = reply("r1", "high") + &reply("r2", "max");
+        std::fs::write(&path, both).unwrap();
+        assert_eq!(f.snap("old").meta.model, pick("r2", "max"));
+        f.send("old", "x").unwrap();
+        f.until(ChatState::Finished);
+        assert!(f.file("args").contains("--model r2 --effort max"));
+    }
+
+    #[test]
+    fn a_turn_tells_the_limits() {
+        let f = fx(
+            r#"read -r l; echo '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":9}}}}'
+ok; read -r l"#,
+        );
+        let id = f.chat();
+        f.send(&id, "x").unwrap();
+        f.until(ChatState::Finished);
+        let limits = lock(&f.host.limits);
+        assert_eq!(limits[0].five_hour.as_ref().unwrap().percent, 50);
     }
 
     #[test]

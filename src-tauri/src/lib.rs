@@ -92,6 +92,8 @@ pub fn run() {
             chat::commands::unqueue_chat_message,
             chat::commands::answer_chat_request,
             chat::commands::set_chat_mode,
+            chat::commands::set_chat_model,
+            chat::commands::get_claude_info,
             chat::commands::stop_chat,
             chat::commands::retry_chat,
             chat::commands::chat_action_output,

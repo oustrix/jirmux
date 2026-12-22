@@ -8,7 +8,13 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ChatItem, ChatUpdate, Elsewhere } from "../api";
+import type {
+  ChatItem,
+  ChatMeta,
+  ChatUpdate,
+  ClaudeInfo,
+  Elsewhere,
+} from "../api";
 import { action, issue, snapshot, update, user } from "../chat.fixture";
 import { forgetKept } from "../useKept";
 
@@ -19,6 +25,9 @@ const api = vi.hoisted(() => ({
   unqueueChatMessage: vi.fn(),
   answerChatRequest: vi.fn(),
   setChatMode: vi.fn(),
+  setChatModel: vi.fn(),
+  getClaudeInfo: vi.fn(),
+  onClaudeInfoChanged: vi.fn(),
   stopChat: vi.fn(),
   retryChat: vi.fn(),
   chatActionOutput: vi.fn(),
@@ -33,6 +42,30 @@ import ChatView from "./ChatView";
 
 let emit: (u: ChatUpdate) => void;
 let sessionsChanged: () => void;
+let infoChanged: () => void;
+
+const model = (value: string, name: string, over = {}) => ({
+  value,
+  id: `claude-${value}-1`,
+  name,
+  description: `About ${name}`,
+  efforts: ["low", "medium", "max"],
+  more: false,
+  ...over,
+});
+const info: ClaudeInfo = {
+  models: [
+    model("opus", "Opus 5.6"),
+    model("haiku", "Haiku 5.5", { efforts: [] }),
+    model("old", "Opus 4", { more: true }),
+  ],
+  model: "claude-opus-1",
+  effort: "medium",
+  limits: {
+    five_hour: { percent: 26, resets_at: 1 },
+    seven_day: { percent: 81, resets_at: null },
+  },
+};
 
 beforeEach(() => {
   for (const f of Object.values(api))
@@ -41,6 +74,11 @@ beforeEach(() => {
   api.getChat.mockResolvedValue(snapshot());
   api.onChatUpdate.mockImplementation(async (cb) => {
     emit = cb;
+    return () => {};
+  });
+  api.getClaudeInfo.mockResolvedValue(info);
+  api.onClaudeInfoChanged.mockImplementation(async (cb) => {
+    infoChanged = cb;
     return () => {};
   });
   api.onSessionsChanged.mockImplementation(async (cb) => {
@@ -694,5 +732,96 @@ describe("errors", () => {
     expect((await screen.findByRole("alert")).textContent).toContain(
       "Chat not found",
     );
+  });
+});
+
+describe("model and status", () => {
+  const openWith = async (over: Partial<ChatMeta> = {}) => {
+    const r = await open([], { meta: meta(over) });
+    await screen.findByText("26%");
+    return r;
+  };
+  const button = () => screen.getByRole("button", { name: "Model and effort" });
+  const click = (name: string | RegExp) =>
+    fireEvent.click(screen.getByRole("button", { name }));
+
+  it("shows the user's defaults in a new chat", async () => {
+    await openWith();
+    expect(button().textContent).toBe("Opus 5.6 · medium ▾");
+    fireEvent.click(button());
+    click(/^Haiku/);
+    expect(api.setChatModel).toHaveBeenLastCalledWith("c1", { model: "haiku" });
+    click("max");
+    expect(api.setChatModel).toHaveBeenLastCalledWith("c1", { effort: "max" });
+    // What is chosen already is not sent again.
+    click(/^Opus 5.6/);
+    click("medium");
+    expect(api.setChatModel).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows the chat's own model, by alias or id", async () => {
+    await openWith({ model: { model: "claude-haiku-1", effort: "low" } });
+    // It has no effort levels.
+    expect(button().textContent).toBe("Haiku 5.5 ▾");
+    act(() => emit(update(2, [], { model: { model: "opus", effort: "max" } })));
+    expect(button().textContent).toBe("Opus 5.6 · max ▾");
+    act(() =>
+      emit(update(3, [], { model: { model: "claude-new-9", effort: null } })),
+    );
+    expect(button().textContent).toBe("new-9 · medium ▾");
+  });
+
+  it("says that the model changes after the turn", async () => {
+    await openWith({ state: "working", model_pending: true });
+    screen.getByText("after this turn");
+  });
+
+  it("keeps older models apart and closes", async () => {
+    await openWith();
+    fireEvent.click(button());
+    expect(screen.queryByRole("button", { name: /^Opus 4/ })).toBeNull();
+    click("More models");
+    screen.getByRole("button", { name: /^Opus 4/ });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByText("Effort")).toBeNull();
+    fireEvent.click(button());
+    fireEvent.pointerDown(document.body);
+    expect(screen.queryByText("Effort")).toBeNull();
+  });
+
+  it("works without an answer from Claude Code", async () => {
+    api.getClaudeInfo.mockRejectedValue({
+      code: "error",
+      message: "No claude",
+    });
+    const { container } = await open([]);
+    expect(button().textContent).toBe("Model ▾");
+    fireEvent.click(button());
+    await screen.findByText("No claude");
+    expect(container.querySelector(".chat-status")?.textContent).toBe(
+      "Context —5h —7d —",
+    );
+  });
+
+  it("shows the context and the limits", async () => {
+    await openWith({ context: { tokens: 85_000, window: null } });
+    screen.getByText("Context 85k");
+    expect(screen.getByText("26%").className).toBe("ok");
+    expect(screen.getByText("81%").className).toBe("bad");
+    act(() =>
+      emit(update(2, [], { context: { tokens: 540_000, window: 1_000_000 } })),
+    );
+    expect(screen.getByText("54%").className).toBe("warn");
+    screen.getByText(/540k \/ 1.0M/);
+    api.getClaudeInfo.mockResolvedValue({
+      ...info,
+      limits: {
+        five_hour: { percent: 33, resets_at: null },
+        seven_day: null,
+      },
+    });
+    act(() => infoChanged());
+    await screen.findByText("33%");
+    screen.getByText("7d —");
   });
 });

@@ -10,6 +10,7 @@ import type { Board } from "./bindings/Board";
 import type { ChatSnapshot } from "./bindings/ChatSnapshot";
 import type { ChatSummary } from "./bindings/ChatSummary";
 import type { ChatUpdate } from "./bindings/ChatUpdate";
+import type { ClaudeInfo } from "./bindings/ClaudeInfo";
 import type { CodeIndexProgress } from "./bindings/CodeIndexProgress";
 import type { CodeIndexStatus } from "./bindings/CodeIndexStatus";
 import type { DayOff } from "./bindings/DayOff";
@@ -18,6 +19,7 @@ import type { EnvVar } from "./bindings/EnvVar";
 import type { Issue } from "./bindings/Issue";
 import type { IssueDetails } from "./bindings/IssueDetails";
 import type { LiveTask } from "./bindings/LiveTask";
+import type { ModelChoice } from "./bindings/ModelChoice";
 import type { Planning } from "./bindings/Planning";
 import type { Repo } from "./bindings/Repo";
 import type { SessionSummary } from "./bindings/SessionSummary";
@@ -38,7 +40,9 @@ export type { ChatSnapshot } from "./bindings/ChatSnapshot";
 export type { ChatState } from "./bindings/ChatState";
 export type { ChatSummary } from "./bindings/ChatSummary";
 export type { ChatUpdate } from "./bindings/ChatUpdate";
+export type { ClaudeInfo } from "./bindings/ClaudeInfo";
 export type { CodeIndexStatus } from "./bindings/CodeIndexStatus";
+export type { ContextUse } from "./bindings/ContextUse";
 export type { DayOff } from "./bindings/DayOff";
 export type { Diff } from "./bindings/Diff";
 export type { Elsewhere } from "./bindings/Elsewhere";
@@ -46,7 +50,11 @@ export type { EnvVar } from "./bindings/EnvVar";
 export type { Issue } from "./bindings/Issue";
 export type { IssueDetails } from "./bindings/IssueDetails";
 export type { Item as ChatItem } from "./bindings/Item";
+export type { Limit } from "./bindings/Limit";
+export type { Limits } from "./bindings/Limits";
 export type { LiveTask } from "./bindings/LiveTask";
+export type { ModelChoice } from "./bindings/ModelChoice";
+export type { ModelInfo } from "./bindings/ModelInfo";
 export type { PlanIssue } from "./bindings/PlanIssue";
 export type { Planning } from "./bindings/Planning";
 export type { Question } from "./bindings/Question";
@@ -147,6 +155,21 @@ export const answerChatRequest = (
 
 export const setChatMode = (id: string, mode: string) =>
   call<void>("set_chat_mode", { id, mode });
+
+/** What is left out stays as it is. */
+export const setChatModel = (id: string, choice: Partial<ModelChoice>) =>
+  call<void>("set_chat_model", {
+    id,
+    model: choice.model ?? null,
+    effort: choice.effort ?? null,
+  });
+
+/** Models, the user's defaults and the account's limits. */
+export const getClaudeInfo = () => call<ClaudeInfo>("get_claude_info");
+
+/** What `getClaudeInfo` answers has changed. */
+export const onClaudeInfoChanged = (cb: () => void): Promise<UnlistenFn> =>
+  listen("claude-info-changed", () => cb());
 
 export const stopChat = (id: string) => call<void>("stop_chat", { id });
 

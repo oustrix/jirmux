@@ -1,8 +1,14 @@
 import { memo, useEffect, useState } from "react";
-import { type ChatItem, type ChatState, chatActionOutput } from "../api";
+import {
+  type ActionOutput,
+  type ChatItem,
+  type ChatState,
+  chatActionOutput,
+} from "../api";
 import { toApiError } from "../errors";
 import { plural } from "../plural";
 import ChatRequest from "./ChatRequest";
+import DiffView from "./DiffView";
 import JiraHtml from "./JiraHtml";
 
 type Action = Extract<ChatItem, { kind: "action" }>;
@@ -61,7 +67,7 @@ const ActionRow = memo(function ActionRow({
   live: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const [output, setOutput] = useState<string | null>(null);
+  const [output, setOutput] = useState<ActionOutput | null>(null);
   const doing = live && a.status === "running";
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the output is complete once the status changes
@@ -69,8 +75,11 @@ const ActionRow = memo(function ActionRow({
     if (!open) return;
     let cancelled = false;
     chatActionOutput(chatId, a.id)
-      .then((o) => !cancelled && setOutput(o || "No output"))
-      .catch((e) => !cancelled && setOutput(toApiError(e).message));
+      .then((o) => !cancelled && setOutput(o))
+      .catch(
+        (e) =>
+          !cancelled && setOutput({ text: toApiError(e).message, diff: null }),
+      );
     return () => {
       cancelled = true;
     };
@@ -86,7 +95,13 @@ const ActionRow = memo(function ActionRow({
         <Changes added={a.added} removed={a.removed} />
         {BAD[a.status] && <span className="action-bad">{BAD[a.status]}</span>}
       </summary>
-      {open && output !== null && <pre>{output}</pre>}
+      {open &&
+        output !== null &&
+        (output.diff ? (
+          <DiffView diff={output.diff} />
+        ) : (
+          <pre>{output.text || "No output"}</pre>
+        ))}
     </details>
   );
 });

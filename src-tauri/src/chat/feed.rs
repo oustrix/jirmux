@@ -3,6 +3,7 @@
 //! recognised is skipped.
 
 use super::context::one_line;
+use super::diff::Diff;
 use crate::analysis::render::to_html;
 use crate::sessions::{UserRecord, plain_text, user_record};
 use serde::Serialize;
@@ -15,6 +16,8 @@ use ts_rs::TS;
 
 /// Bytes of an action's output that are kept.
 pub const OUTPUT_MAX: usize = 200 * 1024;
+/// Bytes of an edit's diff that are kept: about 2000 lines on the screen.
+const DIFF_MAX: usize = 64 * 1024;
 const DETAIL_MAX_CHARS: usize = 200;
 /// How often a growing answer is rendered.
 const TEXT_EVERY: Duration = Duration::from_millis(100);
@@ -129,6 +132,15 @@ impl Item {
     }
 }
 
+/// What a click on an action shows.
+#[derive(Serialize, Clone, Debug, Default, PartialEq, TS)]
+#[ts(export)]
+pub struct ActionOutput {
+    pub text: Option<String>,
+    /// What an edit changes; gone when it failed or was denied.
+    pub diff: Option<Diff>,
+}
+
 /// Text that is still being written.
 struct Growing {
     id: String,
@@ -155,34 +167,26 @@ pub struct Feed {
     /// Blocks seen of each message; a record holds one block, its position is
     /// the block's index in the stream.
     blocks: HashMap<String, u32>,
-    /// `$ command` and output of each action.
-    outputs: HashMap<String, String>,
+    /// `$ command` and output of each action, the diff of each edit.
+    outputs: HashMap<String, ActionOutput>,
     message: String,
     growing: Option<Growing>,
 }
 
-fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+pub(super) fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key)?.as_str()
+}
+
+/// What a tool returned, spelled differently in the transcript and in the
+/// stream.
+fn tool_result(record: &Value) -> Option<&Value> {
+    ["toolUseResult", "tool_use_result"]
+        .iter()
+        .find_map(|k| record.get(k))
 }
 
 fn flag(v: &Value, key: &str) -> bool {
     v.get(key).and_then(Value::as_bool) == Some(true)
-}
-
-/// Lines (added, removed) between two texts, without the common ends.
-fn changed_lines(old: &str, new: &str) -> (u32, u32) {
-    let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
-    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-    let tail = a[head..]
-        .iter()
-        .rev()
-        .zip(b[head..].iter().rev())
-        .take_while(|(x, y)| x == y)
-        .count();
-    (
-        (b.len() - head - tail) as u32,
-        (a.len() - head - tail) as u32,
-    )
 }
 
 fn questions(input: &Value) -> Vec<Question> {
@@ -297,8 +301,17 @@ impl Feed {
         self.index.get(id).map(|i| &self.items[*i])
     }
 
-    pub fn output(&self, id: &str) -> Option<String> {
-        self.outputs.get(id).cloned()
+    pub fn output(&self, id: &str) -> ActionOutput {
+        self.outputs.get(id).cloned().unwrap_or_default()
+    }
+
+    /// Keeps the edit's diff, unless it has no lines: then a click shows the
+    /// output. Returns its line counts.
+    fn set_diff(&mut self, id: &str, diff: Diff) -> (u32, u32) {
+        let counts = diff.counts();
+        let empty = diff.hunks.iter().all(|h| h.lines.is_empty());
+        self.outputs.entry(id.to_string()).or_default().diff = (!empty).then(|| diff.cut(DIFF_MAX));
+        counts
     }
 
     /// Adds the item, or replaces the one with its id.
@@ -376,6 +389,7 @@ impl Feed {
         match &mut item {
             Item::Action {
                 status,
+                file,
                 added,
                 removed,
                 ..
@@ -387,10 +401,18 @@ impl Feed {
                 };
                 if error {
                     (*added, *removed) = (0, 0);
+                } else if file.is_some()
+                    && let Some(d) = tool_result(record).and_then(Diff::from_result)
+                {
+                    (*added, *removed) = self.set_diff(id, d);
                 }
                 let out = self.outputs.entry(id.to_string()).or_default();
-                out.push_str(&text);
-                *out = cut(std::mem::take(out));
+                if error {
+                    out.diff = None;
+                }
+                let mut all = out.text.take().unwrap_or_default();
+                all.push_str(&text);
+                out.text = Some(cut(all));
             }
             Item::Request {
                 request,
@@ -406,11 +428,9 @@ impl Feed {
                         None => "Declined".into(),
                     },
                     _ if error => "Declined".into(),
-                    // Spelled differently in the transcript and in the stream.
                     _ => answers_text(
-                        ["toolUseResult", "tool_use_result"]
-                            .iter()
-                            .find_map(|k| record.get(k)?.get("answers"))
+                        tool_result(record)
+                            .and_then(|r| r.get("answers"))
                             .unwrap_or(&Value::Null),
                     ),
                 });
@@ -466,22 +486,11 @@ impl Feed {
                 answer: None,
             }));
         }
-        let text = |k: &str| str_of(input, k).unwrap_or("");
-        let (mut added, mut removed) = (0, 0);
-        let edits = matches!(tool, "Edit" | "MultiEdit" | "Write");
-        if tool == "Write" {
-            added = text("content").lines().count() as u32;
-        }
-        let parts = input.get("edits").and_then(Value::as_array);
-        for e in parts.into_iter().flatten().chain([input]) {
-            let part = |k: &str| str_of(e, k).unwrap_or("");
-            if edits {
-                let (a, r) = changed_lines(part("old_string"), part("new_string"));
-                (added, removed) = (added + a, removed + r);
-            }
-        }
+        let diff = Diff::from_call(tool, input);
+        let edits = diff.is_some();
+        let (added, removed) = diff.map_or((0, 0), |d| self.set_diff(&id, d));
         if let Some(cmd) = str_of(input, "command") {
-            self.outputs.insert(id.clone(), format!("$ {cmd}\n\n"));
+            self.outputs.entry(id.clone()).or_default().text = Some(format!("$ {cmd}\n\n"));
         }
         let detail = one_line(&self.detail(input).unwrap_or_default(), DETAIL_MAX_CHARS);
         Some(self.put(Item::Action {
@@ -830,6 +839,88 @@ mod tests {
         assert_eq!(action(&f, "t4").0, ActionStatus::Denied);
     }
 
+    #[test]
+    fn an_edit_shows_its_patch_once_done() {
+        let edit = |id: &str| {
+            tool(
+                "m",
+                id,
+                "Edit",
+                json!({"file_path":"/w/K-1/a.go","old_string":"b","new_string":"B","replace_all":true}),
+            )
+        };
+        let patch = json!({"structuredPatch":[
+            {"oldStart":2,"newStart":2,"lines":["-b","+B"]},
+            {"oldStart":9,"newStart":9,"lines":[" a","-b","+B"]}
+        ]});
+        let mut done = result("t1", json!("ok"), false);
+        done["toolUseResult"] = patch.clone();
+        let mut live = result("t2", json!("ok"), false);
+        live["tool_use_result"] = patch;
+        let mut f = run(&[edit("t1"), edit("t2"), edit("t3")]);
+        let before = f.output("t1").diff.unwrap();
+        assert_eq!(before.hunks[0].lines, ["-b", "+B"]);
+        assert_eq!(before.hunks[0].old_start, None);
+
+        for r in [
+            done,
+            live,
+            result("t3", json!("old_string not found"), true),
+        ] {
+            f.apply(&r, Instant::now());
+        }
+        for id in ["t1", "t2"] {
+            assert_eq!(action(&f, id).2, 2);
+            let diff = f.output(id).diff.unwrap();
+            assert_eq!(diff.hunks[1].new_start, Some(9));
+        }
+        let failed = f.output("t3");
+        assert_eq!(failed.diff, None);
+        assert_eq!(failed.text.as_deref(), Some("old_string not found"));
+        let bash = run(&[tool("m", "t1", "Bash", json!({"command":"ls"}))]);
+        assert_eq!(bash.output("t1").diff, None);
+    }
+
+    #[test]
+    fn an_edit_without_lines_shows_its_output() {
+        let write = |id: &str, content: &str| {
+            tool(
+                "m",
+                id,
+                "Write",
+                json!({"file_path":"/w/K-1/a","content":content}),
+            )
+        };
+        let mut same = result("t1", json!("updated"), false);
+        same["toolUseResult"] = json!({"type":"update","structuredPatch":[]});
+        let mut empty = result("t2", json!("created"), false);
+        empty["toolUseResult"] = json!({"type":"create","content":"","structuredPatch":[]});
+        let mut unshown = result("t3", json!("updated"), false);
+        unshown["toolUseResult"] = json!({"structuredPatch":[]});
+        let edit = tool(
+            "m",
+            "t3",
+            "Edit",
+            json!({"file_path":"/w/K-1/a","old_string":"a","new_string":"b"}),
+        );
+        let f = run(&[
+            write("t1", "x\ny"),
+            same,
+            write("t2", ""),
+            empty,
+            edit,
+            unshown,
+        ]);
+        assert_eq!(action(&f, "t1").2, 0);
+        // An Edit's empty patch keeps what the call said.
+        assert_eq!((action(&f, "t3").2, action(&f, "t3").3), (1, 1));
+        assert!(f.output("t3").diff.is_some());
+        for (id, text) in [("t1", "updated"), ("t2", "created")] {
+            let out = f.output(id);
+            assert_eq!((out.diff, out.text.as_deref()), (None, Some(text)));
+        }
+    }
+
     fn ask(id: &str) -> Value {
         tool(
             "m",
@@ -963,10 +1054,10 @@ mod tests {
             tool("m", "t2", "Read", json!({"file_path":"/x"})),
             result("t2", json!("я".repeat(OUTPUT_MAX)), false),
         ]);
-        assert_eq!(f.output("t1").as_deref(), Some("$ a\nb\n\nout"));
-        let cut = f.output("t2").unwrap();
+        assert_eq!(f.output("t1").text.as_deref(), Some("$ a\nb\n\nout"));
+        let cut = f.output("t2").text.unwrap();
         assert!(cut.len() <= OUTPUT_MAX + 32 && cut.ends_with("… output cut"));
-        assert_eq!(f.output("nope"), None);
+        assert_eq!(f.output("nope"), ActionOutput::default());
     }
 
     #[test]

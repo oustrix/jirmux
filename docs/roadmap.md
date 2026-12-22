@@ -95,7 +95,7 @@ The stage ships in two parts, each with its own design doc, review and merge.
 
 - [x] Delete a chat from its menu (right click in the list): jirmux hides it,
       Claude Code keeps the transcript
-- [ ] A click on an edit shows its diff
+- [x] A click on an edit shows its diff
 - [ ] "Allow for this session" in permission requests
 - [ ] Messages sent while the agent works are queued
 - [ ] Slash commands and skills with completion after `/`
@@ -122,7 +122,10 @@ Small fixes left from the review of part 1a:
   chat on the right, requests inside the feed.
 - Questions and plans are in 1a: without them an agent that uses the user's
   skills soon gets stuck.
-- Known gap until 1b: an edit is one line in the chat, without its diff.
+- An edit's diff is Claude Code's `structuredPatch` from the tool result, with
+  line numbers; until the result arrives (a pending permission) it is built
+  from the call's arguments, without them. A failed or denied edit shows its
+  output instead.
 - The backend owns the `claude` processes and the state of each chat; the UI
   attaches to a running chat. The tab and the task page unmount when
   left, so nothing about a running chat may live only there. This also prepares

@@ -149,7 +149,7 @@ describe("feed", () => {
   });
 
   it("groups actions with totals and loads an output on click", async () => {
-    api.chatActionOutput.mockResolvedValue("<i>out</i>");
+    api.chatActionOutput.mockResolvedValue({ text: "<i>out</i>", diff: null });
     await open([
       user("u", "go"),
       action("t1", { tool: "Edit", detail: "a.go", file: "a.go", added: 3 }),
@@ -179,6 +179,36 @@ describe("feed", () => {
     fireEvent.click(screen.getAllByText("Edited")[0]);
     expect(await screen.findByText("<i>out</i>")).toBeTruthy();
     expect(api.chatActionOutput).toHaveBeenCalledWith("c1", "t1");
+  });
+
+  it("shows an edit's diff with line numbers", async () => {
+    api.chatActionOutput.mockResolvedValue({
+      text: "ok",
+      diff: {
+        hunks: [
+          { old_start: 7, new_start: 7, lines: [" a", "-b", "+B", "+C"] },
+          { old_start: null, new_start: null, lines: ["-x"] },
+        ],
+        cut: true,
+      },
+    });
+    await open([
+      action("t1", { tool: "Edit", detail: "a.go", file: "a.go", added: 2 }),
+    ]);
+    fireEvent.click(screen.getByText("1 action · 1 file edited"));
+    fireEvent.click(screen.getByText("Edited"));
+    await screen.findByText("… diff cut");
+    const rows = [...document.querySelectorAll(".diff-line")].map((r) =>
+      [...r.children].map((c) => c.textContent),
+    );
+    expect(rows).toEqual([
+      ["7", "7", " ", "a"],
+      ["8", "", "-", "b"],
+      ["", "8", "+", "B"],
+      ["", "9", "+", "C"],
+      ["", "", "-", "x"],
+    ]);
+    expect(screen.queryByText("ok")).toBeNull();
   });
 
   it("names what is going on", async () => {

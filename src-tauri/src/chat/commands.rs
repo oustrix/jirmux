@@ -2,6 +2,7 @@
 
 use super::agents::{self, Elsewhere};
 use super::context::{self, ChatContext, ContextInput, TaskRepo};
+use super::feed::ActionOutput;
 use super::manager::{
     Answer, ChatError, ChatSnapshot, ChatState, ChatSummary, ChatUpdate, Host, Known, Launch,
     LiveTask, Manager,
@@ -340,7 +341,7 @@ pub async fn chat_action_output(
     chats: SharedChats<'_>,
     id: String,
     action_id: String,
-) -> Result<Option<String>, CmdError> {
+) -> Result<ActionOutput, CmdError> {
     let m = chats.manager.clone();
     blocking(move || Ok(m.output(&id, &action_id)?)).await
 }

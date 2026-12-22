@@ -11,7 +11,13 @@ export function useActiveChats(): ActiveChat[] {
   const load = useCallback(() => {
     const id = ++reqId.current;
     activeChats()
-      .then((c) => id === reqId.current && setChats(c))
+      .then((c) => {
+        if (id !== reqId.current) return;
+        // Most reloads bring nothing new: do not render the app for them.
+        setChats((old) =>
+          JSON.stringify(old) === JSON.stringify(c) ? old : c,
+        );
+      })
       .catch(() => {});
   }, []);
   useEffect(load, [load]);

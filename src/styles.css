@@ -323,18 +323,6 @@ button {
   font-size: 12px;
   font-weight: 500;
 }
-.card-chat.working {
-  color: var(--accent);
-}
-.card-chat.needs_you {
-  color: var(--warn);
-}
-.card-chat.finished {
-  color: var(--ok);
-}
-.card-chat.failed {
-  color: var(--err);
-}
 .muted {
   color: var(--muted);
 }
@@ -354,7 +342,6 @@ button {
   font-weight: 600;
 }
 .task-head .link {
-  margin-left: auto;
   background: none;
   border: none;
   color: var(--accent);
@@ -1285,20 +1272,23 @@ button {
   height: 8px;
   margin-right: 6px;
   border-radius: 50%;
-  background: var(--muted);
+  color: var(--muted);
+  background: currentColor;
 }
 .chat-dot.working {
-  background: var(--accent);
   animation: analysis-pulse 1.2s ease-in-out infinite;
 }
-.chat-dot.needs_you {
-  background: var(--warn);
+:is(.chat-dot, .card-chat).working {
+  color: var(--accent);
 }
-.chat-dot.finished {
-  background: var(--ok);
+:is(.chat-dot, .card-chat).needs_you {
+  color: var(--warn);
 }
-.chat-dot.failed {
-  background: var(--err);
+:is(.chat-dot, .card-chat).finished {
+  color: var(--ok);
+}
+:is(.chat-dot, .card-chat).failed {
+  color: var(--err);
 }
 .chat-repos {
   margin-top: auto;
@@ -1627,7 +1617,8 @@ button {
   font: inherit;
 }
 .model-pop,
-.slash-list {
+.slash-list,
+.chat-switch-pop {
   position: absolute;
   z-index: 5;
   padding: 6px;
@@ -1719,7 +1710,8 @@ button {
   left: 0;
   width: 330px;
 }
-.model-pop p {
+.model-pop p,
+.chat-switch-pop p {
   margin: 6px 8px;
 }
 .model-list {
@@ -1821,9 +1813,6 @@ button {
 .task-head .chat-switch {
   margin-left: auto;
 }
-.task-head .chat-switch + .link {
-  margin-left: 0;
-}
 .chat-switch > button {
   display: flex;
   align-items: center;
@@ -1834,21 +1823,12 @@ button {
   flex: none;
 }
 .chat-switch-pop {
-  position: absolute;
   top: calc(100% + 6px);
   right: 0;
   z-index: 30;
   width: 380px;
   max-height: 70vh;
   overflow-y: auto;
-  padding: 6px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--card);
-  box-shadow: 0 8px 28px #0003;
-}
-.chat-switch-pop p {
-  margin: 6px 8px;
 }
 .chat-switch .chat-switch-pop button {
   display: block;

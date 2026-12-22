@@ -2,16 +2,17 @@
 
 use super::manager::{ActiveChat, Ask, ChatState};
 use crate::jira::Issue;
-use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
+use crate::menu;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter};
 use tauri_plugin_notification::NotificationExt;
 use ts_rs::TS;
 
-/// The id of the chat in the notification's data.
+/// The `OpenChat` in the notification's data.
 const CHAT: &str = "chat";
 
 /// Sent as `open-chat` when a notification is clicked.
-#[derive(Serialize, Clone, Debug, TS)]
+#[derive(Serialize, Deserialize, Clone, Debug, TS)]
 #[ts(export)]
 pub struct OpenChat {
     pub id: String,
@@ -33,32 +34,30 @@ fn text(chat: &ActiveChat) -> (String, String) {
 
 pub fn show(app: &AppHandle, chat: &ActiveChat) {
     let (title, body) = text(chat);
+    let open = OpenChat {
+        id: chat.id.clone(),
+        issue: chat.issue.clone(),
+    };
     // Best effort: the board shows the same.
     let _ = app
         .notification()
         .builder()
         .title(title)
         .body(body)
-        .extra(CHAT, &chat.id)
+        .extra(CHAT, open)
         .show();
 }
 
 /// A click brings the window up and opens the chat.
-pub fn on_click(app: &AppHandle, issue_of: impl Fn(&str) -> Option<Issue> + Send + Sync + 'static) {
+pub fn on_click(app: &AppHandle) {
     let handle = app.clone();
     let _ = app.notification().on_action(move |action| {
-        if let Some(window) = handle.get_webview_window("main") {
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
-        }
-        let id = action
+        menu::raise_window(&handle);
+        let open = action
             .notification()
-            .and_then(|n| n.extra().get(CHAT)?.as_str().map(String::from));
-        if let Some(id) = id
-            && let Some(issue) = issue_of(&id)
-        {
-            let _ = handle.emit("open-chat", OpenChat { id, issue });
+            .and_then(|n| OpenChat::deserialize(n.extra().get(CHAT)?).ok());
+        if let Some(open) = open {
+            let _ = handle.emit("open-chat", open);
         }
     });
 }

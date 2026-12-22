@@ -16,7 +16,7 @@ import {
   type Planning,
   quitApp,
 } from "./api";
-import { openChatKey } from "./chats";
+import { atWork, openChatKey } from "./chats";
 import Board from "./components/Board";
 import { ChatSwitch } from "./components/ChatSwitcher";
 import Onboarding from "./components/Onboarding";
@@ -47,11 +47,13 @@ export default function App() {
   });
   // The task's page stays mounted until it has slid off the screen; `from`
   // keeps its left neighbour, the view it was opened from; `jump` is new each
-  // time one of its chats is to be shown.
+  // time one of its chats is to be shown; `pinned` is the issue as it was, for
+  // a task that stays open although the board does not have it.
   const [task, setTask] = useState<{
     key: string;
     from: View;
     jump: number;
+    pinned: Issue | null;
   } | null>(null);
   const [taskOpen, setTaskOpen] = useState(false);
   // Kept while a task is open: Back returns to the view it was opened from.
@@ -155,7 +157,7 @@ export default function App() {
   const closeTask = useCallback(() => setTaskOpen(false), []);
   // Stable: a new identity would render every card in the middle of a swipe.
   const openTask = useCallback((key: string, from: View) => {
-    setTask({ key, from, jump: 0 });
+    setTask({ key, from, jump: 0, pinned: null });
     setTaskOpen(true);
   }, []);
   const selectIssue = useCallback(
@@ -168,37 +170,29 @@ export default function App() {
   // issue as it was.
   const onBoard = data?.issues.find((i) => i.key === task?.key);
   const liveIssue = active.find((t) => t.issue.key === task?.key)?.issue;
-  const [stays, setStays] = useState<Issue | null>(null);
-  if (liveIssue && !onBoard && stays?.key !== liveIssue.key)
-    setStays(liveIssue);
-  const selected =
-    onBoard ?? liveIssue ?? (stays && stays.key === task?.key ? stays : null);
+  if (task && liveIssue && !onBoard && task.pinned?.key !== task.key)
+    setTask({ ...task, pinned: liveIssue });
+  const selected = onBoard ?? liveIssue ?? task?.pinned ?? null;
   // Sorted, so the first one of a task is its most urgent.
   const chatByTask = new Map<string, ActiveChat>();
   for (const c of active)
     if (!chatByTask.has(c.issue.key)) chatByTask.set(c.issue.key, c);
   const offBoard = [...chatByTask.values()].filter(
-    (c) =>
-      (c.state === "working" || c.state === "needs_you") &&
-      !data?.issues.some((i) => i.key === c.issue.key),
+    (c) => atWork(c.state) && !data?.issues.some((i) => i.key === c.issue.key),
   );
-  useEffect(() => {
-    if (!task) setStays(null);
-  }, [task]);
 
-  const page = selected && taskOpen ? "task" : view;
-  const jumps = useRef(0);
   const openChat = ({ id, issue }: { id: string; issue: Issue }) => {
     // What was saved there is not known here: the board asks again.
     if (showSettings) closeSettings(true);
     keep(openChatKey(issue.key), id);
-    // Opened even if the task has left the sprint and the chat is at rest.
-    setStays(issue);
-    setTask({
+    setTask((t) => ({
       key: issue.key,
-      from: page === "task" && task ? task.from : view,
-      jump: ++jumps.current,
-    });
+      // An open task leaves `view` as it was.
+      from: view,
+      jump: (t?.jump ?? 0) + 1,
+      // The task may have left the sprint, and the chat may be at rest.
+      pinned: issue,
+    }));
     setTaskOpen(true);
   };
   useTauriEvent(onOpenChat, openChat);
@@ -227,6 +221,7 @@ export default function App() {
     );
   }
   const boardError = jiraFailure ?? error?.message ?? null;
+  const page = selected && taskOpen ? "task" : view;
   return withDialog(
     <ChatSwitch value={{ chats: active, open: openChat }}>
       <Pager

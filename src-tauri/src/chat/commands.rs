@@ -190,8 +190,7 @@ impl Chats {
     }
 
     pub fn set_app(&self, app: AppHandle) {
-        let manager = self.manager.clone();
-        notify::on_click(&app, move |id| manager.issue_of(id));
+        notify::on_click(&app);
         let _ = self.app.set(app);
     }
 

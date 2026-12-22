@@ -1,7 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   type ChatError,
-  type ChatState,
   type Elsewhere,
   type Issue,
   openChatInRex,
@@ -14,6 +13,7 @@ import {
   stopChat,
   unqueueChatMessage,
 } from "../api";
+import { STATES } from "../chats";
 import { toApiError } from "../errors";
 import { hhmm } from "../time";
 import { useChat } from "../useChat";
@@ -23,14 +23,6 @@ import ChatFeed from "./ChatFeed";
 import ChatStatus from "./ChatStatus";
 import Composer from "./Composer";
 import ErrorBanner from "./ErrorBanner";
-
-const STATES: Record<ChatState, string> = {
-  not_running: "Not running",
-  working: "Working",
-  needs_you: "Needs you",
-  finished: "Finished",
-  failed: "Failed",
-};
 
 /** Closer to the end than this counts as being there. */
 const NEAR_END_PX = 40;

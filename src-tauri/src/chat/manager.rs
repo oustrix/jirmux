@@ -376,6 +376,14 @@ impl Chat {
         self.phase == Phase::Turn || !self.pending.is_empty()
     }
 
+    /// What the chat is called until the index has it.
+    fn first_message(&self) -> Option<String> {
+        self.feed.items().iter().find_map(|i| match i {
+            Item::User { text, .. } => Some(text.chars().take(TITLE_MAX_CHARS).collect()),
+            _ => None,
+        })
+    }
+
     /// What the user has to know about.
     fn news(&self) -> Option<ChatState> {
         if self.pending.is_empty() {
@@ -692,18 +700,8 @@ impl Manager {
             id: c.id.clone(),
             state: c.news().or(working)?,
             asks: c.pending.first().map(|p| p.asks),
-            title: self.title(c),
+            title: self.host.title(&c.id, &c.key).or_else(|| c.first_message()),
             issue: c.issue.clone()?,
-        })
-    }
-
-    /// The index's title; before it has the chat, the first message.
-    fn title(&self, c: &Chat) -> Option<String> {
-        self.host.title(&c.id, &c.key).or_else(|| {
-            c.feed.items().iter().find_map(|i| match i {
-                Item::User { text, .. } => Some(text.chars().take(TITLE_MAX_CHARS).collect()),
-                _ => None,
-            })
         })
     }
 
@@ -912,16 +910,13 @@ impl Manager {
             if let Some(s) = indexed.iter_mut().find(|s| s.id == c.id) {
                 s.state = c.state();
             } else if c.key == key {
-                let mut texts = c.feed.items().iter().filter_map(|i| match i {
-                    Item::User { text, .. } => Some(text),
-                    _ => None,
-                });
-                let title = texts.next();
+                let sent = c.feed.items().iter();
+                let sent = sent.filter(|i| matches!(i, Item::User { .. })).count();
                 out.push(ChatSummary {
                     id: c.id.clone(),
-                    title: title.map(|t| t.chars().take(TITLE_MAX_CHARS).collect()),
+                    title: c.first_message(),
                     last_activity: None,
-                    user_messages: title.map_or(0, |_| 1) + texts.count() as u32,
+                    user_messages: sent as u32,
                     state: c.state(),
                 });
             }
@@ -1611,12 +1606,6 @@ impl Manager {
                 self.push(&mut c, Vec::new());
             }
         }
-    }
-
-    /// The task of a chat used since the start.
-    pub fn issue_of(&self, id: &str) -> Option<Issue> {
-        let chat = lock(&self.chats).get(id).cloned()?;
-        lock(&chat).issue.clone()
     }
 
     /// Interrupts what is running, waits up to `grace`, ends every process.
@@ -3375,11 +3364,9 @@ printf '%s\n' '{"type":"stream_event","event":{"type":"message_start"}}'; sleep 
     #[test]
     fn a_dead_process_is_news() {
         let f = fx(r#"read -r l; rec "$l"; exit 1"#);
-        let id = f.chat();
-        f.send(&id, "a").unwrap();
+        f.send(&f.chat(), "a").unwrap();
         assert!(f.until(ChatState::Failed).meta.unseen);
         assert_eq!(told(&f), [(ChatState::Failed, None)]);
-        assert_eq!(f.m.issue_of(&id).unwrap().key, "K-1");
     }
 
     #[test]

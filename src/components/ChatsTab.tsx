@@ -17,7 +17,7 @@ import {
   type TaskRepo,
   type WorktreePlan,
 } from "../api";
-import { openChatKey } from "../chats";
+import { atWork, openChatKey } from "../chats";
 import { confirmDeleteChat, showChatMenu } from "../dialog";
 import { toApiError } from "../errors";
 import { plural } from "../plural";
@@ -158,8 +158,7 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
 
   const remove = (c: ChatSummary) =>
     run(async () => {
-      if (c.state === "working" || c.state === "needs_you")
-        throw new Error("Stop the chat before deleting it");
+      if (atWork(c.state)) throw new Error("Stop the chat before deleting it");
       const running = c.state !== "not_running";
       if (!(await confirmDeleteChat(titleOf(c), running))) return;
       await deleteChat(c.id);

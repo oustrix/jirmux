@@ -569,21 +569,28 @@ impl Chat {
         (self.close_requests(), ending)
     }
 
-    fn end_turn(&mut self, phase: Phase) {
-        self.phase = phase;
-        // A waiting message starts the next turn at once.
+    /// A waiting message starts the next turn at once.
+    fn goes_on(&self) -> bool {
         let last = self.last.as_ref();
         let last_waits = last.is_some_and(|l| l.queued && l.fate == Fate::Sent);
-        let goes_on = self.queue.iter().any(|q| !q.held) || last_waits && self.process.is_some();
-        // Not `state()`: a background agent's request may still be open.
-        let how = match phase {
+        self.queue.iter().any(|q| !q.held) || last_waits && self.process.is_some()
+    }
+
+    /// Not `state()`: a background agent's request may still be open.
+    fn how_ended(&self) -> Option<ChatState> {
+        match self.phase {
             Phase::Failed => Some(ChatState::Failed),
             Phase::Finished => Some(ChatState::Finished),
             // The end of the process, not of a turn.
             Phase::Idle | Phase::Turn => None,
-        };
+        }
+    }
+
+    fn end_turn(&mut self, phase: Phase) {
+        self.phase = phase;
+        let how = self.how_ended();
         if how.is_some() {
-            self.unseen = how.filter(|_| !self.stopping && !goes_on);
+            self.unseen = how.filter(|_| !self.stopping && !self.goes_on());
             self.told = false;
         }
         self.stopping = false;
@@ -1346,6 +1353,8 @@ impl Manager {
     }
 
     fn on_exit(&self, c: &mut Chat, stderr: Option<String>) {
+        // The next turn was to bring the news; now it will not come.
+        let untold = c.how_ended().filter(|_| c.goes_on());
         let (items, _) = c.drop_process();
         if c.phase == Phase::Turn && !c.stopping {
             let why = stderr.unwrap_or_else(|| "claude exited".into());
@@ -1357,6 +1366,10 @@ impl Manager {
             c.end_turn(Phase::Failed);
         } else if c.phase != Phase::Failed {
             c.end_turn(Phase::Idle);
+        }
+        if untold.is_some() && c.unseen.is_none() {
+            c.unseen = untold;
+            c.told = false;
         }
         // From here on others may record modes and models.
         self.settle(c);
@@ -3412,6 +3425,19 @@ read -r l; rec "$l"; uuid_of "$l" uuid; life $u queued; ok; life $u started; ok;
         f.until(ChatState::Working);
         assert!(f.until(ChatState::Finished).meta.unseen);
         assert_eq!(told(&f), [(ChatState::Finished, None)]);
+    }
+
+    #[test]
+    fn a_turn_whose_waiting_message_never_starts_is_news() {
+        for (end, how) in [("ok", ChatState::Finished), ("stopped", ChatState::Failed)] {
+            let f = fx(&format!(r#"read -r l; rec "$l"; read -r l; {end}; exit 1"#));
+            let id = f.chat();
+            f.send(&id, "one").unwrap();
+            f.send(&id, "two").unwrap();
+            f.eventually("news", || active(&f) == [(id.clone(), how)]);
+            assert_eq!(told(&f), [(how, None)]);
+            assert_eq!(f.queue(&id), [held("two")]);
+        }
     }
 
     #[test]

@@ -18,7 +18,6 @@ import type { Elsewhere } from "./bindings/Elsewhere";
 import type { EnvVar } from "./bindings/EnvVar";
 import type { Issue } from "./bindings/Issue";
 import type { IssueDetails } from "./bindings/IssueDetails";
-import type { Limits } from "./bindings/Limits";
 import type { LiveTask } from "./bindings/LiveTask";
 import type { ModelChoice } from "./bindings/ModelChoice";
 import type { Planning } from "./bindings/Planning";
@@ -159,9 +158,9 @@ export const setChatModel = (id: string, choice: Partial<ModelChoice>) =>
 /** Models, the user's defaults and the account's limits. */
 export const getClaudeInfo = () => call<ClaudeInfo>("get_claude_info");
 
-/** A turn of some chat told the account's limits. */
-export const onClaudeLimits = (cb: (l: Limits) => void): Promise<UnlistenFn> =>
-  listen<Limits>("claude-limits", (e) => cb(e.payload));
+/** What `getClaudeInfo` answers has changed. */
+export const onClaudeInfoChanged = (cb: () => void): Promise<UnlistenFn> =>
+  listen("claude-info-changed", () => cb());
 
 export const stopChat = (id: string) => call<void>("stop_chat", { id });
 

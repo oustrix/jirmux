@@ -4,6 +4,7 @@
 
 use super::context::one_line;
 use super::diff::Diff;
+use crate::analysis::agent::usage;
 use crate::analysis::render::to_html;
 use crate::sessions::{UserRecord, plain_text, user_record};
 use serde::Serialize;
@@ -175,6 +176,8 @@ pub struct Reply {
 pub struct Feed {
     pub modes: Modes,
     pub reply: Reply,
+    /// Where the transcript record being read ends.
+    record_end: u64,
     /// Paths inside it are shown relative.
     base: PathBuf,
     items: Vec<Item>,
@@ -267,6 +270,7 @@ impl Feed {
         Feed {
             modes: Modes::default(),
             reply: Reply::default(),
+            record_end: 0,
             base: base.to_path_buf(),
             items: Vec::new(),
             index: HashMap::new(),
@@ -297,9 +301,7 @@ impl Feed {
                         self.modes.before_plan = Some((mode.into(), done));
                     }
                 }
-                if str_of(&v, "type") == Some("assistant") && !flag(&v, "isSidechain") {
-                    self.reply.at = done;
-                }
+                self.record_end = done;
                 self.apply(&v, now);
             }
             line.clear();
@@ -471,15 +473,10 @@ impl Feed {
         if let Some(e) = str_of(v, "effort") {
             self.reply.effort = Some(e.into());
         }
-        if let Some(usage) = v.pointer("/message/usage") {
-            let kinds = [
-                "input_tokens",
-                "cache_creation_input_tokens",
-                "cache_read_input_tokens",
-            ];
-            let count = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
-            self.reply.tokens = Some(kinds.into_iter().map(count).sum());
+        if let Some(u) = v.pointer("/message/usage") {
+            self.reply.tokens = Some(usage(u).0);
         }
+        self.reply.at = self.record_end;
     }
 
     fn assistant(&mut self, v: &Value) -> Vec<Item> {
@@ -685,8 +682,10 @@ mod tests {
         );
         assert_eq!(f.reply.tokens, None);
         let line = format!("{}\n", reply("opus", false, usage));
+        let own = r#"{"type":"assistant","message":{"id":"s","model":"<synthetic>","content":[]}}"#;
         let mut f = feed();
-        assert_eq!(f.read(line.as_bytes(), 0), line.len() as u64);
+        f.read(format!("{line}{own}\n").as_bytes(), 0);
+        // What Claude Code writes itself is no answer of the model.
         assert_eq!(f.reply.at, line.len() as u64);
     }
 

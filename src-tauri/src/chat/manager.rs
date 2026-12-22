@@ -4,8 +4,8 @@
 
 use super::account::{self, Limits};
 use super::context::ChatContext;
-use super::feed::{self, ActionOutput, Feed, Item, Request, str_of};
-use super::model::{ContextUse, ModelChoice, SavedModel};
+use super::feed::{self, ActionOutput, Feed, Item, Request};
+use super::model::{ContextUse, ModelChoice, ModelState, SavedModel};
 use super::modes::SavedMode;
 use super::process::{self, ChatProcess, ChatSpec};
 use crate::config::lock;
@@ -196,14 +196,6 @@ struct Pending {
     rules: Vec<Value>,
 }
 
-/// A `set_model` Claude Code has not answered yet.
-struct Switching {
-    request_id: String,
-    /// The models to go back to when it is refused.
-    choice: Option<String>,
-    live: Option<String>,
-}
-
 struct Read {
     stamp: (SystemTime, u64),
     /// The end of the last complete line.
@@ -228,20 +220,9 @@ struct Chat {
     /// What was last saved of the mode.
     saved: Option<SavedMode>,
     pending_mode: Option<String>,
-    /// What the user chose for this chat; the rest is up to their settings.
-    choice: ModelChoice,
-    pending_model: Option<ModelChoice>,
-    /// What the process really runs, once it told.
-    live: Option<ModelChoice>,
-    switching: Option<Switching>,
-    /// Counts the choices: what was asked before one is out of date.
-    choices: u64,
-    /// The size of the context window.
-    window: Option<u64>,
-    /// Models recorded before this byte of the transcript are older than
-    /// `choice`.
-    model_since: u64,
-    saved_model: Option<SavedModel>,
+    model: ModelState,
+    /// What was last saved of the model.
+    saved_model: SavedModel,
     /// What approving a plan returns to.
     before_plan: String,
     error: Option<ChatError>,
@@ -283,14 +264,8 @@ impl Chat {
             mode_since: 0,
             saved: None,
             pending_mode: None,
-            choice: ModelChoice::default(),
-            pending_model: None,
-            live: None,
-            switching: None,
-            choices: 0,
-            window: None,
-            model_since: 0,
-            saved_model: None,
+            model: ModelState::default(),
+            saved_model: SavedModel::default(),
             before_plan: DEFAULT_MODE.into(),
             error: None,
             pending: Vec::new(),
@@ -327,11 +302,11 @@ impl Chat {
             state: self.state(),
             mode: self.mode.clone(),
             pending_mode: self.pending_mode.clone(),
-            model: self.model(),
-            model_pending: self.pending_model.is_some(),
+            model: self.model.shown(&self.feed.reply),
+            model_pending: self.model.is_pending(),
             context: self.feed.reply.tokens.map(|tokens| ContextUse {
                 tokens,
-                window: self.window,
+                window: self.model.window(),
             }),
             error: self.error.clone(),
         }
@@ -369,125 +344,12 @@ impl Chat {
         self.enter_mode(mode);
     }
 
-    fn model(&self) -> ModelChoice {
-        let now = match &self.live {
-            Some(live) => live.clone().or(self.choice.clone()),
-            None => {
-                let reply = &self.feed.reply;
-                self.choice.clone().or(ModelChoice {
-                    model: reply.model.clone(),
-                    effort: reply.effort.clone(),
-                })
-            }
-        };
-        self.pending_model.clone().unwrap_or_default().or(now)
-    }
-
-    /// Switches a process that is between turns, or the next one to start.
-    fn switch_model(&mut self, want: ModelChoice) {
-        let old = std::mem::replace(&mut self.choice, want.clone());
-        self.choices += 1;
-        if self.phase != Phase::Failed {
-            // A refusal of the model before.
-            self.error = None;
-        }
-        let Some(p) = &self.process else { return };
-        let before = self.live.clone();
-        let mut live = before.clone().unwrap_or_default();
-        if want.effort != old.effort
-            && let Some(effort) = &want.effort
-        {
-            let id = format!("effort:{}", uuid::Uuid::new_v4());
-            let _ = p.send(&process::set_effort(&id, effort));
-            live.effort = want.effort.clone();
-        }
-        if want.model != old.model
-            && let Some(model) = &want.model
-        {
-            let request_id = format!("model:{}", uuid::Uuid::new_v4());
-            let _ = p.send(&process::set_model(&request_id, model));
-            live.model = want.model.clone();
-            self.switching = Some(Switching {
-                request_id,
-                choice: old.model,
-                live: before.and_then(|l| l.model),
-            });
-        }
-        self.live = Some(live);
-    }
-
-    /// Asks the process what it runs. `ours`: only a choice made here may
-    /// have changed it.
-    fn ask_model(&self, ours: bool) {
+    /// To the process, if there is one: a request that is lost is not worth
+    /// an error.
+    fn tell(&self, requests: impl IntoIterator<Item = Value>) {
         if let Some(p) = &self.process {
-            let who = if ours { "ours" } else { "any" };
-            let id = format!("settings:{who}:{}", self.choices);
-            let _ = p.send(&process::ask(&id, "get_settings"));
-        }
-    }
-
-    fn ask_context(&self) {
-        if let Some(p) = &self.process {
-            let _ = p.send(&process::ask("context", "get_context_usage"));
-        }
-    }
-
-    fn on_model_answer(&mut self, id: &str, r: &Value) {
-        let refused = str_of(r, "subtype") == Some("error");
-        if refused && (id.starts_with("model:") || id.starts_with("effort:")) {
-            let why = str_of(r, "error").unwrap_or("The model was refused");
-            self.error = Some(ChatError::new("error", why));
-        }
-        let answer = r.get("response").unwrap_or(&Value::Null);
-        if id.starts_with("model:") {
-            // A later choice waits for its own answer.
-            let Some(s) = self.switching.take_if(|s| s.request_id == id) else {
-                return;
-            };
-            let live = self.live.get_or_insert_default();
-            if refused {
-                self.choice.model = s.choice;
-                live.model = s.live;
-            } else if let Some(m) = str_of(answer, "model") {
-                live.model = Some(m.into());
-            }
-            self.choices += 1;
-            self.ask_model(true);
-            self.ask_context();
-        } else if id.starts_with("effort:") {
-            if refused {
-                self.choice.effort = None;
-                self.ask_model(true);
-            }
-        } else if let Some(asked) = id.strip_prefix("settings:") {
-            let Some((who, at)) = asked.split_once(':') else {
-                return;
-            };
-            let Some(applied) = answer.get("applied") else {
-                return;
-            };
-            if self.switching.is_some() || at != self.choices.to_string() {
-                return;
-            }
-            let applied = ModelChoice {
-                model: str_of(applied, "model").map(String::from),
-                effort: str_of(applied, "effort").map(String::from),
-            };
-            // `/model` or `/effort` typed as a message.
-            if let (Some(live), "any") = (&self.live, who) {
-                if live.model != applied.model {
-                    self.choice.model = applied.model.clone();
-                }
-                if live.effort != applied.effort {
-                    self.choice.effort = applied.effort.clone();
-                }
-            }
-            self.live = Some(applied);
-        } else if id == "context" {
-            let count = |k: &str| answer.get(k).and_then(Value::as_u64);
-            if let Some(tokens) = count("totalTokens") {
-                self.feed.reply.tokens = Some(tokens);
-                self.window = count("rawMaxTokens").or(count("maxTokens"));
+            for r in requests {
+                let _ = p.send(&r);
             }
         }
     }
@@ -505,8 +367,7 @@ impl Chat {
     /// wait until nothing of it is left.
     fn drop_process(&mut self) -> (Vec<Item>, Option<JoinHandle<()>>) {
         self.generation += 1;
-        self.live = None;
-        self.switching = None;
+        self.model.stopped();
         let ending = self.process.take().map(|p| p.end());
         (self.close_requests(), ending)
     }
@@ -517,9 +378,8 @@ impl Chat {
         if let Some(mode) = self.pending_mode.take() {
             self.switch_mode(&mode);
         }
-        if let Some(want) = self.pending_model.take() {
-            self.switch_model(want);
-        }
+        let requests = self.model.turn_ended(self.process.is_some());
+        self.tell(requests);
     }
 }
 
@@ -575,10 +435,8 @@ impl Manager {
             chat.saved = Some(saved);
         }
         if let Some(saved) = self.host.saved_model(id) {
-            chat.choice = saved.choice.clone();
-            chat.window = saved.window;
-            chat.model_since = saved.since;
-            chat.saved_model = Some(saved);
+            chat.model = ModelState::load(saved.clone());
+            chat.saved_model = saved;
         }
         Ok(lock(&self.chats)
             .entry(id.to_string())
@@ -645,19 +503,15 @@ impl Manager {
     /// model in memory are the newest.
     fn settle(&self, c: &mut Chat) {
         self.chose_mode(c);
-        c.model_since = c.mode_since;
+        c.model.settle(c.mode_since);
         self.save_model(c);
     }
 
     fn save_model(&self, c: &mut Chat) {
-        let saved = SavedModel {
-            choice: c.pending_model.clone().unwrap_or_else(|| c.choice.clone()),
-            window: c.window,
-            since: c.model_since,
-        };
-        if c.saved_model.as_ref().unwrap_or(&SavedModel::default()) != &saved {
+        let saved = c.model.saved();
+        if c.saved_model != saved {
             self.host.save_model(&c.id, &saved);
-            c.saved_model = Some(saved);
+            c.saved_model = saved;
         }
     }
 
@@ -692,9 +546,6 @@ impl Manager {
             // Written anew.
             c.mode_since = 0;
         }
-        if c.model_since > stamp.1 {
-            c.model_since = 0;
-        }
         let Ok(mut file) = std::fs::File::open(&path) else {
             return;
         };
@@ -712,15 +563,7 @@ impl Manager {
         c.read = Some(Read { stamp, end });
         c.seq += 1;
         self.adopt_mode(c);
-        // Chosen elsewhere: the chat goes on with it.
-        let reply = &c.feed.reply;
-        if reply.at > c.model_since && reply.model.is_some() {
-            c.choice = ModelChoice {
-                model: reply.model.clone(),
-                effort: reply.effort.clone(),
-            };
-            c.model_since = reply.at;
-        }
+        c.model.adopt(&c.feed.reply, stamp.1);
     }
 
     /// Takes over the mode the chat was given elsewhere.
@@ -927,7 +770,7 @@ impl Manager {
             id: c.id.clone(),
             resume: self.host.transcript(&c.id, &c.cwd).is_some(),
             mode: c.mode.clone(),
-            model: c.choice.clone(),
+            model: c.model.choice().clone(),
             context: launch.context,
         };
         c.generation += 1;
@@ -958,7 +801,7 @@ impl Manager {
         .map_err(|e| ChatError::new("error", e))?;
         // Before the message: during a turn it may be answered late.
         c.process = Some(p);
-        c.ask_model(true);
+        c.tell(c.model.started());
         let p = c.process.as_ref().expect("just set");
         p.send(&message).map_err(|e| ChatError::new("died", e))?;
         Ok(())
@@ -994,7 +837,14 @@ impl Manager {
                     let why = text("error").unwrap_or("The mode was refused");
                     c.error = Some(ChatError::new("error", why));
                 } else if let Some(id) = text("request_id") {
-                    c.on_model_answer(id, r);
+                    let answered = c.model.answered(id, r);
+                    c.tell(answered.next);
+                    if let Some(tokens) = answered.tokens {
+                        c.feed.reply.tokens = Some(tokens);
+                    }
+                    if let Some(why) = answered.error {
+                        c.error = Some(ChatError::new("error", why));
+                    }
                 }
             }
             "rate_limit_event" => {
@@ -1009,8 +859,7 @@ impl Manager {
             }
             "result" => {
                 items.extend(self.on_result(c, v));
-                c.ask_model(false);
-                c.ask_context();
+                c.tell(c.model.after_turn());
             }
             _ => {
                 if kind == "system"
@@ -1219,13 +1068,15 @@ impl Manager {
         }
         let chat = self.get(id)?;
         let mut c = lock(&chat);
-        let chosen = c.pending_model.clone().unwrap_or_else(|| c.choice.clone());
-        let want = want.or(chosen);
-        if c.phase == Phase::Turn {
-            c.pending_model = (c.choice != want).then_some(want);
-        } else {
-            c.switch_model(want);
+        let (in_turn, running) = (c.phase == Phase::Turn, c.process.is_some());
+        let requests = c.model.choose(want, in_turn, running);
+        c.tell(requests);
+        if !in_turn && c.phase != Phase::Failed {
+            // A refusal of the model before.
+            c.error = None;
         }
+        let len = self.transcript_len(&c);
+        c.model.settle(len);
         self.push(&mut c, Vec::new());
         Ok(())
     }
@@ -1919,28 +1770,6 @@ esac; done"#;
         f.send(&id, "/model x").unwrap();
         f.meta_when(&id, |m| m.model == pick("m-x", "low"));
         assert_eq!(lock(&f.host.models)[&id].choice, pick("m-x", "low"));
-    }
-
-    #[test]
-    fn an_old_answer_does_not_undo_a_choice() {
-        let mut c = Chat::new("c", "K-1", "/w".into(), Path::new("/w"));
-        let applied =
-            json!({"subtype":"success","response":{"applied":{"model":"old","effort":"low"}}});
-        c.live = Some(pick("old", "low"));
-        c.choice = pick("new", "low");
-        c.choices = 2;
-        c.on_model_answer("settings:any:1", &applied);
-        assert_eq!(c.live, Some(pick("old", "low")));
-        c.live = Some(pick("new", "low"));
-        c.switching = Some(Switching {
-            request_id: "model:1".into(),
-            choice: None,
-            live: None,
-        });
-        c.on_model_answer("settings:any:2", &applied);
-        c.on_model_answer("model:0", &json!({"subtype":"error","error":"no"}));
-        assert_eq!(c.model(), pick("new", "low"));
-        assert_eq!(c.choice, pick("new", "low"));
     }
 
     #[test]

@@ -249,7 +249,8 @@ pub enum Event {
     Result(RunResult),
 }
 
-fn usage(v: &serde_json::Value) -> (u64, u64) {
+/// Tokens of a `usage`: what was read, cached or not, and what was written.
+pub(crate) fn usage(v: &serde_json::Value) -> (u64, u64) {
     let n = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
     (
         n("input_tokens") + n("cache_creation_input_tokens") + n("cache_read_input_tokens"),

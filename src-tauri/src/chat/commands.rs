@@ -134,9 +134,9 @@ impl Host for AppHost {
     }
 
     fn limits(&self, limits: Limits) {
-        self.account.set_limits(&limits);
+        self.account.set_limits(limits);
         if let Some(app) = self.app.get() {
-            let _ = app.emit("claude-limits", limits);
+            let _ = app.emit("claude-info-changed", ());
         }
     }
 
@@ -340,20 +340,25 @@ pub async fn set_chat_model(
     blocking(move || Ok(m.set_model(&id, ModelChoice { model, effort })?)).await
 }
 
-/// The models, the user's defaults and the account's limits.
+/// The models, the user's defaults and the account's limits. Newer ones are
+/// announced by `claude-info-changed`.
 #[tauri::command]
 pub async fn get_claude_info(
+    app: AppHandle,
     state: Shared<'_>,
     chats: SharedChats<'_>,
 ) -> Result<ClaudeInfo, CmdError> {
     let (st, account) = (state.inner().clone(), chats.account.clone());
     blocking(move || {
-        let info = account.get(|| {
+        let fetch = move || {
             let bin = launch::find_claude().ok_or(analysis::agent::CLAUDE_NOT_FOUND)?;
             let env = lock(&st.config).agent_env.clone();
             account::fetch(&bin, &env)
-        });
-        info.map_err(|e| CmdError::new("error", e))
+        };
+        let changed = move || drop(app.emit("claude-info-changed", ()));
+        account
+            .get(fetch, changed)
+            .map_err(|e| CmdError::new("error", e))
     })
     .await
 }

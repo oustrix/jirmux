@@ -13,7 +13,6 @@ import type {
   ChatUpdate,
   ClaudeInfo,
   Elsewhere,
-  Limits,
 } from "../api";
 import { action, issue, snapshot, update, user } from "../chat.fixture";
 import { forgetKept } from "../useKept";
@@ -25,7 +24,7 @@ const api = vi.hoisted(() => ({
   setChatMode: vi.fn(),
   setChatModel: vi.fn(),
   getClaudeInfo: vi.fn(),
-  onClaudeLimits: vi.fn(),
+  onClaudeInfoChanged: vi.fn(),
   stopChat: vi.fn(),
   retryChat: vi.fn(),
   chatActionOutput: vi.fn(),
@@ -40,7 +39,7 @@ import ChatView from "./ChatView";
 
 let emit: (u: ChatUpdate) => void;
 let sessionsChanged: () => void;
-let emitLimits: (l: Limits) => void;
+let infoChanged: () => void;
 
 const model = (value: string, name: string, over = {}) => ({
   value,
@@ -75,8 +74,8 @@ beforeEach(() => {
     return () => {};
   });
   api.getClaudeInfo.mockResolvedValue(info);
-  api.onClaudeLimits.mockImplementation(async (cb) => {
-    emitLimits = cb;
+  api.onClaudeInfoChanged.mockImplementation(async (cb) => {
+    infoChanged = cb;
     return () => {};
   });
   api.onSessionsChanged.mockImplementation(async (cb) => {
@@ -726,13 +725,15 @@ describe("model and status", () => {
     );
     expect(screen.getByText("54%").className).toBe("warn");
     screen.getByText(/540k \/ 1.0M/);
-    act(() =>
-      emitLimits({
+    api.getClaudeInfo.mockResolvedValue({
+      ...info,
+      limits: {
         five_hour: { percent: 33, resets_at: null },
         seven_day: null,
-      }),
-    );
-    screen.getByText("33%");
+      },
+    });
+    act(() => infoChanged());
+    await screen.findByText("33%");
     screen.getByText("7d —");
   });
 });

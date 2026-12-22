@@ -3,22 +3,23 @@
 //! `claude -p` that gets no message, so nothing is spent.
 
 use super::feed::str_of;
-use super::process::{ask, of_terminal};
+use super::process::{ask, command};
 use crate::config::{self, lock};
-use crate::launch::script;
 use crate::proc;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use ts_rs::TS;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
-/// How long an answer is good for.
-const FRESH: Duration = Duration::from_secs(5 * 60);
+/// How long the models and the defaults are good for.
+const FRESH: Duration = Duration::from_secs(30 * 60);
+/// How long the limits are, whoever told them.
+const LIMITS_FRESH: Duration = Duration::from_secs(5 * 60);
+const RETRY: Duration = Duration::from_secs(60);
 
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
@@ -167,16 +168,7 @@ pub fn fetch(bin: &Path, env: &BTreeMap<String, String>) -> Result<ClaudeInfo, S
         r#"{"disableAllHooks":true}"#,
     ]
     .map(String::from);
-    let mut cmd = Command::new("zsh");
-    for (name, _) in std::env::vars_os() {
-        if of_terminal(&name.to_string_lossy()) {
-            cmd.env_remove(name);
-        }
-    }
-    cmd.arg("-lc")
-        .arg(script(bin, &args, env, &[]))
-        .current_dir(config::home_dir())
-        .env("PATH", config::augmented_path());
+    let cmd = command(bin, &args, env, &config::home_dir());
     let input: String = REQUESTS.map(|r| format!("{}\n", ask(r, r))).concat();
     let out = proc::output_of(cmd, "claude", Some(TIMEOUT), input.into_bytes())?;
     parse(&out.stdout).ok_or_else(|| {
@@ -184,51 +176,99 @@ pub fn fetch(bin: &Path, env: &BTreeMap<String, String>) -> Result<ClaudeInfo, S
     })
 }
 
+#[derive(Default)]
+struct Kept {
+    /// The last good answer.
+    info: Option<ClaudeInfo>,
+    asked: Option<Instant>,
+    /// When a turn told the limits.
+    limits: Option<Instant>,
+    /// Why the last question failed.
+    error: Option<String>,
+}
+
+impl Kept {
+    /// Whether to ask (again). After a failure not at once: `claude` may take
+    /// long to fail.
+    fn is_old(&self) -> bool {
+        let within = |at: Option<Instant>, d: Duration| at.is_some_and(|t| t.elapsed() < d);
+        if self.error.is_some() {
+            return !within(self.asked, RETRY);
+        }
+        let limits = within(self.asked, LIMITS_FRESH) || within(self.limits, LIMITS_FRESH);
+        !(limits && within(self.asked, FRESH))
+    }
+
+    fn answer(&self) -> Option<Result<ClaudeInfo, String>> {
+        let info = self.info.clone().map(Ok);
+        info.or_else(|| self.error.clone().map(Err))
+    }
+}
+
 /// The last answer, kept for a while.
 #[derive(Default)]
 pub struct Account {
-    kept: Mutex<Option<(Instant, ClaudeInfo)>>,
+    kept: Mutex<Kept>,
     /// Held while asking, so that several chats ask once.
     asking: Mutex<()>,
 }
 
 impl Account {
-    fn fresh(&self) -> Option<ClaudeInfo> {
-        let kept = lock(&self.kept);
-        let (at, info) = kept.as_ref()?;
-        (at.elapsed() < FRESH).then(|| info.clone())
+    /// What is known, even if it is old: then it is asked for again in the
+    /// background, and `changed` is called. Waits only for the first answer.
+    pub fn get(
+        self: &Arc<Self>,
+        fetch: impl FnOnce() -> Result<ClaudeInfo, String> + Send + 'static,
+        changed: impl FnOnce() + Send + 'static,
+    ) -> Result<ClaudeInfo, String> {
+        let known = {
+            let kept = lock(&self.kept);
+            let known = kept.answer();
+            if let (Some(known), false) = (&known, kept.is_old()) {
+                return known.clone();
+            }
+            known
+        };
+        let Some(known) = known else {
+            let _one = lock(&self.asking);
+            return self.ask(fetch);
+        };
+        let me = self.clone();
+        std::thread::spawn(move || {
+            if let Ok(_one) = me.asking.try_lock() {
+                let _ = me.ask(fetch);
+                changed();
+            }
+        });
+        known
     }
 
-    /// What is kept, or what `fetch` answers. A failure is not shown while
-    /// there is an older answer.
-    pub fn get(
+    /// With `asking` held: another may have asked meanwhile.
+    fn ask(
         &self,
         fetch: impl FnOnce() -> Result<ClaudeInfo, String>,
     ) -> Result<ClaudeInfo, String> {
-        if let Some(info) = self.fresh() {
-            return Ok(info);
-        }
-        let _one = lock(&self.asking);
-        if let Some(info) = self.fresh() {
-            return Ok(info);
+        {
+            let kept = lock(&self.kept);
+            if let (Some(known), false) = (kept.answer(), kept.is_old()) {
+                return known;
+            }
         }
         let answer = fetch();
         let mut kept = lock(&self.kept);
-        match answer {
-            Ok(info) => {
-                *kept = Some((Instant::now(), info.clone()));
-                Ok(info)
-            }
-            Err(e) => match kept.as_ref() {
-                Some((_, info)) => Ok(info.clone()),
-                None => Err(e),
-            },
+        kept.asked = Some(Instant::now());
+        kept.error = answer.as_ref().err().cloned();
+        if let Ok(info) = answer {
+            kept.info = Some(info);
         }
+        kept.answer().expect("just asked")
     }
 
-    pub fn set_limits(&self, limits: &Limits) {
-        if let Some((_, info)) = lock(&self.kept).as_mut() {
-            info.limits = limits.clone();
+    pub fn set_limits(&self, limits: Limits) {
+        let mut kept = lock(&self.kept);
+        kept.limits = Some(Instant::now());
+        if let Some(info) = &mut kept.info {
+            info.limits = limits;
         }
     }
 }
@@ -319,16 +359,29 @@ not json
         assert_eq!(fetch(&broken, &env).unwrap_err(), "not logged in");
     }
 
-    #[test]
-    fn keeps_an_answer_for_a_while() {
-        let a = Account::default();
-        assert_eq!(a.get(|| Err("no".into())), Err("no".into()));
-        let info = ClaudeInfo {
-            effort: Some("low".into()),
+    fn info(effort: &str) -> ClaudeInfo {
+        ClaudeInfo {
+            effort: Some(effort.into()),
             ..Default::default()
-        };
-        assert_eq!(a.get(|| Ok(info.clone())), Ok(info.clone()));
-        assert_eq!(a.get(|| panic!("asked again")), Ok(info));
+        }
+    }
+
+    fn ago(d: Duration) -> Option<Instant> {
+        Instant::now().checked_sub(d)
+    }
+
+    #[test]
+    fn asks_again_only_when_it_is_time() {
+        let a = Arc::new(Account::default());
+        let asked = || panic!("asked again");
+        assert_eq!(a.get(|| Err("no".into()), || ()), Err("no".into()));
+        assert_eq!(a.get(asked, || ()), Err("no".into()));
+        *lock(&a.kept) = Kept::default();
+        assert_eq!(a.get(|| Ok(info("low")), || ()), Ok(info("low")));
+        assert_eq!(a.get(asked, || ()), Ok(info("low")));
+        // Turns tell the limits, but not the models.
+        lock(&a.kept).asked = ago(LIMITS_FRESH);
+        assert!(lock(&a.kept).is_old());
         let limits = Limits {
             five_hour: Some(Limit {
                 percent: 7,
@@ -336,9 +389,24 @@ not json
             }),
             seven_day: None,
         };
-        a.set_limits(&limits);
-        lock(&a.kept).as_mut().unwrap().0 = Instant::now().checked_sub(FRESH).unwrap();
-        // Too old, but better than nothing.
-        assert_eq!(a.get(|| Err("no".into())).unwrap().limits, limits);
+        a.set_limits(limits.clone());
+        assert_eq!(a.get(asked, || ()).unwrap().limits, limits);
+        lock(&a.kept).asked = ago(FRESH);
+        assert!(lock(&a.kept).is_old());
+    }
+
+    #[test]
+    fn an_old_answer_is_given_at_once() {
+        let a = Arc::new(Account::default());
+        a.get(|| Ok(info("low")), || ()).unwrap();
+        for (answer, want) in [(Ok(info("max")), "max"), (Err("no".to_string()), "max")] {
+            lock(&a.kept).asked = ago(FRESH);
+            let before = lock(&a.kept).info.clone().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let got = a.get(move || answer, move || tx.send(()).unwrap());
+            assert_eq!(got, Ok(before));
+            rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(lock(&a.kept).info, Some(info(want)));
+        }
     }
 }

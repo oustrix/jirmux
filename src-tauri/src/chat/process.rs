@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -67,10 +67,30 @@ pub fn chat_args(s: &ChatSpec) -> Vec<String> {
 
 /// Variables of the terminal jirmux may have been started from: with them the
 /// chat's hooks would report to that terminal.
-pub(super) fn of_terminal(name: &str) -> bool {
+fn of_terminal(name: &str) -> bool {
     ["REX_", "AGTERM_", "CLAUDE"]
         .iter()
         .any(|p| name.starts_with(p))
+}
+
+/// `claude` through a login zsh, with the user's variables.
+pub(super) fn command(
+    bin: &Path,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+) -> Command {
+    let mut cmd = Command::new("zsh");
+    for (name, _) in std::env::vars_os() {
+        if of_terminal(&name.to_string_lossy()) {
+            cmd.env_remove(name);
+        }
+    }
+    cmd.arg("-lc")
+        .arg(script(bin, args, env, &[]))
+        .current_dir(cwd)
+        .env("PATH", config::augmented_path());
+    cmd
 }
 
 pub struct ChatProcess {
@@ -89,17 +109,7 @@ impl ChatProcess {
         mut on_line: impl FnMut(Value) + Send + 'static,
         on_exit: impl FnOnce(Option<String>) + Send + 'static,
     ) -> Result<ChatProcess, String> {
-        let mut cmd = Command::new("zsh");
-        for (name, _) in std::env::vars_os() {
-            if of_terminal(&name.to_string_lossy()) {
-                cmd.env_remove(name);
-            }
-        }
-        let mut child = cmd
-            .arg("-lc")
-            .arg(script(&spec.bin, &chat_args(spec), &spec.env, &[]))
-            .current_dir(&spec.cwd)
-            .env("PATH", config::augmented_path())
+        let mut child = command(&spec.bin, &chat_args(spec), &spec.env, &spec.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -233,6 +243,15 @@ pub fn set_effort(id: &str, effort: &str) -> Value {
     )
 }
 
+/// The short answer: the full one makes Claude Code count every part of the
+/// context through the API.
+pub fn context_usage(id: &str) -> Value {
+    control(
+        id,
+        json!({"subtype": "get_context_usage", "detail": "summary"}),
+    )
+}
+
 /// A request without arguments, such as `get_settings`.
 pub fn ask(id: &str, subtype: &str) -> Value {
     control(id, json!({"subtype": subtype}))
@@ -300,7 +319,6 @@ pub fn deny(request_id: &str, message: &str, interrupt: bool) -> Value {
 pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
     use std::sync::mpsc;
 
     /// An executable `claude` made of a shell script.

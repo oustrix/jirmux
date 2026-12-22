@@ -4,10 +4,11 @@ use crate::analysis::runner::{
 };
 use crate::analysis::store::{AnalysisState, Store};
 use crate::chat::manager::ChatError;
+use crate::chat::store::JsonMap;
 use crate::code_index::{self, CodeIndexStatus, IndexedProject};
 use crate::config::{self, Config, lock};
 use crate::jira::{Board, IssueDetails, JiraClient, JiraError, PlanIssue, Sprint, TaskContext};
-use crate::sessions::{self, SessionIndex, WorktreeRoot};
+use crate::sessions::{self, SessionIndex, SessionMeta, WorktreeRoot};
 use crate::worktree::{self, Repo, WorktreePlan};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -35,6 +36,9 @@ pub struct AppState {
     pub refresh: Mutex<()>,
     pub worktrees: WorktreeRoot,
     pub analysis: Arc<Runner>,
+    /// Chats the user deleted: jirmux no longer shows them, Claude Code
+    /// keeps their transcripts. Only read through `chats_of` and `find_chat`.
+    pub hidden_chats: JsonMap<()>,
     /// Board-poll Jira lookups for the analysis that failed lately.
     failed_lookups: FailedLookups,
 }
@@ -54,6 +58,7 @@ impl AppState {
                 Store::new(config::analysis_root()),
                 config::worktrees_root(),
             )),
+            hidden_chats: JsonMap::new(config::home_dir().join(".jirmux/hidden-chats.json")),
             failed_lookups: FailedLookups::default(),
         }
     }
@@ -76,8 +81,27 @@ impl AppState {
                 worktrees.clone(),
             )),
             worktrees: WorktreeRoot::new(worktrees),
+            hidden_chats: JsonMap::new(
+                std::env::temp_dir()
+                    .join(format!("jirmux-test-hidden-{}.json", uuid::Uuid::new_v4())),
+            ),
             failed_lookups: FailedLookups::default(),
         }
+    }
+
+    /// The task's chats the user did not delete, newest first.
+    pub fn chats_of(&self, key: &str) -> Vec<SessionMeta> {
+        let mut all = lock(&self.index).chats(key, &self.worktrees);
+        self.hidden_chats.retain_absent(&mut all, |m| &m.id);
+        all
+    }
+
+    /// A chat the user did not delete.
+    pub fn find_chat(&self, id: &str) -> Option<SessionMeta> {
+        if self.hidden_chats.contains(id) {
+            return None;
+        }
+        lock(&self.index).find_session(id).cloned()
     }
 }
 
@@ -186,14 +210,10 @@ pub struct CodeIndexProgress {
 // ---- plain, Tauri-free logic ----
 
 /// Chat count and newest activity of each task.
-fn session_summaries(
-    index: &SessionIndex,
-    keys: &[String],
-    root: &WorktreeRoot,
-) -> HashMap<String, SessionSummary> {
+fn session_summaries(st: &AppState, keys: &[String]) -> HashMap<String, SessionSummary> {
     keys.iter()
         .map(|key| {
-            let all = index.chats(key, root);
+            let all = st.chats_of(key);
             let latest = all.iter().filter_map(|s| s.last_activity.clone()).max();
             let summary = SessionSummary {
                 count: all.len() as u32,
@@ -795,7 +815,7 @@ pub async fn get_session_summaries(
     keys: Vec<String>,
 ) -> Result<HashMap<String, SessionSummary>, CmdError> {
     let st = state.inner().clone();
-    blocking(move || Ok(session_summaries(&lock(&st.index), &keys, &st.worktrees))).await
+    blocking(move || Ok(session_summaries(&st, &keys))).await
 }
 
 /// Explicit rescan (called when a task panel opens).
@@ -1182,6 +1202,22 @@ mod tests {
         let p = proj.join(format!("{id}.jsonl"));
         fs::write(&p, line).unwrap();
         p
+    }
+
+    #[test]
+    fn deleted_chats_are_left_out() {
+        let t = tempfile::tempdir().unwrap();
+        let wt = t.path().join("worktrees");
+        let projects = t.path().join("projects");
+        session_file(&projects, &wt.join("K-1/r"), "a");
+        session_file(&projects, &wt.join("K-1/r"), "b");
+        let st = AppState::for_tests(wt);
+        lock(&st.index).refresh(&projects, &st.worktrees);
+        st.hidden_chats.put("a", &()).unwrap();
+        let ids: Vec<String> = st.chats_of("K-1").into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["b"]);
+        assert!(st.find_chat("a").is_none() && st.find_chat("b").is_some());
+        assert_eq!(session_summaries(&st, &["K-1".into()])["K-1"].count, 1);
     }
 
     #[test]

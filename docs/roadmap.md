@@ -93,6 +93,8 @@ The stage ships in two parts, each with its own design doc, review and merge.
 
 ### Part 1b: comfort (next)
 
+- [x] Delete a chat from its menu (right click in the list): jirmux hides it,
+      Claude Code keeps the transcript
 - [ ] A click on an edit shows its diff
 - [ ] "Allow for this session" in permission requests
 - [ ] Messages sent while the agent works are queued

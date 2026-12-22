@@ -82,6 +82,7 @@ pub fn run() {
             commands::run_analysis,
             commands::cancel_analysis,
             chat::commands::list_chats,
+            chat::commands::delete_chat,
             chat::commands::list_task_repos,
             chat::commands::chats_elsewhere,
             chat::commands::get_chat,

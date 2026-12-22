@@ -105,6 +105,9 @@ export const listChats = (key: string) =>
 export const listTaskRepos = (key: string) =>
   call<TaskRepo[]>("list_task_repos", { key });
 
+/** Hides the chat from jirmux; Claude Code keeps its transcript. */
+export const deleteChat = (id: string) => call<void>("delete_chat", { id });
+
 /** Chats open outside jirmux, by id. */
 export const chatsElsewhere = () =>
   call<Record<string, Elsewhere>>("chats_elsewhere");

@@ -801,7 +801,8 @@ impl Manager {
         .map_err(|e| ChatError::new("error", e))?;
         // Before the message: during a turn it may be answered late.
         c.process = Some(p);
-        c.tell(c.model.started());
+        let request = c.model.started();
+        c.tell(request);
         let p = c.process.as_ref().expect("just set");
         p.send(&message).map_err(|e| ChatError::new("died", e))?;
         Ok(())
@@ -858,7 +859,13 @@ impl Manager {
                 }
             }
             "result" => {
+                let picked = c.model.is_pending();
                 items.extend(self.on_result(c, v));
+                if picked {
+                    // The turn's answers are older than the choice.
+                    let len = self.transcript_len(c);
+                    c.model.settle(len);
+                }
                 c.tell(c.model.after_turn());
             }
             _ => {
@@ -1252,6 +1259,7 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::model::Window;
     use crate::chat::process::tests::fake_claude;
     use std::sync::mpsc;
 
@@ -1327,7 +1335,7 @@ mod tests {
     const LIB: &str = r#"
 echo "$@" >> "$OUT/args"; echo x >> "$OUT/starts"
 all="$*"; id=${all##* }
-read() { while command read "$@"; do case "$l" in *get_settings*|*get_context_usage*) l=;; *) return 0;; esac; done; return 1; }
+read() { while command read -r line; do case "$line" in *get_settings*|*get_context_usage*) ;; *) eval "$2=\$line"; return 0;; esac; done; eval "$2="; return 1; }
 rec() { printf '%s\n' "$1" >> "$OUT/$id.jsonl"; }
 ok() { echo '{"type":"result","subtype":"success","is_error":false}'; }
 stopped() { echo '{"type":"result","subtype":"error_during_execution","is_error":true}'; }
@@ -1741,9 +1749,13 @@ esac; done"#;
         assert_eq!(meta.model, pick("b", "low"));
         assert_eq!(lock(&f.host.models)[&id].choice, pick("b", "low"));
         assert!(!f.file("in").contains("set_model"));
+        // The turn goes on writing.
+        let path = f.host.dir.join(format!("{id}.jsonl"));
+        std::fs::write(&path, "{}\n".repeat(9)).unwrap();
         std::fs::write(f.host.dir.join("go"), "").unwrap();
         let meta = f.meta_when(&id, |m| m.model == pick("m-b", "low"));
         assert!(!meta.model_pending);
+        assert_eq!(lock(&f.host.models)[&id].since, 27);
     }
 
     #[test]
@@ -1793,7 +1805,10 @@ esac; done"#;
             "old".into(),
             SavedModel {
                 choice: pick("mine", "low"),
-                window: Some(200),
+                window: Some(Window {
+                    model: "r1".into(),
+                    size: 200,
+                }),
                 since,
             },
         );

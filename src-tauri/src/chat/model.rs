@@ -48,22 +48,29 @@ pub struct ContextUse {
     pub window: Option<u64>,
 }
 
+/// The size of a model's context window.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Window {
+    /// Its full id.
+    pub model: String,
+    pub size: u64,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct SavedModel {
     pub choice: ModelChoice,
-    /// The size of the context window.
-    pub window: Option<u64>,
+    pub window: Option<Window>,
     /// Models the transcript records past this byte are newer.
     pub since: u64,
 }
 
 pub type ModelStore = JsonMap<SavedModel>;
 
-/// A `set_model` Claude Code has not answered yet.
-struct Switching {
-    request_id: String,
-    /// The choice to go back to when it is refused.
-    back: Option<String>,
+/// A switch Claude Code has not answered yet.
+struct Asked {
+    /// Starts with `model:` or `effort:`.
+    id: String,
+    value: String,
 }
 
 /// What an answer brought.
@@ -84,7 +91,9 @@ pub struct ModelState {
     pending: Option<ModelChoice>,
     /// What the process runs, once it told.
     live: Option<ModelChoice>,
-    switching: Option<Switching>,
+    /// The last choice the process took: a refused one goes back to it.
+    taken: ModelChoice,
+    asked: Vec<Asked>,
     /// Counts the choices: what was asked before one is out of date.
     choices: u64,
 }
@@ -119,7 +128,12 @@ impl ModelState {
     }
 
     pub fn window(&self) -> Option<u64> {
-        self.kept.window
+        self.kept.window.as_ref().map(|w| w.size)
+    }
+
+    /// A model is on its way.
+    fn is_switching(&self) -> bool {
+        self.asked.iter().any(|a| a.id.starts_with("model:"))
     }
 
     /// What answers now, or will after this turn. `reply` is the last answer
@@ -128,7 +142,7 @@ impl ModelState {
         let choice = self.kept.choice.clone();
         let now = match self.live.clone() {
             // Not told yet: the alias the user chose.
-            Some(live) if self.switching.is_some() => choice.or(live),
+            Some(live) if self.is_switching() => choice.or(live),
             Some(live) => live.or(choice),
             None => choice.or(ModelChoice {
                 model: reply.model.clone(),
@@ -161,6 +175,9 @@ impl ModelState {
         self.choices += 1;
         let mut out = Vec::new();
         if !running {
+            if want.model != old.model {
+                self.kept.window = None;
+            }
             return out;
         }
         if want.effort != old.effort
@@ -168,6 +185,10 @@ impl ModelState {
         {
             let id = format!("effort:{}", uuid::Uuid::new_v4());
             out.push(process::set_effort(&id, effort));
+            self.asked.push(Asked {
+                id,
+                value: effort.clone(),
+            });
             if let Some(live) = &mut self.live {
                 live.effort = want.effort.clone();
             }
@@ -175,11 +196,11 @@ impl ModelState {
         if want.model != old.model
             && let Some(model) = &want.model
         {
-            let request_id = format!("model:{}", uuid::Uuid::new_v4());
-            out.push(process::set_model(&request_id, model));
-            self.switching = Some(Switching {
-                request_id,
-                back: old.model,
+            let id = format!("model:{}", uuid::Uuid::new_v4());
+            out.push(process::set_model(&id, model));
+            self.asked.push(Asked {
+                id,
+                value: model.clone(),
             });
         }
         out
@@ -190,12 +211,12 @@ impl ModelState {
     fn ask(&self, ours: bool) -> Option<Value> {
         let who = if ours { "ours" } else { "any" };
         let id = format!("settings:{who}:{}", self.choices);
-        self.switching
-            .is_none()
-            .then(|| process::ask(&id, "get_settings"))
+        (!self.is_switching()).then(|| process::ask(&id, "get_settings"))
     }
 
-    pub fn started(&self) -> Option<Value> {
+    /// A process was started with `choice`.
+    pub fn started(&mut self) -> Option<Value> {
+        self.taken = self.kept.choice.clone();
         self.ask(true)
     }
 
@@ -208,7 +229,7 @@ impl ModelState {
     /// The process is gone.
     pub fn stopped(&mut self) {
         self.live = None;
-        self.switching = None;
+        self.asked.clear();
     }
 
     /// Takes in the answer to one of the requests above; `r` is its
@@ -218,28 +239,26 @@ impl ModelState {
         let refused = str_of(r, "subtype") == Some("error");
         let answer = r.get("response").unwrap_or(&Value::Null);
         let mut out = Answered::default();
-        if refused && ["model", "effort"].contains(&kind) {
-            let why = str_of(r, "error").unwrap_or("The model was refused");
-            out.error = Some(why.into());
-        }
         match kind {
-            "model" => {
-                // A later choice waits for its own answer.
-                let Some(s) = self.switching.take_if(|s| s.request_id == id) else {
+            "model" | "effort" => {
+                let Some(at) = self.asked.iter().position(|a| a.id == id) else {
                     return out;
                 };
+                let asked = self.asked.remove(at);
                 if refused {
-                    self.kept.choice.model = s.back;
-                } else if let Some(live) = &mut self.live {
-                    let told = str_of(answer, "model").map(String::from);
-                    live.model = told.or(self.kept.choice.model.clone());
+                    let why = str_of(r, "error").unwrap_or("The model was refused");
+                    out.error = Some(why.into());
+                } else if let (Some(live), Some(m)) = (&mut self.live, str_of(answer, "model")) {
+                    live.model = Some(m.into());
                 }
-                out.next.extend(self.ask(true));
-                out.next.push(process::context_usage("context"));
-            }
-            "effort" if refused => {
-                self.kept.choice.effort = None;
-                out.next.extend(self.ask(true));
+                self.switched(&asked, refused);
+                if kind == "model" || refused {
+                    // Nothing while another model is on its way.
+                    out.next.extend(self.ask(true));
+                }
+                if kind == "model" && !self.is_switching() {
+                    out.next.push(process::context_usage("context"));
+                }
             }
             "settings" => {
                 if let (Some((who, at)), Some(applied)) =
@@ -252,13 +271,38 @@ impl ModelState {
             "context" => {
                 let count = |k: &str| answer.get(k).and_then(Value::as_u64);
                 out.tokens = count("totalTokens");
-                self.kept.window = count("rawMaxTokens")
-                    .or(count("maxTokens"))
-                    .or(self.kept.window);
+                if let Some(size) = count("rawMaxTokens").or(count("maxTokens")) {
+                    let model = str_of(answer, "model").unwrap_or_default().into();
+                    self.kept.window = Some(Window { model, size });
+                }
             }
             _ => {}
         }
         out
+    }
+
+    /// The answer to a switch. A refused value goes back to the last one the
+    /// process took, wherever it is still wanted.
+    fn switched(&mut self, asked: &Asked, refused: bool) {
+        fn field<'a>(c: &'a mut ModelChoice, asked: &Asked) -> &'a mut Option<String> {
+            if asked.id.starts_with("model:") {
+                &mut c.model
+            } else {
+                &mut c.effort
+            }
+        }
+        if !refused {
+            *field(&mut self.taken, asked) = Some(asked.value.clone());
+            return;
+        }
+        let back = field(&mut self.taken, asked).clone();
+        for choice in [Some(&mut self.kept.choice), self.pending.as_mut()] {
+            if let Some(value) = choice.map(|c| field(c, asked))
+                && value.as_ref() == Some(&asked.value)
+            {
+                *value = back.clone();
+            }
+        }
     }
 
     fn told(&mut self, applied: &Value, ours: bool) {
@@ -270,9 +314,11 @@ impl ModelState {
             // `/model` or `/effort` typed as a message.
             if live.model != now.model {
                 self.kept.choice.model = now.model.clone();
+                self.taken.model = now.model.clone();
             }
             if live.effort != now.effort {
                 self.kept.choice.effort = now.effort.clone();
+                self.taken.effort = now.effort.clone();
             }
         }
         self.live = Some(now);
@@ -296,6 +342,10 @@ impl ModelState {
                 effort: reply.effort.clone(),
             };
             self.kept.since = reply.at;
+            // The old window says nothing about another model.
+            self.kept
+                .window
+                .take_if(|w| Some(&w.model) != reply.model.as_ref());
         }
     }
 }
@@ -340,6 +390,49 @@ mod tests {
         assert_eq!(m.answered(id, &ok).next.len(), 2);
         assert_eq!(shown(&m), pick("m-new", "low"));
         assert_eq!(*m.choice(), pick("new", "low"));
+    }
+
+    fn id(requests: &[Value], n: usize) -> &str {
+        requests[n]["request_id"].as_str().unwrap()
+    }
+
+    #[test]
+    fn refused_choices_go_back_to_what_was_taken() {
+        let refused = json!({"subtype":"error","error":"no"});
+        let ok = json!({"subtype":"success"});
+        let mut m = ModelState::default();
+        m.choose(pick("a", "low"), false, false);
+        m.started();
+        let first = m.choose(pick("bad1", "bad1"), false, true);
+        let second = m.choose(pick("bad2", "max"), false, true);
+        // Chosen in the next turn, on top of the model that will be refused.
+        m.choose(pick("bad2", "high"), true, true);
+        m.answered(id(&second, 0), &ok);
+        m.answered(id(&first, 0), &refused);
+        m.answered(id(&first, 1), &refused);
+        assert_eq!(*m.choice(), pick("bad2", "max"));
+        m.answered(id(&second, 1), &refused);
+        assert_eq!(*m.choice(), pick("a", "max"));
+        assert_eq!(m.saved().choice, pick("a", "high"));
+    }
+
+    #[test]
+    fn the_window_belongs_to_its_model() {
+        let context = json!({"response":{"totalTokens":5,"rawMaxTokens":1000,"model":"m-a"}});
+        let mut m = ModelState::default();
+        assert_eq!(m.answered("context", &context).tokens, Some(5));
+        let reply = |model: &str, at| Reply {
+            model: Some(model.into()),
+            at,
+            ..Default::default()
+        };
+        m.adopt(&reply("m-a", 1), 9);
+        assert_eq!(m.window(), Some(1000));
+        m.adopt(&reply("m-b", 2), 9);
+        assert_eq!(m.window(), None);
+        m.answered("context", &context);
+        m.choose(pick("c", "low"), false, false);
+        assert_eq!(m.window(), None);
     }
 
     #[test]

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ClaudeInfo, ModelChoice, ModelInfo } from "../api";
 
 interface Props {
-  /** What the chat runs; nothing in a chat that has not started. */
+  /** What answers now or after this turn; null where not chosen or known. */
   current: ModelChoice;
   /** Null until Claude Code answers. */
   info: ClaudeInfo | null;

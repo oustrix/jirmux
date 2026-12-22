@@ -52,6 +52,16 @@ pub struct Limits {
     pub seven_day: Option<Limit>,
 }
 
+impl Limits {
+    /// What is not told stays as it was.
+    fn or(self, old: Limits) -> Limits {
+        Limits {
+            five_hour: self.five_hour.or(old.five_hour),
+            seven_day: self.seven_day.or(old.seven_day),
+        }
+    }
+}
+
 #[derive(Serialize, Clone, Debug, Default, PartialEq, TS)]
 #[ts(export)]
 pub struct ClaudeInfo {
@@ -178,11 +188,12 @@ pub fn fetch(bin: &Path, env: &BTreeMap<String, String>) -> Result<ClaudeInfo, S
 
 #[derive(Default)]
 struct Kept {
-    /// The last good answer.
+    /// The last good answer; its limits are in `limits`.
     info: Option<ClaudeInfo>,
     asked: Option<Instant>,
-    /// When a turn told the limits.
-    limits: Option<Instant>,
+    limits: Limits,
+    /// When a turn told them.
+    told: Option<Instant>,
     /// Why the last question failed.
     error: Option<String>,
 }
@@ -195,12 +206,17 @@ impl Kept {
         if self.error.is_some() {
             return !within(self.asked, RETRY);
         }
-        let limits = within(self.asked, LIMITS_FRESH) || within(self.limits, LIMITS_FRESH);
+        let limits = within(self.asked, LIMITS_FRESH) || within(self.told, LIMITS_FRESH);
         !(limits && within(self.asked, FRESH))
     }
 
     fn answer(&self) -> Option<Result<ClaudeInfo, String>> {
-        let info = self.info.clone().map(Ok);
+        let info = self.info.clone().map(|info| {
+            Ok(ClaudeInfo {
+                limits: self.limits.clone(),
+                ..info
+            })
+        });
         info.or_else(|| self.error.clone().map(Err))
     }
 }
@@ -259,6 +275,7 @@ impl Account {
         kept.asked = Some(Instant::now());
         kept.error = answer.as_ref().err().cloned();
         if let Ok(info) = answer {
+            kept.limits = info.limits.clone().or(kept.limits.clone());
             kept.info = Some(info);
         }
         kept.answer().expect("just asked")
@@ -266,10 +283,8 @@ impl Account {
 
     pub fn set_limits(&self, limits: Limits) {
         let mut kept = lock(&self.kept);
-        kept.limits = Some(Instant::now());
-        if let Some(info) = &mut kept.info {
-            info.limits = limits;
-        }
+        kept.told = Some(Instant::now());
+        kept.limits = limits.or(kept.limits.clone());
     }
 }
 
@@ -391,6 +406,17 @@ not json
         };
         a.set_limits(limits.clone());
         assert_eq!(a.get(asked, || ()).unwrap().limits, limits);
+        // Neither a turn that tells one of them nor an answer without them
+        // forgets the rest.
+        let week = Limits {
+            five_hour: None,
+            seven_day: limits.five_hour.clone(),
+        };
+        a.set_limits(week);
+        lock(&a.kept).asked = None;
+        let got = a.ask(|| Ok(info("low"))).unwrap().limits;
+        assert_eq!(got.five_hour, limits.five_hour);
+        assert_eq!(got.seven_day, limits.five_hour);
         lock(&a.kept).asked = ago(FRESH);
         assert!(lock(&a.kept).is_old());
     }

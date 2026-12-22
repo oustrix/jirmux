@@ -795,8 +795,13 @@ describe("model and status", () => {
     expect(screen.queryByRole("button", { name: /^Opus 4/ })).toBeNull();
     click("More models");
     screen.getByRole("button", { name: /^Opus 4/ });
-    fireEvent.keyDown(document, { key: "Escape" });
+    // Taken before a listener of the page on the document, as in `ChatsTab`.
+    const page = vi.fn((e: Event) => e.defaultPrevented);
+    document.addEventListener("keydown", page, { once: true });
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(page).toHaveReturnedWith(true);
     expect(screen.queryByText("Effort")).toBeNull();
+    expect(document.activeElement).toBe(button());
     fireEvent.click(button());
     fireEvent.pointerDown(document.body);
     expect(screen.queryByText("Effort")).toBeNull();

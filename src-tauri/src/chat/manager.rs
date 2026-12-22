@@ -36,7 +36,7 @@ pub enum ChatState {
 }
 
 /// `code`: `not_found`, `auth`, `limit`, `died`, `folder`, `busy`, `empty`,
-/// `unsent`, `gone` or `error`.
+/// `unsent`, `new_chat`, `gone` or `error`.
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
 pub struct ChatError {
@@ -611,6 +611,14 @@ impl Manager {
         let text = text.trim();
         if text.is_empty() {
             return Err(ChatError::new("error", "The message is empty"));
+        }
+        // They go on in another session, which this chat would lose track of.
+        let first = text.split_whitespace().next().unwrap_or("");
+        if ["/clear", "/reset", "/new"].contains(&first) {
+            return Err(ChatError::new(
+                "new_chat",
+                format!("{first} starts another session: start a new chat instead"),
+            ));
         }
         if !self.writable(&c) {
             return Err(ChatError::new(
@@ -2021,5 +2029,16 @@ printf '%s\n' '{"type":"stream_event","event":{"type":"message_start"}}'; sleep 
         let s = f.snap(&id);
         assert_eq!(s.meta.mode, "manual");
         assert!(s.items.iter().any(|i| i.id() == "z"));
+    }
+
+    #[test]
+    fn commands_that_start_another_session_are_refused() {
+        let f = fx(LOOP_OK);
+        let id = f.chat();
+        for text in ["/clear", "/reset now", " /new"] {
+            assert_eq!(f.send(&id, text).unwrap_err().code, "new_chat", "{text}");
+        }
+        assert!(f.snap(&id).items.is_empty());
+        f.send(&id, "/clearly not").unwrap();
     }
 }

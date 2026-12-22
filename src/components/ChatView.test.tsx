@@ -36,6 +36,7 @@ const api = vi.hoisted(() => ({
   onChatUpdate: vi.fn(),
   onSessionsChanged: vi.fn(),
   openUrl: vi.fn(),
+  watchChat: vi.fn(),
 }));
 vi.mock("../api", () => api);
 

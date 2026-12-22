@@ -22,6 +22,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .menu(menu::build)
         .on_menu_event(menu::on_event)
         .manage(state.clone())
@@ -100,7 +101,8 @@ pub fn run() {
             chat::commands::chat_action_output,
             chat::commands::open_chat_in_rex,
             chat::commands::create_worktree,
-            chat::commands::live_chat_tasks,
+            chat::commands::active_chats,
+            chat::commands::watch_chat,
             chat::commands::busy_chats,
             chat::commands::quit,
         ])

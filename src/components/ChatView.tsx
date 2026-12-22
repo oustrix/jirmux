@@ -18,6 +18,7 @@ import { toApiError } from "../errors";
 import { hhmm } from "../time";
 import { useChat } from "../useChat";
 import { useClaudeInfo } from "../useClaudeInfo";
+import { useWatched } from "../useWatched";
 import ChatFeed from "./ChatFeed";
 import ChatStatus from "./ChatStatus";
 import Composer from "./Composer";
@@ -64,6 +65,7 @@ interface Props {
 export default function ChatView({ id, issue, title, ...props }: Props) {
   const { chat, error, reload, showEarlier } = useChat(id);
   const claude = useClaudeInfo();
+  useWatched(id);
   const [failure, setFailure] = useState<string | null>(null);
   // Just opened in Rex from here.
   const [launched, setLaunched] = useState(false);

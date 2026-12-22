@@ -3,6 +3,12 @@ import { useCallback, useLayoutEffect, useState } from "react";
 const kept = new Map<string, unknown>();
 const listeners = new Set<() => void>();
 
+/** Changes kept state from outside the component that shows it. */
+export function keep(key: string, value: unknown): void {
+  kept.set(key, value);
+  for (const changed of listeners) changed();
+}
+
 /**
  * State that outlives the component, by `key`: drafts and half-given answers
  * must survive leaving a page. The key must not change while mounted. A setter
@@ -27,8 +33,7 @@ export function useKept<T>(
   }, [read]);
   const set = useCallback(
     (v: T | ((old: T) => T)) => {
-      kept.set(key, v instanceof Function ? v(read()) : v);
-      for (const changed of listeners) changed();
+      keep(key, v instanceof Function ? v(read()) : v);
     },
     [key, read],
   );

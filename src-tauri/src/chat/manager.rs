@@ -31,15 +31,26 @@ const TITLE_MAX_CHARS: usize = 200;
 pub const DEFAULT_MODE: &str = "auto";
 const PLAN: &str = "plan";
 
+/// From the least urgent to the most.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum ChatState {
     NotRunning,
+    Working,
     Finished,
     Failed,
-    Working,
     NeedsYou,
+}
+
+/// What Claude waits for.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum Ask {
+    Permission,
+    Question,
+    Plan,
 }
 
 /// `code`: `not_found`, `auth`, `limit`, `died`, `folder`, `busy`, `empty`,
@@ -78,6 +89,10 @@ pub struct QueuedMessage {
 #[ts(export)]
 pub struct ChatMeta {
     pub state: ChatState,
+    /// With `needs_you`.
+    pub asks: Option<Ask>,
+    /// It finished or failed, and the user has not looked at it since.
+    pub unseen: bool,
     /// `auto`, `manual`, `acceptEdits` or `plan`.
     pub mode: String,
     /// Chosen during a turn, applied when it ends.
@@ -135,12 +150,16 @@ pub struct ChatSummary {
     pub state: ChatState,
 }
 
-/// A task with a chat that works or waits for the user.
+/// A chat that works, waits for the user or has ended a turn unseen.
 #[derive(Serialize, Clone, Debug, TS)]
 #[ts(export)]
-pub struct LiveTask {
+pub struct ActiveChat {
+    pub id: String,
+    pub title: Option<String>,
     pub issue: Issue,
     pub state: ChatState,
+    /// With `needs_you`.
+    pub asks: Option<Ask>,
 }
 
 #[derive(Deserialize, Clone, Debug, TS)]
@@ -191,6 +210,11 @@ pub trait Host: Send + Sync + 'static {
     /// From now on the chat is not `known`.
     fn hide(&self, id: &str) -> Result<(), ChatError>;
     fn emit(&self, update: &ChatUpdate);
+    /// What the index calls the chat.
+    fn title(&self, id: &str, key: &str) -> Option<String>;
+    /// The chat needs the user's attention now. Called with the chat locked:
+    /// must not wait.
+    fn notify(&self, chat: &ActiveChat);
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -207,6 +231,7 @@ enum Phase {
 struct Pending {
     request_id: String,
     item_id: String,
+    asks: Ask,
     input: Value,
     /// What "Allow in this chat" sends.
     rules: Vec<Value>,
@@ -281,6 +306,10 @@ struct Chat {
     /// The last message sent outside a turn, or read from `queue`. Until its
     /// `fate` says Claude has read it, it may be waiting too.
     last: Option<Last>,
+    /// How the last turn ended, until the user looks at the chat.
+    unseen: Option<ChatState>,
+    /// What the user was last told about the chat.
+    told: Option<ChatState>,
     /// Deleted: whoever still holds it may not start it again.
     deleted: bool,
 }
@@ -323,6 +352,8 @@ impl Chat {
             interrupting: false,
             limit: None,
             last: None,
+            unseen: None,
+            told: None,
             deleted: false,
         }
     }
@@ -345,9 +376,20 @@ impl Chat {
         self.phase == Phase::Turn || !self.pending.is_empty()
     }
 
+    /// What the user has to know about.
+    fn news(&self) -> Option<ChatState> {
+        if self.pending.is_empty() {
+            self.unseen
+        } else {
+            Some(ChatState::NeedsYou)
+        }
+    }
+
     fn meta(&self) -> ChatMeta {
         ChatMeta {
             state: self.state(),
+            asks: self.pending.first().map(|p| p.asks),
+            unseen: self.unseen.is_some(),
             mode: self.mode.clone(),
             pending_mode: self.pending_mode.clone(),
             model: self.model.shown(&self.feed.reply),
@@ -438,6 +480,7 @@ impl Chat {
             return;
         }
         self.phase = Phase::Turn;
+        self.unseen = None;
         self.limit = None;
         // A stop that is still on its way ends this turn, not the one before.
         self.stopping = self.interrupting;
@@ -515,6 +558,12 @@ impl Chat {
 
     fn end_turn(&mut self, phase: Phase) {
         self.phase = phase;
+        // A waiting message starts the next turn at once.
+        let goes_on = self.queue.iter().any(|q| !q.held);
+        // Idle is the end of the process, not of a turn.
+        if phase != Phase::Idle {
+            self.unseen = (!self.stopping && !goes_on).then(|| self.state());
+        }
         self.stopping = false;
         if let Some(mode) = self.pending_mode.take() {
             self.switch_mode(&mode);
@@ -549,6 +598,8 @@ fn stamp_of(path: &Path) -> Option<(SystemTime, u64)> {
 pub struct Manager {
     host: Arc<dyn Host>,
     chats: Mutex<HashMap<String, Arc<Mutex<Chat>>>>,
+    /// The chat on screen while the window has the focus. Locked after a chat.
+    watched: Mutex<Option<String>>,
     stop_timeout: Duration,
 }
 
@@ -561,6 +612,7 @@ impl Manager {
         Manager {
             host,
             chats: Mutex::default(),
+            watched: Mutex::default(),
             stop_timeout,
         }
     }
@@ -600,6 +652,7 @@ impl Manager {
     fn push(&self, c: &mut Chat, items: Vec<Item>) {
         self.save_mode(c);
         self.save_model(c);
+        self.tell_news(c);
         c.seq += 1;
         let items = items
             .into_iter()
@@ -614,6 +667,44 @@ impl Manager {
             meta: c.meta(),
             items,
         });
+    }
+
+    /// Tells the user what is new, unless they are looking at the chat.
+    fn tell_news(&self, c: &mut Chat) {
+        let watched = lock(&self.watched).as_ref() == Some(&c.id);
+        if watched {
+            c.unseen = None;
+        }
+        let news = c.news();
+        if news.is_some()
+            && news != c.told
+            && !watched
+            && let Some(chat) = self.active_chat(c)
+        {
+            self.host.notify(&chat);
+        }
+        c.told = news;
+    }
+
+    fn active_chat(&self, c: &Chat) -> Option<ActiveChat> {
+        let working = c.at_work().then_some(ChatState::Working);
+        Some(ActiveChat {
+            id: c.id.clone(),
+            state: c.news().or(working)?,
+            asks: c.pending.first().map(|p| p.asks),
+            title: self.title(c),
+            issue: c.issue.clone()?,
+        })
+    }
+
+    /// The index's title; before it has the chat, the first message.
+    fn title(&self, c: &Chat) -> Option<String> {
+        self.host.title(&c.id, &c.key).or_else(|| {
+            c.feed.items().iter().find_map(|i| match i {
+                Item::User { text, .. } => Some(text.chars().take(TITLE_MAX_CHARS).collect()),
+                _ => None,
+            })
+        })
     }
 
     /// The transcript's length now.
@@ -1167,9 +1258,18 @@ impl Manager {
             text("description"),
             process::rule_texts(&rules),
         );
+        let asks = match &item {
+            Item::Request { request, .. } => match request {
+                Request::Permission { .. } => Ask::Permission,
+                Request::Questions { .. } => Ask::Question,
+                Request::Plan { .. } => Ask::Plan,
+            },
+            _ => Ask::Permission,
+        };
         c.pending.push(Pending {
             request_id,
             item_id: item.id().to_string(),
+            asks,
             input,
             rules,
         });
@@ -1427,6 +1527,7 @@ impl Manager {
             c.queue.insert(0, QueuedMessage { id, text, held });
         }
         c.read = None;
+        c.unseen = None;
         c.end_turn(Phase::Idle);
         self.wait_for(&mut c, ending);
         self.settle(&mut c);
@@ -1448,7 +1549,10 @@ impl Manager {
         // Hidden before it leaves the map: `get` must not bring it back.
         self.host.hide(id)?;
         c.deleted = true;
-        let (_, ending) = c.drop_process();
+        let (closed, ending) = c.drop_process();
+        if c.unseen.take().is_some() {
+            self.push(&mut c, closed);
+        }
         // Gone from the map only once nothing of it runs: `shutdown` waits
         // for what the map holds.
         wait(ending);
@@ -1482,23 +1586,37 @@ impl Manager {
         chats.iter().filter(|c| lock(c).unfinished()).count()
     }
 
-    pub fn live_tasks(&self) -> Vec<LiveTask> {
-        let mut tasks: BTreeMap<String, LiveTask> = BTreeMap::new();
-        for chat in self.all() {
-            let c = lock(&chat);
-            let (true, Some(issue)) = (c.at_work(), &c.issue) else {
-                continue;
-            };
-            let state = c.state();
-            tasks
-                .entry(issue.key.clone())
-                .and_modify(|t| t.state = t.state.max(state))
-                .or_insert_with(|| LiveTask {
-                    issue: issue.clone(),
-                    state,
-                });
+    /// The most urgent first.
+    pub fn active(&self) -> Vec<ActiveChat> {
+        let mut active: Vec<_> = self
+            .all()
+            .iter()
+            .filter_map(|c| self.active_chat(&lock(c)))
+            .collect();
+        active.sort_by(|a, b| {
+            let by = |c: &ActiveChat| (c.issue.key.clone(), c.id.clone());
+            b.state.cmp(&a.state).then_with(|| by(a).cmp(&by(b)))
+        });
+        active
+    }
+
+    /// The chat on screen while the window has the focus, if any: the user
+    /// sees by themselves what happens in it.
+    pub fn watch(&self, id: Option<&str>) {
+        *lock(&self.watched) = id.map(String::from);
+        let chat = id.and_then(|id| lock(&self.chats).get(id).cloned());
+        if let Some(chat) = chat {
+            let mut c = lock(&chat);
+            if c.unseen.is_some() {
+                self.push(&mut c, Vec::new());
+            }
         }
-        tasks.into_values().collect()
+    }
+
+    /// The task of a chat used since the start.
+    pub fn issue_of(&self, id: &str) -> Option<Issue> {
+        let chat = lock(&self.chats).get(id).cloned()?;
+        lock(&chat).issue.clone()
     }
 
     /// Interrupts what is running, waits up to `grace`, ends every process.
@@ -1549,6 +1667,7 @@ mod tests {
         modes: Mutex<HashMap<String, SavedMode>>,
         models: Mutex<HashMap<String, SavedModel>>,
         limits: Mutex<Vec<Limits>>,
+        told: Mutex<Vec<ActiveChat>>,
         /// `hide` fails.
         stuck: std::sync::atomic::AtomicBool,
     }
@@ -1598,6 +1717,12 @@ mod tests {
         fn emit(&self, u: &ChatUpdate) {
             let _ = lock(&self.updates).send(u.clone());
         }
+        fn title(&self, _id: &str, _key: &str) -> Option<String> {
+            None
+        }
+        fn notify(&self, chat: &ActiveChat) {
+            lock(&self.told).push(chat.clone());
+        }
     }
 
     struct Fx {
@@ -1637,6 +1762,7 @@ ask() { printf '{"type":"control_request","request_id":"%s","request":{"subtype"
             modes: Mutex::default(),
             models: Mutex::default(),
             limits: Mutex::default(),
+            told: Mutex::default(),
             stuck: Default::default(),
         });
         let m = Arc::new(Manager::with_stop_timeout(host.clone(), stop_timeout));
@@ -2668,10 +2794,10 @@ echo '{"type":"result","subtype":"error_max_turns","is_error":true}'; read -r l"
         f.m.send(&b, &issue("K-1"), "b").unwrap();
         assert_eq!(f.m.busy(), 2);
         assert_eq!(f.m.pids().len(), 2);
-        let live = f.m.live_tasks();
-        assert_eq!(live.len(), 1);
+        let active = f.m.active();
+        assert_eq!(active.len(), 2);
         assert_eq!(
-            (live[0].issue.key.as_str(), live[0].state),
+            (active[0].issue.key.as_str(), active[0].state),
             ("K-1", ChatState::Working)
         );
         let pids = f.m.pids();
@@ -2937,7 +3063,7 @@ read -r a; printf '%s\n' "$a" >> "$OUT/answer"; read -r a; printf '%s\n' "$a" >>
         }
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(f.snap(&id).meta.state, ChatState::NeedsYou);
-        assert_eq!((f.m.busy(), f.m.live_tasks().len()), (1, 1));
+        assert_eq!((f.m.busy(), f.m.active().len()), (1, 1));
         f.m.answer(&id, "perm:t1", Answer::Allow).unwrap();
         f.m.answer(&id, "perm:t2", Answer::Allow).unwrap();
         assert_eq!(f.snap(&id).meta.state, ChatState::Finished);
@@ -3161,5 +3287,130 @@ printf '%s\n' '{"type":"stream_event","event":{"type":"message_start"}}'; sleep 
         }
         assert!(f.snap(&id).items.is_empty());
         f.send(&id, "/clearly not").unwrap();
+    }
+
+    /// What the user was told: states and what is asked.
+    fn told(f: &Fx) -> Vec<(ChatState, Option<Ask>)> {
+        lock(&f.host.told)
+            .iter()
+            .map(|c| (c.state, c.asks))
+            .collect()
+    }
+
+    fn active(f: &Fx) -> Vec<(String, ChatState)> {
+        let active = f.m.active().into_iter();
+        active.map(|c| (c.id, c.state)).collect()
+    }
+
+    const ASKS: &str = r#"read -r l; rec "$l"; ask r1 Bash t1 '{"command":"ls"}'; read -r l; ask r2 AskUserQuestion t2 '{"questions":[]}'; read -r l; ask r3 ExitPlanMode t3 '{"plan":"p"}'; read -r l; ok; read -r l"#;
+
+    #[test]
+    fn tells_once_what_claude_waits_for() {
+        let f = fx(ASKS);
+        let id = f.chat();
+        f.send(&id, "Name me").unwrap();
+        let mut want = Vec::new();
+        for ask in [Ask::Permission, Ask::Question, Ask::Plan] {
+            let u = f.until(ChatState::NeedsYou);
+            assert_eq!(u.meta.asks, Some(ask));
+            want.push((ChatState::NeedsYou, Some(ask)));
+            assert_eq!(told(&f), want);
+            let answer = match ask {
+                Ask::Permission => Answer::Allow,
+                Ask::Question => Answer::Answers {
+                    answers: BTreeMap::new(),
+                },
+                Ask::Plan => Answer::Approve,
+            };
+            f.m.answer(&id, &f.open_request(&id), answer).unwrap();
+        }
+        let u = f.until(ChatState::Finished);
+        assert!(u.meta.unseen && u.meta.asks.is_none());
+        want.push((ChatState::Finished, None));
+        assert_eq!(told(&f), want);
+        assert_eq!(lock(&f.host.told)[0].title.as_deref(), Some("Name me"));
+    }
+
+    #[test]
+    fn a_finished_chat_is_active_until_it_is_looked_at() {
+        let f = fx(LOOP_OK);
+        let id = f.chat();
+        f.send(&id, "a").unwrap();
+        f.until(ChatState::Finished);
+        assert_eq!(active(&f), [(id.clone(), ChatState::Finished)]);
+        f.m.watch(Some(&id));
+        assert!(!f.until(ChatState::Finished).meta.unseen);
+        assert_eq!(active(&f), []);
+        // Still on screen.
+        f.send(&id, "b").unwrap();
+        assert!(!f.until(ChatState::Finished).meta.unseen);
+        assert_eq!(told(&f).len(), 1);
+        f.m.watch(None);
+        f.send(&id, "c").unwrap();
+        assert!(f.until(ChatState::Finished).meta.unseen);
+        assert_eq!(told(&f).len(), 2);
+    }
+
+    #[test]
+    fn a_stop_by_the_user_is_no_news() {
+        let f = fx(r#"read -r l; rec "$l"; echo x > "$OUT/on"; read -r l; stopped; read -r l"#);
+        let id = f.chat();
+        f.send(&id, "a").unwrap();
+        f.lines_of("on", 1);
+        f.m.stop(&id).unwrap();
+        assert!(!f.until(ChatState::Finished).meta.unseen);
+        assert_eq!((told(&f), active(&f)), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_finished_chat_whose_process_ends_is_still_news() {
+        let f = fx(r#"read -r l; rec "$l"; ok"#);
+        let id = f.chat();
+        f.send(&id, "a").unwrap();
+        assert!(f.until(ChatState::NotRunning).meta.unseen);
+        assert_eq!(active(&f), [(id, ChatState::Finished)]);
+        assert_eq!(told(&f), [(ChatState::Finished, None)]);
+    }
+
+    #[test]
+    fn a_dead_process_is_news() {
+        let f = fx(r#"read -r l; rec "$l"; exit 1"#);
+        let id = f.chat();
+        f.send(&id, "a").unwrap();
+        assert!(f.until(ChatState::Failed).meta.unseen);
+        assert_eq!(told(&f), [(ChatState::Failed, None)]);
+        assert_eq!(f.m.issue_of(&id).unwrap().key, "K-1");
+    }
+
+    #[test]
+    fn a_turn_a_waiting_message_follows_is_no_news() {
+        let f = fx(QUEUE);
+        let id = f.chat();
+        f.send(&id, "one").unwrap();
+        f.send(&id, "end").unwrap();
+        assert!(!f.until(ChatState::Finished).meta.unseen);
+        f.until(ChatState::Working);
+        assert!(f.until(ChatState::Finished).meta.unseen);
+        assert_eq!(told(&f), [(ChatState::Finished, None)]);
+    }
+
+    #[test]
+    fn active_chats_start_with_the_most_urgent() {
+        let f = fx(
+            r#"read -r l; rec "$l"; case "$l" in *ask*) ask r1 Bash t1 '{}';; *end*) ok;; *die*) exit 1;; esac; read -r l"#,
+        );
+        for (text, state) in [
+            ("end", ChatState::Finished),
+            ("work", ChatState::Working),
+            ("ask", ChatState::NeedsYou),
+            ("die", ChatState::Failed),
+        ] {
+            let id = f.chat();
+            f.send(&id, text).unwrap();
+            f.eventually(text, || f.snap(&id).meta.state == state);
+        }
+        let states: Vec<_> = active(&f).into_iter().map(|c| c.1).collect();
+        use ChatState::*;
+        assert_eq!(states, [NeedsYou, Failed, Finished, Working]);
     }
 }

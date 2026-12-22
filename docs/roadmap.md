@@ -200,13 +200,15 @@ It is always clear which task needs attention.
 └────────────────────────────┘
 ```
 
-- [ ] Several chats run in parallel, in one task and across tasks
-- [ ] Chat states: working, needs you (permission, question, plan), finished,
-      failed
-- [ ] The state is shown on the board card, in the Chats tab and in the chat
-- [ ] macOS notifications for "needs you" and "finished"; a click opens the chat
-- [ ] Quick switching between active chats
-- [ ] An app update does not restart jirmux while an agent works
+- [x] Several chats run in parallel, in one task and across tasks
+- [x] Chat states: working, needs you (permission, question, plan), finished,
+      failed. Finished and failed stay on the board until the chat is opened
+- [x] The state is shown on the board card, in the Chats tab and in the chat
+- [x] macOS notifications for "needs you", "finished" and "failed"; a click opens
+      the chat. Known gaps: while jirmux is the front app macOS shows no banner
+      (the card and the switcher tell it); a click after jirmux has quit is lost
+- [x] Quick switching between active chats: `Chats ▾` in every header, Cmd+J
+- [x] An app update does not restart jirmux while an agent works: it asks first
 - [ ] Idle `claude` processes are stopped and started again on the next message
 
 Done when: two tasks can be developed side by side without checking each one by

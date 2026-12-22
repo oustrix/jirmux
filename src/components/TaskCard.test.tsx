@@ -71,6 +71,23 @@ describe("TaskCard kind", () => {
   });
 });
 
+it("shows what the most urgent chat does instead of the count", () => {
+  const { container } = render(
+    <TaskCard
+      issue={issue}
+      count={2}
+      latest={null}
+      chatState="needs_you"
+      asks="permission"
+      onSelect={vi.fn()}
+    />,
+  );
+  expect(container.querySelector(".card-chat.needs_you")?.textContent).toBe(
+    "needs you: permission",
+  );
+  expect(container.querySelector(".badge")).toBeNull();
+});
+
 it("counts chats", () => {
   const badge = (count: number) =>
     render(

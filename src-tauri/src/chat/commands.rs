@@ -5,11 +5,12 @@ use super::agents::{self, Elsewhere};
 use super::context::{self, ChatContext, ContextInput, TaskRepo};
 use super::feed::ActionOutput;
 use super::manager::{
-    Answer, ChatError, ChatSnapshot, ChatState, ChatSummary, ChatUpdate, Host, Known, Launch,
-    LiveTask, Manager,
+    ActiveChat, Answer, ChatError, ChatSnapshot, ChatState, ChatSummary, ChatUpdate, Host, Known,
+    Launch, Manager,
 };
 use super::model::{ModelChoice, ModelStore, SavedModel};
 use super::modes::{ModeStore, SavedMode};
+use super::notify;
 use crate::analysis;
 use crate::commands::{
     AppState, CmdError, Shared, blocking, checked_plan, refresh_index, repo_from_path,
@@ -152,6 +153,16 @@ impl Host for AppHost {
             let _ = app.emit("chat-update", update);
         }
     }
+
+    fn title(&self, id: &str, key: &str) -> Option<String> {
+        sessions::chat_title(&self.state.find_chat(id)?, key)
+    }
+
+    fn notify(&self, chat: &ActiveChat) {
+        if let Some(app) = self.app.get() {
+            notify::show(app, chat);
+        }
+    }
 }
 
 /// Whether quitting has to be confirmed first.
@@ -179,6 +190,8 @@ impl Chats {
     }
 
     pub fn set_app(&self, app: AppHandle) {
+        let manager = self.manager.clone();
+        notify::on_click(&app, move |id| manager.issue_of(id));
         let _ = self.app.set(app);
     }
 
@@ -499,9 +512,20 @@ pub async fn create_worktree(
 }
 
 #[tauri::command]
-pub async fn live_chat_tasks(chats: SharedChats<'_>) -> Result<Vec<LiveTask>, CmdError> {
+pub async fn active_chats(chats: SharedChats<'_>) -> Result<Vec<ActiveChat>, CmdError> {
     let m = chats.manager.clone();
-    blocking(move || Ok(m.live_tasks())).await
+    blocking(move || Ok(m.active())).await
+}
+
+/// `id`: the chat on screen while the window has the focus.
+#[tauri::command]
+pub async fn watch_chat(chats: SharedChats<'_>, id: Option<String>) -> Result<(), CmdError> {
+    let m = chats.manager.clone();
+    blocking(move || {
+        m.watch(id.as_deref());
+        Ok(())
+    })
+    .await
 }
 
 /// How many chats a quit would interrupt, or lose messages of.

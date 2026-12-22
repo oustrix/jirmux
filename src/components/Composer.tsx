@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
-import type { ChatMeta } from "../api";
+import type { ChatMeta, ClaudeInfo, ModelChoice } from "../api";
 import { useKept } from "../useKept";
+import ModelMenu from "./ModelMenu";
 
 const MODES = [
   ["auto", "Auto"],
@@ -19,6 +20,9 @@ interface Props {
   onSend: (text: string) => Promise<boolean>;
   onStop: () => void;
   onMode: (mode: string) => void;
+  info: ClaudeInfo | null;
+  infoError: string | null;
+  onModel: (choice: Partial<ModelChoice>) => void;
 }
 
 export default function Composer({
@@ -29,6 +33,9 @@ export default function Composer({
   onSend,
   onStop,
   onMode,
+  info,
+  infoError,
+  onModel,
 }: Props) {
   const [text, setText] = useKept(`draft/${chatId}`, "");
   const [sending, setSending] = useState(false);
@@ -75,7 +82,15 @@ export default function Composer({
             </option>
           ))}
         </select>
-        {meta.pending_mode && <span className="muted">after this turn</span>}
+        <ModelMenu
+          current={meta.model}
+          info={info}
+          error={infoError}
+          onPick={onModel}
+        />
+        {(meta.pending_mode || meta.model_pending) && (
+          <span className="muted">after this turn</span>
+        )}
         <span className="grow" />
         {busy && (
           <button type="button" onClick={onStop}>

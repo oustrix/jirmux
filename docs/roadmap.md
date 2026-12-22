@@ -262,6 +262,12 @@ updates.
 - `interrupt` stops a running command at once; the turn ends with
   `error_during_execution`, and the same process takes the next message.
 - `set_permission_mode` works between turns (`acceptEdits` and `auto` tried).
+- `set_model` and `apply_flag_settings {effortLevel}` switch the model and the
+  effort between turns and write no settings file. `set_model` is answered late:
+  `get_settings` sent right after it still tells the old model (2.1.355).
+- `get_context_usage` tells the context, during a turn only at its end;
+  `rate_limit_event` brings the 5h and 7d limits with every turn. `initialize`,
+  `get_settings` and `get_usage` are answered without a message.
 - `AskUserQuestion` and `ExitPlanMode` arrive as permission requests
   (`can_use_tool`). Answers to questions go into `updatedInput.answers`.
 - Comments on a plan must be worded as the user's words. A bare text in the

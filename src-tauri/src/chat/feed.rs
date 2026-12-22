@@ -161,8 +161,20 @@ pub struct Modes {
     pub before_plan: Option<(String, u64)>,
 }
 
+/// Claude's last answer: what gave it and what the context held then.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reply {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// `None` when not known, as after compaction.
+    pub tokens: Option<u64>,
+    /// Where its record ends in the transcript, in bytes.
+    pub at: u64,
+}
+
 pub struct Feed {
     pub modes: Modes,
+    pub reply: Reply,
     /// Paths inside it are shown relative.
     base: PathBuf,
     items: Vec<Item>,
@@ -254,6 +266,7 @@ impl Feed {
     pub fn new(base: &Path) -> Self {
         Feed {
             modes: Modes::default(),
+            reply: Reply::default(),
             base: base.to_path_buf(),
             items: Vec::new(),
             index: HashMap::new(),
@@ -283,6 +296,9 @@ impl Feed {
                     if mode != "plan" {
                         self.modes.before_plan = Some((mode.into(), done));
                     }
+                }
+                if str_of(&v, "type") == Some("assistant") && !flag(&v, "isSidechain") {
+                    self.reply.at = done;
                 }
                 self.apply(&v, now);
             }
@@ -344,6 +360,7 @@ impl Feed {
                 .into_iter()
                 .collect(),
             Some("system") if str_of(v, "subtype") == Some("compact_boundary") => {
+                self.reply.tokens = None;
                 vec![self.notice(v, "Conversation compacted")]
             }
             _ => Vec::new(),
@@ -443,7 +460,30 @@ impl Feed {
         Some(self.put(item))
     }
 
+    fn note_reply(&mut self, v: &Value) {
+        let made = v.pointer("/message/model").and_then(Value::as_str);
+        // Claude Code writes some answers itself.
+        let Some(made) = made.filter(|m| *m != "<synthetic>") else {
+            return;
+        };
+        self.reply.model = Some(str_of(v, "requestedModel").unwrap_or(made).into());
+        // The stream does not tell it.
+        if let Some(e) = str_of(v, "effort") {
+            self.reply.effort = Some(e.into());
+        }
+        if let Some(usage) = v.pointer("/message/usage") {
+            let kinds = [
+                "input_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+            ];
+            let count = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
+            self.reply.tokens = Some(kinds.into_iter().map(count).sum());
+        }
+    }
+
     fn assistant(&mut self, v: &Value) -> Vec<Item> {
+        self.note_reply(v);
         let (Some(msg), Some(blocks)) = (
             v.pointer("/message/id").and_then(Value::as_str),
             v.pointer("/message/content").and_then(Value::as_array),
@@ -620,6 +660,34 @@ mod tests {
             f.apply(r, Instant::now());
         }
         f
+    }
+
+    #[test]
+    fn remembers_what_answered_and_the_context() {
+        let reply = |model: &str, sidechain: bool, usage: Value| {
+            json!({"type":"assistant","isSidechain":sidechain,"requestedModel":model,"effort":"high",
+                "message":{"id":"m","model":"x","content":[],"usage":usage}})
+        };
+        let usage = json!({"input_tokens":2,"cache_creation_input_tokens":30,
+            "cache_read_input_tokens":400,"output_tokens":5000});
+        let mut f = run(&[
+            reply("opus", false, usage.clone()),
+            reply("haiku", true, json!({"input_tokens":9})),
+            json!({"type":"assistant","message":{"id":"s","model":"<synthetic>","content":[],
+                "usage":{"input_tokens":0}}}),
+        ]);
+        assert_eq!(f.reply.model.as_deref(), Some("opus"));
+        assert_eq!(f.reply.effort.as_deref(), Some("high"));
+        assert_eq!(f.reply.tokens, Some(432));
+        f.apply(
+            &json!({"type":"system","subtype":"compact_boundary","uuid":"c"}),
+            Instant::now(),
+        );
+        assert_eq!(f.reply.tokens, None);
+        let line = format!("{}\n", reply("opus", false, usage));
+        let mut f = feed();
+        assert_eq!(f.read(line.as_bytes(), 0), line.len() as u64);
+        assert_eq!(f.reply.at, line.len() as u64);
     }
 
     fn user(id: &str, content: Value) -> Value {

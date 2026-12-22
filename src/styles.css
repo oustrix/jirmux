@@ -1590,8 +1590,134 @@ button {
 .composer-bar .muted {
   font-size: 12px;
 }
-.composer-bar .grow {
+.composer-bar .grow,
+.chat-status .grow {
   flex: 1;
+}
+.model-menu {
+  position: relative;
+  font-size: 12px;
+}
+.tab-content .model-menu button {
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  padding: 2px 5px;
+  font-size: 12px;
+}
+.tab-content button.model-button {
+  color: var(--muted);
+  white-space: nowrap;
+}
+.tab-content .model-menu button:hover,
+.tab-content button.model-button[aria-expanded="true"] {
+  background: var(--col);
+}
+.model-pop {
+  position: absolute;
+  z-index: 5;
+  bottom: calc(100% + 8px);
+  left: 0;
+  width: 330px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+  box-shadow: 0 8px 28px #0003;
+}
+.model-pop p {
+  margin: 6px 8px;
+}
+.model-list {
+  max-height: 300px;
+  overflow-y: auto;
+}
+.tab-content .model-list button {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  width: 100%;
+  padding: 5px 8px 5px 24px;
+  font-size: 13px;
+  text-align: left;
+}
+.tab-content .model-list button[aria-pressed="true"]::before {
+  content: "✓";
+  width: 12px;
+  margin-left: -20px;
+  margin-right: -4px;
+  color: var(--accent);
+}
+.model-list span {
+  white-space: nowrap;
+}
+.model-list small {
+  margin-left: auto;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.model-pop fieldset {
+  display: flex;
+  gap: 4px;
+  margin: 6px 0 0;
+  padding: 6px 8px 2px;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+.model-pop legend {
+  float: left;
+  width: 100%;
+  padding: 0 0 4px;
+  color: var(--muted);
+}
+.tab-content .model-pop fieldset button {
+  flex: 1;
+}
+.tab-content .model-pop fieldset button[aria-pressed="true"] {
+  background: var(--accent);
+  color: #fff;
+}
+
+/* Under the composer: the context and the limits */
+.chat-status {
+  flex: none;
+  max-width: 900px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 16px;
+  margin: -6px 20px 10px;
+  padding: 0 10px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.chat-status .ok {
+  color: var(--ok);
+}
+.chat-status .warn {
+  color: var(--warn);
+}
+.chat-status .bad {
+  color: var(--err);
+}
+.meter {
+  display: inline-block;
+  width: 36px;
+  height: 4px;
+  margin: 0 6px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--border);
+  vertical-align: middle;
+}
+.meter i {
+  display: block;
+  height: 100%;
+  background: currentColor;
 }
 
 /* Tasks with a live chat that are not on the board */

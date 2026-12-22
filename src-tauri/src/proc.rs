@@ -1,6 +1,6 @@
 //! Child processes: output with a timeout, whole groups killed.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -16,13 +16,31 @@ pub fn last_line(output: &[u8]) -> Option<String> {
 
 /// Runs `cmd` (`name` in messages) without input and returns its output; kills
 /// it after `timeout`. Output is read on threads so a full pipe never stalls it.
-pub fn output(mut cmd: Command, name: &str, timeout: Option<Duration>) -> Result<Output, String> {
+pub fn output(cmd: Command, name: &str, timeout: Option<Duration>) -> Result<Output, String> {
+    output_of(cmd, name, timeout, Vec::new())
+}
+
+/// The same for a command that reads `input`.
+pub fn output_of(
+    mut cmd: Command,
+    name: &str,
+    timeout: Option<Duration>,
+    input: Vec<u8>,
+) -> Result<Output, String> {
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(if input.is_empty() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Could not run {name}: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // Apart: a command that does not read would block this one.
+        std::thread::spawn(move || stdin.write_all(&input));
+    }
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
     let status = match timeout {

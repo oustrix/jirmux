@@ -1,4 +1,10 @@
-import type { ChatItem, ChatSnapshot, ChatUpdate, Issue } from "./api";
+import type {
+  ChatItem,
+  ChatMeta,
+  ChatSnapshot,
+  ChatUpdate,
+  Issue,
+} from "./api";
 
 export const issue: Issue = {
   key: "A-1",
@@ -32,10 +38,21 @@ export const action = (
   ...over,
 });
 
+const meta = (over: Partial<ChatMeta> = {}): ChatMeta => ({
+  state: "finished",
+  mode: "auto",
+  pending_mode: null,
+  model: { model: null, effort: null },
+  model_pending: false,
+  context: null,
+  error: null,
+  ...over,
+});
+
 export const snapshot = (over: Partial<ChatSnapshot> = {}): ChatSnapshot => ({
   id: "c1",
   seq: 1,
-  meta: { state: "finished", mode: "auto", pending_mode: null, error: null },
+  meta: meta(),
   items: [],
   from: 0,
   writable: true,
@@ -46,16 +63,10 @@ export const update = (
   seq: number,
   /** With their places in the feed. */
   items: [number, ChatItem][],
-  meta: Partial<ChatUpdate["meta"]> = {},
+  over: Partial<ChatMeta> = {},
 ): ChatUpdate => ({
   id: "c1",
   seq,
-  meta: {
-    state: "working",
-    mode: "auto",
-    pending_mode: null,
-    error: null,
-    ...meta,
-  },
+  meta: meta({ state: "working", ...over }),
   items: items.map(([at, item]) => ({ at, item })),
 });

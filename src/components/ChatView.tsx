@@ -8,12 +8,15 @@ import {
   retryChat,
   sendChatMessage,
   setChatMode,
+  setChatModel,
   stopChat,
 } from "../api";
 import { toApiError } from "../errors";
 import { hhmm } from "../time";
 import { useChat } from "../useChat";
+import { useClaudeInfo } from "../useClaudeInfo";
 import ChatFeed from "./ChatFeed";
+import ChatStatus from "./ChatStatus";
 import Composer from "./Composer";
 import ErrorBanner from "./ErrorBanner";
 
@@ -57,6 +60,7 @@ interface Props {
 /** An open chat. Mounted per chat: the parent gives it `key={id}`. */
 export default function ChatView({ id, issue, title, ...props }: Props) {
   const { chat, error, reload, showEarlier } = useChat(id);
+  const claude = useClaudeInfo();
   const [failure, setFailure] = useState<string | null>(null);
   // Just opened in Rex from here.
   const [launched, setLaunched] = useState(false);
@@ -250,7 +254,11 @@ export default function ChatView({ id, issue, title, ...props }: Props) {
         }}
         onStop={() => void run(() => stopChat(id))}
         onMode={(mode) => void run(() => setChatMode(id, mode))}
+        info={claude.info}
+        infoError={claude.error}
+        onModel={(choice) => void run(() => setChatModel(id, choice))}
       />
+      <ChatStatus context={meta.context} limits={claude.info?.limits} />
     </div>
   );
 }

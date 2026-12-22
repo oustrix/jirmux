@@ -1,6 +1,6 @@
 [package]
 name = "jirmux"
-version = "0.5.5"
+version = "0.6.0"
 description = "jirmux: a kanban of sprint tasks with Claude Code sessions"
 authors = ["oustrix"]
 edition = "2024"

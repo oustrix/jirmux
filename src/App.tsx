@@ -9,6 +9,7 @@ import {
   busyChats,
   getBoard,
   type Issue,
+  onOpenSettings,
   onQuitRequested,
   type Planning,
   quitApp,
@@ -27,7 +28,6 @@ import { useAnalysisStates } from "./useAnalysisStates";
 import { useLiveTasks } from "./useLiveTasks";
 import { usePoll } from "./usePoll";
 import { useSessionSummaries } from "./useSessionSummaries";
-import { useSettingsShortcut } from "./useSettingsShortcut";
 import { useTauriEvent } from "./useTauriEvent";
 import { useUpdater } from "./useUpdater";
 import "./styles.css";
@@ -131,7 +131,7 @@ export default function App() {
   const summaries = useSessionSummaries(keys);
   const analyses = useAnalysisStates(keys);
   const onboarding = !data && error !== null && notConfigured(error);
-  useSettingsShortcut(() => {
+  useTauriEvent<void>(onOpenSettings, () => {
     if (!onboarding) openSettings();
   });
 

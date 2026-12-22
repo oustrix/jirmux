@@ -193,6 +193,10 @@ export const setAgentEnv = (agentEnv: EnvVar[]) =>
 export const setStatusOrder = (statusOrder: string[]) =>
   call<void>("set_status_order", { statusOrder });
 
+/** "Settings…" (Cmd+,) was chosen in the app menu. */
+export const onOpenSettings = (cb: () => void): Promise<UnlistenFn> =>
+  listen("open-settings", () => cb());
+
 export const onSessionsChanged = (cb: () => void): Promise<UnlistenFn> =>
   listen("sessions-changed", () => cb());
 

@@ -1,4 +1,4 @@
-import { Fragment } from "react";
+import { Fragment, useState } from "react";
 import type {
   AnalysisSummary,
   Board as BoardData,
@@ -7,10 +7,14 @@ import type {
   SessionSummary,
 } from "../api";
 import { toColumns } from "../board";
+import { readList, writeList } from "../storedList";
 import { groupByKind, KIND_LABELS } from "../taskKind";
 import type { useUpdater } from "../useUpdater";
 import TaskCard from "./TaskCard";
 import TopBar, { type View } from "./TopBar";
+
+// Names of the statuses whose columns are collapsed.
+const COLLAPSED_KEY = "jirmux.collapsedStatuses";
 
 interface Props {
   board: BoardData;
@@ -27,6 +31,14 @@ interface Props {
 
 export default function Board(p: Props) {
   const columns = toColumns(p.board.issues, p.board.status_order);
+  const [collapsed, setCollapsed] = useState(() => readList(COLLAPSED_KEY));
+  const toggle = (status: string) => {
+    const next = collapsed.includes(status)
+      ? collapsed.filter((s) => s !== status)
+      : [...collapsed, status];
+    setCollapsed(next);
+    writeList(COLLAPSED_KEY, next);
+  };
   return (
     <div className="board-root">
       <TopBar
@@ -56,41 +68,58 @@ export default function Board(p: Props) {
       <div className="columns">
         {columns.map((c) => {
           const groups = groupByKind(c.issues);
+          const open = !collapsed.includes(c.status);
           return (
             <section className="column" key={c.status}>
               <h2>
-                {c.status} <span className="count">{c.issues.length}</span>
-                <span className="kind-counts">
-                  {groups.map((g) => (
-                    <span
-                      key={g.kind}
-                      className={`kind-count kind-${g.kind}`}
-                      title={KIND_LABELS[g.kind]}
-                    >
-                      {g.issues.length}
-                    </span>
-                  ))}
-                </span>
-              </h2>
-              <div className="cards">
-                {groups.map((g) => (
-                  <Fragment key={g.kind}>
-                    <h3 className={`kind-heading kind-${g.kind}`}>
-                      {KIND_LABELS[g.kind]}
-                    </h3>
-                    {g.issues.map((i) => (
-                      <TaskCard
-                        key={i.key}
-                        issue={i}
-                        count={p.summaries[i.key]?.count ?? 0}
-                        latest={p.summaries[i.key]?.latest ?? null}
-                        analysis={p.analyses[i.key]}
-                        onSelect={p.onSelect}
-                      />
+                <button
+                  type="button"
+                  className="column-toggle"
+                  aria-expanded={open}
+                  onClick={() => toggle(c.status)}
+                >
+                  <svg
+                    className="chevron"
+                    viewBox="0 0 10 10"
+                    aria-hidden="true"
+                  >
+                    <path d="M2 3.5 5 6.5 8 3.5" />
+                  </svg>
+                  {c.status} <span className="count">{c.issues.length}</span>
+                  <span className="kind-counts">
+                    {groups.map((g) => (
+                      <span
+                        key={g.kind}
+                        className={`kind-count kind-${g.kind}`}
+                        title={KIND_LABELS[g.kind]}
+                      >
+                        {g.issues.length}
+                      </span>
                     ))}
-                  </Fragment>
-                ))}
-              </div>
+                  </span>
+                </button>
+              </h2>
+              {open && (
+                <div className="cards">
+                  {groups.map((g) => (
+                    <Fragment key={g.kind}>
+                      <h3 className={`kind-heading kind-${g.kind}`}>
+                        {KIND_LABELS[g.kind]}
+                      </h3>
+                      {g.issues.map((i) => (
+                        <TaskCard
+                          key={i.key}
+                          issue={i}
+                          count={p.summaries[i.key]?.count ?? 0}
+                          latest={p.summaries[i.key]?.latest ?? null}
+                          analysis={p.analyses[i.key]}
+                          onSelect={p.onSelect}
+                        />
+                      ))}
+                    </Fragment>
+                  ))}
+                </div>
+              )}
             </section>
           );
         })}

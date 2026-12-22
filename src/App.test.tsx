@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const menu = vi.hoisted(() => ({ openSettings: () => {} }));
 const api = vi.hoisted(() => ({
   getBoard: vi.fn(),
   connectJira: vi.fn(),
@@ -16,6 +17,10 @@ const api = vi.hoisted(() => ({
   quitApp: vi.fn(),
   onChatUpdate: vi.fn(),
   onQuitRequested: vi.fn(),
+  onOpenSettings: async (cb: () => void) => {
+    menu.openSettings = cb;
+    return () => {};
+  },
 }));
 const restart = vi.hoisted(() => vi.fn());
 vi.mock("./api", () => api);
@@ -161,7 +166,8 @@ const notConfigured = { code: "not_configured", message: "not configured" };
 /** The text of the page on screen. */
 const onScreen = () =>
   document.querySelector(".page:not([inert])")?.textContent ?? "";
-const cmdComma = () => fireEvent.keyDown(window, { key: ",", metaKey: true });
+/** "Settings…" chosen in the app menu, by a click or Cmd+,. */
+const chooseSettings = () => act(() => menu.openSettings());
 
 // Braces matter: a function returned from beforeEach runs as its teardown.
 beforeEach(() => {
@@ -302,7 +308,7 @@ describe("App", () => {
 
       it("settings drop it", async () => {
         await closing();
-        cmdComma();
+        chooseSettings();
         fireEvent.click(await screen.findByText("Close unchanged"));
         expect(onScreen()).toContain("board");
         expect(screen.queryByText("Back")).toBeNull();
@@ -312,7 +318,7 @@ describe("App", () => {
     it("a task stays open over settings", async () => {
       await start();
       fireEvent.click(screen.getByText("Open from board"));
-      cmdComma();
+      chooseSettings();
       fireEvent.click(await screen.findByText("Close unchanged"));
       expect(onScreen()).toBe("Back");
     });
@@ -334,20 +340,20 @@ describe("App", () => {
     });
   });
 
-  it("Cmd+, opens settings when the board is loaded", async () => {
+  it("the Settings menu item opens settings when the board is loaded", async () => {
     api.getBoard.mockResolvedValue(board);
     render(<App />);
     await screen.findByText("board");
-    cmdComma();
+    chooseSettings();
     expect(await screen.findByText("Settings screen")).toBeTruthy();
   });
 
-  it("Cmd+, does nothing during onboarding", async () => {
+  it("the Settings menu item does nothing during onboarding", async () => {
     api.getBoard.mockRejectedValueOnce(notConfigured);
     api.getBoard.mockResolvedValue(board);
     render(<App />);
     await screen.findByText("Connect to Jira");
-    cmdComma();
+    chooseSettings();
     expect(screen.queryByText("Settings screen")).toBeNull();
     expect(screen.getByText("Connect to Jira")).toBeTruthy();
   });
@@ -356,7 +362,7 @@ describe("App", () => {
     api.getBoard.mockResolvedValue(board);
     render(<App />);
     await screen.findByText("board");
-    cmdComma();
+    chooseSettings();
     const before = api.getBoard.mock.calls.length;
     fireEvent.click(await screen.findByText("Close unchanged"));
     await screen.findByText("board");
@@ -367,7 +373,7 @@ describe("App", () => {
     api.getBoard.mockResolvedValue(board);
     render(<App />);
     await screen.findByText("board");
-    cmdComma();
+    chooseSettings();
     const before = api.getBoard.mock.calls.length;
     fireEvent.click(await screen.findByText("Close"));
     await waitFor(() =>
@@ -416,7 +422,7 @@ describe("App", () => {
       api.getBoard.mockResolvedValue(board);
       render(<App />);
       await screen.findByText("board");
-      cmdComma();
+      chooseSettings();
       fireEvent.click(await screen.findByText("Apply Jira"));
       fireEvent.click(screen.getByText("Close unchanged"));
       await screen.findByText("board");
@@ -439,7 +445,7 @@ describe("App", () => {
       api.getBoard.mockResolvedValue(board);
       render(<App />);
       fireEvent.click(await screen.findByText("To planning"));
-      cmdComma();
+      chooseSettings();
       fireEvent.click(await screen.findByText("Apply Jira"));
       fireEvent.click(screen.getByText("Close unchanged"));
       await screen.findByText("planning");
@@ -452,7 +458,7 @@ describe("App", () => {
       api.getBoard.mockResolvedValue(board);
       render(<App />);
       fireEvent.click(await screen.findByText("To planning"));
-      cmdComma();
+      chooseSettings();
       fireEvent.click(await screen.findByText("Apply Jira"));
       fireEvent.click(screen.getByText("Close unchanged"));
       await screen.findByText("planning");
@@ -468,7 +474,7 @@ describe("App", () => {
       expect(onScreen()).toContain("Jira settings not saved: HTTP 500");
       expect(api.getBoard.mock.calls.length).toBe(before);
       // Settings show the failure themselves; the board drops it.
-      cmdComma();
+      chooseSettings();
       fireEvent.click(await screen.findByText("Close unchanged"));
       await screen.findByText("board");
       expect(screen.queryByText(/Jira settings not saved/)).toBeNull();
@@ -479,7 +485,7 @@ describe("App", () => {
       api.getBoard.mockResolvedValue(board);
       render(<App />);
       await screen.findByText("board");
-      cmdComma();
+      chooseSettings();
       const before = api.getBoard.mock.calls.length;
       await act(async () => {
         fireEvent.click(await screen.findByText("Apply Jira"));
@@ -492,7 +498,7 @@ describe("App", () => {
     const reopen = async () => {
       fireEvent.click(screen.getByText("Close unchanged"));
       await screen.findByText("board");
-      cmdComma();
+      chooseSettings();
       await screen.findByText("Settings screen");
     };
 
@@ -509,7 +515,7 @@ describe("App", () => {
         api.getBoard.mockResolvedValue(board);
         render(<App />);
         await screen.findByText("board");
-        cmdComma();
+        chooseSettings();
         await act(async () => {
           fireEvent.click(await screen.findByText("Apply Jira"));
         });
@@ -529,12 +535,12 @@ describe("App", () => {
         api.getBoard.mockResolvedValue(board);
         render(<App />);
         await screen.findByText("board");
-        cmdComma();
+        chooseSettings();
         fireEvent.click(await screen.findByText("Apply Jira"));
         fireEvent.click(screen.getByText("Close unchanged"));
         await screen.findByText("board");
         await act(async () => end());
-        cmdComma();
+        chooseSettings();
         expect(await screen.findByText(`jira ${status}`)).toBeTruthy();
         await reopen();
         expect(screen.getByText("jira idle")).toBeTruthy();
@@ -546,7 +552,7 @@ describe("App", () => {
       api.getBoard.mockResolvedValue(board);
       render(<App />);
       await screen.findByText("board");
-      cmdComma();
+      chooseSettings();
       fireEvent.click(await screen.findByText("Apply Jira"));
       await reopen();
       expect(screen.getByText("jira checking")).toBeTruthy();
@@ -633,7 +639,7 @@ describe("quitting with chats at work", () => {
 
   it("also over settings", async () => {
     const ask = await start();
-    cmdComma();
+    chooseSettings();
     await screen.findByText("Settings screen");
     ask(1);
     expect(screen.getByRole("dialog")).toBeTruthy();

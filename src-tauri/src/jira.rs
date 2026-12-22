@@ -1,10 +1,10 @@
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use ts_rs::TS;
 
-#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
 pub struct Sprint {
     #[ts(type = "number")]
@@ -15,7 +15,8 @@ pub struct Sprint {
     pub end_date: Option<String>,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, TS)]
+#[serde(default)]
 #[ts(export)]
 pub struct Issue {
     pub key: String,

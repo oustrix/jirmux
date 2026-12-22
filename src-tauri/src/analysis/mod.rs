@@ -6,8 +6,8 @@ pub mod runner;
 pub mod schedule;
 pub mod store;
 
-/// Extra system prompt for a new session: points the agent at the task
-/// analysis file. `None` when there is no analysis yet.
+/// The part of a chat's context that points at the task analysis file.
+/// `None` when there is no analysis yet.
 pub fn analysis_note(store: &store::Store, key: &str) -> Option<String> {
     if !store.has_result(key) {
         return None;

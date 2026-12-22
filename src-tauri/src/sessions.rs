@@ -1,17 +1,16 @@
-use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
-use ts_rs::TS;
 
-#[derive(Serialize, Clone, Debug, PartialEq, TS)]
-#[ts(export)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SessionMeta {
     pub id: String,
     pub cwd: PathBuf,
     pub title: Option<String>,
+    /// The name given with `claude -n` or `/rename`.
+    pub custom_title: Option<String>,
     pub preview: Option<String>,
     pub last_activity: Option<String>,
     pub user_messages: u32,
@@ -24,38 +23,84 @@ pub fn projects_dir() -> PathBuf {
     crate::config::home_dir().join(".claude").join("projects")
 }
 
-/// Returns the text of a "meaningful" user message, if the record is one.
-fn user_text(v: &serde_json::Value) -> Option<&str> {
-    if v.get("type")?.as_str()? != "user"
-        || v.get("isSidechain").and_then(|x| x.as_bool()) == Some(true)
-    {
-        return None;
+/// Records of the terminal's own bookkeeping, stored as user messages.
+const SERVICE_TAGS: [&str; 6] = [
+    "<local-command-",
+    "<task-notification",
+    "<system-reminder",
+    "<bash-",
+    "<agent-message",
+    "<teammate-message",
+];
+
+const INTERRUPTED: &str = "[Request interrupted by user";
+
+/// What a `user` record of a transcript or of the live stream holds.
+#[derive(Debug, PartialEq)]
+pub enum UserRecord {
+    /// Typed by the user; a slash command as `/name args`.
+    Typed(String),
+    /// Written when a turn is stopped.
+    Interrupted,
+    /// Results of tools, or bookkeeping.
+    Other,
+}
+
+fn between<'a>(s: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let rest = &s[s.find(open)? + open.len()..];
+    Some(rest[..rest.find(close)?].trim())
+}
+
+/// A string, or the texts of an array of blocks.
+pub fn plain_text(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| b.get("text")?.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
     }
-    if v.get("isMeta").and_then(|x| x.as_bool()) == Some(true) {
-        return None;
+}
+
+pub fn user_record(v: &serde_json::Value) -> UserRecord {
+    let is = |k: &str| v.get(k).and_then(|x| x.as_bool()) == Some(true);
+    if is("isSidechain") {
+        return UserRecord::Other;
     }
-    let content = v.get("message")?.get("content")?;
-    let text = match content {
-        serde_json::Value::String(s) => s.as_str(),
-        serde_json::Value::Array(items) => {
-            if items
-                .iter()
-                .any(|i| i.get("type").and_then(|t| t.as_str()) == Some("tool_result"))
-            {
-                return None;
-            }
-            items
-                .iter()
-                .find(|i| i.get("type").and_then(|t| t.as_str()) == Some("text"))?
-                .get("text")?
-                .as_str()?
-        }
-        _ => return None,
+    let Some(content) = v.pointer("/message/content") else {
+        return UserRecord::Other;
     };
-    if text.trim_start().starts_with('<') || text.trim().is_empty() {
-        return None;
+    let blocks = content.as_array().into_iter().flatten();
+    if blocks
+        .into_iter()
+        .any(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result"))
+    {
+        return UserRecord::Other;
     }
-    Some(text)
+    let text = plain_text(content);
+    let t = text.trim();
+    if t.starts_with(INTERRUPTED) {
+        return UserRecord::Interrupted;
+    }
+    // Injected by hooks and skills; the stream has its own name for it.
+    if is("isMeta") || is("isSynthetic") || is("isCompactSummary") {
+        return UserRecord::Other;
+    }
+    if t.is_empty() || SERVICE_TAGS.iter().any(|p| t.starts_with(p)) {
+        return UserRecord::Other;
+    }
+    if !t.starts_with("<command-") {
+        return UserRecord::Typed(t.to_string());
+    }
+    match between(t, "<command-name>", "</command-name>") {
+        Some(name) => {
+            let args = between(t, "<command-args>", "</command-args>").unwrap_or("");
+            UserRecord::Typed(format!("{name} {args}").trim().to_string())
+        }
+        None => UserRecord::Other,
+    }
 }
 
 /// Session id of a transcript: Claude Code names each file `<sessionId>.jsonl`,
@@ -78,6 +123,7 @@ pub fn parse_session_file(path: &Path) -> Option<SessionMeta> {
     let mut record_id: Option<String> = None;
     let mut cwd: Option<PathBuf> = None;
     let mut title = None;
+    let mut custom_title = None;
     let mut preview: Option<String> = None;
     let mut last_activity: Option<String> = None;
     let mut user_messages = 0u32;
@@ -108,10 +154,19 @@ pub fn parse_session_file(path: &Path) -> Option<SessionMeta> {
         {
             title = Some(t.to_string());
         }
-        if let Some(text) = user_text(&v) {
+        if v.get("type").and_then(|x| x.as_str()) == Some("custom-title")
+            && let Some(t) = v.get("customTitle").and_then(|x| x.as_str())
+        {
+            custom_title = Some(t.to_string());
+        }
+        if v.get("type").and_then(|x| x.as_str()) == Some("user")
+            && let UserRecord::Typed(text) = user_record(&v)
+            // It starts the transcript over, and says nothing about the chat.
+            && text != "/clear"
+        {
             user_messages += 1;
             if preview.is_none() {
-                preview = Some(text.trim().chars().take(PREVIEW_MAX).collect());
+                preview = Some(text.chars().take(PREVIEW_MAX).collect());
             }
         }
     }
@@ -119,10 +174,25 @@ pub fn parse_session_file(path: &Path) -> Option<SessionMeta> {
         id: session_id(path, record_id)?,
         cwd: cwd?,
         title,
+        custom_title,
         preview,
         last_activity,
         user_messages,
     })
+}
+
+/// What a chat of task `key` is called. A custom title that starts with the
+/// key is skipped: jirmux used to name every session of a task the same.
+pub fn chat_title(meta: &SessionMeta, key: &str) -> Option<String> {
+    let custom = meta.custom_title.as_ref().filter(|t| {
+        t.strip_prefix(key)
+            .is_none_or(|rest| rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
+    });
+    meta.title
+        .as_ref()
+        .or(custom)
+        .or(meta.preview.as_ref())
+        .cloned()
 }
 
 /// The worktrees root with its derived forms, computed once: the root as
@@ -150,9 +220,13 @@ impl WorktreeRoot {
         }
     }
 
-    /// The task key of a cwd inside `<root>/KEY/repo`.
+    /// The task key of a cwd that is `<root>/KEY` or inside it.
     pub fn task_key(&self, cwd: &Path) -> Option<String> {
-        link(cwd, &self.forms).map(|(key, _)| key)
+        let rel = self.forms.iter().find_map(|r| cwd.strip_prefix(r).ok())?;
+        match rel.components().next()? {
+            Component::Normal(key) => Some(key.to_string_lossy().into_owned()),
+            _ => None,
+        }
     }
 }
 
@@ -163,19 +237,6 @@ pub fn encode_project_name(p: &Path) -> String {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect()
-}
-
-/// `(KEY, repo)` when `cwd` is `<root>/KEY/repo[/...]` for any of `roots`; component-wise.
-pub fn link(cwd: &Path, roots: &[PathBuf]) -> Option<(String, String)> {
-    let rel = roots.iter().find_map(|r| cwd.strip_prefix(r).ok())?;
-    let mut it = rel.components();
-    let (Component::Normal(key), Component::Normal(repo)) = (it.next()?, it.next()?) else {
-        return None;
-    };
-    Some((
-        key.to_string_lossy().into_owned(),
-        repo.to_string_lossy().into_owned(),
-    ))
 }
 
 /// (mtime, size) of a session file.
@@ -266,37 +327,29 @@ impl SessionIndex {
             .find(|m| m.id == id)
     }
 
-    pub fn for_task(&self, key: &str, root: &WorktreeRoot) -> Vec<(String, Vec<SessionMeta>)> {
-        let worktrees_root = &root.path;
-        let mut groups: HashMap<String, Vec<SessionMeta>> = HashMap::new();
-        if let Ok(rd) = std::fs::read_dir(worktrees_root.join(key)) {
-            for e in rd.flatten() {
-                if e.path().is_dir() {
-                    groups
-                        .entry(e.file_name().to_string_lossy().into_owned())
-                        .or_default();
-                }
-            }
-        }
-        for (_, _, meta) in self.cache.values() {
-            let Some(m) = meta else { continue };
-            let Some((k, repo)) = link(&m.cwd, &root.forms) else {
-                continue;
-            };
-            if k == key && worktrees_root.join(key).join(&repo).is_dir() {
-                groups.entry(repo).or_default().push(m.clone());
-            }
-        }
-        // Newest first; sessions without activity sort last.
-        let newest_first = |a: &Option<String>, b: &Option<String>| b.cmp(a);
-        let mut out: Vec<_> = groups.into_iter().collect();
-        for (_, v) in out.iter_mut() {
-            v.sort_by(|a, b| {
-                newest_first(&a.last_activity, &b.last_activity).then_with(|| a.id.cmp(&b.id))
-            });
-        }
-        let latest = |v: &Vec<SessionMeta>| v.first().and_then(|s| s.last_activity.clone());
-        out.sort_by(|a, b| newest_first(&latest(&a.1), &latest(&b.1)).then_with(|| a.0.cmp(&b.0)));
+    /// The transcript of a session.
+    pub fn path_of(&self, id: &str) -> Option<PathBuf> {
+        self.cache
+            .iter()
+            .find(|(_, (_, _, m))| m.as_ref().is_some_and(|m| m.id == id))
+            .map(|(p, _)| p.clone())
+    }
+
+    /// Every chat of a task, newest first; one whose folder is gone can still
+    /// be read.
+    pub fn chats(&self, key: &str, root: &WorktreeRoot) -> Vec<SessionMeta> {
+        let mut out: Vec<SessionMeta> = self
+            .cache
+            .values()
+            .filter_map(|(_, _, m)| m.as_ref())
+            .filter(|m| root.task_key(&m.cwd).as_deref() == Some(key))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            b.last_activity
+                .cmp(&a.last_activity)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         out
     }
 }
@@ -443,56 +496,11 @@ mod tests {
         assert!(parse_session_file(&p).is_none());
     }
 
-    #[test]
-    fn link_basic() {
-        let root = [PathBuf::from("/r")];
-        assert_eq!(
-            link(Path::new("/r/ALFAIAAS-6675/iaas-frontend-go-api"), &root),
-            Some(("ALFAIAAS-6675".into(), "iaas-frontend-go-api".into()))
-        );
-    }
-
-    #[test]
-    fn link_includes_subdirectories() {
-        let root = [PathBuf::from("/r")];
-        assert_eq!(
-            link(
-                Path::new("/r/ALFAIAAS-6675/iaas-frontend-go-api/internal/api"),
-                &root
-            ),
-            Some(("ALFAIAAS-6675".into(), "iaas-frontend-go-api".into()))
-        );
-    }
-
     fn session_line(id: &str, cwd: &Path, ts: &str) -> String {
         format!(
             "{{\"type\":\"user\",\"sessionId\":\"{id}\",\"cwd\":{},\"timestamp\":\"{ts}\",\"message\":{{\"content\":\"hi\"}}}}\n",
             serde_json::to_string(&cwd.to_string_lossy()).unwrap()
         )
-    }
-
-    #[test]
-    fn link_is_component_wise() {
-        let d = tempfile::tempdir().unwrap();
-        let root = d.path().join("wt");
-        let other = root.join("ALFAIAAS-66750/x");
-        fs::create_dir_all(&other).unwrap();
-        let proj = d.path().join("proj");
-        let pd = proj.join(encode_project_name(&other));
-        write(
-            &pd,
-            "a.jsonl",
-            &session_line("a", &other, "2026-01-01T00:00:00Z"),
-        );
-        let mut idx = SessionIndex::default();
-        idx.refresh(&proj, &WorktreeRoot::new(root.clone()));
-        assert!(
-            idx.for_task("ALFAIAAS-6675", &WorktreeRoot::new(root.clone()))
-                .is_empty()
-        );
-        let roots = [root.clone()];
-        assert_eq!(link(&root.join("ALFAIAAS-6675"), &roots), None);
-        assert_eq!(link(Path::new("/elsewhere"), &roots), None);
     }
 
     #[test]
@@ -502,53 +510,7 @@ mod tests {
             root.task_key(Path::new("/r/ALFAIAAS-1/repo/sub")),
             Some("ALFAIAAS-1".to_string())
         );
-        assert_eq!(root.task_key(Path::new("/r/ALFAIAAS-1")), None);
         assert_eq!(root.task_key(Path::new("/elsewhere/K/repo")), None);
-    }
-
-    #[test]
-    fn for_task_groups_and_hides_deleted_worktrees() {
-        let d = tempfile::tempdir().unwrap();
-        let root = d.path().join("wt");
-        let (r1, r2, empty) = (
-            root.join("K-1/r1"),
-            root.join("K-1/r2"),
-            root.join("K-1/empty"),
-        );
-        let gone = root.join("K-1/gone");
-        for p in [&r1, &r2, &empty] {
-            fs::create_dir_all(p).unwrap();
-        }
-        let proj = d.path().join("proj");
-        let pd = proj.join(encode_project_name(&r1));
-        write(
-            &pd,
-            "a.jsonl",
-            &session_line("a", &r1, "2026-01-01T00:00:00Z"),
-        );
-        write(
-            &pd,
-            "b.jsonl",
-            &session_line("b", &r2, "2026-01-03T00:00:00Z"),
-        );
-        write(
-            &pd,
-            "c.jsonl",
-            &session_line("c", &r2.join("sub"), "2026-01-02T00:00:00Z"),
-        );
-        write(
-            &pd,
-            "d.jsonl",
-            &session_line("d", &gone, "2026-01-09T00:00:00Z"),
-        );
-        let mut idx = SessionIndex::default();
-        idx.refresh(&proj, &WorktreeRoot::new(root.clone()));
-        let g = idx.for_task("K-1", &WorktreeRoot::new(root.clone()));
-        let names: Vec<&str> = g.iter().map(|(r, _)| r.as_str()).collect();
-        assert_eq!(names, vec!["r2", "r1", "empty"]);
-        let ids: Vec<&str> = g[0].1.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, vec!["b", "c"]);
-        assert!(g[2].1.is_empty());
     }
 
     #[test]
@@ -616,5 +578,71 @@ mod tests {
             encode_project_name(Path::new("/Users/a.b/.jirmux/worktrees")),
             "-Users-a-b--jirmux-worktrees"
         );
+    }
+
+    #[test]
+    fn links_task_folder_itself() {
+        let root = WorktreeRoot::new(PathBuf::from("/r"));
+        assert_eq!(root.task_key(Path::new("/r/K-1")), Some("K-1".into()));
+        assert_eq!(root.task_key(Path::new("/r/K-10")), Some("K-10".into()));
+        assert_eq!(root.task_key(Path::new("/r")), None);
+    }
+
+    #[test]
+    fn chats_are_flat_newest_first_with_deleted_folders() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("wt");
+        let task = root.join("K-1");
+        fs::create_dir_all(task.join("r1")).unwrap();
+        let proj = d.path().join("proj");
+        let pd = proj.join(encode_project_name(&task));
+        for (id, cwd, ts) in [
+            ("a", task.clone(), "2026-01-01T00:00:00Z"),
+            ("b", task.join("r1"), "2026-01-03T00:00:00Z"),
+            ("c", task.join("gone"), "2026-01-02T00:00:00Z"),
+            ("x", root.join("K-10"), "2026-01-09T00:00:00Z"),
+        ] {
+            write(&pd, &format!("{id}.jsonl"), &session_line(id, &cwd, ts));
+        }
+        let wr = WorktreeRoot::new(root);
+        let mut idx = SessionIndex::default();
+        idx.refresh(&proj, &wr);
+        let ids: Vec<String> = idx.chats("K-1", &wr).into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["b", "c", "a"]);
+        assert_eq!(idx.path_of("a"), Some(pd.join("a.jsonl")));
+        assert_eq!(idx.path_of("nope"), None);
+    }
+
+    fn meta(extra: &str) -> SessionMeta {
+        let d = tempfile::tempdir().unwrap();
+        let p = write(
+            d.path(),
+            "s.jsonl",
+            &format!("{}{extra}", session_line("s", Path::new("/w/K-1/r"), "t")),
+        );
+        parse_session_file(&p).unwrap()
+    }
+
+    #[test]
+    fn title_skips_custom_title_with_task_key() {
+        let custom = |t: &str| format!("{{\"type\":\"custom-title\",\"customTitle\":\"{t}\"}}\n");
+        let title = |extra: &str| chat_title(&meta(extra), "K-1");
+        assert_eq!(title("").as_deref(), Some("hi"));
+        assert_eq!(title(&custom("K-1 Fix it")).as_deref(), Some("hi"));
+        assert_eq!(title(&custom("K-10 other")).as_deref(), Some("K-10 other"));
+        assert_eq!(title(&custom("My chat")).as_deref(), Some("My chat"));
+        let ai = custom("My chat") + "{\"type\":\"ai-title\",\"aiTitle\":\"Quota\"}\n";
+        assert_eq!(title(&ai).as_deref(), Some("Quota"));
+    }
+
+    #[test]
+    fn counts_only_what_the_user_typed() {
+        let m = meta(concat!(
+            "{\"type\":\"user\",\"message\":{\"content\":\"<div> is broken\"}}\n",
+            "{\"type\":\"user\",\"message\":{\"content\":\"<command-name>/review</command-name><command-args>all</command-args>\"}}\n",
+            "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"[Request interrupted by user]\"}]}}\n",
+            "{\"type\":\"user\",\"isCompactSummary\":true,\"message\":{\"content\":\"summary\"}}\n",
+        ));
+        assert_eq!(m.user_messages, 3);
     }
 }

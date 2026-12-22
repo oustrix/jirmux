@@ -12,22 +12,32 @@ const menu = vi.hoisted(() => ({ openSettings: () => {} }));
 const api = vi.hoisted(() => ({
   getBoard: vi.fn(),
   connectJira: vi.fn(),
+  liveChatTasks: vi.fn(),
+  busyChats: vi.fn(),
+  quitApp: vi.fn(),
+  onChatUpdate: vi.fn(),
+  onQuitRequested: vi.fn(),
   onOpenSettings: async (cb: () => void) => {
     menu.openSettings = cb;
     return () => {};
   },
 }));
+const restart = vi.hoisted(() => vi.fn());
 vi.mock("./api", () => api);
 vi.mock("./useAnalysisStates", () => ({ useAnalysisStates: () => ({}) }));
 vi.mock("./useSessionSummaries", () => ({ useSessionSummaries: () => ({}) }));
-vi.mock("./useUpdater", () => ({ useUpdater: () => ({}) }));
+vi.mock("./useUpdater", () => ({ useUpdater: () => ({ restart }) }));
 vi.mock("./components/Board", () => ({
   default: ({
     error,
+    offBoard,
+    updater,
     onView,
     onSelect,
   }: {
     error: string | null;
+    offBoard: { issue: { key: string }; state: string }[];
+    updater: { restart: () => void };
     onView: (v: string) => void;
     onSelect: (i: { key: string }) => void;
   }) => (
@@ -36,6 +46,18 @@ vi.mock("./components/Board", () => ({
         Open from board
       </button>
       board{error && <span> error: {error}</span>}
+      {offBoard.map((t) => (
+        <button
+          type="button"
+          key={t.issue.key}
+          onClick={() => onSelect(t.issue)}
+        >
+          off {t.issue.key} {t.state}
+        </button>
+      ))}
+      <button type="button" onClick={updater.restart}>
+        Restart
+      </button>
       <button type="button" onClick={() => onView("planning")}>
         To planning
       </button>
@@ -150,8 +172,18 @@ const chooseSettings = () => act(() => menu.openSettings());
 // Braces matter: a function returned from beforeEach runs as its teardown.
 beforeEach(() => {
   stubScrolling();
+  // jsdom has no modal dialogs.
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
   api.getBoard.mockReset();
   api.connectJira.mockReset();
+  restart.mockReset();
+  api.liveChatTasks.mockReset().mockResolvedValue([]);
+  api.busyChats.mockReset().mockResolvedValue(0);
+  api.quitApp.mockReset().mockResolvedValue(undefined);
+  api.onChatUpdate.mockReset().mockResolvedValue(() => {});
+  api.onQuitRequested.mockReset().mockResolvedValue(() => {});
 });
 afterEach(cleanup);
 
@@ -525,5 +557,104 @@ describe("App", () => {
       await reopen();
       expect(screen.getByText("jira checking")).toBeTruthy();
     });
+  });
+});
+
+describe("tasks with a live chat", () => {
+  const live = (state = "working") => [{ issue: { key: "A-1" }, state }];
+  const leaveSprint = async () => {
+    api.getBoard.mockResolvedValue(board);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_500);
+    });
+  };
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("an open one stays after it left the sprint, until it is closed", async () => {
+    let emit: (u: unknown) => void = () => {};
+    api.onChatUpdate.mockImplementation(async (cb) => {
+      emit = cb;
+      return () => {};
+    });
+    api.liveChatTasks.mockResolvedValue(live());
+    api.getBoard.mockResolvedValue({ issues: [{ key: "A-1" }], columns: [] });
+    render(<App />);
+    fireEvent.click(await screen.findByText("Open from board"));
+    await leaveSprint();
+    expect(onScreen()).toBe("Back");
+    // The chat ends: the answer can still be read.
+    api.liveChatTasks.mockResolvedValue([]);
+    await act(async () => emit({ id: "c", meta: { state: "finished" } }));
+    expect(onScreen()).toBe("Back");
+    fireEvent.click(screen.getByText("Back"));
+    expect(onScreen()).toContain("board");
+    expect(screen.queryByText("Back")).toBeNull();
+  });
+
+  it("the board lists those that are not on it", async () => {
+    api.liveChatTasks.mockResolvedValue([
+      ...live("needs_you"),
+      { issue: { key: "A-2" }, state: "working" },
+    ]);
+    api.getBoard.mockResolvedValue({ issues: [{ key: "A-2" }], columns: [] });
+    render(<App />);
+    fireEvent.click(await screen.findByText("off A-1 needs_you"));
+    expect(onScreen()).toBe("Back");
+    expect(screen.queryByText(/off A-2/)).toBeNull();
+  });
+});
+
+describe("quitting with chats at work", () => {
+  const start = async () => {
+    let ask: (busy: number) => void = () => {};
+    api.onQuitRequested.mockImplementation(async (cb) => {
+      ask = cb;
+      return () => {};
+    });
+    api.getBoard.mockResolvedValue(board);
+    render(<App />);
+    await screen.findByText("Restart");
+    return (busy: number) => act(() => ask(busy));
+  };
+
+  it("asks, and quits only when told to", async () => {
+    const ask = await start();
+    ask(2);
+    expect(screen.getByRole("dialog").textContent).toContain(
+      "Claude is still working in 2 chats.",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Keep working" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(api.quitApp).not.toHaveBeenCalled();
+    ask(1);
+    expect(screen.getByRole("dialog").textContent).toContain("in 1 chat.");
+    fireEvent.click(screen.getByRole("button", { name: "Quit anyway" }));
+    expect(api.quitApp).toHaveBeenCalledTimes(1);
+  });
+
+  it("also over settings", async () => {
+    const ask = await start();
+    chooseSettings();
+    await screen.findByText("Settings screen");
+    ask(1);
+    expect(screen.getByRole("dialog")).toBeTruthy();
+  });
+
+  it("a restart after an update asks as well", async () => {
+    await start();
+    fireEvent.click(screen.getByText("Restart"));
+    await waitFor(() => expect(restart).toHaveBeenCalledTimes(1));
+    api.busyChats.mockResolvedValue(1);
+    fireEvent.click(screen.getByText("Restart"));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Restart anyway" }),
+    );
+    expect(restart).toHaveBeenCalledTimes(2);
+    expect(api.quitApp).not.toHaveBeenCalled();
   });
 });

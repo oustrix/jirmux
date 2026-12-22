@@ -1,18 +1,28 @@
-//! The app menu: Tauri's default one with "Settings…" added.
+//! The app menu: Tauri's default one with "Settings…" added and a Quit of
+//! our own.
 
+use crate::chat::commands::Chats;
 use objc2::{MainThreadMarker, available};
 use objc2_app_kit::{NSApplication, NSImage};
 use objc2_foundation::ns_string;
+use std::sync::Arc;
 use tauri::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tauri::{AppHandle, Emitter, Manager, Wry};
 
 const SETTINGS_ID: &str = "settings";
+const QUIT_ID: &str = "quit";
 const SETTINGS_TITLE: &str = "Settings…";
 
-/// The default menu with "Settings…" (Cmd+,) below "About" in the app submenu.
+/// The default menu with "Settings…" (Cmd+,) below "About" in the app submenu,
+/// and its Quit replaced: the predefined one ends the app at once, and chats at
+/// work could not be asked about.
 pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let menu = Menu::default(app)?;
     if let Some(app_menu) = menu.items()?.first().and_then(|i| i.as_submenu()) {
+        let last = app_menu.items()?.len().saturating_sub(1);
+        app_menu.remove_at(last)?;
+        let quit = MenuItem::with_id(app, QUIT_ID, "Quit jirmux", true, Some("CmdOrCtrl+Q"))?;
+        app_menu.append(&quit)?;
         let settings =
             MenuItem::with_id(app, SETTINGS_ID, SETTINGS_TITLE, true, Some("CmdOrCtrl+,"))?;
         // After "About" and its separator.
@@ -46,8 +56,15 @@ pub fn add_settings_icon() {
     }
 }
 
-/// Asks the frontend to open settings, bringing a minimized window back first.
+/// Quits unless chats at work make it ask first. Asks the frontend to open
+/// settings, bringing a minimized window back first.
 pub fn on_event(app: &AppHandle, event: MenuEvent) {
+    if event.id() == QUIT_ID {
+        if app.state::<Arc<Chats>>().may_quit() {
+            app.exit(0);
+        }
+        return;
+    }
     if event.id() != SETTINGS_ID {
         return;
     }

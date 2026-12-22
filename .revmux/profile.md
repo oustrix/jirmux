@@ -2,16 +2,20 @@
 
 ## What it is
 - Personal macOS desktop app (Tauri 2: Rust backend in `src-tauri/src`, React/TS frontend in `src`), single user, runs locally.
-- Kanban of the user's tasks in the active Jira sprint (corporate Jira Server/DC, PAT auth); per task, git worktrees at `~/.jirmux/worktrees/<KEY>/<repo>` on branch `<KEY>`, and the Claude Code sessions started inside them, resumed/started in a new Rex terminal tab via `rex run`.
-- Spec: `docs/superpowers/specs/2026-12-14-jirmux-design.md`. Agent notes: `AGENTS.md`.
+- Kanban of the user's tasks in the active Jira sprint (corporate Jira Server/DC, PAT auth); per task, git worktrees at `~/.jirmux/worktrees/<KEY>/<repo>` and chats with Claude Code. A chat is an ordinary Claude Code session that jirmux runs as a background `claude -p` process speaking `stream-json` both ways; it can also be opened in a Rex terminal.
+- `claude` runs in two ways that share no permissions: the task analysis (read-only sandbox) and the chats (the user's own settings, may change files).
+- Agent notes: `AGENTS.md`. Plans: `docs/roadmap.md`.
 
 ## What a real failure is here
 - Anything that writes to Jira (only `GET /rest/api/2/search` and `/rest/api/2/field` are allowed).
 - Git doing anything beyond `worktree list --porcelain`, `worktree add`, `rev-parse`, `show-ref`, `symbolic-ref` in production code; touching the user's main checkout (checkout/reset/fetch/push).
 - A worktree created without the user's confirmation, or different from the plan the user confirmed.
 - The Jira token stored anywhere but the macOS Keychain, logged, or echoed.
-- Sessions linked to the wrong task (linking is by cwd inside `~/.jirmux/worktrees/<KEY>/<repo>` only), or a session resumed in the wrong directory.
-- Shell injection through paths/ids/names passed to `zsh -lc` for `rex run`.
+- A chat linked to the wrong task (linking is by cwd: `~/.jirmux/worktrees/<KEY>` or inside it), or resumed in the wrong directory.
+- A chat whose work is lost, that runs without the user knowing, that cannot be answered or stopped, or that is shown as working when it waits for the user (and the reverse). A message sent twice. Two processes writing to one chat without the user's consent.
+- A permission granted that the user did not give, or a permission mode wider than the user chose.
+- The analysis's sandbox weakened by anything done for the chats.
+- Shell injection through paths/ids/names passed to `zsh -lc` for `rex run`, the analysis or a chat.
 - The user locked out of Settings, or the board silently stuck/blank after an error; frontend↔Tauri contract mismatches (command names, camelCase args, snake_case DTO fields, `ApiError {code, message}`).
 - Breaks when launched from Finder (minimal PATH; `config::augmented_path()` exists for this).
 
@@ -26,7 +30,8 @@
 - Read-only board: no status changes from the app.
 - Polling Jira every 10 s (user's explicit choice).
 - Only one sprint shown: the latest-started open sprint.
-- Sessions outside `~/.jirmux/worktrees` (including pre-app sessions) are intentionally not shown.
+- Sessions outside `~/.jirmux/worktrees` are intentionally not shown.
+- New chats start in the Auto permission mode; a finished chat keeps its `claude` process until jirmux quits (stopping idle ones is a later stage).
 - New branch is based on the local default branch without fetch.
 - Branch name is exactly the Jira key; no `feature/` prefix.
 - macOS only; UI copy is English.

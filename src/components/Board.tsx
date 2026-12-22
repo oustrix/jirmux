@@ -3,6 +3,7 @@ import type {
   AnalysisSummary,
   Board as BoardData,
   Issue,
+  LiveTask,
   SessionSummary,
 } from "../api";
 import { toColumns } from "../board";
@@ -24,6 +25,8 @@ interface Props {
   onSelect: (issue: Issue) => void;
   updater: ReturnType<typeof useUpdater>;
   onView: (v: View) => void;
+  /** Tasks with a live chat that the board does not show. */
+  offBoard: LiveTask[];
 }
 
 export default function Board(p: Props) {
@@ -46,6 +49,22 @@ export default function Board(p: Props) {
         lastOk={p.lastOk}
         updater={p.updater}
       />
+      {p.offBoard.length > 0 && (
+        <div className="off-board">
+          Not on the board:
+          {p.offBoard.map((t) => (
+            <button
+              type="button"
+              key={t.issue.key}
+              title={t.issue.summary}
+              onClick={() => p.onSelect(t.issue)}
+            >
+              <span className={`chat-dot ${t.state}`} />
+              {t.issue.key} {t.state === "needs_you" ? "needs you" : "working"}
+            </button>
+          ))}
+        </div>
+      )}
       <div className="columns">
         {columns.map((c) => {
           const groups = groupByKind(c.issues);

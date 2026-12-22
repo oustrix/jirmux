@@ -1,4 +1,5 @@
 pub mod analysis;
+pub mod chat;
 pub mod code_index;
 pub mod commands;
 pub mod config;
@@ -6,6 +7,7 @@ pub mod description;
 pub mod jira;
 pub mod launch;
 mod menu;
+pub mod proc;
 pub mod sessions;
 pub mod worktree;
 
@@ -13,6 +15,8 @@ pub mod worktree;
 pub fn run() {
     let state = std::sync::Arc::new(commands::AppState::load());
     let runner = state.analysis.clone();
+    let chats = std::sync::Arc::new(chat::commands::Chats::new(state.clone()));
+    let (chats_setup, chats_window) = (chats.clone(), chats.clone());
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -21,9 +25,11 @@ pub fn run() {
         .menu(menu::build)
         .on_menu_event(menu::on_event)
         .manage(state.clone())
+        .manage(chats.clone())
         .setup(move |app| {
             menu::add_settings_icon();
             let handle = app.handle().clone();
+            chats_setup.set_app(handle.clone());
             let st = state.clone();
             std::thread::spawn(move || {
                 st.analysis
@@ -33,7 +39,13 @@ pub fn run() {
             });
             Ok(())
         })
-        .on_window_event(|window, event| {
+        .on_window_event(move |window, event| {
+            // The only window: closing it quits.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && !chats_window.may_quit()
+            {
+                api.prevent_close();
+            }
             if let tauri::WindowEvent::Focused(true) = event {
                 use tauri::Manager;
                 let app = window.app_handle().clone();
@@ -56,16 +68,12 @@ pub fn run() {
             commands::add_day_off,
             commands::remove_day_off,
             commands::get_issue_details,
-            commands::get_task_sessions,
             commands::get_session_summaries,
             commands::refresh_sessions,
             commands::list_repos,
             commands::code_index_status,
             commands::code_index_repos,
             commands::plan_worktree,
-            commands::create_worktree_and_start,
-            commands::start_session,
-            commands::resume_session,
             commands::open_in_jira,
             commands::open_url,
             commands::get_analysis_states,
@@ -73,12 +81,31 @@ pub fn run() {
             commands::get_analysis,
             commands::run_analysis,
             commands::cancel_analysis,
+            chat::commands::list_chats,
+            chat::commands::list_task_repos,
+            chat::commands::chats_elsewhere,
+            chat::commands::get_chat,
+            chat::commands::new_chat,
+            chat::commands::send_chat_message,
+            chat::commands::answer_chat_request,
+            chat::commands::set_chat_mode,
+            chat::commands::stop_chat,
+            chat::commands::retry_chat,
+            chat::commands::chat_action_output,
+            chat::commands::open_chat_in_rex,
+            chat::commands::create_worktree,
+            chat::commands::live_chat_tasks,
+            chat::commands::busy_chats,
+            chat::commands::quit,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(move |_, event| {
             if let tauri::RunEvent::Exit = event {
-                runner.shutdown();
+                std::thread::scope(|s| {
+                    s.spawn(|| runner.shutdown());
+                    s.spawn(|| chats.shutdown());
+                });
             }
         });
 }

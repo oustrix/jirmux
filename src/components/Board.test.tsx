@@ -34,6 +34,7 @@ const view = (issues: Issue[]) => (
     onSelect={vi.fn()}
     updater={{} as never}
     onView={vi.fn()}
+    offBoard={[]}
   />
 );
 
@@ -97,4 +98,24 @@ it("remembers a collapsed status across restarts and while it is absent", () => 
   fireEvent.click(header("In Progress"));
   rerender(view([closed]));
   expect(expanded("Closed")).toBe("false");
+});
+
+it("lists tasks with a live chat that are not on the board", () => {
+  const onSelect = vi.fn();
+  const issue = mk("A-9", "Story");
+  render(
+    <Board
+      board={{ issues: [], status_order: [] } as unknown as BoardData}
+      error={null}
+      summaries={{}}
+      analyses={{}}
+      lastOk={null}
+      onSelect={onSelect}
+      updater={{} as never}
+      onView={vi.fn()}
+      offBoard={[{ issue, state: "needs_you" }]}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "A-9 needs you" }));
+  expect(onSelect).toHaveBeenCalledWith(issue);
 });

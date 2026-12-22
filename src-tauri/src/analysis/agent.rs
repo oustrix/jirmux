@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use crate::{config, launch};
+use crate::config;
+use crate::launch::script;
+use crate::proc::{self, kill_group};
 
 const CBM_SERVER: &str = "codebase-memory-mcp";
 // No `grep` (`-O<cmd>` runs commands) and no `branch` (creates and deletes branches).
@@ -326,16 +328,6 @@ impl Cancel {
 /// Error when no `claude` binary is found.
 pub const CLAUDE_NOT_FOUND: &str = "claude not found in PATH";
 
-/// The quoted absolute path of `claude` followed by the quoted arguments.
-pub fn shell_cmd(bin: &Path, args: &[String]) -> String {
-    let mut s = launch::shell_quote(&bin.to_string_lossy());
-    for a in args {
-        s.push(' ');
-        s.push_str(&launch::shell_quote(a));
-    }
-    s
-}
-
 /// Keeps the agent's git from writing `.git/index` of the user's checkout:
 /// `GIT_OPTIONAL_LOCKS=0` stops `git status` from taking `index.lock` to
 /// refresh it; `diff.autoRefreshIndex=false` (passed as config through
@@ -346,24 +338,6 @@ const GIT_ENV: [(&str, &str); 4] = [
     ("GIT_CONFIG_KEY_0", "diff.autoRefreshIndex"),
     ("GIT_CONFIG_VALUE_0", "false"),
 ];
-
-/// The `zsh -lc` script: user env, then `GIT_ENV` (after the user's, so it
-/// wins), then `claude`'s own directory first in PATH (MCP servers started
-/// through `node`/`npx` need nvm's bin dir, which a login shell from Finder
-/// does not have), then `exec claude …`.
-fn script(bin: &Path, args: &[String], env: &BTreeMap<String, String>) -> String {
-    let dir = bin.parent().unwrap_or(Path::new("/"));
-    let git: String = GIT_ENV
-        .iter()
-        .map(|(k, v)| format!("export {k}={v}; "))
-        .collect();
-    format!(
-        "{}{git}export PATH={}:\"$PATH\"; exec {}",
-        launch::exports(env),
-        launch::shell_quote(&dir.to_string_lossy()),
-        shell_cmd(bin, args),
-    )
-}
 
 /// How long the process may linger after the `result` event before its group is killed.
 pub const GRACE: Duration = Duration::from_secs(5);
@@ -381,13 +355,6 @@ pub struct RunSpec<'a> {
     pub grace: Duration,
     /// Appended to.
     pub log: &'a Path,
-}
-
-fn kill_group(pgid: i32) {
-    // SAFETY: plain signal syscall; a negative pid addresses the process group.
-    unsafe {
-        libc::kill(-pgid, libc::SIGKILL);
-    }
 }
 
 /// Runs `spec.bin` with its args through a login zsh (the user's profile
@@ -416,7 +383,7 @@ pub fn run(
         super::store::private_file(log, false).map_err(|e| format!("Cannot write log: {e}"))?;
     let mut child = Command::new("zsh")
         .arg("-lc")
-        .arg(script(bin, args, env))
+        .arg(script(bin, args, env, &GIT_ENV))
         .current_dir(cwd)
         .env("PATH", config::augmented_path())
         .stdin(Stdio::null())
@@ -454,7 +421,7 @@ pub fn run(
         if let Some(mut s) = stderr {
             let _ = s.read_to_end(&mut buf);
         }
-        let _ = err_tx.send(crate::code_index::last_line(&buf));
+        let _ = err_tx.send(proc::last_line(&buf));
     });
 
     let deadline = Instant::now() + timeout;
@@ -995,6 +962,7 @@ mod tests {
                 // The user's value does not win: it comes before ours.
                 ("GIT_OPTIONAL_LOCKS".to_string(), "1".to_string()),
             ]),
+            &GIT_ENV,
         );
         assert_eq!(
             s,

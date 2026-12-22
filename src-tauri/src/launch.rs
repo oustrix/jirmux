@@ -3,8 +3,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SESSION_NAME_MAX_CHARS: usize = 80;
-
 pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -27,32 +25,55 @@ pub(crate) fn exports(env: &BTreeMap<String, String>) -> String {
         .collect()
 }
 
-pub fn resume_command(cwd: &Path, session_id: &str, env: &BTreeMap<String, String>) -> String {
+/// `extra` are further arguments of `claude`.
+pub fn resume_command(
+    cwd: &Path,
+    session_id: &str,
+    env: &BTreeMap<String, String>,
+    extra: &[String],
+) -> String {
+    let extra: String = extra
+        .iter()
+        .map(|a| format!(" {}", shell_quote(a)))
+        .collect();
     format!(
-        "{}{}exec claude --resume {}",
+        "{}{}exec claude --resume {}{extra}",
         exports(env),
         guard(cwd),
         shell_quote(session_id)
     )
 }
 
-pub fn new_command(
-    cwd: &Path,
-    session_id: &str,
-    name: &str,
+/// The quoted absolute path of `claude` followed by the quoted arguments.
+pub fn shell_cmd(bin: &Path, args: &[String]) -> String {
+    let mut s = shell_quote(&bin.to_string_lossy());
+    for a in args {
+        s.push(' ');
+        s.push_str(&shell_quote(a));
+    }
+    s
+}
+
+/// The `zsh -lc` script: user env, then `fixed` (after the user's, so it
+/// wins), then `claude`'s own directory first in PATH (MCP servers started
+/// through `node`/`npx` need nvm's bin dir, which a login shell from Finder
+/// does not have), then `exec claude …`.
+pub fn script(
+    bin: &Path,
+    args: &[String],
     env: &BTreeMap<String, String>,
-    analysis_note: Option<&str>,
+    fixed: &[(&str, &str)],
 ) -> String {
-    let note = analysis_note
-        .map(|n| format!(" --append-system-prompt {}", shell_quote(n)))
-        .unwrap_or_default();
+    let dir = bin.parent().unwrap_or(Path::new("/"));
+    let fixed: String = fixed
+        .iter()
+        .map(|(k, v)| format!("export {k}={v}; "))
+        .collect();
     format!(
-        "{}{}exec claude --session-id {} -n {}{}",
+        "{}{fixed}export PATH={}:\"$PATH\"; exec {}",
         exports(env),
-        guard(cwd),
-        shell_quote(session_id),
-        shell_quote(name),
-        note
+        shell_quote(&dir.to_string_lossy()),
+        shell_cmd(bin, args),
     )
 }
 
@@ -112,11 +133,12 @@ pub fn find_claude() -> Option<PathBuf> {
     ))
 }
 
-pub fn session_name(key: &str, summary: &str) -> String {
-    format!("{key} {summary}")
-        .chars()
-        .take(SESSION_NAME_MAX_CHARS)
-        .collect()
+/// PATH with the directory of `bin` first: `claude` installed through npm
+/// needs the `node` beside it.
+pub fn path_with(bin: &Path) -> std::ffi::OsString {
+    let path = config::augmented_path();
+    let dirs = bin.parent().map(Path::to_path_buf).into_iter();
+    std::env::join_paths(dirs.chain(std::env::split_paths(&path))).unwrap_or(path)
 }
 
 #[derive(serde::Deserialize)]
@@ -196,22 +218,8 @@ mod tests {
     #[test]
     fn resume_command_shape() {
         assert_eq!(
-            resume_command(Path::new("/x y"), "abc", &BTreeMap::new()),
+            resume_command(Path::new("/x y"), "abc", &BTreeMap::new(), &[]),
             "command -v claude >/dev/null || { echo 'claude not found in PATH'; read; exit 1; }; cd '/x y' || { echo 'Cannot cd into ''/x y'; read; exit 1; }; exec claude --resume 'abc'"
-        );
-    }
-
-    #[test]
-    fn new_command_shape() {
-        assert_eq!(
-            new_command(
-                Path::new("/w"),
-                "u-1",
-                "ALFAIAAS-1 Удаление",
-                &BTreeMap::new(),
-                None
-            ),
-            "command -v claude >/dev/null || { echo 'claude not found in PATH'; read; exit 1; }; cd '/w' || { echo 'Cannot cd into ''/w'; read; exit 1; }; exec claude --session-id 'u-1' -n 'ALFAIAAS-1 Удаление'"
         );
     }
 
@@ -223,72 +231,40 @@ mod tests {
     }
 
     #[test]
-    fn new_command_exports_env() {
-        assert_eq!(
-            new_command(
-                Path::new("/w"),
-                "u-1",
-                "n",
-                &env(&[("A", "1"), ("B", "x y")]),
-                None
-            ),
-            "export A='1'; export B='x y'; command -v claude >/dev/null || { echo 'claude not found in PATH'; read; exit 1; }; cd '/w' || { echo 'Cannot cd into ''/w'; read; exit 1; }; exec claude --session-id 'u-1' -n 'n'"
-        );
-    }
-
-    #[test]
-    fn new_command_appends_analysis_note_quoted() {
-        let cmd = new_command(
-            Path::new("/w"),
-            "u",
-            "n",
-            &BTreeMap::new(),
-            Some("read /a/K's.md"),
-        );
-        assert!(
-            cmd.ends_with("-n 'n' --append-system-prompt 'read /a/K'\\''s.md'"),
-            "{cmd}"
-        );
-    }
-
-    #[test]
-    fn new_command_without_note_unchanged() {
-        let cmd = new_command(Path::new("/w"), "u", "n", &BTreeMap::new(), None);
-        assert!(
-            cmd.ends_with("exec claude --session-id 'u' -n 'n'"),
-            "{cmd}"
-        );
-    }
-
-    #[test]
     fn env_values_are_quoted() {
-        let cmd = new_command(
-            Path::new("/w"),
-            "u",
-            "n",
-            &env(&[("V", "it's $HOME\n")]),
-            None,
-        );
+        let cmd = resume_command(Path::new("/w"), "u", &env(&[("V", "it's $HOME\n")]), &[]);
         assert!(cmd.contains("export V='it'\\''s $HOME\n'; "), "{cmd}");
     }
 
     #[test]
     fn invalid_env_names_are_skipped() {
-        let cmd = new_command(
+        let cmd = resume_command(
             Path::new("/w"),
             "u",
-            "n",
             &env(&[("A B", "1"), ("OK", "2"), ("X;rm", "3"), ("status", "4")]),
-            None,
+            &[],
         );
         assert!(cmd.starts_with("export OK='2'; command -v claude"), "{cmd}");
     }
 
     #[test]
     fn resume_command_exports_env() {
-        let cmd = resume_command(Path::new("/w"), "abc", &env(&[("A", "1")]));
+        let cmd = resume_command(Path::new("/w"), "abc", &env(&[("A", "1")]), &[]);
         assert!(cmd.starts_with("export A='1'; command -v claude"));
         assert!(cmd.ends_with("exec claude --resume 'abc'"));
+    }
+
+    #[test]
+    fn resume_command_quotes_extra_args() {
+        let extra = [
+            "--append-system-prompt".to_string(),
+            "K's\nnote".to_string(),
+        ];
+        let cmd = resume_command(Path::new("/w"), "abc", &BTreeMap::new(), &extra);
+        assert!(
+            cmd.ends_with("--resume 'abc' '--append-system-prompt' 'K'\\''s\nnote'"),
+            "{cmd}"
+        );
     }
 
     #[test]
@@ -384,13 +360,5 @@ mod tests {
             rex_args("K-1", None, "cmd"),
             ["new", "K-1", "--interactive", "--", "zsh", "-lc", "cmd"]
         );
-    }
-
-    #[test]
-    fn session_name_truncates_by_chars() {
-        let summary = "Очень длинное описание задачи ".repeat(10);
-        let name = session_name("ALFAIAAS-1", &summary);
-        assert!(name.chars().count() <= 80);
-        assert!(name.starts_with("ALFAIAAS-1"));
     }
 }

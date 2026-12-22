@@ -34,7 +34,7 @@ describe("ConfirmWorktree", () => {
   it("reuses an existing worktree without a base", () => {
     const { onConfirm } = show({ kind: "Reuse", path: "/wt/A-1/repo" });
     expect(screen.getByText("/wt/A-1/repo")).toBeTruthy();
-    fireEvent.click(button("Start"));
+    fireEvent.click(button("Use it"));
     expect(onConfirm).toHaveBeenCalledWith(null);
   });
 
@@ -46,7 +46,7 @@ describe("ConfirmWorktree", () => {
       base: null,
       local_branches: ["main", "develop"],
     });
-    const go = button("Create and start");
+    const go = button("Create");
     expect(go.disabled).toBe(true);
 
     fireEvent.change(screen.getByRole("combobox"), {
@@ -66,7 +66,7 @@ describe("ConfirmWorktree", () => {
       local_branches: ["main"],
     });
     expect(screen.queryByRole("combobox")).toBeNull();
-    fireEvent.click(button("Create and start"));
+    fireEvent.click(button("Create"));
     expect(onConfirm).toHaveBeenCalledWith(null);
   });
 
@@ -75,7 +75,7 @@ describe("ConfirmWorktree", () => {
       { kind: "AddExistingBranch", path: "/wt/A-1/repo", branch: "A-1" },
       true,
     );
-    expect(button("Create and start").disabled).toBe(true);
+    expect(button("Create").disabled).toBe(true);
     expect(button("Cancel").disabled).toBe(true);
   });
 });

@@ -44,7 +44,7 @@ const META: Record<
   },
   agent: {
     title: "Agent",
-    desc: "Environment passed to Claude Code sessions.",
+    desc: "Environment passed to Claude Code in chats and the task analysis.",
     glyph: "A",
     color: "#a855f7",
   },

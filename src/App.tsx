@@ -1,15 +1,31 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { getBoard, type Issue, onOpenSettings, type Planning } from "./api";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import {
+  busyChats,
+  getBoard,
+  type Issue,
+  onOpenSettings,
+  onQuitRequested,
+  type Planning,
+  quitApp,
+} from "./api";
 import Board from "./components/Board";
 import Onboarding from "./components/Onboarding";
 import Pager from "./components/Pager";
 import PlanningView from "./components/PlanningView";
+import QuitDialog from "./components/QuitDialog";
 import SettingsScreen from "./components/settings/SettingsScreen";
 import TaskView from "./components/TaskView";
 import type { View } from "./components/TopBar";
 import type { ApiError } from "./errors";
 import { createJiraStore } from "./jiraStore";
 import { useAnalysisStates } from "./useAnalysisStates";
+import { useLiveTasks } from "./useLiveTasks";
 import { usePoll } from "./usePoll";
 import { useSessionSummaries } from "./useSessionSummaries";
 import { useTauriEvent } from "./useTauriEvent";
@@ -73,7 +89,44 @@ export default function App() {
     setJiraFailure(null);
     setShowSettings(true);
   };
-  const updater = useUpdater();
+  const [quitting, setQuitting] = useState<{
+    busy: number;
+    action: "Quit" | "Restart";
+  } | null>(null);
+  useTauriEvent(onQuitRequested, (busy) =>
+    setQuitting({ busy, action: "Quit" }),
+  );
+  const plainUpdater = useUpdater();
+  // A restart ends the chats like a quit does, but nothing can stop it later.
+  const updater = {
+    ...plainUpdater,
+    restart: () => {
+      busyChats()
+        .catch(() => 0)
+        .then((busy) =>
+          busy > 0
+            ? setQuitting({ busy, action: "Restart" })
+            : plainUpdater.restart(),
+        );
+    },
+  };
+  const withDialog = (page: ReactNode) => (
+    <>
+      {page}
+      {quitting && (
+        <QuitDialog
+          key={quitting.action}
+          {...quitting}
+          onCancel={() => setQuitting(null)}
+          onConfirm={() => {
+            setQuitting(null);
+            if (quitting.action === "Restart") plainUpdater.restart();
+            else quitApp().catch(() => {});
+          }}
+        />
+      )}
+    </>
+  );
   const keys = data?.issues.map((i) => i.key) ?? [];
   const summaries = useSessionSummaries(keys);
   const analyses = useAnalysisStates(keys);
@@ -92,12 +145,27 @@ export default function App() {
     (i: Issue) => openTask(i.key, "board"),
     [openTask],
   );
-  // Derived: the task view closes by itself when the issue leaves the sprint.
-  const selected = data?.issues.find((i) => i.key === task?.key) ?? null;
+  const live = useLiveTasks();
+  // The task view closes by itself when the issue leaves the sprint, unless a
+  // chat is at work in it: then it stays until the user leaves, with the
+  // issue as it was.
+  const onBoard = data?.issues.find((i) => i.key === task?.key);
+  const liveIssue = live.find((t) => t.issue.key === task?.key)?.issue;
+  const [stays, setStays] = useState<Issue | null>(null);
+  if (liveIssue && !onBoard && stays?.key !== liveIssue.key)
+    setStays(liveIssue);
+  const selected =
+    onBoard ?? liveIssue ?? (stays && stays.key === task?.key ? stays : null);
+  const offBoard = live.filter(
+    (t) => !data?.issues.some((i) => i.key === t.issue.key),
+  );
+  useEffect(() => {
+    if (!task) setStays(null);
+  }, [task]);
 
-  if (onboarding) return <Onboarding onDone={refresh} />;
+  if (onboarding) return withDialog(<Onboarding onDone={refresh} />);
   if (showSettings) {
-    return (
+    return withDialog(
       <SettingsScreen
         updater={updater}
         jira={jira}
@@ -108,12 +176,12 @@ export default function App() {
           setShowSettings(false);
           if (changed) jiraChanged();
         }}
-      />
+      />,
     );
   }
   if (!data) {
     const message = jiraFailure ?? error?.message;
-    return (
+    return withDialog(
       <div className="placeholder">
         {message ? (
           <>
@@ -125,12 +193,12 @@ export default function App() {
         ) : (
           "Loading…"
         )}
-      </div>
+      </div>,
     );
   }
   const boardError = jiraFailure ?? error?.message ?? null;
   const page = selected && taskOpen ? "task" : view;
-  return (
+  return withDialog(
     <Pager
       current={page}
       onChange={(id) => {
@@ -152,6 +220,7 @@ export default function App() {
               analyses={analyses}
               lastOk={lastOk}
               onSelect={selectIssue}
+              offBoard={offBoard}
               updater={updater}
             />
           ),
@@ -179,7 +248,7 @@ export default function App() {
                   <TaskView
                     key={selected.key}
                     issue={selected}
-                    sessionCount={summaries[selected.key]?.count ?? 0}
+                    chatCount={summaries[selected.key]?.count ?? 0}
                     boardError={boardError}
                     onBack={closeTask}
                   />
@@ -188,6 +257,6 @@ export default function App() {
             ]
           : []),
       ]}
-    />
+    />,
   );
 }

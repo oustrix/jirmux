@@ -11,13 +11,14 @@ import type { Issue, IssueDetails } from "../api";
 const api = vi.hoisted(() => ({
   getIssueDetails: vi.fn(),
   openUrl: vi.fn(),
-  getTaskSessions: vi.fn(),
+  listChats: vi.fn(),
+  listTaskRepos: vi.fn(),
+  chatsElsewhere: vi.fn(),
+  onChatUpdate: vi.fn(),
   refreshSessions: vi.fn(),
   listRepos: vi.fn(),
   planWorktree: vi.fn(),
-  createWorktreeAndStart: vi.fn(),
-  startSession: vi.fn(),
-  resumeSession: vi.fn(),
+  createWorktree: vi.fn(),
   openInJira: vi.fn(),
   onSessionsChanged: vi.fn(),
   getAnalysis: vi.fn(),
@@ -54,7 +55,10 @@ beforeEach(() => {
   for (const f of Object.values(api)) f.mockReset();
   api.getIssueDetails.mockResolvedValue(details);
   api.refreshSessions.mockResolvedValue(undefined);
-  api.getTaskSessions.mockResolvedValue([]);
+  api.listChats.mockResolvedValue([]);
+  api.listTaskRepos.mockResolvedValue([]);
+  api.chatsElsewhere.mockResolvedValue({});
+  api.onChatUpdate.mockResolvedValue(() => {});
   api.listRepos.mockResolvedValue([{ name: "repo", path: "/src/repo" }]);
   api.planWorktree.mockResolvedValue({
     kind: "AddExistingBranch",
@@ -70,7 +74,7 @@ afterEach(cleanup);
 
 const show = (
   props: Partial<{
-    sessionCount: number;
+    chatCount: number;
     boardError: string | null;
     onBack: () => void;
   }>,
@@ -78,7 +82,7 @@ const show = (
   render(
     <TaskView
       issue={issue}
-      sessionCount={props.sessionCount ?? 0}
+      chatCount={props.chatCount ?? 0}
       boardError={props.boardError ?? null}
       onBack={props.onBack ?? vi.fn()}
     />,
@@ -127,17 +131,15 @@ describe("TaskView", () => {
     expect(await screen.findByText("Not analysed yet")).toBeTruthy();
   });
 
-  it("switches to Sessions", async () => {
+  it("switches to Chats", async () => {
     show({});
-    fireEvent.click(screen.getByRole("tab", { name: /Sessions/ }));
-    await waitFor(() =>
-      expect(api.getTaskSessions).toHaveBeenCalledWith("A-1"),
-    );
+    fireEvent.click(screen.getByRole("tab", { name: /Chats/ }));
+    await waitFor(() => expect(api.listChats).toHaveBeenCalledWith("A-1"));
   });
 
-  it("shows session count next to Sessions", () => {
-    show({ sessionCount: 3 });
-    expect(screen.getByRole("tab", { name: /Sessions/ }).textContent).toContain(
+  it("shows the number of chats", () => {
+    show({ chatCount: 3 });
+    expect(screen.getByRole("tab", { name: /Chats/ }).textContent).toContain(
       "3",
     );
   });
@@ -149,18 +151,12 @@ describe("TaskView", () => {
     expect(onBack).toHaveBeenCalledTimes(1);
   });
 
-  it("Escape closes the repo picker first", async () => {
+  it("Escape on the Chats tab stays in the task", async () => {
     const onBack = vi.fn();
     show({ onBack });
-    fireEvent.click(screen.getByRole("tab", { name: /Sessions/ }));
-    fireEvent.click(await screen.findByRole("button", { name: "repo" }));
-    await screen.findByRole("button", { name: "Create and start" });
+    fireEvent.click(screen.getByRole("tab", { name: /Chats/ }));
+    await screen.findByRole("button", { name: "+ New chat" });
     fireEvent.keyDown(window, { key: "Escape" });
-    await waitFor(() =>
-      expect(
-        screen.queryByRole("button", { name: "Create and start" }),
-      ).toBeNull(),
-    );
     expect(onBack).not.toHaveBeenCalled();
   });
 

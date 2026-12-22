@@ -127,6 +127,8 @@ Left from the review of the message queue:
       message that started the turn, "Not sent" for the waiting ones. One
       (put it back as "Not sent") would do; when several messages are read
       together, only the last one is checked now
+- [ ] The Jira tests fail now and then (about 1 run of the suite in 10, before
+      the queue too): the local mock server resets a connection
 
 Left from the review of "Allow in this chat":
 

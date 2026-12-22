@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
@@ -20,6 +21,8 @@ import { forgetKept } from "../useKept";
 const api = vi.hoisted(() => ({
   getChat: vi.fn(),
   sendChatMessage: vi.fn(),
+  sendHeldMessages: vi.fn(),
+  unqueueChatMessage: vi.fn(),
   answerChatRequest: vi.fn(),
   setChatMode: vi.fn(),
   setChatModel: vi.fn(),
@@ -453,6 +456,16 @@ describe("requests", () => {
 });
 
 describe("composer", () => {
+  const sendingFailsLater = () => {
+    let fail: (e: unknown) => void = () => {};
+    api.sendChatMessage.mockReturnValue(
+      new Promise((_, r) => {
+        fail = r;
+      }),
+    );
+    return () => act(async () => fail({ code: "error", message: "no" }));
+  };
+
   it("Enter sends once, Shift+Enter does not", async () => {
     let done: () => void = () => {};
     api.sendChatMessage.mockReturnValue(
@@ -489,15 +502,90 @@ describe("composer", () => {
     expect(box().value).toBe("hello");
   });
 
-  it("while working: typing yes, Send no, Stop yes", async () => {
+  it("a message that fails comes back in front of what was typed since", async () => {
+    const fail = sendingFailsLater();
+    await open([]);
+    type("first");
+    fireEvent.click(button("Send"));
+    expect(box().value).toBe("");
+    type("second");
+    await fail();
+    expect(box().value).toBe("first\n\nsecond");
+  });
+
+  it("a message sent before leaving the chat is not in the draft after it", async () => {
+    const fail = sendingFailsLater();
+    const { unmount } = await open([]);
+    type("hello");
+    fireEvent.click(button("Send"));
+    unmount();
+    show();
+    await screen.findByRole("textbox", { name: "Message" });
+    expect(box().value).toBe("");
+    // It failed after all: the composer on screen gets it back.
+    await fail();
+    expect(box().value).toBe("hello");
+  });
+
+  it("while working: Send and Stop", async () => {
     await open([], { meta: meta({ state: "working" }) });
     type("next");
     expect(box().value).toBe("next");
-    expect(button("Send").disabled).toBe(true);
     fireEvent.keyDown(box(), { key: "Enter" });
-    expect(api.sendChatMessage).not.toHaveBeenCalled();
+    expect(api.sendChatMessage).toHaveBeenCalledWith(
+      "c1",
+      issue,
+      "next",
+      false,
+    );
     fireEvent.click(button("Stop"));
     expect(api.stopChat).toHaveBeenCalledWith("c1");
+    await waitFor(() => expect(box().value).toBe(""));
+  });
+
+  const waiting = (id: string, text: string, held = false) => ({
+    id,
+    text,
+    held,
+  });
+
+  it("edits and removes waiting messages", async () => {
+    const queue = [waiting("q1", "one"), waiting("q2", "two")];
+    await open([], { meta: meta({ state: "working", queue }) });
+    const row = (text: string) =>
+      within(screen.getByText(text).closest("li") as HTMLElement);
+    type("draft");
+    fireEvent.click(row("one").getByRole("button", { name: "Edit" }));
+    await waitFor(() => expect(box().value).toBe("one\n\ndraft"));
+    expect(api.unqueueChatMessage).toHaveBeenLastCalledWith("c1", "q1");
+    fireEvent.click(row("two").getByRole("button", { name: "Remove" }));
+    await waitFor(() =>
+      expect(api.unqueueChatMessage).toHaveBeenLastCalledWith("c1", "q2"),
+    );
+    expect(box().value).toBe("one\n\ndraft");
+    act(() => emit(update(2, [], { queue: [] })));
+    expect(screen.queryByText("one")).toBeNull();
+  });
+
+  it("a message Claude has read is not copied into the composer", async () => {
+    api.unqueueChatMessage.mockRejectedValue({
+      code: "taken",
+      message: "Claude has already read this message",
+    });
+    const queue = [waiting("q1", "one")];
+    await open([], { meta: meta({ state: "working", queue }) });
+    fireEvent.click(button("Edit"));
+    await screen.findByText("Claude has already read this message");
+    expect(box().value).toBe("");
+  });
+
+  it("messages given back are sent only when told to", async () => {
+    const queue = [waiting("q1", "one", true), waiting("q2", "two", true)];
+    await open([], { meta: meta({ queue }) });
+    expect(screen.getByRole("region", { name: "Not sent" })).toBeTruthy();
+    expect(api.sendHeldMessages).not.toHaveBeenCalled();
+    await act(async () => fireEvent.click(button("Send all")));
+    expect(api.sendHeldMessages).toHaveBeenCalledWith("c1", issue, false);
   });
 
   it("a draft and half-given answers survive leaving", async () => {

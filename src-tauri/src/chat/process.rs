@@ -213,7 +213,8 @@ impl Drop for ChatProcess {
     }
 }
 
-/// `uuid` becomes the id of the record in the transcript.
+/// `uuid` becomes the id of the record in the transcript, or its `source_uuid`
+/// when Claude reads the message in the middle of a turn.
 pub fn user_message(uuid: &str, text: &str) -> Value {
     json!({"type": "user", "uuid": uuid, "message": {"role": "user", "content": text}})
 }
@@ -222,8 +223,16 @@ fn control(id: &str, request: Value) -> Value {
     json!({"type": "control_request", "request_id": id, "request": request})
 }
 
+/// Ends the turn. Without `cancel_queued` the messages that wait for it to end
+/// would start the next one at once.
 pub fn interrupt(id: &str) -> Value {
-    control(id, json!({"subtype": "interrupt"}))
+    control(id, json!({"subtype": "interrupt", "cancel_queued": true}))
+}
+
+/// Takes back a message Claude has not read yet.
+pub fn cancel_message(uuid: &str) -> Value {
+    let request = json!({"subtype": "cancel_async_message", "message_uuid": uuid});
+    control(&format!("cancel:{uuid}"), request)
 }
 
 pub fn set_mode(id: &str, mode: &str) -> Value {
@@ -505,7 +514,14 @@ read -r line; printf '{"got":%s}\n' "$line""#,
             json!({"type":"control_request","request_id":"i",
                 "request":{"subtype":"set_permission_mode","mode":"plan"}})
         );
-        assert_eq!(interrupt("i")["request"], json!({"subtype":"interrupt"}));
+        assert_eq!(
+            interrupt("i")["request"],
+            json!({"subtype":"interrupt","cancel_queued":true})
+        );
+        assert_eq!(
+            cancel_message("u")["request"],
+            json!({"subtype":"cancel_async_message","message_uuid":"u"})
+        );
     }
 
     #[test]

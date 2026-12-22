@@ -1550,6 +1550,39 @@ button {
 .chat-notes .error-banner {
   margin: 0;
 }
+.chat-queue {
+  flex: none;
+  max-width: 900px;
+  margin: 10px 20px 0;
+  padding: 6px 10px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  font-size: 12px;
+}
+.chat-queue header,
+.chat-queue li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.chat-queue header {
+  justify-content: space-between;
+  color: var(--muted);
+}
+.chat-queue ul {
+  max-height: 120px;
+  overflow-y: auto;
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.chat-queue-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .composer {
   flex: none;
   max-width: 900px;

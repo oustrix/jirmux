@@ -46,6 +46,7 @@ const meta = (over: Partial<ChatMeta> = {}): ChatMeta => ({
   model_pending: false,
   context: null,
   error: null,
+  queue: [],
   ...over,
 });
 

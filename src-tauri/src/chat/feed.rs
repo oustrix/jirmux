@@ -356,6 +356,7 @@ impl Feed {
         match str_of(v, "type") {
             Some("user") => self.user(v),
             Some("assistant") => self.assistant(v),
+            Some("attachment") => self.read_during_turn(v).into_iter().collect(),
             Some("stream_event") => v
                 .get("event")
                 .and_then(|e| self.stream(e, now))
@@ -400,6 +401,23 @@ impl Feed {
             UserRecord::Interrupted => vec![self.notice(v, "Stopped")],
             UserRecord::Other => Vec::new(),
         }
+    }
+
+    /// A message of the user that Claude read in the middle of a turn: the
+    /// transcript has it as an attachment. Agents and finished background
+    /// commands report in the same way.
+    fn read_during_turn(&mut self, v: &Value) -> Option<Item> {
+        let a = v.get("attachment")?;
+        let by_user = str_of(a, "type") == Some("queued_command")
+            && str_of(a, "commandMode") == Some("prompt")
+            && !flag(a, "isMeta")
+            && a.pointer("/origin/kind").is_none_or(|k| k == "human");
+        let text = plain_text(a.get("prompt")?).trim().to_string();
+        if !by_user || text.is_empty() {
+            return None;
+        }
+        let id = str_of(a, "source_uuid").or(str_of(v, "uuid"))?.to_string();
+        Some(self.put(Item::User { id, text }))
     }
 
     fn result(&mut self, record: &Value, block: &Value) -> Option<Item> {
@@ -820,6 +838,36 @@ mod tests {
         ]);
         assert_eq!(f.items().len(), 1);
         assert_eq!(action(&f, "t1").1, "Look around");
+    }
+
+    #[test]
+    fn a_message_read_during_a_turn_is_shown() {
+        let record = |uuid: &str, over: Value| {
+            let mut a = json!({"type": "queued_command", "commandMode": "prompt",
+                "prompt": " also this ", "source_uuid": uuid});
+            a.as_object_mut()
+                .unwrap()
+                .extend(over.as_object().unwrap().clone());
+            json!({"type": "attachment", "uuid": "other", "attachment": a})
+        };
+        let mut f = Feed::new(Path::new("/w"));
+        let now = Instant::now();
+        f.apply(&record("u1", json!({})), now);
+        f.apply(&record("u2", json!({"origin": {"kind": "human"}})), now);
+        for skipped in [
+            json!({"commandMode": "task-notification"}),
+            json!({"isMeta": true}),
+            json!({"origin": {"kind": "peer"}}),
+            json!({"prompt": " "}),
+            json!({"type": "prompt_snapshot"}),
+        ] {
+            assert!(f.apply(&record("x", skipped), now).is_empty());
+        }
+        let user = |id: &str| Item::User {
+            id: id.into(),
+            text: "also this".into(),
+        };
+        assert_eq!(f.items(), [user("u1"), user("u2")]);
     }
 
     #[test]

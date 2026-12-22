@@ -184,7 +184,7 @@ impl Chats {
 
     /// True when the app may quit now; otherwise the UI is told to ask.
     pub fn may_quit(&self) -> bool {
-        let busy = self.manager.busy();
+        let busy = self.manager.unfinished();
         if !must_ask(busy, self.quitting.load(Ordering::SeqCst)) {
             return true;
         }
@@ -305,6 +305,34 @@ pub async fn send_chat_message(
         Ok(m.send(&id, &issue, &text)?)
     })
     .await
+}
+
+/// Sends the messages Claude Code gave back.
+#[tauri::command]
+pub async fn send_held_messages(
+    chats: SharedChats<'_>,
+    id: String,
+    issue: Issue,
+    anyway: bool,
+) -> Result<(), CmdError> {
+    let m = chats.manager.clone();
+    blocking(move || {
+        safe_component(&issue.key)?;
+        check_start(&m, &id, anyway)?;
+        Ok(m.send_held(&id, &issue)?)
+    })
+    .await
+}
+
+/// Takes back a message Claude has not read yet.
+#[tauri::command]
+pub async fn unqueue_chat_message(
+    chats: SharedChats<'_>,
+    id: String,
+    message_id: String,
+) -> Result<(), CmdError> {
+    let m = chats.manager.clone();
+    blocking(move || Ok(m.unqueue(&id, &message_id)?)).await
 }
 
 #[tauri::command]
@@ -462,11 +490,11 @@ pub async fn live_chat_tasks(chats: SharedChats<'_>) -> Result<Vec<LiveTask>, Cm
     blocking(move || Ok(m.live_tasks())).await
 }
 
-/// How many chats a quit would interrupt.
+/// How many chats a quit would interrupt, or lose messages of.
 #[tauri::command]
 pub async fn busy_chats(chats: SharedChats<'_>) -> Result<usize, CmdError> {
     let m = chats.manager.clone();
-    blocking(move || Ok(m.busy())).await
+    blocking(move || Ok(m.unfinished())).await
 }
 
 /// Quits after the user agreed to interrupt the running chats.

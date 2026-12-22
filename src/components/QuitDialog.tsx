@@ -9,7 +9,7 @@ interface Props {
   onCancel: () => void;
 }
 
-/** Asked before chats at work are interrupted. */
+/** Asked before chats at work are interrupted, or unsent messages lost. */
 export default function QuitDialog({
   busy,
   action,
@@ -32,10 +32,11 @@ export default function QuitDialog({
       onKeyDown={(e) => e.stopPropagation()}
     >
       <p>
-        <b>Claude is still working in {plural(busy, "chat")}.</b>
+        <b>{plural(busy, "chat")} not finished.</b>
       </p>
       <p className="muted">
-        It will be interrupted. You can go on with a message later.
+        Claude's work will be interrupted, and messages it has not read lost.
+        You can go on with a message later.
       </p>
       <div className="actions">
         <button type="button" onClick={onCancel}>

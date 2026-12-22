@@ -7,9 +7,11 @@ import {
   openChatInRex,
   retryChat,
   sendChatMessage,
+  sendHeldMessages,
   setChatMode,
   setChatModel,
   stopChat,
+  unqueueChatMessage,
 } from "../api";
 import { toApiError } from "../errors";
 import { hhmm } from "../time";
@@ -251,6 +253,11 @@ export default function ChatView({ id, issue, title, ...props }: Props) {
         onSend={(text) => {
           atEnd.current = true;
           return run(() => sendChatMessage(id, issue, text, agreed));
+        }}
+        onTakeBack={(message) => run(() => unqueueChatMessage(id, message))}
+        onSendHeld={() => {
+          atEnd.current = true;
+          return run(() => sendHeldMessages(id, issue, agreed));
         }}
         onStop={() => void run(() => stopChat(id))}
         onMode={(mode) => void run(() => setChatMode(id, mode))}

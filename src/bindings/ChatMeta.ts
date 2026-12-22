@@ -3,6 +3,7 @@ import type { ChatError } from "./ChatError";
 import type { ChatState } from "./ChatState";
 import type { ContextUse } from "./ContextUse";
 import type { ModelChoice } from "./ModelChoice";
+import type { QueuedMessage } from "./QueuedMessage";
 
 export type ChatMeta = { state: ChatState, 
 /**
@@ -20,4 +21,4 @@ model: ModelChoice,
 /**
  * Chosen during a turn, applied when it ends.
  */
-model_pending: boolean, context: ContextUse | null, error: ChatError | null, };
+model_pending: boolean, context: ContextUse | null, error: ChatError | null, queue: Array<QueuedMessage>, };

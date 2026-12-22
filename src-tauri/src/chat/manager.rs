@@ -328,6 +328,14 @@ impl Chat {
         }
     }
 
+    /// Before a denial that ends the turn: else its end would start the waiting
+    /// messages. An interrupt cancels them itself.
+    fn cancel_waiting(&self, p: &ChatProcess) {
+        for q in self.queue.iter().filter(|q| !q.held) {
+            let _ = p.send(&process::cancel_message(&q.id));
+        }
+    }
+
     /// Claude reads a waiting message, in this turn or as the next one.
     fn take_queued(&mut self, id: &str) -> Option<Item> {
         let at = self.queue.iter().position(|q| q.id == id)?;
@@ -335,15 +343,18 @@ impl Chat {
         if let Some(asked) = self.taking_back.remove(&id) {
             let _ = asked.send(false);
         }
-        if self.phase != Phase::Turn {
-            self.begin_turn();
-        }
+        self.begin_turn();
         self.last = Some((id.clone(), text.clone()));
         Some(self.feed.put(Item::User { id, text }))
     }
 
+    /// Does nothing during a turn.
     fn begin_turn(&mut self) {
+        if self.phase == Phase::Turn {
+            return;
+        }
         self.phase = Phase::Turn;
+        self.limit = None;
         self.turns += 1;
         self.stopping = false;
         self.error = None;
@@ -532,10 +543,8 @@ impl Manager {
             .and_then(|p| std::fs::read(p).ok())
             .is_some_and(|b| {
                 let text = String::from_utf8_lossy(&b);
-                // The latter when it was read in the middle of a turn.
-                ["uuid", "source_uuid"]
-                    .iter()
-                    .any(|k| text.contains(&format!("\"{k}\":\"{uuid}\"")))
+                // Also `source_uuid`: read in the middle of a turn.
+                text.contains(&format!("uuid\":\"{uuid}\""))
             })
     }
 
@@ -815,7 +824,6 @@ impl Manager {
         items: Vec<Item>,
     ) {
         c.begin_turn();
-        c.limit = None;
         self.push(c, items);
         if let Err(e) = self.deliver(chat, c) {
             self.fail(c, e);
@@ -915,6 +923,13 @@ impl Manager {
                     let why = text("error").unwrap_or("The mode was refused");
                     c.error = Some(ChatError::new("error", why));
                 }
+                if let Some(id) = text("request_id").and_then(|i| i.strip_prefix("cancel:")) {
+                    if r.pointer("/response/cancelled") == Some(&Value::Bool(true)) {
+                        c.give_back(id);
+                    } else if let Some(asked) = c.taking_back.remove(id) {
+                        let _ = asked.send(false);
+                    }
+                }
             }
             "rate_limit_event" => {
                 if v.pointer("/rate_limit_info/status").and_then(Value::as_str) == Some("rejected")
@@ -943,7 +958,7 @@ impl Manager {
                 }
                 // Claude may go on by itself, e.g. when a background command ends.
                 let starts = v.pointer("/event/type").and_then(Value::as_str);
-                if starts == Some("message_start") && c.phase != Phase::Turn {
+                if starts == Some("message_start") {
                     c.begin_turn();
                 }
                 items.extend(c.feed.apply(v, Instant::now()));
@@ -1101,10 +1116,7 @@ impl Manager {
         };
         let p = c.process.as_ref().ok_or_else(gone)?;
         if denied {
-            // Else the end of the turn would start them.
-            for q in c.queue.iter().filter(|q| !q.held) {
-                let _ = p.send(&process::cancel_message(&q.id));
-            }
+            c.cancel_waiting(p);
         }
         p.send(&reply).map_err(|e| ChatError::new("died", e))?;
         c.pending.remove(at);
@@ -1312,7 +1324,6 @@ impl Manager {
 mod tests {
     use super::*;
     use crate::chat::process::tests::fake_claude;
-    use std::sync::mpsc;
 
     struct Fake {
         dir: PathBuf,
@@ -1434,13 +1445,16 @@ ask() { printf '{"type":"control_request","request_id":"%s","request":{"subtype"
         fn snap(&self, id: &str) -> ChatSnapshot {
             self.m.snapshot(id, 200).unwrap()
         }
+        fn eventually(&self, what: &str, f: impl Fn() -> bool) {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !f() {
+                assert!(Instant::now() < end, "never: {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         /// Waits until the file has `n` lines.
         fn lines_of(&self, name: &str, n: usize) {
-            let end = Instant::now() + Duration::from_secs(10);
-            while self.file(name).lines().count() < n {
-                assert!(Instant::now() < end, "{name} has fewer than {n} lines");
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            self.eventually(name, || self.file(name).lines().count() >= n);
         }
         fn file(&self, name: &str) -> String {
             std::fs::read_to_string(self.host.dir.join(name)).unwrap_or_default()
@@ -1503,11 +1517,7 @@ ask() { printf '{"type":"control_request","request_id":"%s","request":{"subtype"
         f.send(&id, "one").unwrap();
         f.send(&id, "two").unwrap();
         assert_eq!(f.send(&id, "  ").unwrap_err().code, "error");
-        let end = Instant::now() + Duration::from_secs(10);
-        while f.file("starts").is_empty() {
-            assert!(Instant::now() < end);
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        f.lines_of("starts", 1);
         assert_eq!(f.m.pids().len(), 1);
         assert_eq!(f.file("starts").lines().count(), 1);
         assert_eq!(f.snap(&id).items.len(), 1);
@@ -1522,7 +1532,9 @@ uuid_of() { u=${1#*\"$2\":\"}; u=${u%%\"*}; }
 q=""; turn=""
 while read -r l; do printf '%s\n' "$l" >> "$OUT/in"
 case "$l" in
-*cancel_async_message*) uuid_of "$l" message_uuid; case "$q" in *$u*) [ -f "$OUT/mute" ] || { q=${q/$u/}; life $u cancelled; };; esac;;
+*cancel_async_message*) uuid_of "$l" message_uuid
+  [ -f "$OUT/refuse" ] && printf '{"type":"control_response","response":{"subtype":"success","request_id":"cancel:%s","response":{"cancelled":false}}}\n' "$u"
+  case "$q" in *$u*) [ -f "$OUT/mute" ] || { q=${q/$u/}; life $u cancelled; };; esac;;
 *'"interrupt"'*) for u in $q; do life $u cancelled; done; q=""; turn=""; stopped;;
 *'"behavior":"deny"'*) turn=""; stopped; for u in $q; do life $u started; turn=1; done; q="";;
 *'"type":"user"'*) uuid_of "$l" uuid
@@ -1544,16 +1556,16 @@ esac; done"#;
             });
             texts.collect()
         }
-        fn eventually(&self, what: &str, f: impl Fn() -> bool) {
-            let end = Instant::now() + Duration::from_secs(10);
-            while !f() {
-                assert!(Instant::now() < end, "never: {what}");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
         fn queued_id(&self, id: &str, at: usize) -> String {
             self.snap(id).meta.queue[at].id.clone()
         }
+    }
+
+    fn waiting(text: &str) -> (String, bool) {
+        (text.into(), false)
+    }
+    fn held(text: &str) -> (String, bool) {
+        (text.into(), true)
     }
 
     #[test]
@@ -1562,7 +1574,7 @@ esac; done"#;
         let id = f.chat();
         f.send(&id, "one").unwrap();
         f.send(&id, "two").unwrap();
-        assert_eq!(f.queue(&id), [("two".to_string(), false)]);
+        assert_eq!(f.queue(&id), [waiting("two")]);
         assert_eq!(f.sent(&id), ["one"]);
         // `/clear` is refused here too.
         assert_eq!(f.send(&id, "/clear").unwrap_err().code, "new_chat");
@@ -1595,7 +1607,6 @@ esac; done"#;
         f.send(&id, "three").unwrap();
         f.m.stop(&id).unwrap();
         f.until(ChatState::Finished);
-        let held = |t: &str| (t.to_string(), true);
         assert_eq!(f.queue(&id), [held("two"), held("three")]);
         assert_eq!((f.m.busy(), f.m.unfinished()), (0, 1));
 
@@ -1603,10 +1614,7 @@ esac; done"#;
         f.send(&id, "new").unwrap();
         assert_eq!(f.queue(&id), [held("two"), held("three")]);
         f.m.send_held(&id, &issue("K-1")).unwrap();
-        assert_eq!(
-            f.queue(&id),
-            [("two".to_string(), false), ("three".to_string(), false)]
-        );
+        assert_eq!(f.queue(&id), [waiting("two"), waiting("three")]);
         f.send(&id, "step").unwrap();
         f.eventually("read", || f.queue(&id).is_empty());
         assert_eq!(f.sent(&id), ["one", "new", "two", "three", "step"]);
@@ -1621,7 +1629,7 @@ esac; done"#;
         f.send(&id, "two").unwrap();
         f.m.answer(&id, "perm:t1", Answer::Deny).unwrap();
         f.until(ChatState::Finished);
-        assert_eq!(f.queue(&id), [("two".to_string(), true)]);
+        assert_eq!(f.queue(&id), [held("two")]);
         assert_eq!(f.sent(&id), ["ask"]);
     }
 
@@ -1633,10 +1641,7 @@ esac; done"#;
         f.send(&id, "two").unwrap();
         f.send(&id, "die").unwrap();
         f.until(ChatState::Failed);
-        assert_eq!(
-            f.queue(&id),
-            [("two".to_string(), true), ("die".to_string(), true)]
-        );
+        assert_eq!(f.queue(&id), [held("two"), held("die")]);
         // The first starts a turn in a new process, the second waits in it.
         f.m.unqueue(&id, &f.queued_id(&id, 1)).unwrap();
         f.m.send_held(&id, &issue("K-1")).unwrap();
@@ -1654,7 +1659,7 @@ esac; done"#;
         f.send(&id, "three").unwrap();
         let two = f.queued_id(&id, 0);
         f.m.unqueue(&id, &two).unwrap();
-        assert_eq!(f.queue(&id), [("three".to_string(), false)]);
+        assert_eq!(f.queue(&id), [waiting("three")]);
         assert_eq!(f.m.unqueue(&id, &two).unwrap_err().code, "taken");
         f.send(&id, "step").unwrap();
         f.eventually("read", || f.queue(&id).is_empty());
@@ -1676,6 +1681,12 @@ esac; done"#;
             assert_eq!(taking.join().unwrap().unwrap_err().code, "taken");
         });
         assert_eq!(f.sent(&id), ["one", "two", "step"]);
+
+        // Refused outright: no waiting for the timeout.
+        std::fs::write(f.host.dir.join("refuse"), "").unwrap();
+        f.send(&id, "four").unwrap();
+        let four = f.queued_id(&id, 0);
+        assert_eq!(f.m.unqueue(&id, &four).unwrap_err().code, "taken");
     }
 
     const ASK_BASH: &str = r#"read -r l; rec "$l"

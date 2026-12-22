@@ -418,6 +418,16 @@ describe("requests", () => {
 });
 
 describe("composer", () => {
+  const sendingFailsLater = () => {
+    let fail: (e: unknown) => void = () => {};
+    api.sendChatMessage.mockReturnValue(
+      new Promise((_, r) => {
+        fail = r;
+      }),
+    );
+    return () => act(async () => fail({ code: "error", message: "no" }));
+  };
+
   it("Enter sends once, Shift+Enter does not", async () => {
     let done: () => void = () => {};
     api.sendChatMessage.mockReturnValue(
@@ -455,28 +465,18 @@ describe("composer", () => {
   });
 
   it("a message that fails comes back in front of what was typed since", async () => {
-    let fail: (e: unknown) => void = () => {};
-    api.sendChatMessage.mockReturnValue(
-      new Promise((_, r) => {
-        fail = r;
-      }),
-    );
+    const fail = sendingFailsLater();
     await open([]);
     type("first");
     fireEvent.click(button("Send"));
     expect(box().value).toBe("");
     type("second");
-    await act(async () => fail({ code: "error", message: "no" }));
+    await fail();
     expect(box().value).toBe("first\n\nsecond");
   });
 
   it("a message sent before leaving the chat is not in the draft after it", async () => {
-    let fail: (e: unknown) => void = () => {};
-    api.sendChatMessage.mockReturnValue(
-      new Promise((_, r) => {
-        fail = r;
-      }),
-    );
+    const fail = sendingFailsLater();
     const { unmount } = await open([]);
     type("hello");
     fireEvent.click(button("Send"));
@@ -485,7 +485,7 @@ describe("composer", () => {
     await screen.findByRole("textbox", { name: "Message" });
     expect(box().value).toBe("");
     // It failed after all: the composer on screen gets it back.
-    await act(async () => fail({ code: "error", message: "no" }));
+    await fail();
     expect(box().value).toBe("hello");
   });
 

@@ -56,13 +56,6 @@ export const update = (
 ): ChatUpdate => ({
   id: "c1",
   seq,
-  meta: {
-    state: "working",
-    mode: "auto",
-    pending_mode: null,
-    error: null,
-    queue: [],
-    ...meta,
-  },
+  meta: { ...snapshot().meta, state: "working", ...meta },
   items: items.map(([at, item]) => ({ at, item })),
 });

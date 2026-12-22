@@ -35,7 +35,7 @@ export default function QuitDialog({
         <b>{plural(busy, "chat")} not finished.</b>
       </p>
       <p className="muted">
-        Claude will be interrupted, and messages it has not read will be lost.
+        Claude's work will be interrupted, and messages it has not read lost.
         You can go on with a message later.
       </p>
       <div className="actions">

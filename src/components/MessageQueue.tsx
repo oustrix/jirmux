@@ -19,19 +19,17 @@ export default function MessageQueue({
   onEdit,
   onSendHeld,
 }: Props) {
-  const [taking, setTaking] = useState<string | null>(null);
-  const [sending, setSending] = useState(false);
-  const busy = taking !== null || sending;
+  const [busy, setBusy] = useState(false);
 
   const takeBack = async (q: QueuedMessage, edit: boolean) => {
-    setTaking(q.id);
+    setBusy(true);
     if ((await onTakeBack(q.id)) && edit) onEdit(q.text);
-    setTaking(null);
+    setBusy(false);
   };
   const sendHeld = async () => {
-    setSending(true);
+    setBusy(true);
     await onSendHeld();
-    setSending(false);
+    setBusy(false);
   };
 
   const part = (title: string, held: boolean) => {

@@ -1,17 +1,12 @@
-import { useCallback, useState, useSyncExternalStore } from "react";
+import { useCallback, useLayoutEffect, useState } from "react";
 
 const kept = new Map<string, unknown>();
 const listeners = new Set<() => void>();
 
-const subscribe = (cb: () => void) => {
-  listeners.add(cb);
-  return () => void listeners.delete(cb);
-};
-
 /**
  * State that outlives the component, by `key`: drafts and half-given answers
- * must survive leaving a page. A setter still held by a component that is gone
- * changes what is shown now.
+ * must survive leaving a page. The key must not change while mounted. A setter
+ * still held by a component that is gone changes what is shown now.
  */
 export function useKept<T>(
   key: string,
@@ -22,11 +17,18 @@ export function useKept<T>(
     () => (kept.has(key) ? (kept.get(key) as T) : first),
     [key, first],
   );
-  const value = useSyncExternalStore(subscribe, read);
+  const [value, setValue] = useState(read);
+  // Before the first paint: `useSyncExternalStore` listens a moment later, and
+  // what is typed until then would not show.
+  useLayoutEffect(() => {
+    const changed = () => setValue(read);
+    listeners.add(changed);
+    return () => void listeners.delete(changed);
+  }, [read]);
   const set = useCallback(
     (v: T | ((old: T) => T)) => {
       kept.set(key, v instanceof Function ? v(read()) : v);
-      for (const cb of listeners) cb();
+      for (const changed of listeners) changed();
     },
     [key, read],
   );

@@ -121,6 +121,13 @@ Small fixes left from the review of part 1a:
       groups of its commands are killed
 - [ ] Quit from the Dock's menu should ask too (`applicationShouldTerminate:`)
 
+Left from the review of the message queue:
+
+- [ ] Two ways to send again what did not reach Claude: "Try again" for the
+      message that started the turn, "Not sent" for the waiting ones. One
+      (put it back as "Not sent") would do; when several messages are read
+      together, only the last one is checked now
+
 Left from the review of "Allow in this chat":
 
 - [ ] A suggested rule without a `toolName` is sent with the answer but not

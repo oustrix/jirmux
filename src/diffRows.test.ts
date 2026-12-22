@@ -103,6 +103,13 @@ describe("followLine", () => {
     expect(followLine(old, both, 1)).toBe(2);
     expect(followLine(old, old, 4)).toBe(4);
   });
+  it("goes by the neighbours when the line itself is edited", () => {
+    const body = [" f {", " a", " b", " }", " g {", " c", " d", " }", " h {"];
+    const edited = ["+n", "+m", ...body];
+    edited.splice(5, 1, "-}", "+})");
+    // Removed at 5 and added at 6; the bracket at 11 is another one.
+    expect(followLine(of(...body), of(...edited), 3)).toBe(6);
+  });
   it("stays near when the line itself is gone", () => {
     expect(followLine(old, of(" a", " }", " b"), 3)).toBe(2);
   });

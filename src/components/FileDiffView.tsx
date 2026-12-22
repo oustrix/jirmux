@@ -223,7 +223,10 @@ export default function FileDiffView(p: Props) {
       const changed = lastAbove(el, "[data-change]", top + height / 2);
       setCurrent(Number(changed?.dataset.change ?? 0));
     }
-    const row = lastAbove(el, "[data-row]", top);
+    // A fold may be the first thing on screen: then the line under it.
+    const row =
+      lastAbove(el, "[data-row]", top) ??
+      el.querySelector<HTMLElement>("[data-row]");
     place.current = row && {
       lines: all,
       index: Number(row.dataset.row),

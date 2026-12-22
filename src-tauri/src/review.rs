@@ -110,6 +110,8 @@ fn git(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
         .arg("-C")
         .arg(repo)
         // The user's settings must neither write the index nor start programs.
+        // Only the clean filters of `.gitattributes` still run: without them
+        // git cannot compare a file on disk with what it stores.
         .args(["-c", "diff.autoRefreshIndex=false"])
         .args(["-c", "core.fsmonitor=false"])
         .args(args);
@@ -150,6 +152,19 @@ const DIFF: [&str; 7] = [
 /// A path, whatever characters it has, as git's pathspec.
 fn literal(path: &str) -> String {
     format!(":(literal){path}")
+}
+
+/// Leaves out what is in a folder `path`. Not `<path>/`: that is a submodule
+/// too, which is listed as a file.
+fn inside(path: &str) -> String {
+    let mut pattern = String::from(":(exclude,glob)");
+    for c in path.chars() {
+        if matches!(c, '*' | '?' | '[' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern + "/**"
 }
 
 fn is_object(id: &str) -> bool {
@@ -499,10 +514,14 @@ pub fn changes(repo: &Path, scope: &Scope, base: Option<&str>) -> Result<Changes
     let cut = files.len() + new.len() > FILES_MAX;
     if cut {
         // The task's own files must not give way to somebody else's.
+        let own_files = files.iter().filter(|f| !is_foreign(&f.path)).count();
+        let own_new = new.iter().filter(|p| !is_foreign(p)).count();
         files.sort_by_key(|f| is_foreign(&f.path));
         new.sort_by_key(|p| is_foreign(p));
-        new.truncate(FILES_MAX / 2);
-        files.truncate(FILES_MAX - new.len());
+        // Own files of both lists first, then what is left of the room.
+        let keep_new = own_new.min(FILES_MAX - own_files.min(FILES_MAX));
+        files.truncate(FILES_MAX - keep_new);
+        new.truncate(FILES_MAX - files.len());
     }
     files.extend(new.into_iter().map(|p| new_file(repo, p)));
     if on_disk {
@@ -615,7 +634,7 @@ pub fn file_diff(
     // when a file became a folder. A renamed file may itself have gone there.
     let paths = match old_path {
         Some(old) => [literal(old), literal(path)],
-        None => [literal(path), format!(":(exclude,literal){path}/")],
+        None => [literal(path), inside(path)],
     };
     let patch = |context: &str| {
         let mut args = DIFF.to_vec();
@@ -954,6 +973,39 @@ mod tests {
     }
 
     #[test]
+    fn a_submodule_shows_its_commits() {
+        let t = fixture();
+        let d = t.path();
+        let link = |sha: &str| {
+            let entry = format!("160000,{sha},lib");
+            run(d, &["update-index", "--add", "--cacheinfo", &entry]);
+            run(d, &["commit", "-qm", "lib"]);
+            run(d, &["rev-parse", "HEAD"])
+        };
+        link(&"1".repeat(40));
+        let sha = link(&"2".repeat(40));
+        let c = changes(d, &Scope::Commit { sha }, None).unwrap();
+        assert_eq!(paths(&c), ["lib"]);
+        assert_eq!(lines(d, &c, "lib").len(), 2);
+    }
+
+    #[test]
+    fn a_folder_with_a_pattern_in_its_name_is_left_out_too() {
+        let t = fixture();
+        let d = t.path();
+        write(d, "[x]*", "was a file\n");
+        run(d, &["checkout", "-q", "master"]);
+        commit(d, "file");
+        run(d, &["checkout", "-q", "K-1"]);
+        run(d, &["reset", "-q", "--hard", "master"]);
+        run(d, &["rm", "-q", "[x]*"]);
+        write(d, "[x]*/in.go", "in\n");
+        let sha = commit(d, "folder");
+        let c = changes(d, &Scope::Commit { sha }, None).unwrap();
+        assert_eq!(lines(d, &c, "[x]*"), ["-was a file"]);
+    }
+
+    #[test]
     fn own_files_come_before_vendor_when_there_are_too_many() {
         let t = fixture();
         let d = t.path();
@@ -962,11 +1014,15 @@ mod tests {
         }
         write(d, "web/own.go", "o\n");
         commit(d, "many");
-        write(d, "zz.go", "new\n");
+        for i in 0..FILES_MAX * 3 / 4 {
+            write(d, &format!("zz/{i}.go"), "n\n");
+        }
         let c = whole(d);
         assert!(c.cut);
         assert_eq!(c.files.len(), FILES_MAX);
-        assert!(paths(&c).contains(&"web/own.go") && paths(&c).contains(&"zz.go"));
+        assert!(paths(&c).contains(&"web/own.go"));
+        let new = c.files.iter().filter(|f| f.path.starts_with("zz/"));
+        assert_eq!(new.count(), FILES_MAX * 3 / 4);
     }
 
     #[test]
@@ -1001,7 +1057,7 @@ mod tests {
     }
 
     #[test]
-    fn the_index_is_not_written_and_no_program_runs() {
+    fn the_index_is_not_written_and_no_diff_program_or_fsmonitor_runs() {
         let t = fixture();
         let d = t.path();
         let ran = d.join(".git/ran");

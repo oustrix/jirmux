@@ -99,23 +99,24 @@ export function followLine(old: Line[], now: Line[], at: number): number {
     !isGap(b) &&
     a.kind === b.kind &&
     a.text === b.text;
-  let best = Math.min(at, now.length - 1);
+  let best = at;
   let most = 0;
-  for (let to = 0; to < now.length; to++) {
-    if (!alike(old[at], now[to])) continue;
-    let run = 1;
-    while (run < PLACE && alike(old[at + run], now[to + run])) run++;
-    let before = 0;
-    while (before < PLACE && alike(old[at - before - 1], now[to - before - 1]))
-      before++;
-    const score = run + before;
+  // The line itself may have been edited: what is around it tells the place.
+  // One past the end, for a line that was cut off there.
+  for (let to = 0; to <= now.length; to++) {
+    let score = alike(old[at], now[to]) ? 1 : 0;
+    for (const way of [1, -1])
+      for (let i = 1; i <= PLACE; i++) {
+        if (!alike(old[at + way * i], now[to + way * i])) break;
+        score++;
+      }
     const nearer = Math.abs(to - at) < Math.abs(best - at);
-    if (score > most || (score === most && nearer)) {
+    if (score > most || (score === most && score > 0 && nearer)) {
       most = score;
       best = to;
     }
   }
-  return best;
+  return Math.max(0, Math.min(best, now.length - 1));
 }
 
 /** Old and new side by side; a gap takes the whole width. */

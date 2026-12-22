@@ -212,6 +212,18 @@ describe("DiffTab", () => {
     rect.mockRestore();
   });
 
+  it("comes back to the picked file after a scope without it", async () => {
+    render(<DiffTab taskKey="A-1" />);
+    fireEvent.click(await screen.findByText("c.go"));
+    await waitFor(() => expect(opened()).toBe("b/c.go"));
+    api.getChanges.mockResolvedValue(changes([file("a.go")]));
+    pick("What to show", "uncommitted");
+    await waitFor(() => expect(opened()).toBe("a.go"));
+    api.getChanges.mockResolvedValue(changes([file("a.go"), file("b/c.go")]));
+    pick("What to show", "branch");
+    await waitFor(() => expect(opened()).toBe("b/c.go"));
+  });
+
   it("reads a file again after a failure", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     api.getFileDiff.mockRejectedValueOnce({ code: "error", message: "busy" });

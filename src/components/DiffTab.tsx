@@ -155,13 +155,21 @@ function RepoDiff({ taskKey, repo, visible, children }: RepoProps) {
   const shown = folders
     .filter((f) => !f.foreign || unfolded.includes(f.dir))
     .flatMap((f) => f.files);
-  const file = shown.find((f) => f.path === picked) ?? shown[0];
-
-  // What is being read stays open when a file that sorts before it appears.
+  // What was opened by itself is kept apart from the user's choice: that one
+  // may be missing only for a moment, or only in this scope.
+  const [fallback, setFallback] = useKept<string | null>(
+    `diff-opened:${repo.path}`,
+    null,
+  );
+  const file =
+    shown.find((f) => f.path === picked) ??
+    shown.find((f) => f.path === fallback) ??
+    shown[0];
+  // It stays open when a file that sorts before it appears.
   const opened = file?.path;
   useEffect(() => {
-    if (opened !== undefined && opened !== picked) setPicked(opened);
-  }, [opened, picked, setPicked]);
+    if (opened !== undefined && opened !== picked) setFallback(opened);
+  }, [opened, picked, setFallback]);
 
   const step = (by: 1 | -1) => {
     const next = shown[file ? shown.indexOf(file) + by : 0];
@@ -435,8 +443,15 @@ function OpenFile(p: OpenProps) {
   const wait = isLarge(file) && !agreed;
   const [attempt, setAttempt] = useState(0);
 
-  // The list is polled; the file is read again only when one of these changes.
-  const version = [changes.from, changes.to, file.stamp, file.status].join();
+  // The list is polled; the file is read again only when one of these changes,
+  // or after a failure.
+  const version = [
+    changes.from,
+    changes.to,
+    file.stamp,
+    file.status,
+    file.old_path,
+  ].join();
   // biome-ignore lint/correctness/useExhaustiveDependencies: see `version`
   useEffect(() => {
     if (wait) return;

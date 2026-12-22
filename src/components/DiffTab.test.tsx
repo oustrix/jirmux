@@ -94,6 +94,8 @@ describe("DiffTab", () => {
   });
 
   it("moves between hunks and says which one is on screen", async () => {
+    // Places in files outlive the tab: a file no other test has read.
+    api.getChanges.mockResolvedValue(changes([file("hunks.go")]));
     api.getFileDiff.mockResolvedValue(diff("-a", " x", "+b", " y", "+c"));
     render(<DiffTab taskKey="A-1" />);
     await screen.findByText("hunk 1/3");
@@ -178,38 +180,86 @@ describe("DiffTab", () => {
     expect(api.getFileDiff).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps the open file and the line that is read while files change", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
+  describe("the line that is read", () => {
+    const text = Array.from({ length: 50 }, (_, i) => ` line${i}`);
+    const longer = diff("+x", "+y", "+z", "+first", ...text);
     // jsdom has no layout: every row is 10 px high.
-    const rect = vi
-      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
-      .mockImplementation(function (this: HTMLElement) {
+    beforeEach(() => {
+      vi.spyOn(
+        HTMLElement.prototype,
+        "getBoundingClientRect",
+      ).mockImplementation(function (this: HTMLElement) {
         const box = this.closest(".review-lines");
         const row = this.dataset.row;
         const top = row && box ? Number(row) * 10 - box.scrollTop : 0;
         return { top, height: row ? 10 : 100 } as DOMRect;
       });
-    const text = Array.from({ length: 50 }, (_, i) => ` line${i}`);
-    api.getChanges.mockResolvedValue(changes([file("b/c.txt")]));
-    api.getFileDiff.mockResolvedValue(diff("+first", ...text));
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      api.getChanges.mockResolvedValue(changes([file("b/c.txt")]));
+      api.getFileDiff.mockResolvedValue(diff("+first", ...text));
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    const readTo = async (top: number) => {
+      await waitFor(() => expect(opened()).toBe("b/c.txt"));
+      const box = screen.getByRole("region");
+      box.scrollTop = top;
+      fireEvent.scroll(box);
+      await act(() => vi.advanceTimersByTimeAsync(50));
+    };
+    const scrolled = () => screen.getByRole("region").scrollTop;
+
+    it("stays while files change, and so does the file", async () => {
+      render(<DiffTab taskKey="A-1" />);
+      await readTo(203);
+      api.getFileDiff.mockResolvedValue(longer);
+      api.getChanges.mockResolvedValue(
+        changes([file("a.go"), file("b/c.txt", { stamp: "2" })]),
+      );
+      await act(() => vi.advanceTimersByTimeAsync(3_500));
+      expect(screen.getByText("z")).toBeTruthy();
+      expect(opened()).toBe("b/c.txt");
+      expect(scrolled()).toBe(233);
+    });
+
+    it("is found again after the tab was left", async () => {
+      const first = render(<DiffTab taskKey="A-1" />);
+      await readTo(203);
+      first.unmount();
+      api.getFileDiff.mockResolvedValue(longer);
+      render(<DiffTab taskKey="A-1" />);
+      await screen.findByText("z");
+      expect(scrolled()).toBe(233);
+    });
+
+    it("is followed in the split view when it is edited itself", async () => {
+      render(<DiffTab taskKey="A-1" />);
+      await screen.findByText("line0");
+      press("KeyS");
+      await readTo(203);
+      const edited = [...text];
+      edited.splice(19, 1, "-line19", "+other");
+      api.getFileDiff.mockResolvedValue(diff("+x", "+y", "+first", ...edited));
+      api.getChanges.mockResolvedValue(
+        changes([file("b/c.txt", { stamp: "2" })]),
+      );
+      await act(() => vi.advanceTimersByTimeAsync(3_500));
+      expect(screen.getByText("other")).toBeTruthy();
+      expect(Math.abs(scrolled() - 223)).toBeLessThanOrEqual(10);
+    });
+  });
+
+  it("keeps the file that is read when an earlier pick is back", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     render(<DiffTab taskKey="A-1" />);
-    await waitFor(() => expect(opened()).toBe("b/c.txt"));
-    const box = screen.getByRole("region");
-    box.scrollTop = 203;
-    fireEvent.scroll(box);
-    await act(() => vi.advanceTimersByTimeAsync(50));
-    // A file that sorts first appears, and three lines above the reader.
-    api.getFileDiff.mockResolvedValue(
-      diff("+x", "+y", "+z", "+first", ...text),
-    );
-    api.getChanges.mockResolvedValue(
-      changes([file("a.go"), file("b/c.txt", { stamp: "2" })]),
-    );
+    fireEvent.click(await screen.findByText("c.go"));
+    api.getChanges.mockResolvedValue(changes([file("a.go")]));
     await act(() => vi.advanceTimersByTimeAsync(3_500));
-    expect(screen.getByText("z")).toBeTruthy();
-    expect(opened()).toBe("b/c.txt");
-    expect(screen.getByRole("region").scrollTop).toBe(233);
-    rect.mockRestore();
+    expect(opened()).toBe("a.go");
+    api.getChanges.mockResolvedValue(changes([file("a.go"), file("b/c.go")]));
+    await act(() => vi.advanceTimersByTimeAsync(3_500));
+    expect(screen.getByText("c.go")).toBeTruthy();
+    expect(opened()).toBe("a.go");
   });
 
   it("comes back to the picked file after a scope without it", async () => {

@@ -5,11 +5,12 @@ import {
   changedWords,
   countChanges,
   diffLines,
+  findSpot,
   foldLines,
-  followLine,
   isGap,
   type Line,
   pairLines,
+  spotAt,
   wordSpans,
 } from "./diffRows";
 
@@ -93,7 +94,9 @@ describe("what is left out", () => {
   });
 });
 
-describe("followLine", () => {
+describe("findSpot", () => {
+  const followLine = (old: Line[], now: Line[], at: number) =>
+    findSpot(spotAt(old, at), now);
   const of = (...lines: string[]) => diffLines(diff([1, 1, lines]));
   const old = of(" a", " }", " b", "+c", " }", " d");
   it("finds the line again after edits above, below and on both sides", () => {
@@ -109,6 +112,16 @@ describe("followLine", () => {
     edited.splice(5, 1, "-}", "+})");
     // Removed at 5 and added at 6; the bracket at 11 is another one.
     expect(followLine(of(...body), of(...edited), 3)).toBe(6);
+  });
+  it("is not drawn to a distant double when a block is rewritten", () => {
+    const block = [" if err {", " return err", " }"];
+    const text = (from: number) =>
+      Array.from({ length: 40 }, (_, i) => ` line ${from + i}`);
+    const before = [" x", " y", ...block, ...text(0), ...block, ...text(50)];
+    const after = ["+top", ...before];
+    after.splice(3, 3, "+one", "+two", "+three");
+    const at = followLine(of(...before), of(...after), 3);
+    expect(Math.abs(at - 4)).toBeLessThanOrEqual(2);
   });
   it("stays near when the line itself is gone", () => {
     expect(followLine(old, of(" a", " }", " b"), 3)).toBe(2);

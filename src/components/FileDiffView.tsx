@@ -11,14 +11,16 @@ import type { Diff } from "../api";
 import {
   countChanges,
   diffLines,
+  findSpot,
   foldLines,
-  followLine,
   isGap,
   type Line,
   type Pair,
   pairLines,
   type Row,
   type Span,
+  type Spot,
+  spotAt,
   wordSpans,
 } from "../diffRows";
 import { colourLines, markTokens, type Token } from "../highlight";
@@ -105,7 +107,7 @@ const Block = memo(({ rows, look }: { rows: (Line | Pair)[]; look: Look }) => (
           // biome-ignore lint/suspicious/noArrayIndexKey: lines never move
           key={i}
           className="diff-pair"
-          data-row={(r.right ?? r.left)?.index}
+          data-row={(r.left ?? r.right)?.index}
           data-change={(r.left ?? r.right)?.change ?? undefined}
         >
           <Half row={r.left} side="old" look={look} />
@@ -121,6 +123,26 @@ function blocks<T>(rows: T[]): T[][] {
   for (let i = 0; i < rows.length; i += BLOCK)
     out.push(rows.slice(i, i + BLOCK));
   return out;
+}
+
+/** The line at the top of the screen, and how far below the edge it starts. */
+export interface Place {
+  spot: Spot;
+  top: number;
+}
+
+/** Scrolls so that the line of `place` is where it was. */
+function restore(el: HTMLElement, { spot, top }: Place, lines: Line[]): void {
+  const index = findSpot(spot, lines);
+  // One that is folded away or stands beside another: the last one before it.
+  let row: HTMLElement | null = null;
+  for (const r of el.querySelectorAll<HTMLElement>("[data-row]")) {
+    if (row && Number(r.dataset.row) > index) break;
+    row = r;
+  }
+  if (!row) return;
+  const edge = el.getBoundingClientRect().top;
+  el.scrollTop += row.getBoundingClientRect().top - edge - top;
 }
 
 /** The last of the elements, which go down the page, that starts above `y`. */
@@ -147,8 +169,8 @@ interface Props {
   /** Only the changes and a few lines around them. */
   fold: boolean;
   /** Where the reader was; null opens the file at its first change. */
-  scroll: number | null;
-  onScroll: (top: number) => void;
+  place: Place | null;
+  onPlace: (p: Place) => void;
   /** Shown on the left of the status line. */
   children?: ReactNode;
 }
@@ -186,20 +208,6 @@ export default function FileDiffView(p: Props) {
     show(Math.min(Math.max(current + by, 0), changes - 1));
   useKeys({ BracketRight: () => jump(1), BracketLeft: () => jump(-1) });
 
-  // Once per file: later updates of the diff leave the reader in place.
-  const first = useRef(p.scroll);
-  useLayoutEffect(() => {
-    const el = box.current;
-    if (!el) return;
-    if (first.current !== null) el.scrollTop = first.current;
-    else {
-      jumped.current = Date.now();
-      el.querySelector('[data-change="0"]')?.scrollIntoView({
-        block: "center",
-      });
-    }
-  }, []);
-
   // Another view has other heights: stay at the change.
   const view = `${split} ${fold}`;
   const lastView = useRef(view);
@@ -211,10 +219,9 @@ export default function FileDiffView(p: Props) {
     showCurrent.current();
   }, [view]);
 
-  // The line at the top of the screen and how far below the edge it starts.
-  const place = useRef<{ lines: Line[]; index: number; top: number } | null>(
-    null,
-  );
+  // The diff on screen, null before the first one is.
+  const drawn = useRef<Line[] | null>(null);
+  const place = useRef(p.place);
   const measure = (keepCurrent: boolean) => {
     const el = box.current;
     if (!el) return;
@@ -227,36 +234,37 @@ export default function FileDiffView(p: Props) {
     const row =
       lastAbove(el, "[data-row]", top) ??
       el.querySelector<HTMLElement>("[data-row]");
-    place.current = row && {
-      lines: all,
-      index: Number(row.dataset.row),
+    if (!row) return;
+    place.current = {
+      spot: spotAt(all, Number(row.dataset.row)),
       top: row.getBoundingClientRect().top - top,
     };
+    p.onPlace(place.current);
   };
   const latestMeasure = useRef(measure);
   latestMeasure.current = measure;
 
-  // An edit above the reader moves the text: follow the line that was read.
+  // An edit above the reader moves the text: follow the line that was read,
+  // also when it was made while another file or tab was open.
   useLayoutEffect(() => {
     const el = box.current;
-    const was = place.current;
-    if (el && was && was.lines !== all) {
-      const index = followLine(was.lines, all, was.index);
-      const row = el.querySelector(`[data-row="${index}"]`);
-      if (row) {
-        const { top } = el.getBoundingClientRect();
-        el.scrollTop += row.getBoundingClientRect().top - top - was.top;
-      }
+    if (!el || drawn.current === all) return;
+    const opening = drawn.current === null;
+    drawn.current = all;
+    const known = place.current;
+    if (known) restore(el, known, all);
+    else {
+      jumped.current = Date.now();
+      el.querySelector('[data-change="0"]')?.scrollIntoView({
+        block: "center",
+      });
     }
-    latestMeasure.current(!was);
+    latestMeasure.current(opening && !known);
   }, [all]);
 
   const frame = useRef(0);
   useEffect(() => () => cancelAnimationFrame(frame.current), []);
   const onScroll = () => {
-    const el = box.current;
-    if (!el) return;
-    p.onScroll(el.scrollTop);
     cancelAnimationFrame(frame.current);
     frame.current = requestAnimationFrame(() => {
       // A jump near an end cannot bring its change to the middle.

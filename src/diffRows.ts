@@ -84,14 +84,29 @@ export function foldLines(lines: Line[], context = 5): Line[] {
   return out;
 }
 
-/** How many lines around the reader are compared to find the place again. */
+/** How many lines on each side of the reader tell the place. */
 const PLACE = 15;
 
+/** A line and what is around it, to find it again in an update of the diff. */
+export interface Spot {
+  index: number;
+  /** From `index - PLACE` to `index + PLACE`. */
+  around: (Line | undefined)[];
+}
+
+export const spotAt = (lines: Line[], index: number): Spot => ({
+  index,
+  around: Array.from(
+    { length: 2 * PLACE + 1 },
+    (_, i) => lines[index - PLACE + i],
+  ),
+});
+
 /**
- * Where line `at` of `old` is in `now`, an update of the same diff: the place
- * whose surroundings are most alike, the nearest one of equals.
+ * Where the spot is now: the place whose surroundings are most alike, the
+ * nearest one of equals. The line itself may have been edited.
  */
-export function followLine(old: Line[], now: Line[], at: number): number {
+export function findSpot({ index, around }: Spot, now: Line[]): number {
   const alike = (a?: Line, b?: Line) =>
     !!a &&
     !!b &&
@@ -99,18 +114,12 @@ export function followLine(old: Line[], now: Line[], at: number): number {
     !isGap(b) &&
     a.kind === b.kind &&
     a.text === b.text;
-  let best = at;
+  let best = index;
   let most = 0;
-  // The line itself may have been edited: what is around it tells the place.
   // One past the end, for a line that was cut off there.
   for (let to = 0; to <= now.length; to++) {
-    let score = alike(old[at], now[to]) ? 1 : 0;
-    for (const way of [1, -1])
-      for (let i = 1; i <= PLACE; i++) {
-        if (!alike(old[at + way * i], now[to + way * i])) break;
-        score++;
-      }
-    const nearer = Math.abs(to - at) < Math.abs(best - at);
+    const score = around.filter((l, i) => alike(l, now[to - PLACE + i])).length;
+    const nearer = Math.abs(to - index) < Math.abs(best - index);
     if (score > most || (score === most && score > 0 && nearer)) {
       most = score;
       best = to;

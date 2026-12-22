@@ -244,10 +244,17 @@ fn rebased_branch(repo: &Path) -> Option<String> {
 /// closer one counts: after a merge of a fresh `origin/<base>` the local one,
 /// left behind, would bring other people's changes into the diff.
 fn fork_point(repo: &Path, base: &str, all: &Branches) -> Option<String> {
+    // A merge that is not committed yet is already on disk: count it as done.
+    let merging = line(repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]);
     let of = |known: &HashSet<String>, prefix: &str| {
         known
             .contains(base)
-            .then(|| line(repo, &["merge-base", "HEAD", &format!("{prefix}{base}")]))
+            .then(|| {
+                let base = format!("{prefix}{base}");
+                let mut args = vec!["merge-base", &base, "HEAD"];
+                args.extend(merging.as_deref());
+                line(repo, &args)
+            })
             .flatten()
     };
     let local = of(&all.local, "refs/heads/");
@@ -922,6 +929,24 @@ mod tests {
         assert!(c.files.iter().all(|f| f.status == FileStatus::Conflict));
         assert_eq!(c.files[0].added, Some(0));
         assert_eq!(lines(d, &c, "gone.go"), ["+theirs"]);
+    }
+
+    #[test]
+    fn a_stopped_merge_brings_no_foreign_changes() {
+        let t = fixture();
+        let d = t.path();
+        write(d, "a.go", "ours\n");
+        commit(d, "ours");
+        run(d, &["checkout", "-q", "master"]);
+        write(d, "a.go", "theirs\n");
+        write(d, "foreign.go", "f\n");
+        commit(d, "theirs");
+        run(d, &["checkout", "-q", "K-1"]);
+        try_merge(d, "merge", "master");
+        let c = whole(d);
+        assert_eq!(paths(&c), ["a.go"]);
+        assert_eq!(c.files[0].status, FileStatus::Conflict);
+        assert_eq!(c.commits.len(), 1);
     }
 
     #[test]

@@ -27,7 +27,7 @@ import { usePoll } from "../usePoll";
 import { useVisible } from "../useVisible";
 import ErrorBanner from "./ErrorBanner";
 import ErrorDot from "./ErrorDot";
-import FileDiffView from "./FileDiffView";
+import FileDiffView, { type Place } from "./FileDiffView";
 import LineCounts from "./LineCounts";
 
 const POLL_MS = 3_000;
@@ -51,7 +51,7 @@ const isLarge = (f: ChangedFile) =>
   !f.binary && (f.added === null || linesOf(f) > LARGE_CHANGE);
 
 /** Where the reader was in each file; lives as long as the app. */
-const scrolls = new Map<string, number>();
+const places = new Map<string, Place>();
 
 /** The task's changes, one repository at a time. */
 export default function DiffTab({ taskKey }: { taskKey: string }) {
@@ -155,25 +155,30 @@ function RepoDiff({ taskKey, repo, visible, children }: RepoProps) {
   const shown = folders
     .filter((f) => !f.foreign || unfolded.includes(f.dir))
     .flatMap((f) => f.files);
-  // What was opened by itself is kept apart from the user's choice: that one
-  // may be missing only for a moment, or only in this scope.
-  const [fallback, setFallback] = useKept<string | null>(
+  // The open file stays open when one that sorts before it appears, or when
+  // the user's earlier pick is back. In another scope the pick is tried first.
+  const [last, setLast] = useKept<{ asked: string; path: string } | null>(
     `diff-opened:${repo.path}`,
     null,
   );
   const file =
-    shown.find((f) => f.path === picked) ??
-    shown.find((f) => f.path === fallback) ??
+    (last?.asked === asked && shown.find((f) => f.path === last.path)) ||
+    shown.find((f) => f.path === picked) ||
     shown[0];
-  // It stays open when a file that sorts before it appears.
   const opened = file?.path;
   useEffect(() => {
-    if (opened !== undefined && opened !== picked) setFallback(opened);
-  }, [opened, picked, setFallback]);
+    if (opened === undefined) return;
+    if (last?.asked !== asked || last.path !== opened)
+      setLast({ asked, path: opened });
+  }, [opened, asked, last, setLast]);
+  const open = (path: string) => {
+    setPicked(path);
+    setLast({ asked, path });
+  };
 
   const step = (by: 1 | -1) => {
     const next = shown[file ? shown.indexOf(file) + by : 0];
-    if (next) setPicked(next.path);
+    if (next) open(next.path);
   };
   useKeys({
     KeyJ: () => step(1),
@@ -260,7 +265,7 @@ function RepoDiff({ taskKey, repo, visible, children }: RepoProps) {
             folders={folders}
             unfolded={unfolded}
             current={file?.path}
-            onPick={setPicked}
+            onPick={open}
             onFold={(dir) =>
               setUnfolded((all) =>
                 all.includes(dir)
@@ -510,8 +515,8 @@ function OpenFile(p: OpenProps) {
           path={file.path}
           split={p.split}
           fold={p.folded || (long && !whole)}
-          scroll={scrolls.get(p.place) ?? null}
-          onScroll={(top) => void scrolls.set(p.place, top)}
+          place={places.get(p.place) ?? null}
+          onPlace={(at) => void places.set(p.place, at)}
         >
           <LineCounts added={file.added} removed={file.removed} />
           {long && !p.folded && (

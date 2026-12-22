@@ -7,5 +7,6 @@ pub mod feed;
 pub mod manager;
 pub mod model;
 pub mod modes;
+pub mod notify;
 pub mod process;
 pub mod store;

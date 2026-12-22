@@ -20,6 +20,7 @@ const api = vi.hoisted(() => ({
   planWorktree: vi.fn(),
   createWorktree: vi.fn(),
   openInJira: vi.fn(),
+  watchChat: vi.fn(),
   onSessionsChanged: vi.fn(),
   getAnalysis: vi.fn(),
   getAnalysisState: vi.fn(),
@@ -76,6 +77,7 @@ const show = (
   props: Partial<{
     chatCount: number;
     boardError: string | null;
+    jump: number;
     onBack: () => void;
   }>,
 ) =>
@@ -84,11 +86,33 @@ const show = (
       issue={issue}
       chatCount={props.chatCount ?? 0}
       boardError={props.boardError ?? null}
+      jump={props.jump ?? 0}
       onBack={props.onBack ?? vi.fn()}
     />,
   );
 
 describe("TaskView", () => {
+  it("shows the chats when one of them is to be shown", async () => {
+    const view = (jump: number) => (
+      <TaskView
+        issue={issue}
+        chatCount={0}
+        boardError={null}
+        jump={jump}
+        onBack={vi.fn()}
+      />
+    );
+    const on = () => screen.getByRole("tab", { selected: true }).textContent;
+    const { rerender } = render(view(1));
+    expect(on()).toBe("Chats");
+    fireEvent.click(screen.getByRole("tab", { name: "Description" }));
+    rerender(view(1));
+    expect(on()).toBe("Description");
+    rerender(view(2));
+    expect(on()).toBe("Chats");
+    expect(await screen.findByText("+ New chat")).toBeTruthy();
+  });
+
   it("labels the task's kind in the header", () => {
     const { container } = show({});
     const label = container.querySelector(".task-head .kind-label");

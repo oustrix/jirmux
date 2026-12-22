@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Board as BoardData, Issue } from "../api";
+import { active } from "../chat.fixture";
 import Board from "./Board";
 
 vi.mock("./TopBar", () => ({ default: () => null }));
@@ -34,6 +35,7 @@ const view = (issues: Issue[]) => (
     onSelect={vi.fn()}
     updater={{} as never}
     onView={vi.fn()}
+    chats={new Map()}
     offBoard={[]}
   />
 );
@@ -113,7 +115,8 @@ it("lists tasks with a live chat that are not on the board", () => {
       onSelect={onSelect}
       updater={{} as never}
       onView={vi.fn()}
-      offBoard={[{ issue, state: "needs_you" }]}
+      chats={new Map()}
+      offBoard={[active("c", { issue, state: "needs_you" })]}
     />,
   );
   fireEvent.click(screen.getByRole("button", { name: "A-9 needs you" }));

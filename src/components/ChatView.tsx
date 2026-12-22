@@ -1,7 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   type ChatError,
-  type ChatState,
   type Elsewhere,
   type Issue,
   openChatInRex,
@@ -14,22 +13,16 @@ import {
   stopChat,
   unqueueChatMessage,
 } from "../api";
+import { STATES } from "../chats";
 import { toApiError } from "../errors";
 import { hhmm } from "../time";
 import { useChat } from "../useChat";
 import { useClaudeInfo } from "../useClaudeInfo";
+import { useWatched } from "../useWatched";
 import ChatFeed from "./ChatFeed";
 import ChatStatus from "./ChatStatus";
 import Composer from "./Composer";
 import ErrorBanner from "./ErrorBanner";
-
-const STATES: Record<ChatState, string> = {
-  not_running: "Not running",
-  working: "Working",
-  needs_you: "Needs you",
-  finished: "Finished",
-  failed: "Failed",
-};
 
 /** Closer to the end than this counts as being there. */
 const NEAR_END_PX = 40;
@@ -64,6 +57,7 @@ interface Props {
 export default function ChatView({ id, issue, title, ...props }: Props) {
   const { chat, error, reload, showEarlier } = useChat(id);
   const claude = useClaudeInfo();
+  useWatched(id);
   const [failure, setFailure] = useState<string | null>(null);
   // Just opened in Rex from here.
   const [launched, setLaunched] = useState(false);

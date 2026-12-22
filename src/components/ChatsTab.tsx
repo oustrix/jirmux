@@ -17,6 +17,7 @@ import {
   type TaskRepo,
   type WorktreePlan,
 } from "../api";
+import { atWork, openChatKey } from "../chats";
 import { confirmDeleteChat, showChatMenu } from "../dialog";
 import { toApiError } from "../errors";
 import { plural } from "../plural";
@@ -41,7 +42,7 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
   const key = issue.key;
   const [chats, setChats] = useState<ChatSummary[] | null>(null);
   const [repos, setRepos] = useState<TaskRepo[]>([]);
-  const [open, setOpen] = useKept<string | null>(`open/${key}`, null);
+  const [open, setOpen] = useKept<string | null>(openChatKey(key), null);
   // What is open when a delete or a load ends.
   const openNow = useRef(open);
   openNow.current = open;
@@ -157,8 +158,7 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
 
   const remove = (c: ChatSummary) =>
     run(async () => {
-      if (c.state === "working" || c.state === "needs_you")
-        throw new Error("Stop the chat before deleting it");
+      if (atWork(c.state)) throw new Error("Stop the chat before deleting it");
       const running = c.state !== "not_running";
       if (!(await confirmDeleteChat(titleOf(c), running))) return;
       await deleteChat(c.id);

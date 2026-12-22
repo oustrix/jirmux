@@ -1,4 +1,5 @@
 import type {
+  ActiveChat,
   ChatItem,
   ChatMeta,
   ChatSnapshot,
@@ -40,6 +41,8 @@ export const action = (
 
 const meta = (over: Partial<ChatMeta> = {}): ChatMeta => ({
   state: "finished",
+  asks: null,
+  unseen: false,
   mode: "auto",
   pending_mode: null,
   model: { model: null, effort: null },
@@ -70,4 +73,16 @@ export const update = (
   seq,
   meta: meta({ state: "working", ...over }),
   items: items.map(([at, item]) => ({ at, item })),
+});
+
+export const active = (
+  id: string,
+  over: Partial<ActiveChat> = {},
+): ActiveChat => ({
+  id,
+  title: `Title ${id}`,
+  issue,
+  state: "working",
+  asks: null,
+  ...over,
 });

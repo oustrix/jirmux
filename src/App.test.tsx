@@ -12,7 +12,9 @@ const menu = vi.hoisted(() => ({ openSettings: () => {} }));
 const api = vi.hoisted(() => ({
   getBoard: vi.fn(),
   connectJira: vi.fn(),
-  liveChatTasks: vi.fn(),
+  activeChats: vi.fn(),
+  onOpenChat: vi.fn(),
+  onSessionsChanged: vi.fn(),
   busyChats: vi.fn(),
   quitApp: vi.fn(),
   onChatUpdate: vi.fn(),
@@ -97,13 +99,31 @@ vi.mock("./components/PlanningView", async () => {
     },
   };
 });
-vi.mock("./components/TaskView", () => ({
-  default: ({ onBack }: { onBack: () => void }) => (
-    <button type="button" onClick={onBack}>
-      Back
-    </button>
-  ),
-}));
+vi.mock("./components/TaskView", async () => {
+  const { useKept } =
+    await vi.importActual<typeof import("./useKept")>("./useKept");
+  return {
+    default: ({
+      issue,
+      jump,
+      onBack,
+    }: {
+      issue: { key: string };
+      jump: number;
+      onBack: () => void;
+    }) => {
+      const [open] = useKept<string | null>(`open/${issue.key}`, null);
+      return (
+        <>
+          <button type="button" onClick={onBack}>
+            Back
+          </button>
+          {jump > 0 && ` ${issue.key} chat ${open}`}
+        </>
+      );
+    },
+  };
+});
 vi.mock("./components/Onboarding", () => ({
   default: ({ onDone }: { onDone: () => void }) => (
     <div>
@@ -158,8 +178,10 @@ vi.mock("./components/settings/SettingsScreen", async () => {
 });
 
 import App from "./App";
+import { active } from "./chat.fixture";
 import type { JiraStore } from "./jiraStore";
 import { stubScrolling, swipeTo } from "./pager.fixture";
+import { forgetKept } from "./useKept";
 
 const board = { issues: [], columns: [] };
 const notConfigured = { code: "not_configured", message: "not configured" };
@@ -179,7 +201,10 @@ beforeEach(() => {
   api.getBoard.mockReset();
   api.connectJira.mockReset();
   restart.mockReset();
-  api.liveChatTasks.mockReset().mockResolvedValue([]);
+  forgetKept();
+  api.activeChats.mockReset().mockResolvedValue([]);
+  api.onOpenChat.mockReset().mockResolvedValue(() => {});
+  api.onSessionsChanged.mockReset().mockResolvedValue(() => {});
   api.busyChats.mockReset().mockResolvedValue(0);
   api.quitApp.mockReset().mockResolvedValue(undefined);
   api.onChatUpdate.mockReset().mockResolvedValue(() => {});
@@ -581,14 +606,14 @@ describe("tasks with a live chat", () => {
       emit = cb;
       return () => {};
     });
-    api.liveChatTasks.mockResolvedValue(live());
+    api.activeChats.mockResolvedValue(live());
     api.getBoard.mockResolvedValue({ issues: [{ key: "A-1" }], columns: [] });
     render(<App />);
     fireEvent.click(await screen.findByText("Open from board"));
     await leaveSprint();
     expect(onScreen()).toBe("Back");
     // The chat ends: the answer can still be read.
-    api.liveChatTasks.mockResolvedValue([]);
+    api.activeChats.mockResolvedValue([]);
     await act(async () => emit({ id: "c", meta: { state: "finished" } }));
     expect(onScreen()).toBe("Back");
     fireEvent.click(screen.getByText("Back"));
@@ -597,7 +622,7 @@ describe("tasks with a live chat", () => {
   });
 
   it("the board lists those that are not on it", async () => {
-    api.liveChatTasks.mockResolvedValue([
+    api.activeChats.mockResolvedValue([
       ...live("needs_you"),
       { issue: { key: "A-2" }, state: "working" },
     ]);
@@ -606,6 +631,58 @@ describe("tasks with a live chat", () => {
     fireEvent.click(await screen.findByText("off A-1 needs_you"));
     expect(onScreen()).toBe("Back");
     expect(screen.queryByText(/off A-2/)).toBeNull();
+  });
+
+  it("the board lists a working one beside an unseen end, once", async () => {
+    api.activeChats.mockResolvedValue([
+      ...live("failed"),
+      ...live("working"),
+      ...live("working"),
+    ]);
+    api.getBoard.mockResolvedValue({ issues: [], columns: [] });
+    render(<App />);
+    expect(await screen.findAllByText(/^off A-1/)).toHaveLength(1);
+    screen.getByText("off A-1 working");
+  });
+});
+
+describe("opening a chat from a notification", () => {
+  const start = async (issues: { key: string }[]) => {
+    let click: (c: unknown) => void = () => {};
+    api.onOpenChat.mockImplementation(async (cb) => {
+      click = cb;
+      return () => {};
+    });
+    api.getBoard.mockResolvedValue({ issues, columns: [] });
+    render(<App />);
+    await screen.findByText("board");
+    return (id: string, key: string) =>
+      act(() => click({ id, issue: { ...active(id).issue, key } }));
+  };
+
+  it("goes from one task to another, and back to the first view", async () => {
+    const click = await start([{ key: "A-1" }, { key: "A-2" }]);
+    fireEvent.click(screen.getByText("To planning"));
+    click("c1", "A-1");
+    expect(onScreen()).toBe("Back A-1 chat c1");
+    click("c2", "A-2");
+    expect(onScreen()).toBe("Back A-2 chat c2");
+    fireEvent.click(screen.getByText("Back"));
+    expect(onScreen()).toMatch(/^planning/);
+  });
+
+  it("works for a task that left the sprint", async () => {
+    const click = await start([]);
+    click("c1", "A-9");
+    expect(onScreen()).toBe("Back A-9 chat c1");
+  });
+
+  it("closes settings", async () => {
+    const click = await start([{ key: "A-1" }]);
+    chooseSettings();
+    await screen.findByText("Settings screen");
+    click("c1", "A-1");
+    expect(onScreen()).toBe("Back A-1 chat c1");
   });
 });
 

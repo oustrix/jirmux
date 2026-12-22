@@ -2056,10 +2056,6 @@ div.review-dir {
   font: 12px / 1.5 var(--mono);
   tab-size: 4;
 }
-.diff-block {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 1800px;
-}
 .diff-pair {
   display: grid;
   grid-template-columns: 1fr 1fr;

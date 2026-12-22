@@ -27,8 +27,6 @@ import { colourLines, markTokens, type Token } from "../highlight";
 import { plural } from "../plural";
 import { useKeys } from "../useKeys";
 
-/** Rows drawn as one block, which the browser may skip while off screen. */
-const BLOCK = 100;
 /** Scrolling done by a jump, not by the user, ends within this time. */
 const JUMP_MS = 150;
 
@@ -93,8 +91,10 @@ const UnifiedRow = ({ row, look }: { row: Row; look: Look }) => (
   </div>
 );
 
-const Block = memo(({ rows, look }: { rows: (Line | Pair)[]; look: Look }) => (
-  <div className="diff-block">
+// Every row is laid out, also off screen: heights guessed with
+// `content-visibility` make WebKit scroll to the wrong place.
+const Rows = memo(({ rows, look }: { rows: (Line | Pair)[]; look: Look }) => (
+  <div>
     {rows.map((r, i) => {
       if (isGap(r))
         // biome-ignore lint/suspicious/noArrayIndexKey: lines never move
@@ -117,13 +117,6 @@ const Block = memo(({ rows, look }: { rows: (Line | Pair)[]; look: Look }) => (
     })}
   </div>
 ));
-
-function blocks<T>(rows: T[]): T[][] {
-  const out: T[][] = [];
-  for (let i = 0; i < rows.length; i += BLOCK)
-    out.push(rows.slice(i, i + BLOCK));
-  return out;
-}
 
 /** The line at the top of the screen, and how far below the edge it starts. */
 export interface Place {
@@ -188,13 +181,9 @@ export default function FileDiffView(p: Props) {
     [all, path],
   );
   const lines = useMemo(() => (fold ? foldLines(all) : all), [all, fold]);
-  const body = useMemo(
-    () =>
-      blocks<Line | Pair>(split ? pairLines(lines) : lines).map((b, i) => (
-        // biome-ignore lint/suspicious/noArrayIndexKey: blocks never move
-        <Block key={i} rows={b} look={look} />
-      )),
-    [lines, split, look],
+  const rows = useMemo(
+    () => (split ? pairLines(lines) : lines),
+    [lines, split],
   );
 
   const show = (change: number) => {
@@ -207,17 +196,6 @@ export default function FileDiffView(p: Props) {
   const jump = (by: 1 | -1) =>
     show(Math.min(Math.max(current + by, 0), changes - 1));
   useKeys({ BracketRight: () => jump(1), BracketLeft: () => jump(-1) });
-
-  // Another view has other heights: stay at the change.
-  const view = `${split} ${fold}`;
-  const lastView = useRef(view);
-  const showCurrent = useRef(() => {});
-  showCurrent.current = () => show(Math.min(current, changes - 1));
-  useLayoutEffect(() => {
-    if (lastView.current === view) return;
-    lastView.current = view;
-    showCurrent.current();
-  }, [view]);
 
   // The diff on screen, null before the first one is.
   const drawn = useRef<Line[] | null>(null);
@@ -262,6 +240,16 @@ export default function FileDiffView(p: Props) {
     latestMeasure.current(opening && !known);
   }, [all]);
 
+  // Another view has other heights.
+  const view = `${split} ${fold}`;
+  const lastView = useRef(view);
+  useLayoutEffect(() => {
+    if (lastView.current === view) return;
+    lastView.current = view;
+    if (box.current && place.current) restore(box.current, place.current, all);
+    latestMeasure.current(false);
+  }, [view, all]);
+
   const frame = useRef(0);
   useEffect(() => () => cancelAnimationFrame(frame.current), []);
   const onScroll = () => {
@@ -285,7 +273,7 @@ export default function FileDiffView(p: Props) {
         {changes === 0 && !diff.cut && (
           <div className="review-note">No changed lines in this file</div>
         )}
-        {body}
+        <Rows rows={rows} look={look} />
         {diff.cut && (
           <div className="review-note">
             {lines.length ? "… the rest is cut off" : "Too long to show"}

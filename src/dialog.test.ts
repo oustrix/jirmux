@@ -64,10 +64,13 @@ describe("showChatMenu", () => {
 describe("confirmDeleteChat", () => {
   it("names the chat and says the transcript stays", async () => {
     ask.mockResolvedValue(true);
-    expect(await confirmDeleteChat("Fix it")).toBe(true);
+    expect(await confirmDeleteChat("Fix it", false)).toBe(true);
     const [text, opts] = ask.mock.calls[0];
     expect(text).toContain('"Fix it"');
     expect(text).toContain("claude --resume");
+    expect(text).not.toContain("stopped");
     expect(opts).toMatchObject({ okLabel: "Delete", kind: "warning" });
+    await confirmDeleteChat("Fix it", true);
+    expect(ask.mock.calls[1][0]).toContain("Claude Code is stopped here");
   });
 });

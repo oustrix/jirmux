@@ -39,10 +39,17 @@ export async function showChatMenu(del: () => void): Promise<void> {
   await (await chatMenu).popup();
 }
 
-/** Asks before a chat is deleted; true when the user agreed. */
-export function confirmDeleteChat(title: string): Promise<boolean> {
+/** Asks before a chat is deleted; true when the user agreed. `running`: it
+ * has a process, which the delete ends. */
+export function confirmDeleteChat(
+  title: string,
+  running: boolean,
+): Promise<boolean> {
+  const stops = running
+    ? " Claude Code is stopped here, with anything it still runs in the background."
+    : "";
   return ask(
-    `"${title}" disappears from jirmux. Claude Code keeps its transcript: claude --resume still finds it.`,
+    `"${title}" disappears from jirmux. Claude Code keeps its transcript: claude --resume still finds it.${stops}`,
     {
       title: "Delete this chat?",
       kind: "warning",

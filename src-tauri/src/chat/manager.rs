@@ -160,7 +160,7 @@ pub trait Host: Send + Sync + 'static {
     fn saved_mode(&self, id: &str) -> Option<SavedMode>;
     fn save_mode(&self, id: &str, mode: &SavedMode);
     /// From now on the chat is not `known`.
-    fn hide(&self, id: &str);
+    fn hide(&self, id: &str) -> Result<(), ChatError>;
     fn emit(&self, update: &ChatUpdate);
 }
 
@@ -1050,20 +1050,21 @@ impl Manager {
     pub fn delete(&self, id: &str) -> Result<(), ChatError> {
         let chat = lock(&self.chats).get(id).cloned();
         let Some(chat) = chat else {
-            self.host.hide(id);
-            return Ok(());
+            return self.host.hide(id);
         };
         let mut c = lock(&chat);
         if c.at_work() {
             return Err(ChatError::new("busy", "Stop the chat before deleting it"));
         }
+        // Hidden before it leaves the map: `get` must not bring it back.
+        self.host.hide(id)?;
         c.deleted = true;
         let (_, ending) = c.drop_process();
-        // Hidden before it leaves the map: `get` must not bring it back.
-        self.host.hide(id);
+        // Gone from the map only once nothing of it runs: `shutdown` waits
+        // for what the map holds.
+        wait(ending);
         drop(c);
         lock(&self.chats).remove(id);
-        wait(ending);
         Ok(())
     }
 
@@ -1151,6 +1152,8 @@ mod tests {
         updates: Mutex<mpsc::Sender<ChatUpdate>>,
         known: Mutex<HashMap<String, Known>>,
         modes: Mutex<HashMap<String, SavedMode>>,
+        /// `hide` fails.
+        stuck: std::sync::atomic::AtomicBool,
     }
 
     impl Host for Fake {
@@ -1179,8 +1182,12 @@ mod tests {
         fn save_mode(&self, id: &str, mode: &SavedMode) {
             lock(&self.modes).insert(id.into(), mode.clone());
         }
-        fn hide(&self, id: &str) {
+        fn hide(&self, id: &str) -> Result<(), ChatError> {
+            if self.stuck.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ChatError::new("error", "disk full"));
+            }
             lock(&self.known).remove(id);
+            Ok(())
         }
         fn emit(&self, u: &ChatUpdate) {
             let _ = lock(&self.updates).send(u.clone());
@@ -1220,6 +1227,7 @@ ask() { printf '{"type":"control_request","request_id":"%s","request":{"subtype"
             updates: Mutex::new(tx),
             known: Mutex::default(),
             modes: Mutex::default(),
+            stuck: Default::default(),
         });
         let m = Arc::new(Manager::with_stop_timeout(host.clone(), stop_timeout));
         Fx {
@@ -1715,13 +1723,37 @@ sleep 0.2; ok; read -r l"#);
         f.send(&id, "x").unwrap();
         f.until(ChatState::Finished);
         assert!(f.m.is_running(&id));
+        // As the index would know it once Claude Code wrote the transcript.
+        let known = Known {
+            key: "K-1".into(),
+            cwd: f.host.dir.join("wt/K-1"),
+        };
+        lock(&f.host.known).insert(id.clone(), known);
         let held = f.m.get(&id).unwrap();
         f.m.delete(&id).unwrap();
         assert!(f.m.pids().is_empty() && !f.m.is_running(&id));
         assert!(f.m.list("K-1", vec![]).is_empty());
         assert_eq!(f.m.snapshot(&id, 10).unwrap_err().code, "gone");
         // Someone who got it before the delete may not start it again.
-        assert_eq!(lock(&held).check_alive().unwrap_err().code, "gone");
+        lock(&f.m.chats).insert(id.clone(), held);
+        assert_eq!(f.send(&id, "y").unwrap_err().code, "gone");
+        assert_eq!(f.m.retry(&id).unwrap_err().code, "gone");
+        assert_eq!(f.file("starts").lines().count(), 1);
+    }
+
+    #[test]
+    fn a_delete_not_saved_leaves_the_chat_as_it_was() {
+        let f = fx(LOOP_OK);
+        let id = f.chat();
+        f.send(&id, "x").unwrap();
+        f.until(ChatState::Finished);
+        f.host
+            .stuck
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(f.m.delete(&id).unwrap_err().message, "disk full");
+        assert!(f.m.is_running(&id));
+        f.send(&id, "y").unwrap();
+        f.until(ChatState::Finished);
     }
 
     #[test]

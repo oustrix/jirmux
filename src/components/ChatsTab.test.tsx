@@ -157,9 +157,38 @@ describe("deleting", () => {
     api.listChats.mockResolvedValue([chat("c2")]);
     await rightClick(/Title c1/);
     await waitFor(() => expect(api.deleteChat).toHaveBeenCalledWith("c1"));
-    expect(dialog.confirmDeleteChat).toHaveBeenCalledWith("Title c1");
+    expect(dialog.confirmDeleteChat).toHaveBeenCalledWith("Title c1", false);
     await waitFor(() => expect(rows()).toHaveLength(1));
     expect(screen.getByText("Pick a chat or start a new one")).toBeTruthy();
+  });
+
+  it("closes the deleted chat also when the tab was left meanwhile", async () => {
+    let done = () => {};
+    api.deleteChat.mockReturnValue(
+      new Promise<void>((r) => {
+        done = r;
+      }),
+    );
+    const { unmount } = render(<ChatsTab issue={issue} />);
+    await click(/Title c1/);
+    await rightClick(/Title c1/);
+    await waitFor(() => expect(api.deleteChat).toHaveBeenCalled());
+    unmount();
+    await act(async () => done());
+    api.listChats.mockResolvedValue([chat("c2")]);
+    render(<ChatsTab issue={issue} />);
+    expect(
+      await screen.findByText("Pick a chat or start a new one"),
+    ).toBeTruthy();
+  });
+
+  it("says a running chat is stopped", async () => {
+    api.listChats.mockResolvedValue([chat("c1", { state: "finished" })]);
+    render(<ChatsTab issue={issue} />);
+    await rightClick(/Title c1/);
+    await waitFor(() =>
+      expect(dialog.confirmDeleteChat).toHaveBeenCalledWith("Title c1", true),
+    );
   });
 
   it("keeps the chat when the user says no", async () => {

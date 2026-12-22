@@ -114,11 +114,15 @@ impl Host for AppHost {
     }
 
     fn save_mode(&self, id: &str, mode: &SavedMode) {
-        self.modes.put(id, mode);
+        // Best effort: a mode not saved is the transcript's after a restart.
+        let _ = self.modes.put(id, mode);
     }
 
-    fn hide(&self, id: &str) {
-        self.state.hidden_chats.put(id, &());
+    fn hide(&self, id: &str) -> Result<(), ChatError> {
+        self.state
+            .hidden_chats
+            .put(id, &())
+            .map_err(|e| ChatError::new("error", format!("Could not delete the chat: {e}")))
     }
 
     fn emit(&self, update: &ChatUpdate) {
@@ -306,9 +310,19 @@ pub async fn stop_chat(chats: SharedChats<'_>, id: String) -> Result<(), CmdErro
 
 /// Hides the chat from jirmux for good; Claude Code keeps its transcript.
 #[tauri::command]
-pub async fn delete_chat(chats: SharedChats<'_>, id: String) -> Result<(), CmdError> {
+pub async fn delete_chat(
+    app: AppHandle,
+    chats: SharedChats<'_>,
+    id: String,
+) -> Result<(), CmdError> {
     let m = chats.manager.clone();
-    blocking(move || Ok(m.delete(&id)?)).await
+    blocking(move || {
+        m.delete(&id)?;
+        // The board's chat counts.
+        let _ = app.emit("sessions-changed", ());
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]

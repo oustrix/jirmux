@@ -4,6 +4,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -47,21 +48,22 @@ impl<V: Serialize + DeserializeOwned + Clone + PartialEq> JsonMap<V> {
         self.with(|all| items.retain(|t| !all.contains_key(id(t))));
     }
 
-    /// Best effort: kept in memory even when the file cannot be written.
-    pub fn put(&self, id: &str, value: &V) {
+    /// Changes the value only once the file holds it.
+    pub fn put(&self, id: &str, value: &V) -> io::Result<()> {
         self.with(|all| {
             if all.get(id) == Some(value) {
-                return;
+                return Ok(());
             }
-            all.insert(id.to_string(), value.clone());
-            let Ok(json) = serde_json::to_vec(all) else {
-                return;
-            };
+            let mut next = all.clone();
+            next.insert(id.to_string(), value.clone());
+            let json = serde_json::to_vec(&next).map_err(io::Error::other)?;
             if let Some(dir) = self.path.parent() {
-                let _ = fs::create_dir_all(dir);
+                fs::create_dir_all(dir)?;
             }
-            let _ = write_atomic(&self.path, &json);
-        });
+            write_atomic(&self.path, &json)?;
+            *all = next;
+            Ok(())
+        })
     }
 }
 
@@ -74,7 +76,7 @@ mod tests {
     fn keeps_values_across_maps() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a/map.json");
-        JsonMap::new(path.clone()).put("c1", &7u64);
+        JsonMap::new(path.clone()).put("c1", &7u64).unwrap();
         let mut ids = vec!["c1", "c2"];
         JsonMap::<u64>::new(path.clone()).retain_absent(&mut ids, |s| s);
         assert_eq!(ids, ["c2"]);
@@ -85,6 +87,9 @@ mod tests {
         let perms = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(perms & 0o777, 0o600);
         fs::write(&path, "{").unwrap();
+        let blocked = JsonMap::<u64>::new(path.join("x"));
+        assert!(blocked.put("c1", &1).is_err());
+        assert!(!blocked.contains("c1"));
         assert_eq!(JsonMap::<u64>::new(path).get("c1"), None);
     }
 }

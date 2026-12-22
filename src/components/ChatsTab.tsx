@@ -152,10 +152,12 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
     run(async () => {
       if (c.state === "working" || c.state === "needs_you")
         throw new Error("Stop the chat before deleting it");
-      if (!(await confirmDeleteChat(titleOf(c)))) return;
+      const running = c.state !== "not_running";
+      if (!(await confirmDeleteChat(titleOf(c), running))) return;
       await deleteChat(c.id);
-      if (!alive.current) return;
+      // Also after leaving the tab: what is open outlives it.
       if (openNow.current === c.id) setOpen(null);
+      if (!alive.current) return;
       setChats((all) => all?.filter((x) => x.id !== c.id) ?? null);
     });
   const menu = (c: ChatSummary) =>

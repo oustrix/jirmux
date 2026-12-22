@@ -1213,9 +1213,10 @@ mod tests {
         session_file(&projects, &wt.join("K-1/r"), "b");
         let st = AppState::for_tests(wt);
         lock(&st.index).refresh(&projects, &st.worktrees);
-        st.hidden_chats.put("a", &());
+        st.hidden_chats.put("a", &()).unwrap();
         let ids: Vec<String> = st.chats_of("K-1").into_iter().map(|m| m.id).collect();
         assert_eq!(ids, ["b"]);
+        assert!(st.find_chat("a").is_none() && st.find_chat("b").is_some());
         assert_eq!(session_summaries(&st, &["K-1".into()])["K-1"].count, 1);
     }
 

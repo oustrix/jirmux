@@ -205,8 +205,7 @@ It is always clear which task needs attention.
       failed. Finished and failed stay on the board until the chat is opened
 - [x] The state is shown on the board card, in the Chats tab and in the chat
 - [x] macOS notifications for "needs you", "finished" and "failed"; a click opens
-      the chat. Known gaps: while jirmux is the front app macOS shows no banner
-      (the card and the switcher tell it); a click after jirmux has quit is lost
+      the chat. Known gap: a click after jirmux has quit only starts it
 - [x] Quick switching between active chats: `Chats ▾` in every header, Cmd+J
 - [x] An app update does not restart jirmux while an agent works: it asks first
 - [ ] Idle `claude` processes are stopped and started again on the next message

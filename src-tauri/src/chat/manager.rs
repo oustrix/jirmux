@@ -235,6 +235,8 @@ struct Pending {
     input: Value,
     /// What "Allow in this chat" sends.
     rules: Vec<Value>,
+    /// The user was told about it, or saw it come.
+    told: bool,
 }
 
 /// What became of a message given to Claude Code.
@@ -254,6 +256,8 @@ struct Last {
     uuid: String,
     text: String,
     fate: Fate,
+    /// Claude Code has put it in its queue.
+    queued: bool,
 }
 
 struct Read {
@@ -308,8 +312,8 @@ struct Chat {
     last: Option<Last>,
     /// How the last turn ended, until the user looks at the chat.
     unseen: Option<ChatState>,
-    /// What the user was last told about the chat.
-    told: Option<ChatState>,
+    /// The user was told about `unseen`.
+    told: bool,
     /// Deleted: whoever still holds it may not start it again.
     deleted: bool,
 }
@@ -353,7 +357,7 @@ impl Chat {
             limit: None,
             last: None,
             unseen: None,
-            told: None,
+            told: false,
             deleted: false,
         }
     }
@@ -471,6 +475,7 @@ impl Chat {
             uuid: id.clone(),
             text: text.clone(),
             fate: Fate::Read,
+            queued: false,
         };
         // One sent earlier and not read yet, such as a slash command, goes on
         // waiting. It stays in the feed too: items never leave it.
@@ -567,10 +572,19 @@ impl Chat {
     fn end_turn(&mut self, phase: Phase) {
         self.phase = phase;
         // A waiting message starts the next turn at once.
-        let goes_on = self.queue.iter().any(|q| !q.held);
-        // Idle is the end of the process, not of a turn.
-        if phase != Phase::Idle {
-            self.unseen = (!self.stopping && !goes_on).then(|| self.state());
+        let last = self.last.as_ref();
+        let last_waits = last.is_some_and(|l| l.queued && l.fate == Fate::Sent);
+        let goes_on = self.queue.iter().any(|q| !q.held) || last_waits && self.process.is_some();
+        // Not `state()`: a background agent's request may still be open.
+        let how = match phase {
+            Phase::Failed => Some(ChatState::Failed),
+            Phase::Finished => Some(ChatState::Finished),
+            // The end of the process, not of a turn.
+            Phase::Idle | Phase::Turn => None,
+        };
+        if how.is_some() {
+            self.unseen = how.filter(|_| !self.stopping && !goes_on);
+            self.told = false;
         }
         self.stopping = false;
         if let Some(mode) = self.pending_mode.take() {
@@ -683,15 +697,31 @@ impl Manager {
         if watched {
             c.unseen = None;
         }
-        let news = c.news();
-        if news.is_some()
-            && news != c.told
-            && !watched
-            && let Some(chat) = self.active_chat(c)
-        {
-            self.host.notify(&chat);
+        let mut news = Vec::new();
+        for p in c.pending.iter_mut().filter(|p| !p.told) {
+            p.told = true;
+            news.push((ChatState::NeedsYou, Some(p.asks)));
         }
-        c.told = news;
+        if c.pending.is_empty()
+            && !c.told
+            && let Some(how) = c.unseen
+        {
+            c.told = true;
+            news.push((how, None));
+        }
+        if watched || news.is_empty() {
+            return;
+        }
+        if let Some(chat) = self.active_chat(c) {
+            for (state, asks) in news {
+                let chat = chat.clone();
+                self.host.notify(&ActiveChat {
+                    state,
+                    asks,
+                    ..chat
+                });
+            }
+        }
     }
 
     fn active_chat(&self, c: &Chat) -> Option<ActiveChat> {
@@ -1046,6 +1076,7 @@ impl Manager {
             uuid,
             text: text.into(),
             fate: Fate::Sent,
+            queued: false,
         });
         self.start_turn(chat, c, vec![item]);
         Ok(())
@@ -1210,6 +1241,11 @@ impl Manager {
                 match (text("state"), text("command_uuid")) {
                     (Some("started"), Some(id)) => items.extend(c.take(id)),
                     (Some("cancelled"), Some(id)) => c.give_back(id),
+                    (Some("queued"), Some(id)) => {
+                        if let Some(l) = c.last.as_mut().filter(|l| l.uuid == id) {
+                            l.queued = true;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1267,6 +1303,7 @@ impl Manager {
             asks,
             input,
             rules,
+            told: false,
         });
         Some(item)
     }
@@ -1498,6 +1535,7 @@ impl Manager {
         } else {
             if let Some(l) = &mut c.last {
                 l.fate = Fate::Sent;
+                l.queued = false;
             }
             self.start_turn(&chat, &mut c, closed);
         }
@@ -3318,6 +3356,74 @@ printf '%s\n' '{"type":"stream_event","event":{"type":"message_start"}}'; sleep 
         want.push((ChatState::Finished, None));
         assert_eq!(told(&f), want);
         assert_eq!(lock(&f.host.told)[0].title.as_deref(), Some("Name me"));
+    }
+
+    #[test]
+    fn tells_every_request_of_several_open_at_once() {
+        let f = fx(
+            r#"read -r l; rec "$l"; ask r1 Bash t1 '{"command":"ls"}'; until [ -f "$OUT/go" ]; do sleep 0.02; done
+ask r2 AskUserQuestion t2 '{"questions":[]}'; read -r l"#,
+        );
+        for watched in [false, true] {
+            let _ = std::fs::remove_file(f.host.dir.join("go"));
+            lock(&f.host.told).clear();
+            let id = f.chat();
+            f.m.watch(watched.then_some(&*id));
+            f.send(&id, "a").unwrap();
+            f.eventually("asked", || f.snap(&id).meta.state == ChatState::NeedsYou);
+            f.m.watch(None);
+            std::fs::write(f.host.dir.join("go"), "").unwrap();
+            let question = (ChatState::NeedsYou, Some(Ask::Question));
+            f.eventually("second", || told(&f).contains(&question));
+            // The first one came while the chat was on screen.
+            let mut want = vec![(ChatState::NeedsYou, Some(Ask::Permission)), question];
+            want.drain(..usize::from(watched));
+            assert_eq!(told(&f), want);
+        }
+    }
+
+    #[test]
+    fn a_turn_that_ends_with_a_request_open_is_told_once_it_closes() {
+        for (end, how) in [("ok", ChatState::Finished), ("stopped", ChatState::Failed)] {
+            let f = fx(&format!(
+                r#"read -r l; rec "$l"; ask r1 Bash t1 '{{}}'; {end}
+echo '{{"type":"control_cancel_request","request_id":"r1"}}'; read -r l"#
+            ));
+            let id = f.chat();
+            f.send(&id, "a").unwrap();
+            f.until(ChatState::NeedsYou);
+            assert!(f.until(how).meta.unseen);
+            assert_eq!(active(&f), [(id, how)]);
+            let asked = (ChatState::NeedsYou, Some(Ask::Permission));
+            assert_eq!(told(&f), [asked, (how, None)]);
+        }
+    }
+
+    #[test]
+    fn the_end_of_claudes_own_turn_before_a_waiting_message_is_no_news() {
+        let f = fx(&format!(
+            r#"{}
+read -r l; rec "$l"; uuid_of "$l" uuid; life $u queued; ok; life $u started; ok; read -r l"#,
+            queue_lib()
+        ));
+        let id = f.chat();
+        f.send(&id, "/context").unwrap();
+        assert!(!f.until(ChatState::Finished).meta.unseen);
+        f.until(ChatState::Working);
+        assert!(f.until(ChatState::Finished).meta.unseen);
+        assert_eq!(told(&f), [(ChatState::Finished, None)]);
+    }
+
+    #[test]
+    fn a_waiting_message_does_not_hide_a_dead_process() {
+        let f = fx(&format!(
+            r#"{}
+read -r l; uuid_of "$l" uuid; life $u queued; exit 1"#,
+            queue_lib()
+        ));
+        f.send(&f.chat(), "a").unwrap();
+        assert!(f.until(ChatState::Failed).meta.unseen);
+        assert_eq!(told(&f), [(ChatState::Failed, None)]);
     }
 
     #[test]

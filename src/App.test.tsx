@@ -632,6 +632,18 @@ describe("tasks with a live chat", () => {
     expect(onScreen()).toBe("Back");
     expect(screen.queryByText(/off A-2/)).toBeNull();
   });
+
+  it("the board lists a working one beside an unseen end, once", async () => {
+    api.activeChats.mockResolvedValue([
+      ...live("failed"),
+      ...live("working"),
+      ...live("working"),
+    ]);
+    api.getBoard.mockResolvedValue({ issues: [], columns: [] });
+    render(<App />);
+    expect(await screen.findAllByText(/^off A-1/)).toHaveLength(1);
+    screen.getByText("off A-1 working");
+  });
 });
 
 describe("opening a chat from a notification", () => {

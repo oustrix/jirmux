@@ -37,6 +37,8 @@ The Chats tab of a task holds its chats with Claude Code. A chat belongs to the 
 
 Chats in the task's folder share the auto memory of the repository root (unless `autoMemoryDirectory` is set in `~/.claude/settings.json`); sessions started inside one repository keep that repository's memory.
 
+jirmux shows which chats need you: a task's card on the board has the state of its most urgent chat (needs you, failed, finished, working), and `Chats ▾` (Cmd+J) in every page's header lists the active chats and opens one. A finished or failed chat stays there until you open it. macOS notifies you about the same, except for the chat you are looking at; clicking the notification opens the chat. jirmux asks for the permission to notify at its first start; it can be changed in System Settings → Notifications.
+
 A two-finger swipe moves between Board and Planning, and from an open task back to the view it was opened from.
 
 If Jira fails with an error like `invalid peer certificate: UnknownIssuer`, its certificate is signed by a corporate authority macOS does not trust. The best fix is to trust its root certificate system-wide:

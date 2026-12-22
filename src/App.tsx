@@ -177,8 +177,14 @@ export default function App() {
   const chatByTask = new Map<string, ActiveChat>();
   for (const c of active)
     if (!chatByTask.has(c.issue.key)) chatByTask.set(c.issue.key, c);
-  const offBoard = [...chatByTask.values()].filter(
-    (c) => atWork(c.state) && !data?.issues.some((i) => i.key === c.issue.key),
+  // Not from `chatByTask`: there an unseen end hides a chat still at work.
+  const offBoard = active.filter(
+    (c, at) =>
+      atWork(c.state) &&
+      !data?.issues.some((i) => i.key === c.issue.key) &&
+      active.findIndex(
+        (o) => atWork(o.state) && o.issue.key === c.issue.key,
+      ) === at,
   );
 
   const openChat = ({ id, issue }: { id: string; issue: Issue }) => {

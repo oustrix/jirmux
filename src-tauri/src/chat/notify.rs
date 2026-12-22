@@ -3,13 +3,19 @@
 use super::manager::{ActiveChat, Ask, ChatState};
 use crate::jira::Issue;
 use crate::menu;
+use block2::{DynBlock, RcBlock};
+use objc2::rc::Retained;
+use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+use objc2_foundation::{NSBundle, NSDictionary, NSError, NSString, ns_string};
+use objc2_user_notifications::{
+    UNAuthorizationOptions, UNMutableNotificationContent, UNNotification,
+    UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse,
+    UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
-use tauri_plugin_notification::NotificationExt;
 use ts_rs::TS;
-
-/// The `OpenChat` in the notification's data.
-const CHAT: &str = "chat";
 
 /// Sent as `open-chat` when a notification is clicked.
 #[derive(Serialize, Deserialize, Clone, Debug, TS)]
@@ -32,34 +38,99 @@ fn text(chat: &ActiveChat) -> (String, String) {
     (format!("{} · {what}", chat.issue.key), title)
 }
 
-pub fn show(app: &AppHandle, chat: &ActiveChat) {
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements, and `Delegate` does
+    // not implement `Drop`.
+    #[unsafe(super(NSObject))]
+    #[name = "JirmuxNotificationDelegate"]
+    #[ivars = AppHandle]
+    struct Delegate;
+
+    // SAFETY: `NSObjectProtocol` has no safety requirements.
+    unsafe impl NSObjectProtocol for Delegate {}
+
+    // SAFETY: the methods have the signatures the protocol declares.
+    unsafe impl UNUserNotificationCenterDelegate for Delegate {
+        /// Asked only while jirmux is the front app: without an answer macOS
+        /// shows nothing. The chat on screen is never told about.
+        #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+        fn present(
+            &self,
+            _center: &UNUserNotificationCenter,
+            _notification: &UNNotification,
+            done: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
+        ) {
+            use UNNotificationPresentationOptions as Show;
+            done.call((Show::Banner | Show::List,));
+        }
+
+        #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+        fn clicked(
+            &self,
+            _center: &UNUserNotificationCenter,
+            response: &UNNotificationResponse,
+            done: &DynBlock<dyn Fn()>,
+        ) {
+            let info = response.notification().request().content().userInfo();
+            let open = info
+                .objectForKey(ns_string!("chat"))
+                .and_then(|chat| chat.downcast::<NSString>().ok())
+                .and_then(|chat| serde_json::from_str::<OpenChat>(&chat.to_string()).ok());
+            menu::raise_window(self.ivars());
+            if let Some(open) = open {
+                let _ = self.ivars().emit("open-chat", open);
+            }
+            done.call(());
+        }
+    }
+);
+
+/// `None` outside an app bundle (`tauri dev`), where asking for it throws.
+fn center() -> Option<Retained<UNUserNotificationCenter>> {
+    let path = NSBundle::mainBundle().bundlePath().to_string();
+    path.ends_with(".app")
+        .then(UNUserNotificationCenter::currentNotificationCenter)
+}
+
+/// Asks for the permission to notify (macOS shows it once). A click on a
+/// notification brings the window up and opens the chat.
+pub fn init(app: &AppHandle) {
+    let Some(center) = center() else { return };
+    let delegate = Delegate::alloc().set_ivars(app.clone());
+    // SAFETY: `init` of NSObject takes no arguments and returns the object.
+    let delegate: Retained<Delegate> = unsafe { msg_send![super(delegate), init] };
+    center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    // The center does not keep it alive.
+    std::mem::forget(delegate);
+    let answered = RcBlock::new(|_: Bool, _: *mut NSError| {});
+    center.requestAuthorizationWithOptions_completionHandler(
+        UNAuthorizationOptions::Alert,
+        &answered,
+    );
+}
+
+/// Best effort: the board shows the same. Replaces what was shown about the
+/// chat before.
+pub fn show(chat: &ActiveChat) {
+    let Some(center) = center() else { return };
     let (title, body) = text(chat);
     let open = OpenChat {
         id: chat.id.clone(),
         issue: chat.issue.clone(),
     };
-    // Best effort: the board shows the same.
-    let _ = app
-        .notification()
-        .builder()
-        .title(title)
-        .body(body)
-        .extra(CHAT, open)
-        .show();
-}
-
-/// A click brings the window up and opens the chat.
-pub fn on_click(app: &AppHandle) {
-    let handle = app.clone();
-    let _ = app.notification().on_action(move |action| {
-        menu::raise_window(&handle);
-        let open = action
-            .notification()
-            .and_then(|n| OpenChat::deserialize(n.extra().get(CHAT)?).ok());
-        if let Some(open) = open {
-            let _ = handle.emit("open-chat", open);
-        }
-    });
+    let open = serde_json::to_string(&open).unwrap_or_default();
+    let content = UNMutableNotificationContent::new();
+    content.setTitle(&NSString::from_str(&title));
+    content.setBody(&NSString::from_str(&body));
+    let info = NSDictionary::from_slices(&[ns_string!("chat")], &[&*NSString::from_str(&open)]);
+    // SAFETY: strings are property list objects, as `userInfo` requires.
+    unsafe { content.setUserInfo(info.cast_unchecked()) };
+    let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+        &NSString::from_str(&chat.id),
+        &content,
+        None,
+    );
+    center.addNotificationRequest_withCompletionHandler(&request, None);
 }
 
 #[cfg(test)]

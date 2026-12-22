@@ -159,9 +159,7 @@ impl Host for AppHost {
     }
 
     fn notify(&self, chat: &ActiveChat) {
-        if let Some(app) = self.app.get() {
-            notify::show(app, chat);
-        }
+        notify::show(chat);
     }
 }
 
@@ -190,7 +188,7 @@ impl Chats {
     }
 
     pub fn set_app(&self, app: AppHandle) {
-        notify::on_click(&app);
+        notify::init(&app);
         let _ = self.app.set(app);
     }
 

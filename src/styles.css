@@ -1515,6 +1515,13 @@ button {
   display: flex;
   gap: 8px;
 }
+.request-rules {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.request-rules code {
+  font: 12px var(--mono);
+}
 .chat-notes {
   flex: none;
   display: flex;

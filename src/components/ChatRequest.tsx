@@ -1,4 +1,4 @@
-import { memo, useState } from "react";
+import { Fragment, memo, useState } from "react";
 import {
   type Answer,
   answerChatRequest,
@@ -85,6 +85,15 @@ function OpenRequest({ chatId, item }: { chatId: string; item: Item }) {
             >
               Allow
             </button>
+            {r.rules.length > 0 && (
+              <button
+                type="button"
+                disabled={sent}
+                onClick={() => answer({ kind: "allow_in_chat" })}
+              >
+                Allow in this chat
+              </button>
+            )}
             <button
               type="button"
               disabled={sent}
@@ -93,6 +102,17 @@ function OpenRequest({ chatId, item }: { chatId: string; item: Item }) {
               Deny
             </button>
           </div>
+          {r.rules.length > 0 && (
+            <div className="muted request-rules">
+              In this chat, no more questions about{" "}
+              {r.rules.map((rule, i) => (
+                <Fragment key={rule}>
+                  {i > 0 && ", "}
+                  <code>{rule}</code>
+                </Fragment>
+              ))}
+            </div>
+          )}
         </>
       )}
       {r.kind === "questions" && (

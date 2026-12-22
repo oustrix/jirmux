@@ -2,6 +2,7 @@
 //! the analysis it runs with the user's own settings and may change files.
 
 use super::context::ChatContext;
+use super::feed::str_of;
 use crate::config;
 use crate::launch::script;
 use crate::proc::{self, kill_group};
@@ -222,6 +223,39 @@ pub fn allow(request_id: &str, input: &Value, permissions: Option<Value>) -> Val
         response["updatedPermissions"] = p;
     }
     answer(request_id, response)
+}
+
+/// The rules a permission request suggests for the rest of the chat, kept to
+/// the running process: a suggestion's own destination may be a settings file
+/// in the worktree, and the same list may suggest switching the whole chat's
+/// mode, which is not applied.
+pub fn chat_rules(suggestions: Option<&Value>) -> Vec<Value> {
+    suggestions
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|s| str_of(s, "type") == Some("addRules") && str_of(s, "behavior") == Some("allow"))
+        .map(|s| {
+            let mut s = s.clone();
+            s["destination"] = json!("session");
+            s
+        })
+        .collect()
+}
+
+/// `Bash(npm test)`, one per rule.
+pub fn rule_texts(rules: &[Value]) -> Vec<String> {
+    rules
+        .iter()
+        .flat_map(|s| s["rules"].as_array().into_iter().flatten())
+        .filter_map(|r| {
+            let tool = str_of(r, "toolName")?;
+            Some(match str_of(r, "ruleContent") {
+                Some(c) => format!("{tool}({c})"),
+                None => tool.to_string(),
+            })
+        })
+        .collect()
 }
 
 /// The answer to a request of a kind jirmux does not know.

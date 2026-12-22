@@ -125,6 +125,8 @@ pub struct LiveTask {
 #[ts(export)]
 pub enum Answer {
     Allow,
+    /// Allow, and the rules the request suggests from now on in this chat.
+    AllowInChat,
     Deny,
     Answers {
         /// By question; several labels are joined with `, `.
@@ -174,10 +176,13 @@ enum Phase {
 }
 
 /// A `can_use_tool` request Claude waits on.
+#[derive(Clone)]
 struct Pending {
     request_id: String,
     item_id: String,
     input: Value,
+    /// What "Allow in this chat" sends.
+    rules: Vec<Value>,
 }
 
 struct Read {
@@ -817,16 +822,19 @@ impl Manager {
             return None;
         }
         let input = r.get("input").cloned().unwrap_or(Value::Null);
+        let rules = process::chat_rules(r.get("permission_suggestions"));
         let item = c.feed.open_request(
             text("tool_use_id").unwrap_or(&request_id),
             text("tool_name").unwrap_or("a tool"),
             &input,
             text("description"),
+            process::rule_texts(&rules),
         );
         c.pending.push(Pending {
             request_id,
             item_id: item.id().to_string(),
             input,
+            rules,
         });
         Some(item)
     }
@@ -893,10 +901,12 @@ impl Manager {
         let Some(Item::Request { request, .. }) = c.feed.get(item_id) else {
             return Err(gone());
         };
-        let (request_id, input) = (
-            c.pending[at].request_id.clone(),
-            c.pending[at].input.clone(),
-        );
+        let Pending {
+            request_id,
+            input,
+            rules,
+            ..
+        } = c.pending[at].clone();
         // Denying ends the turn: its failure is expected.
         let denied = matches!(answer, Answer::Deny);
         let mut mode = None;
@@ -904,6 +914,10 @@ impl Manager {
             (Request::Permission { .. }, Answer::Allow) => {
                 (process::allow(&request_id, &input, None), "Allowed".into())
             }
+            (Request::Permission { .. }, Answer::AllowInChat) if !rules.is_empty() => (
+                process::allow(&request_id, &input, Some(json!(rules))),
+                "Allowed in this chat".into(),
+            ),
             (Request::Permission { .. }, Answer::Deny) => (
                 process::deny(&request_id, &feed::denied_message(), true),
                 "Denied".to_string(),
@@ -1211,7 +1225,7 @@ rec() { printf '%s\n' "$1" >> "$OUT/$id.jsonl"; }
 ok() { echo '{"type":"result","subtype":"success","is_error":false}'; }
 stopped() { echo '{"type":"result","subtype":"error_during_execution","is_error":true}'; }
 say() { printf '{"type":"assistant","message":{"id":"%s","content":[{"type":"text","text":"%s"}]}}\n' "$1" "$2"; }
-ask() { printf '{"type":"control_request","request_id":"%s","request":{"subtype":"can_use_tool","tool_name":"%s","tool_use_id":"%s","input":%s,"description":"d"}}\n' "$1" "$2" "$3" "$4"; }
+ask() { printf '{"type":"control_request","request_id":"%s","request":{"subtype":"can_use_tool","tool_name":"%s","tool_use_id":"%s","input":%s,"description":"d"%s}}\n' "$1" "$2" "$3" "$4" "${5:+,\"permission_suggestions\":$5}"; }
 "#;
 
     fn fx(body: &str) -> Fx {
@@ -1374,6 +1388,49 @@ case "$a" in *'"allow"'*) ok;; *) stopped;; esac; read -r l"#;
                 .iter()
                 .any(|i| matches!(i, Item::Request { answer: Some(a), .. } if a == "Allowed"))
         );
+    }
+
+    #[test]
+    fn allow_in_chat_sends_only_the_rules_for_this_chat() {
+        let suggest = r#"read -r l; rec "$l"
+ask r1 Bash t1 '{"command":"npm test"}' '[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"npm test"}],"behavior":"allow","destination":"localSettings"},{"type":"setMode","mode":"acceptEdits","destination":"session"}]'
+read -r a; printf '%s\n' "$a" > "$OUT/answer"; ok; read -r l"#;
+        let f = fx(suggest);
+        let id = f.chat();
+        f.send(&id, "go").unwrap();
+        f.until(ChatState::NeedsYou);
+        let rules = f.snap(&id).items.iter().find_map(|i| match i {
+            Item::Request {
+                request: Request::Permission { rules, .. },
+                ..
+            } => Some(rules.clone()),
+            _ => None,
+        });
+        assert_eq!(rules, Some(vec!["Bash(npm test)".to_string()]));
+        f.m.answer(&id, "perm:t1", Answer::AllowInChat).unwrap();
+        f.until(ChatState::Finished);
+        let sent: Value = serde_json::from_str(&f.file("answer")).unwrap();
+        assert_eq!(
+            sent.pointer("/response/response/updatedPermissions"),
+            Some(
+                &json!([{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"npm test"}],
+                "behavior":"allow","destination":"session"}])
+            )
+        );
+        assert!(f.snap(&id).items.iter().any(
+            |i| matches!(i, Item::Request { answer: Some(a), .. } if a == "Allowed in this chat")
+        ));
+    }
+
+    #[test]
+    fn allow_in_chat_needs_suggested_rules() {
+        let f = fx(ASK_BASH);
+        let id = f.chat();
+        f.send(&id, "go").unwrap();
+        f.until(ChatState::NeedsYou);
+        assert!(f.m.answer(&id, "perm:t1", Answer::AllowInChat).is_err());
+        f.m.answer(&id, "perm:t1", Answer::Allow).unwrap();
+        f.until(ChatState::Finished);
     }
 
     #[test]

@@ -5,4 +5,9 @@ export type Request = { "kind": "permission", tool: string,
 /**
  * The whole command, the path, or all arguments.
  */
-detail: string, description: string, } | { "kind": "questions", questions: Array<Question>, } | { "kind": "plan", html: string, };
+detail: string, description: string, 
+/**
+ * What "Allow in this chat" adds, such as `Bash(npm test)`; empty
+ * when Claude Code suggests no rules (an edit suggests only a mode).
+ */
+rules: Array<string>, } | { "kind": "questions", questions: Array<Question>, } | { "kind": "plan", html: string, };

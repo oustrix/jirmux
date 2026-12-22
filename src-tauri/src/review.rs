@@ -4,10 +4,11 @@
 use crate::chat::diff::{Diff, Hunk};
 use crate::{config, proc, worktree};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 use ts_rs::TS;
@@ -101,6 +102,16 @@ pub struct Changes {
 pub struct FileDiff {
     pub diff: Diff,
     pub binary: bool,
+}
+
+/// What a file on disk is now; both are empty when it is not there.
+#[derive(Serialize, Clone, Debug, Default, PartialEq, TS)]
+#[ts(export)]
+pub struct FileId {
+    /// As in `ChangedFile`, from before the content was read.
+    pub stamp: String,
+    /// Of the content: the same after the file was only written again.
+    pub hash: String,
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
@@ -453,6 +464,46 @@ fn stamp(path: &Path) -> String {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .unwrap_or_default();
     format!("{}-{}", changed.as_nanos(), m.len())
+}
+
+/// Tells whether a file has other content than before. `path` is from the UI:
+/// one that leads out of the worktree is refused.
+pub fn file_id(repo: &Path, path: &str) -> Result<FileId, String> {
+    let outside = || format!("{path} is not in the repository");
+    let plain = |c: Component| matches!(c, Component::Normal(_));
+    if path.is_empty() || !Path::new(path).components().all(plain) {
+        return Err(outside());
+    }
+    let full = repo.join(path);
+    let Some(Ok(folder)) = full.parent().map(fs::canonicalize) else {
+        return Ok(FileId::default());
+    };
+    if !folder.starts_with(fs::canonicalize(repo).map_err(|e| e.to_string())?) {
+        return Err(outside());
+    }
+    let stamp = stamp(&full);
+    let mut hash = Sha256::new();
+    match fs::symlink_metadata(&full) {
+        Err(_) => return Ok(FileId::default()),
+        Ok(m) if m.is_symlink() => {
+            let target = fs::read_link(&full).map_err(|e| e.to_string())?;
+            hash.update(target.as_os_str().as_encoded_bytes());
+        }
+        Ok(m) if m.is_file() => {
+            let mut file = fs::File::open(&full).map_err(|e| e.to_string())?;
+            let mut part = vec![0; 64 * 1024];
+            loop {
+                match file.read(&mut part).map_err(|e| e.to_string())? {
+                    0 => break,
+                    n => hash.update(&part[..n]),
+                }
+            }
+        }
+        // A pipe is not read.
+        Ok(_) => {}
+    }
+    let hash = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok(FileId { stamp, hash })
 }
 
 /// The changes of `scope` in a worktree. `base` is the user's choice of the
@@ -1115,6 +1166,43 @@ mod tests {
         assert_eq!(first, file(&whole(d), "a.go").stamp);
         write(d, "a.go", "xyz\n");
         assert_ne!(first, file(&whole(d), "a.go").stamp);
+    }
+
+    #[test]
+    fn a_file_written_again_keeps_its_hash() {
+        let t = fixture();
+        let d = t.path();
+        let first = file_id(d, "a.go").unwrap();
+        assert_eq!(first.stamp, stamp(&d.join("a.go")));
+        let f = fs::File::options()
+            .write(true)
+            .open(d.join("a.go"))
+            .unwrap();
+        f.set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        let again = file_id(d, "a.go").unwrap();
+        assert_ne!(again.stamp, first.stamp);
+        assert_eq!(again.hash, first.hash);
+        write(d, "a.go", "other\n");
+        assert_ne!(file_id(d, "a.go").unwrap().hash, first.hash);
+        fs::remove_file(d.join("a.go")).unwrap();
+        assert_eq!(file_id(d, "a.go").unwrap(), FileId::default());
+        assert_eq!(file_id(d, "no/such.go").unwrap(), FileId::default());
+    }
+
+    #[test]
+    fn a_file_outside_the_worktree_is_not_read() {
+        let t = fixture();
+        let d = t.path();
+        let other = TempDir::new().unwrap();
+        write(other.path(), "secret", "x");
+        std::os::unix::fs::symlink(other.path(), d.join("link")).unwrap();
+        let absolute = other.path().join("secret");
+        for path in ["", "../a.go", "link/secret", absolute.to_str().unwrap()] {
+            assert!(file_id(d, path).is_err(), "{path}");
+        }
+        // The link itself is a file of the worktree.
+        assert!(!file_id(d, "link").unwrap().hash.is_empty());
     }
 
     #[test]

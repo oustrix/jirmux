@@ -78,6 +78,7 @@ pub fn run() {
             commands::list_task_repos,
             commands::get_changes,
             commands::get_file_diff,
+            commands::get_file_id,
             commands::open_in_jira,
             commands::open_url,
             commands::get_analysis_states,

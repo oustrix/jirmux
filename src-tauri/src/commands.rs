@@ -8,7 +8,7 @@ use crate::chat::store::JsonMap;
 use crate::code_index::{self, CodeIndexStatus, IndexedProject};
 use crate::config::{self, Config, lock};
 use crate::jira::{Board, IssueDetails, JiraClient, JiraError, PlanIssue, Sprint, TaskContext};
-use crate::review::{self, Changes, FileDiff, Scope};
+use crate::review::{self, Changes, FileDiff, FileId, Scope};
 use crate::sessions::{self, SessionIndex, SessionMeta, WorktreeRoot};
 use crate::worktree::{self, Repo, TaskRepo, WorktreePlan};
 use serde::{Deserialize, Serialize};
@@ -931,6 +931,11 @@ pub async fn get_file_diff(
         Ok(review::file_diff(&repo, &from, to, &path, old)?)
     })
     .await
+}
+
+#[tauri::command]
+pub async fn get_file_id(key: String, dir: String, path: String) -> Result<FileId, CmdError> {
+    blocking(move || Ok(review::file_id(&task_worktree(&key, &dir)?, &path)?)).await
 }
 
 #[tauri::command]

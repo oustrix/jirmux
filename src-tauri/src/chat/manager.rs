@@ -159,6 +159,8 @@ pub trait Host: Send + Sync + 'static {
     fn launch(&self, issue: &Issue, cwd: &Path) -> Result<Launch, ChatError>;
     fn saved_mode(&self, id: &str) -> Option<SavedMode>;
     fn save_mode(&self, id: &str, mode: &SavedMode);
+    /// From now on the chat is not `known`.
+    fn hide(&self, id: &str);
     fn emit(&self, update: &ChatUpdate);
 }
 
@@ -215,6 +217,8 @@ struct Chat {
     limit: Option<Option<i64>>,
     /// The last message sent from here: record id and text.
     last: Option<(String, String)>,
+    /// Deleted: whoever still holds it may not start it again.
+    deleted: bool,
 }
 
 /// Claude Code's name of a mode to the UI's; one the UI does not offer
@@ -250,6 +254,7 @@ impl Chat {
             stopping: false,
             limit: None,
             last: None,
+            deleted: false,
         }
     }
 
@@ -278,6 +283,13 @@ impl Chat {
             pending_mode: self.pending_mode.clone(),
             error: self.error.clone(),
         }
+    }
+
+    fn check_alive(&self) -> Result<(), ChatError> {
+        if self.deleted {
+            return Err(ChatError::new("gone", "Chat not found"));
+        }
+        Ok(())
     }
 
     /// Nothing was ever sent, here or elsewhere.
@@ -605,6 +617,7 @@ impl Manager {
     pub fn send(self: &Arc<Self>, id: &str, issue: &Issue, text: &str) -> Result<(), ChatError> {
         let chat = self.get(id)?;
         let mut c = lock(&chat);
+        c.check_alive()?;
         if c.at_work() {
             return Err(ChatError::new("busy", "Claude is still working"));
         }
@@ -993,6 +1006,7 @@ impl Manager {
     pub fn retry(self: &Arc<Self>, id: &str) -> Result<(), ChatError> {
         let chat = self.get(id)?;
         let mut c = lock(&chat);
+        c.check_alive()?;
         if c.at_work() {
             return Err(ChatError::new("busy", "Claude is still working"));
         }
@@ -1029,6 +1043,28 @@ impl Manager {
         self.chose_mode(&mut c);
         self.push(&mut c, closed);
         Ok(c.cwd.clone())
+    }
+
+    /// Hides the chat for good and ends its process; refused while Claude
+    /// works or waits for the user.
+    pub fn delete(&self, id: &str) -> Result<(), ChatError> {
+        let chat = lock(&self.chats).get(id).cloned();
+        let Some(chat) = chat else {
+            self.host.hide(id);
+            return Ok(());
+        };
+        let mut c = lock(&chat);
+        if c.at_work() {
+            return Err(ChatError::new("busy", "Stop the chat before deleting it"));
+        }
+        c.deleted = true;
+        let (_, ending) = c.drop_process();
+        // Hidden before it leaves the map: `get` must not bring it back.
+        self.host.hide(id);
+        drop(c);
+        lock(&self.chats).remove(id);
+        wait(ending);
+        Ok(())
     }
 
     /// Has a process, working or not.
@@ -1142,6 +1178,9 @@ mod tests {
         }
         fn save_mode(&self, id: &str, mode: &SavedMode) {
             lock(&self.modes).insert(id.into(), mode.clone());
+        }
+        fn hide(&self, id: &str) {
+            lock(&self.known).remove(id);
         }
         fn emit(&self, u: &ChatUpdate) {
             let _ = lock(&self.updates).send(u.clone());
@@ -1667,6 +1706,43 @@ sleep 0.2; ok; read -r l"#);
             ChatState::Finished
         );
         assert!(f.m.list("K-2", vec![]).is_empty());
+    }
+
+    #[test]
+    fn delete_hides_the_chat_and_ends_its_process() {
+        let f = fx(LOOP_OK);
+        let id = f.chat();
+        f.send(&id, "x").unwrap();
+        f.until(ChatState::Finished);
+        assert!(f.m.is_running(&id));
+        let held = f.m.get(&id).unwrap();
+        f.m.delete(&id).unwrap();
+        assert!(f.m.pids().is_empty() && !f.m.is_running(&id));
+        assert!(f.m.list("K-1", vec![]).is_empty());
+        assert_eq!(f.m.snapshot(&id, 10).unwrap_err().code, "gone");
+        // Someone who got it before the delete may not start it again.
+        assert_eq!(lock(&held).check_alive().unwrap_err().code, "gone");
+    }
+
+    #[test]
+    fn delete_waits_for_claude() {
+        let f = fx(r#"while read -r l; do rec "$l"; done"#);
+        let id = f.chat();
+        f.send(&id, "x").unwrap();
+        assert_eq!(f.m.delete(&id).unwrap_err().code, "busy");
+        assert_eq!(f.snap(&id).meta.state, ChatState::Working);
+    }
+
+    #[test]
+    fn delete_hides_a_chat_nothing_opened() {
+        let f = fx(LOOP_OK);
+        let known = Known {
+            key: "K-1".into(),
+            cwd: f.host.dir.join("wt/K-1"),
+        };
+        lock(&f.host.known).insert("old".into(), known);
+        f.m.delete("old").unwrap();
+        assert_eq!(f.m.snapshot("old", 10).unwrap_err().code, "gone");
     }
 
     #[test]

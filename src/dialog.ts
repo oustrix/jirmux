@@ -1,5 +1,6 @@
+import { Menu } from "@tauri-apps/api/menu";
 import { homeDir as pathHomeDir } from "@tauri-apps/api/path";
-import { open } from "@tauri-apps/plugin-dialog";
+import { ask, open } from "@tauri-apps/plugin-dialog";
 
 let home: Promise<string> | undefined;
 
@@ -17,4 +18,36 @@ export async function pickFolder(): Promise<string | null> {
 export function tildify(path: string, home: string): string {
   if (path === home) return "~";
   return path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path;
+}
+
+// Made once: Tauri keeps every menu until it is closed, and closing one right
+// after its popup could lose the click.
+let chatMenu: Promise<Menu> | undefined;
+let onDelete = () => {};
+
+/** The native menu of a chat in the list, at the pointer. */
+export async function showChatMenu(del: () => void): Promise<void> {
+  onDelete = del;
+  chatMenu ??= Menu.new({
+    items: [
+      { id: "chat-delete", text: "Delete Chat", action: () => onDelete() },
+    ],
+  }).catch((e) => {
+    chatMenu = undefined;
+    throw e;
+  });
+  await (await chatMenu).popup();
+}
+
+/** Asks before a chat is deleted; true when the user agreed. */
+export function confirmDeleteChat(title: string): Promise<boolean> {
+  return ask(
+    `"${title}" disappears from jirmux. Claude Code keeps its transcript: claude --resume still finds it.`,
+    {
+      title: "Delete this chat?",
+      kind: "warning",
+      okLabel: "Delete",
+      cancelLabel: "Cancel",
+    },
+  );
 }

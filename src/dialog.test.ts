@@ -1,9 +1,21 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const open = vi.hoisted(() => vi.fn());
-vi.mock("@tauri-apps/plugin-dialog", () => ({ open }));
+const { open, ask } = vi.hoisted(() => ({ open: vi.fn(), ask: vi.fn() }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open, ask }));
+const menu = vi.hoisted(() => ({
+  made: [] as { items: { action: () => void }[] }[],
+  popup: vi.fn(),
+}));
+vi.mock("@tauri-apps/api/menu", () => ({
+  Menu: {
+    new: async (opts: { items: { action: () => void }[] }) => {
+      menu.made.push(opts);
+      return { popup: menu.popup };
+    },
+  },
+}));
 
-import { pickFolder, tildify } from "./dialog";
+import { confirmDeleteChat, pickFolder, showChatMenu, tildify } from "./dialog";
 
 describe("pickFolder", () => {
   beforeEach(() => open.mockReset());
@@ -32,5 +44,30 @@ describe("tildify", () => {
   it("leaves other paths unchanged", () => {
     expect(tildify("/opt/x", "/Users/a")).toBe("/opt/x");
     expect(tildify("/Users/ab", "/Users/a")).toBe("/Users/ab");
+  });
+});
+
+describe("showChatMenu", () => {
+  it("makes the menu once and deletes the chat it was shown for", async () => {
+    const a = vi.fn();
+    const b = vi.fn();
+    await showChatMenu(a);
+    await showChatMenu(b);
+    expect(menu.made).toHaveLength(1);
+    expect(menu.popup).toHaveBeenCalledTimes(2);
+    menu.made[0].items[0].action();
+    expect(a).not.toHaveBeenCalled();
+    expect(b).toHaveBeenCalledOnce();
+  });
+});
+
+describe("confirmDeleteChat", () => {
+  it("names the chat and says the transcript stays", async () => {
+    ask.mockResolvedValue(true);
+    expect(await confirmDeleteChat("Fix it")).toBe(true);
+    const [text, opts] = ask.mock.calls[0];
+    expect(text).toContain('"Fix it"');
+    expect(text).toContain("claude --resume");
+    expect(opts).toMatchObject({ okLabel: "Delete", kind: "warning" });
   });
 });

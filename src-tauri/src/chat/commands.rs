@@ -85,6 +85,9 @@ impl AppHost {
 
 impl Host for AppHost {
     fn known(&self, id: &str) -> Option<Known> {
+        if self.state.hidden_chats.contains(id) {
+            return None;
+        }
         let index = lock(&self.state.index);
         let meta = index.find_session(id)?;
         Some(Known {
@@ -116,6 +119,13 @@ impl Host for AppHost {
 
     fn save_mode(&self, id: &str, mode: &SavedMode) {
         self.modes.put(id, mode);
+    }
+
+    fn hide(&self, id: &str) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.state.hidden_chats.put(id, &now);
     }
 
     fn emit(&self, update: &ChatUpdate) {
@@ -202,8 +212,8 @@ pub async fn list_chats(
 ) -> Result<Vec<ChatSummary>, CmdError> {
     let (st, m) = (state.inner().clone(), chats.manager.clone());
     blocking(move || {
-        let metas = lock(&st.index).chats(&key, &st.worktrees);
-        let indexed = metas
+        let indexed = st
+            .chats_of(&key)
             .into_iter()
             .map(|s| ChatSummary {
                 title: sessions::chat_title(&s, &key),
@@ -299,6 +309,13 @@ pub async fn set_chat_mode(
 pub async fn stop_chat(chats: SharedChats<'_>, id: String) -> Result<(), CmdError> {
     let m = chats.manager.clone();
     blocking(move || Ok(m.stop(&id)?)).await
+}
+
+/// Hides the chat from jirmux for good; Claude Code keeps its transcript.
+#[tauri::command]
+pub async fn delete_chat(chats: SharedChats<'_>, id: String) -> Result<(), CmdError> {
+    let m = chats.manager.clone();
+    blocking(move || Ok(m.delete(&id)?)).await
 }
 
 #[tauri::command]

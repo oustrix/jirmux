@@ -4,6 +4,7 @@ import {
   type ChatSummary,
   chatsElsewhere,
   createWorktree,
+  deleteChat,
   getAnalysisState,
   type Issue,
   listChats,
@@ -16,6 +17,7 @@ import {
   type TaskRepo,
   type WorktreePlan,
 } from "../api";
+import { confirmDeleteChat, showChatMenu } from "../dialog";
 import { toApiError } from "../errors";
 import { plural } from "../plural";
 import { pushRecent } from "../recentRepos";
@@ -32,6 +34,8 @@ import RepoPicker from "./RepoPicker";
 
 const ELSEWHERE_POLL_MS = 5_000;
 
+const STOP_FIRST = "Stop the chat before deleting it";
+
 const titleOf = (c: ChatSummary) => c.title ?? "New chat";
 
 /** The task's chats beside the open one, and the repositories they work in. */
@@ -40,6 +44,9 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
   const [chats, setChats] = useState<ChatSummary[] | null>(null);
   const [repos, setRepos] = useState<TaskRepo[]>([]);
   const [open, setOpen] = useKept<string | null>(`open/${key}`, null);
+  // For a delete that ends after another chat was opened.
+  const openNow = useRef(open);
+  openNow.current = open;
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [picking, setPicking] = useState(false);
@@ -143,6 +150,22 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
       load();
     });
 
+  const remove = (c: ChatSummary) =>
+    run(async () => {
+      if (c.state === "working" || c.state === "needs_you")
+        throw new Error(STOP_FIRST);
+      if (!(await confirmDeleteChat(titleOf(c)))) return;
+      await deleteChat(c.id);
+      if (!alive.current) return;
+      if (openNow.current === c.id) setOpen(null);
+      setChats((all) => all?.filter((x) => x.id !== c.id) ?? null);
+      load();
+    });
+  const menu = (c: ChatSummary) =>
+    showChatMenu(() => void remove(c)).catch(
+      (e) => alive.current && setError(toApiError(e).message),
+    );
+
   const pick = (repo: Repo) =>
     run(async () => {
       const plan = await planWorktree(key, repo.path);
@@ -210,6 +233,10 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
             key={c.id}
             aria-current={c.id === open}
             onClick={() => show(c.id)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              void menu(c);
+            }}
           >
             <div className="chat-row-title">
               {c.state !== "not_running" && (

@@ -31,6 +31,8 @@ export default function SlashList({ id, commands, chosen, onPick }: Props) {
       aria-label="Commands"
       id={id}
       ref={list}
+      // The focus stays in the message.
+      onMouseDown={(e) => e.preventDefault()}
     >
       {commands.map((c) => (
         <button
@@ -40,8 +42,6 @@ export default function SlashList({ id, commands, chosen, onPick }: Props) {
           role="option"
           tabIndex={-1}
           aria-selected={c === chosen}
-          // The focus stays in the message.
-          onMouseDown={(e) => e.preventDefault()}
           onClick={() => onPick(c)}
         >
           <span>/{c.name}</span>

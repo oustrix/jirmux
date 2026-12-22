@@ -61,16 +61,17 @@ export default function Composer({
   const canSend = !sending && !disabled && text.trim() !== "";
 
   const listId = useId();
-  // Typing opens the list of commands; Escape and leaving the message close it.
+  // Typing opens the list of commands; Escape, sending and leaving the message
+  // close it.
   const [listing, setListing] = useState(false);
   // By name: the list may be replaced by a newer one while it is open.
   const [chosenName, setChosenName] = useState<string | null>(null);
-  const query = listing ? slashQuery(text) : null;
+  const query = listing && !disabled ? slashQuery(text) : null;
   const found = query === null ? [] : findCommands(info?.commands ?? [], query);
   const chosen = found.find((c) => c.name === chosenName) ?? found[0];
 
   const type = (next: string) => {
-    if (slashQuery(next) !== null && slashQuery(text) === null) onSlash();
+    if (slashQuery(next) !== null && query === null) onSlash();
     setText(next);
     setListing(true);
     setChosenName(null);
@@ -117,6 +118,7 @@ export default function Composer({
     // Now, not once it is sent: until then this may be another composer, or
     // hold the next message.
     setText("");
+    setListing(false);
     if (!(await onSend(text))) setText(before(text));
     inFlight.current = false;
     setSending(false);

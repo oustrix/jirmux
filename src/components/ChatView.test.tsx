@@ -800,6 +800,10 @@ describe("model and status", () => {
     fireEvent.click(button());
     fireEvent.pointerDown(document.body);
     expect(screen.queryByText("Effort")).toBeNull();
+    fireEvent.click(button());
+    screen.getByText("Effort");
+    fireEvent.focusIn(box());
+    expect(screen.queryByText("Effort")).toBeNull();
   });
 
   it("works without an answer from Claude Code", async () => {
@@ -922,6 +926,22 @@ describe("slash commands", () => {
     expect(options()).toEqual(["/compact"]);
     fireEvent.blur(box());
     expect(options()).toEqual([]);
+  });
+
+  it("stays closed when a command could not be sent", async () => {
+    await openTyped("/compact");
+    api.sendChatMessage.mockRejectedValue({ code: "error", message: "No way" });
+    key("Enter");
+    await screen.findByText("No way");
+    expect(box().value).toBe("/compact");
+    expect(options()).toEqual([]);
+  });
+
+  it("asks for new ones when it opens again on an unfinished name", async () => {
+    await openTyped("/co");
+    fireEvent.blur(box());
+    type("/com");
+    expect(api.refreshClaudeInfo).toHaveBeenCalledTimes(2);
   });
 
   it("asks for new ones once per opening and keeps the choice", async () => {

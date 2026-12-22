@@ -521,13 +521,14 @@ not json
             let (tx, rx) = std::sync::mpsc::channel();
             a.refresh(move || answer, move || tx.send(()).unwrap());
             rx.recv_timeout(Duration::from_secs(10)).unwrap();
-            assert_eq!(a.get(|| panic!("asked again"), || ()), Ok(info("max")));
+            assert_eq!(lock(&a.kept).info, Some(info("max")));
         }
         // Being asked already: not once more.
         let _one = lock(&a.asking);
         let (tx, rx) = std::sync::mpsc::channel::<()>();
-        a.refresh(|| panic!("asked twice"), move || tx.send(()).unwrap());
-        assert!(rx.recv_timeout(Duration::from_secs(10)).is_err());
+        a.refresh(|| Ok(info("again")), move || tx.send(()).unwrap());
+        let told = rx.recv_timeout(Duration::from_secs(10));
+        assert_eq!(told, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
     }
 
     #[test]

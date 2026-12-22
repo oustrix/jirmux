@@ -165,7 +165,7 @@ export const setChatModel = (id: string, choice: Partial<ModelChoice>) =>
     effort: choice.effort ?? null,
   });
 
-/** Models, the user's defaults and the account's limits. */
+/** Models, the user's defaults, the commands and the account's limits. */
 export const getClaudeInfo = () => call<ClaudeInfo>("get_claude_info");
 
 /** Asks Claude Code again now; `onClaudeInfoChanged` tells when it is done. */

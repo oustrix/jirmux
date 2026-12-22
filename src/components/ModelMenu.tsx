@@ -32,9 +32,11 @@ export default function ModelMenu({ current, info, error, onPick }: Props) {
       button.current?.focus();
     };
     document.addEventListener("pointerdown", away);
+    document.addEventListener("focusin", away);
     document.addEventListener("keydown", esc);
     return () => {
       document.removeEventListener("pointerdown", away);
+      document.removeEventListener("focusin", away);
       document.removeEventListener("keydown", esc);
     };
   }, [open]);

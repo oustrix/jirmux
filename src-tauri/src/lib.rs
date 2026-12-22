@@ -8,6 +8,7 @@ pub mod jira;
 pub mod launch;
 mod menu;
 pub mod proc;
+pub mod review;
 pub mod sessions;
 pub mod worktree;
 
@@ -84,6 +85,8 @@ pub fn run() {
             chat::commands::list_chats,
             chat::commands::delete_chat,
             chat::commands::list_task_repos,
+            chat::commands::get_changes,
+            chat::commands::get_file_diff,
             chat::commands::chats_elsewhere,
             chat::commands::get_chat,
             chat::commands::new_chat,

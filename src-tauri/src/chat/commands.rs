@@ -17,6 +17,7 @@ use crate::commands::{
 };
 use crate::config::{self, lock};
 use crate::jira::Issue;
+use crate::review::{self, Changes, FileDiff, Scope};
 use crate::worktree::{self, WorktreePlan};
 use crate::{launch, sessions};
 use std::collections::HashMap;
@@ -256,6 +257,48 @@ pub async fn list_task_repos(key: String) -> Result<Vec<TaskRepo>, CmdError> {
     blocking(move || {
         safe_component(&key)?;
         Ok(context::task_repos(&config::worktrees_root().join(&key)))
+    })
+    .await
+}
+
+/// The worktree `dir` of the task `key`.
+fn task_worktree(key: &str, dir: &str) -> Result<PathBuf, CmdError> {
+    safe_component(key)?;
+    context::task_repos(&config::worktrees_root().join(key))
+        .into_iter()
+        .find(|r| r.dir == dir)
+        .map(|r| r.path)
+        .ok_or_else(|| CmdError::from(format!("{dir} is no longer in the task's folder")))
+}
+
+#[tauri::command]
+pub async fn get_changes(
+    key: String,
+    dir: String,
+    scope: Scope,
+    base: Option<String>,
+) -> Result<Changes, CmdError> {
+    blocking(move || {
+        let repo = task_worktree(&key, &dir)?;
+        Ok(review::changes(&repo, &scope, base.as_deref())?)
+    })
+    .await
+}
+
+/// `from` and `to` as `get_changes` gave them.
+#[tauri::command]
+pub async fn get_file_diff(
+    key: String,
+    dir: String,
+    from: String,
+    to: Option<String>,
+    path: String,
+    old_path: Option<String>,
+) -> Result<FileDiff, CmdError> {
+    blocking(move || {
+        let repo = task_worktree(&key, &dir)?;
+        let (to, old) = (to.as_deref(), old_path.as_deref());
+        Ok(review::file_diff(&repo, &from, to, &path, old)?)
     })
     .await
 }

@@ -10,6 +10,7 @@ import { usePoll } from "../usePoll";
 import AnalysisTab from "./AnalysisTab";
 import ChatsTab from "./ChatsTab";
 import DescriptionTab from "./DescriptionTab";
+import DiffTab from "./DiffTab";
 import ErrorBanner from "./ErrorBanner";
 import ErrorDot from "./ErrorDot";
 import KindLabel from "./KindLabel";
@@ -27,6 +28,7 @@ const TABS = [
   { id: "description", label: "Description" },
   { id: "analysis", label: "Analysis" },
   { id: "chats", label: "Chats" },
+  { id: "diff", label: "Diff" },
 ] as const;
 type TabId = (typeof TABS)[number]["id"];
 
@@ -113,6 +115,7 @@ export default function TaskView({
           )}
           {tab === "analysis" && <AnalysisTab issue={issue} />}
           {tab === "chats" && <ChatsTab issue={issue} />}
+          {tab === "diff" && <DiffTab taskKey={key} />}
         </div>
       </div>
     </div>

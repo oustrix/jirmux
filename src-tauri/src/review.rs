@@ -1,0 +1,953 @@
+//! What a task's branch changes: the files, and the lines of one file. Git is
+//! only read, and nothing in the checkout is written, its index included.
+
+use crate::chat::diff::{Diff, Hunk};
+use crate::{config, proc};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashSet};
+use std::fs;
+use std::io::Read;
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, UNIX_EPOCH};
+use ts_rs::TS;
+
+const GIT_TIMEOUT: Duration = Duration::from_secs(20);
+/// The empty tree: what a first commit is compared with.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+/// A file whose diff is larger is shown without the unchanged parts.
+const WHOLE_FILE_MAX: usize = 1024 * 1024;
+const DIFF_MAX: usize = 2 * 1024 * 1024;
+/// A larger untracked file is not read to count its lines.
+const COUNT_MAX: u64 = 1024 * 1024;
+const FILES_MAX: usize = 2000;
+const COMMITS_MAX: &str = "--max-count=300";
+/// Git looks for a NUL this far to tell a binary file.
+const BINARY_PROBE: usize = 8000;
+
+/// What to look at.
+#[derive(Deserialize, Clone, Debug, PartialEq, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export)]
+pub enum Scope {
+    /// Everything since the base branch, uncommitted changes included.
+    Branch,
+    Uncommitted,
+    Commit {
+        sha: String,
+    },
+}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum FileStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    /// New and not yet known to git.
+    Untracked,
+    /// Left by a merge or a rebase to be resolved.
+    Conflict,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct ChangedFile {
+    pub path: String,
+    /// Where a renamed file was.
+    pub old_path: Option<String>,
+    pub status: FileStatus,
+    /// Lines; unknown for a binary or a very large new file.
+    pub added: Option<u32>,
+    pub removed: Option<u32>,
+    pub binary: bool,
+    /// Changes when the file on disk does.
+    pub stamp: String,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct CommitInfo {
+    pub sha: String,
+    pub subject: String,
+    /// ISO 8601.
+    pub date: String,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct Changes {
+    pub branch: String,
+    /// The base branch, without `origin/`; `None` when none was found.
+    pub base: Option<String>,
+    /// Branches to choose the base from.
+    pub bases: Vec<String>,
+    /// The branch and its base have a common commit; without one there is only
+    /// what is not committed.
+    pub forked: bool,
+    /// Since the base, newest first, merges left out.
+    pub commits: Vec<CommitInfo>,
+    /// The two sides of the diff: objects, `to` is `None` for the files on
+    /// disk.
+    pub from: String,
+    pub to: Option<String>,
+    pub files: Vec<ChangedFile>,
+    /// Files were left out: there are too many.
+    pub cut: bool,
+}
+
+#[derive(Serialize, Clone, Debug, Default, PartialEq, TS)]
+#[ts(export)]
+pub struct FileDiff {
+    pub diff: Diff,
+    pub binary: bool,
+}
+
+fn git(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    let mut cmd = Command::new("git");
+    cmd.env("PATH", config::augmented_path())
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["--literal-pathspecs", "-C"])
+        .arg(repo)
+        // The user's settings must neither write the index nor start programs.
+        .args(["-c", "diff.autoRefreshIndex=false"])
+        .args(["-c", "core.fsmonitor=false"])
+        .args(args);
+    proc::output(cmd, "git", Some(GIT_TIMEOUT))
+}
+
+fn stdout(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let o = git(repo, args)?;
+    if o.status.success() {
+        return Ok(o.stdout);
+    }
+    let said = String::from_utf8_lossy(&o.stderr).trim().to_string();
+    Err(if said.is_empty() {
+        format!("git {} failed", args[0])
+    } else {
+        said
+    })
+}
+
+/// The trimmed answer; `None` when git fails or says nothing.
+fn line(repo: &Path, args: &[&str]) -> Option<String> {
+    let text = String::from_utf8_lossy(&stdout(repo, args).ok()?)
+        .trim()
+        .to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+const DIFF: [&str; 7] = [
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--no-relative",
+    "--submodule=short",
+    "-M",
+];
+
+fn is_object(id: &str) -> bool {
+    (40..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Local branches and those of `origin`, as short names.
+struct Branches {
+    local: HashSet<String>,
+    origin: HashSet<String>,
+}
+
+impl Branches {
+    fn read(repo: &Path) -> Branches {
+        let refs = line(repo, &["show-ref"]).unwrap_or_default();
+        let named = |prefix: &str| {
+            refs.lines()
+                .filter_map(|l| l.split_once(' ')?.1.strip_prefix(prefix))
+                .filter(|n| *n != "HEAD")
+                .map(String::from)
+                .collect()
+        };
+        Branches {
+            local: named("refs/heads/"),
+            origin: named("refs/remotes/origin/"),
+        }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.local.contains(name) || self.origin.contains(name)
+    }
+}
+
+/// `refs/heads/x`, `refs/remotes/origin/x` and `origin/x` are all `x`.
+fn short_name(name: &str) -> &str {
+    let name = name.strip_prefix("refs/heads/").unwrap_or(name);
+    let name = name.strip_prefix("refs/remotes/").unwrap_or(name);
+    name.strip_prefix("origin/").unwrap_or(name)
+}
+
+/// The branch `branch` was made from: what its reflog says, else the default
+/// one. Never `branch` itself, as after a checkout of `origin/<branch>`.
+fn find_base(repo: &Path, branch: &str, all: &Branches) -> Option<String> {
+    let fits = |name: &str| name != branch && all.has(name);
+    let reflog = line(
+        repo,
+        &[
+            "reflog",
+            "show",
+            "--format=%gs",
+            &format!("refs/heads/{branch}"),
+            "--",
+        ],
+    );
+    let made_from = reflog
+        .as_deref()
+        .and_then(|r| r.lines().last()?.split_once("Created from "))
+        .map(|(_, from)| short_name(from.trim()).to_string());
+    let origin_head = || line(repo, &["symbolic-ref", "refs/remotes/origin/HEAD"]);
+    made_from
+        .filter(|n| fits(n))
+        .or_else(|| {
+            origin_head()
+                .map(|h| short_name(&h).to_string())
+                .filter(|n| fits(n))
+        })
+        .or_else(|| {
+            ["master", "main"]
+                .into_iter()
+                .find(|n| fits(n))
+                .map(String::from)
+        })
+}
+
+/// Where the branch left `base`. Of the local and the `origin` branch the
+/// closer one counts: after a merge of a fresh `origin/<base>` the local one,
+/// left behind, would bring other people's changes into the diff.
+fn fork_point(repo: &Path, base: &str, all: &Branches) -> Option<String> {
+    let of = |known: &HashSet<String>, prefix: &str| {
+        known
+            .contains(base)
+            .then(|| line(repo, &["merge-base", "HEAD", &format!("{prefix}{base}")]))
+            .flatten()
+    };
+    let local = of(&all.local, "refs/heads/");
+    let origin = of(&all.origin, "refs/remotes/origin/");
+    match (local, origin) {
+        (Some(l), Some(o)) => {
+            let local_is_older = git(repo, &["merge-base", "--is-ancestor", &l, &o])
+                .is_ok_and(|out| out.status.success());
+            Some(if local_is_older { o } else { l })
+        }
+        (l, o) => l.or(o),
+    }
+}
+
+fn commits_since(repo: &Path, from: &str) -> Vec<CommitInfo> {
+    let range = format!("{from}..HEAD");
+    let text = line(
+        repo,
+        &[
+            "log",
+            "--no-merges",
+            "--no-show-signature",
+            "--no-color",
+            COMMITS_MAX,
+            "--format=%H%x1f%cI%x1f%s",
+            &range,
+            "--",
+        ],
+    )
+    .unwrap_or_default();
+    text.lines()
+        .filter_map(|l| {
+            let mut parts = l.splitn(3, '\x1f');
+            Some(CommitInfo {
+                sha: parts.next()?.to_string(),
+                date: parts.next()?.to_string(),
+                subject: parts.next()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Output of `diff --raw --numstat -z`: every raw record, then the counts.
+fn parse_files(out: &[u8]) -> Vec<ChangedFile> {
+    let mut files: Vec<ChangedFile> = Vec::new();
+    let mut counted = HashSet::new();
+    let mut fields = out
+        .split(|b| *b == 0)
+        .map(|f| String::from_utf8_lossy(f).into_owned());
+    while let Some(field) = fields.next() {
+        if field.starts_with(':') {
+            let letter = field.rsplit(' ').next().and_then(|s| s.chars().next());
+            let Some(mut path) = fields.next() else { break };
+            let mut old_path = None;
+            let status = match letter {
+                Some('A') => FileStatus::Added,
+                Some('D') => FileStatus::Deleted,
+                Some('R' | 'C') => {
+                    let Some(new) = fields.next() else { break };
+                    old_path = Some(std::mem::replace(&mut path, new));
+                    FileStatus::Renamed
+                }
+                _ => FileStatus::Modified,
+            };
+            if files.iter().any(|f| f.path == path) {
+                continue;
+            }
+            files.push(ChangedFile {
+                path,
+                old_path,
+                status,
+                added: None,
+                removed: None,
+                binary: false,
+                stamp: String::new(),
+            });
+            continue;
+        }
+        let mut parts = field.splitn(3, '\t');
+        let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        // A rename has its two paths in fields of their own.
+        let path = if path.is_empty() {
+            fields.next();
+            fields.next().unwrap_or_default()
+        } else {
+            path.to_string()
+        };
+        if let Some(f) = files.iter_mut().find(|f| f.path == path) {
+            f.binary = added == "-";
+            f.added = added.parse().ok();
+            f.removed = removed.parse().ok();
+            counted.insert(path);
+        }
+    }
+    // Without counts only the file's time differs: the index, which is not
+    // refreshed here, does not know that the content is the same.
+    files.retain(|f| f.status != FileStatus::Modified || counted.contains(&f.path));
+    files
+}
+
+/// Files left with a conflict: compared with a commit they look modified.
+fn unmerged(repo: &Path) -> Result<HashSet<String>, String> {
+    Ok(stdout(repo, &["ls-files", "--unmerged", "-z"])?
+        .split(|b| *b == 0)
+        .filter_map(|l| {
+            String::from_utf8_lossy(l)
+                .split_once('\t')
+                .map(|p| p.1.into())
+        })
+        .collect())
+}
+
+/// Files git does not know and does not ignore, within `path` if given.
+fn untracked(repo: &Path, path: Option<&str>) -> Result<Vec<String>, String> {
+    let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
+    args.extend(path);
+    Ok(stdout(repo, &args)?
+        .split(|b| *b == 0)
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        // A folder is another repository.
+        .filter(|p| !p.is_empty() && !p.ends_with('/'))
+        .collect())
+}
+
+/// The first `max` bytes of a new file, or where a symlink leads, as git keeps
+/// it. `None` for what cannot be read, such as a pipe.
+fn new_content(path: &Path, max: u64) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.is_symlink() {
+        let target = fs::read_link(path).ok()?;
+        return Some(target.to_string_lossy().into_owned().into_bytes());
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let file = fs::File::open(path).ok()?;
+    file.take(max).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes[..bytes.len().min(BINARY_PROBE)].contains(&0)
+}
+
+fn new_file(repo: &Path, path: String) -> ChangedFile {
+    let full = repo.join(&path);
+    let small = fs::symlink_metadata(&full).is_ok_and(|m| m.len() <= COUNT_MAX);
+    let max = if small {
+        COUNT_MAX
+    } else {
+        BINARY_PROBE as u64
+    };
+    let bytes = new_content(&full, max);
+    let binary = bytes.as_deref().is_none_or(is_binary);
+    let lines = bytes
+        .filter(|_| small && !binary)
+        .map(|b| String::from_utf8_lossy(&b).lines().count() as u32);
+    ChangedFile {
+        path,
+        old_path: None,
+        status: FileStatus::Untracked,
+        added: lines,
+        removed: lines.map(|_| 0),
+        binary,
+        stamp: String::new(),
+    }
+}
+
+fn stamp(path: &Path) -> String {
+    let Ok(m) = fs::symlink_metadata(path) else {
+        return String::new();
+    };
+    let changed = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    format!("{}-{}", changed.as_nanos(), m.len())
+}
+
+/// The changes of `scope` in a worktree. `base` is the user's choice of the
+/// base branch; one that is gone is ignored.
+pub fn changes(repo: &Path, scope: &Scope, base: Option<&str>) -> Result<Changes, String> {
+    let all = Branches::read(repo);
+    let head = line(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]);
+    let branch = line(repo, &["symbolic-ref", "--short", "--quiet", "HEAD"])
+        .unwrap_or_else(|| "detached".to_string());
+    let base = base
+        .filter(|b| *b != branch && all.has(b))
+        .map(String::from)
+        .or_else(|| find_base(repo, &branch, &all));
+    let fork = base.as_deref().and_then(|b| fork_point(repo, b, &all));
+    let commits = fork
+        .as_deref()
+        .map(|f| commits_since(repo, f))
+        .unwrap_or_default();
+
+    let (from, to) = match scope {
+        Scope::Uncommitted => (head.unwrap_or_else(|| EMPTY_TREE.into()), None),
+        // Without a fork point only what is not committed can be told; the UI
+        // says so and offers the bases.
+        Scope::Branch => (
+            fork.clone().or(head).unwrap_or_else(|| EMPTY_TREE.into()),
+            None,
+        ),
+        Scope::Commit { sha } => {
+            if !is_object(sha) {
+                return Err(format!("invalid commit: {sha}"));
+            }
+            let verify =
+                |rev: String| line(repo, &["rev-parse", "--verify", "--quiet", rev.as_str()]);
+            let sha = verify(format!("{sha}^{{commit}}"))
+                .ok_or_else(|| "This commit is gone".to_string())?;
+            let parent = verify(format!("{sha}^1"));
+            (parent.unwrap_or_else(|| EMPTY_TREE.into()), Some(sha))
+        }
+    };
+
+    let mut args = DIFF.to_vec();
+    args.extend(["--raw", "--numstat", "-z", from.as_str()]);
+    args.extend(to.as_deref());
+    args.push("--");
+    let mut files = parse_files(&stdout(repo, &args)?);
+    let mut new = Vec::new();
+    if to.is_none() {
+        new = untracked(repo, None)?;
+        // Taken out of the index but still on disk: it is there, not deleted.
+        let on_disk: HashSet<&String> = new.iter().collect();
+        files.retain(|f| !on_disk.contains(&f.path));
+        let unmerged = unmerged(repo)?;
+        for f in files.iter_mut().filter(|f| unmerged.contains(&f.path)) {
+            f.status = FileStatus::Conflict;
+        }
+    }
+    let cut = files.len() + new.len() > FILES_MAX;
+    files.truncate(FILES_MAX);
+    new.truncate(FILES_MAX - files.len());
+    files.extend(new.into_iter().map(|p| new_file(repo, p)));
+    if to.is_none() {
+        for f in &mut files {
+            f.stamp = stamp(&repo.join(&f.path));
+        }
+    }
+
+    let bases: BTreeSet<&String> = all.local.union(&all.origin).collect();
+    Ok(Changes {
+        bases: bases
+            .into_iter()
+            .filter(|b| **b != branch)
+            .cloned()
+            .collect(),
+        branch,
+        base,
+        forked: fork.is_some(),
+        commits,
+        from,
+        to,
+        files,
+        cut,
+    })
+}
+
+/// `12,3` or `12` of a hunk's header: first line and number of lines.
+fn range(text: &str) -> Option<(u32, u32)> {
+    match text.split_once(',') {
+        Some((start, len)) => Some((start.parse().ok()?, len.parse().ok()?)),
+        None => Some((text.parse().ok()?, 1)),
+    }
+}
+
+/// Start and length in the old file, then in the new one.
+fn hunk_header(line: &str) -> Option<((u32, u32), (u32, u32))> {
+    let (old, rest) = line.strip_prefix("@@ -")?.split_once(" +")?;
+    Some((range(old)?, range(rest.split_once(" @@")?.0)?))
+}
+
+fn parse_patch(out: &str) -> FileDiff {
+    let mut result = FileDiff::default();
+    // Lines the current hunk still has: only so many are its own, whatever
+    // they look like.
+    let (mut old_left, mut new_left) = (0, 0);
+    for line in out.split_terminator('\n') {
+        if old_left > 0 || new_left > 0 || line.starts_with('\\') {
+            let Some(h) = result.diff.hunks.last_mut() else {
+                continue;
+            };
+            match line.as_bytes().first() {
+                Some(b'+') => new_left -= 1,
+                Some(b'-') => old_left -= 1,
+                Some(b'\\') => {}
+                _ => {
+                    old_left -= 1;
+                    new_left -= 1;
+                }
+            }
+            h.lines.push(line.to_string());
+        } else if let Some(((old_start, old), (new_start, new))) = hunk_header(line) {
+            (old_left, new_left) = (i64::from(old), i64::from(new));
+            result.diff.hunks.push(Hunk {
+                old_start: Some(old_start),
+                new_start: Some(new_start),
+                lines: Vec::new(),
+            });
+        } else if line.starts_with("Binary files ") {
+            result.binary = true;
+        }
+    }
+    result
+}
+
+/// The lines of one file between `from` and `to` of `Changes`: the whole file
+/// unless it is very large.
+pub fn file_diff(
+    repo: &Path,
+    from: &str,
+    to: Option<&str>,
+    path: &str,
+    old_path: Option<&str>,
+) -> Result<FileDiff, String> {
+    if !is_object(from) || to.is_some_and(|t| !is_object(t)) {
+        return Err("invalid commit".to_string());
+    }
+    // Git lists it, so the path does not lead out of the worktree.
+    if to.is_none() && untracked(repo, Some(path))?.iter().any(|p| p == path) {
+        let bytes = new_content(&repo.join(path), DIFF_MAX as u64 + 1);
+        let Some(bytes) = bytes.filter(|b| !is_binary(b)) else {
+            return Ok(FileDiff {
+                binary: true,
+                ..FileDiff::default()
+            });
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<String> = text
+            .split_terminator('\n')
+            .map(|l| format!("+{l}"))
+            .collect();
+        let hunks = if lines.is_empty() {
+            Vec::new()
+        } else {
+            vec![Hunk {
+                old_start: Some(0),
+                new_start: Some(1),
+                lines,
+            }]
+        };
+        return Ok(FileDiff {
+            diff: Diff { hunks, cut: false }.cut(DIFF_MAX),
+            binary: false,
+        });
+    }
+    let patch = |context: &str| {
+        let mut args = DIFF.to_vec();
+        args.extend(["--patch", context, from]);
+        args.extend(to);
+        args.push("--");
+        args.extend(old_path);
+        args.push(path);
+        stdout(repo, &args)
+    };
+    let mut out = patch("--unified=1000000")?;
+    if out.len() > WHOLE_FILE_MAX {
+        out = patch("--unified=3")?;
+    }
+    let mut result = parse_patch(&String::from_utf8_lossy(&out));
+    result.diff = result.diff.cut(DIFF_MAX);
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn run(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn write(dir: &Path, name: &str, text: &str) {
+        let p = dir.join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+
+    fn commit(dir: &Path, msg: &str) -> String {
+        run(dir, &["add", "-A"]);
+        run(dir, &["commit", "-qm", msg]);
+        run(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// `master` with a few files, and the branch `K-1` made from it.
+    fn fixture() -> TempDir {
+        let t = TempDir::new().unwrap();
+        let d = t.path();
+        run(d, &["init", "-q", "-b", "master"]);
+        write(d, "a.go", "one\ntwo\nthree\n");
+        write(d, "old name.go", "1\n2\n3\n4\n5\n6\n7\n8\n");
+        write(d, "gone.go", "x\n");
+        commit(d, "init");
+        run(d, &["checkout", "-q", "-b", "K-1", "refs/heads/master"]);
+        t
+    }
+
+    fn whole(d: &Path) -> Changes {
+        changes(d, &Scope::Branch, None).unwrap()
+    }
+
+    fn file<'a>(c: &'a Changes, path: &str) -> &'a ChangedFile {
+        c.files.iter().find(|f| f.path == path).unwrap()
+    }
+
+    fn paths(c: &Changes) -> Vec<&str> {
+        c.files.iter().map(|f| f.path.as_str()).collect()
+    }
+
+    fn lines(d: &Path, c: &Changes, path: &str) -> Vec<String> {
+        let f = file(c, path);
+        let r = file_diff(d, &c.from, c.to.as_deref(), path, f.old_path.as_deref()).unwrap();
+        r.diff.hunks.into_iter().flat_map(|h| h.lines).collect()
+    }
+
+    #[test]
+    fn whole_branch_has_every_kind_of_change() {
+        let t = fixture();
+        let d = t.path();
+        write(d, "a.go", "one\n2\nthree\n");
+        run(d, &["mv", "old name.go", "новое \"имя\".go"]);
+        run(d, &["rm", "-q", "gone.go"]);
+        fs::write(d.join("pic.png"), [0u8, 1, 2]).unwrap();
+        commit(d, "work");
+        write(d, "new/x.go", "n\nm");
+        fs::write(d.join("raw.bin"), [0u8, 1]).unwrap();
+
+        let c = whole(d);
+        assert_eq!(
+            (c.branch.as_str(), c.base.as_deref()),
+            ("K-1", Some("master"))
+        );
+        assert_eq!(c.bases, ["master"]);
+        assert_eq!(c.commits.len(), 1);
+        assert_eq!(c.commits[0].subject, "work");
+        let a = file(&c, "a.go");
+        assert_eq!(
+            (a.status, a.added, a.removed),
+            (FileStatus::Modified, Some(1), Some(1))
+        );
+        let r = file(&c, "новое \"имя\".go");
+        assert_eq!(r.status, FileStatus::Renamed);
+        assert_eq!(r.old_path.as_deref(), Some("old name.go"));
+        assert_eq!(file(&c, "gone.go").status, FileStatus::Deleted);
+        assert!(file(&c, "pic.png").binary);
+        let n = file(&c, "new/x.go");
+        assert_eq!((n.status, n.added), (FileStatus::Untracked, Some(2)));
+        assert!(file(&c, "raw.bin").binary);
+
+        // The whole file, not only the lines around the change.
+        assert_eq!(lines(d, &c, "a.go"), [" one", "-two", "+2", " three"]);
+        assert_eq!(lines(d, &c, "new/x.go"), ["+n", "+m"]);
+        assert_eq!(lines(d, &c, "gone.go"), ["-x"]);
+        assert!(lines(d, &c, "новое \"имя\".go").is_empty());
+        assert!(file_diff(d, &c.from, None, "pic.png", None).unwrap().binary);
+        assert!(file_diff(d, &c.from, None, "raw.bin", None).unwrap().binary);
+    }
+
+    #[test]
+    fn a_renamed_file_shows_only_its_changed_lines() {
+        let t = fixture();
+        let d = t.path();
+        run(d, &["mv", "old name.go", "b.go"]);
+        write(d, "b.go", "1\n2\n3\n4\nfive\n6\n7\n8\n");
+        commit(d, "rename");
+        let c = whole(d);
+        let got = lines(d, &c, "b.go");
+        assert_eq!(got.len(), 9);
+        assert!(got.contains(&"-5".to_string()) && got.contains(&"+five".to_string()));
+    }
+
+    #[test]
+    fn scopes() {
+        let t = fixture();
+        let d = t.path();
+        write(d, "a.go", "one\n2\nthree\n");
+        let first = commit(d, "first");
+        write(d, "b.go", "b\n");
+        commit(d, "second");
+        write(d, "c.go", "c\n");
+
+        assert_eq!(paths(&whole(d)), ["a.go", "b.go", "c.go"]);
+        let c = changes(d, &Scope::Uncommitted, None).unwrap();
+        assert_eq!(paths(&c), ["c.go"]);
+        let c = changes(d, &Scope::Commit { sha: first }, None).unwrap();
+        assert_eq!(paths(&c), ["a.go"]);
+        assert_eq!(lines(d, &c, "a.go"), [" one", "-two", "+2", " three"]);
+        // The first commit has no parent.
+        let root = run(d, &["rev-list", "--max-parents=0", "HEAD"]);
+        let c = changes(d, &Scope::Commit { sha: root }, None).unwrap();
+        assert_eq!(c.files.len(), 3);
+        for sha in ["--output=x", "HEAD", &"0".repeat(40)] {
+            let sha = sha.to_string();
+            assert!(changes(d, &Scope::Commit { sha }, None).is_err());
+        }
+    }
+
+    #[test]
+    fn base_comes_from_the_reflog_and_can_be_chosen() {
+        let t = fixture();
+        let d = t.path();
+        run(d, &["checkout", "-q", "-b", "test", "master"]);
+        write(d, "t.go", "t\n");
+        commit(d, "on test");
+        run(d, &["checkout", "-q", "-b", "K-2", "refs/heads/test"]);
+        run(d, &["branch", "-m", "feature/K-2"]);
+        assert_eq!(whole(d).base.as_deref(), Some("test"));
+        assert!(whole(d).files.is_empty());
+
+        let c = changes(d, &Scope::Branch, Some("master")).unwrap();
+        assert_eq!(c.base.as_deref(), Some("master"));
+        assert_eq!(paths(&c), ["t.go"]);
+        // Gone, or the branch itself: found again.
+        for bad in ["nope", "feature/K-2"] {
+            let c = changes(d, &Scope::Branch, Some(bad)).unwrap();
+            assert_eq!(c.base.as_deref(), Some("test"));
+        }
+    }
+
+    #[test]
+    fn a_branch_checked_out_from_origin_is_not_its_own_base() {
+        let t = fixture();
+        let d = t.path();
+        write(d, "a.go", "changed\n");
+        let sha = commit(d, "pushed");
+        run(d, &["update-ref", "refs/remotes/origin/K-9", &sha]);
+        run(
+            d,
+            &["checkout", "-q", "-b", "K-9", "refs/remotes/origin/K-9"],
+        );
+        let c = whole(d);
+        assert_eq!(c.base.as_deref(), Some("master"));
+        assert_eq!(paths(&c), ["a.go"]);
+    }
+
+    #[test]
+    fn a_merged_fresh_origin_brings_no_foreign_changes() {
+        let t = fixture();
+        let d = t.path();
+        write(d, "mine.go", "m\n");
+        commit(d, "mine");
+        // origin/master went on; the local master did not.
+        run(d, &["checkout", "-q", "--detach", "master"]);
+        write(d, "foreign.go", "f\n");
+        let foreign = commit(d, "foreign");
+        run(d, &["update-ref", "refs/remotes/origin/master", &foreign]);
+        run(d, &["checkout", "-q", "K-1"]);
+        run(d, &["merge", "-q", "--no-edit", &foreign]);
+        let c = whole(d);
+        assert_eq!(paths(&c), ["mine.go"]);
+        let subjects: Vec<_> = c.commits.iter().map(|c| c.subject.as_str()).collect();
+        assert_eq!(subjects, ["mine"]);
+    }
+
+    #[test]
+    fn no_base_still_shows_uncommitted_changes_and_the_choice() {
+        let t = fixture();
+        let d = t.path();
+        run(d, &["checkout", "-q", "--orphan", "lone"]);
+        run(d, &["rm", "-rqf", "--cached", "."]);
+        commit(d, "unrelated");
+        run(d, &["branch", "-m", "master", "trunk"]);
+        write(d, "a.go", "dirty\n");
+        let c = whole(d);
+        assert_eq!((c.base.as_deref(), c.forked), (None, false));
+        assert_eq!(c.bases, ["K-1", "trunk"]);
+        assert_eq!(paths(&c), ["a.go"]);
+    }
+
+    #[test]
+    fn a_conflict_is_listed_once() {
+        let t = fixture();
+        let d = t.path();
+        write(d, "a.go", "ours\n");
+        commit(d, "ours");
+        run(d, &["checkout", "-q", "master"]);
+        write(d, "a.go", "theirs\n");
+        commit(d, "theirs");
+        run(d, &["checkout", "-q", "K-1"]);
+        let merge = Command::new("git")
+            .arg("-C")
+            .arg(d)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "merge",
+                "master",
+            ])
+            .output()
+            .unwrap();
+        assert!(!merge.status.success());
+        let c = changes(d, &Scope::Uncommitted, None).unwrap();
+        assert_eq!(paths(&c), ["a.go"]);
+        assert_eq!(c.files[0].status, FileStatus::Conflict);
+        assert!(
+            lines(d, &c, "a.go")
+                .iter()
+                .any(|l| l.starts_with("+<<<<<<<"))
+        );
+    }
+
+    #[test]
+    fn only_listed_untracked_files_are_read() {
+        let t = fixture();
+        let d = t.path();
+        write(d, ".gitignore", "secret\n");
+        write(d, "secret", "s\n");
+        std::os::unix::fs::symlink("/etc/hosts", d.join("link")).unwrap();
+        let out = TempDir::new().unwrap();
+        write(out.path(), "x", "outside\n");
+        let c = whole(d);
+        assert_eq!(paths(&c), [".gitignore", "link"]);
+        // The link itself, not what it leads to.
+        assert_eq!(lines(d, &c, "link"), ["+/etc/hosts"]);
+        let outside = out.path().join("x");
+        for p in ["secret", "../x", outside.to_str().unwrap()] {
+            let r = file_diff(d, &c.from, None, p, None);
+            assert!(r.is_err() || r.unwrap().diff.hunks.is_empty(), "{p}");
+        }
+        assert!(file_diff(d, "--output=x", None, "a.go", None).is_err());
+    }
+
+    #[test]
+    fn names_are_not_patterns() {
+        let t = fixture();
+        let d = t.path();
+        write(d, "*.go", "star\n");
+        write(d, "a.go", "changed\n");
+        commit(d, "work");
+        assert_eq!(lines(d, &whole(d), "*.go"), ["+star"]);
+    }
+
+    #[test]
+    fn the_index_is_not_written_and_no_program_runs() {
+        let t = fixture();
+        let d = t.path();
+        let ran = d.join(".git/ran");
+        let program = format!("touch '{}'; false", ran.display());
+        run(d, &["config", "diff.external", &program]);
+        run(d, &["config", "core.fsmonitor", &program]);
+        run(d, &["config", "diff.autoRefreshIndex", "true"]);
+        // Same content, another time: what a refresh would write down.
+        let index = || fs::read(d.join(".git/index")).unwrap();
+        let before = index();
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+        let f = fs::File::options()
+            .write(true)
+            .open(d.join("a.go"))
+            .unwrap();
+        f.set_modified(later).unwrap();
+        let c = whole(d);
+        assert!(c.files.is_empty());
+        file_diff(d, &c.from, None, "a.go", None).unwrap();
+        assert!(before == index());
+        assert!(!ran.exists());
+    }
+
+    #[test]
+    fn stamp_follows_the_file() {
+        let t = fixture();
+        let d = t.path();
+        write(d, "a.go", "x\n");
+        let first = file(&whole(d), "a.go").stamp.clone();
+        assert_eq!(first, file(&whole(d), "a.go").stamp);
+        write(d, "a.go", "xyz\n");
+        assert_ne!(first, file(&whole(d), "a.go").stamp);
+    }
+
+    #[test]
+    fn lines_that_look_like_headers_stay_lines() {
+        let p = parse_patch(
+            "diff --git a/q b/q\n--- a/q\n+++ b/q\n@@ -1,2 +1,2 @@ fn x\n--- old\n+@@ -1 +1 @@\n \n\\ No newline at end of file\n@@ -9 +9,0 @@\n-z\n",
+        );
+        assert_eq!(p.diff.hunks.len(), 2);
+        assert_eq!(
+            p.diff.hunks[0].lines,
+            [
+                "--- old",
+                "+@@ -1 +1 @@",
+                " ",
+                "\\ No newline at end of file"
+            ]
+        );
+        assert_eq!(p.diff.hunks[1].old_start, Some(9));
+    }
+
+    #[test]
+    fn a_very_large_file_comes_without_its_unchanged_parts() {
+        let t = fixture();
+        let d = t.path();
+        let big: String = (0..150_000).map(|i| format!("line {i}\n")).collect();
+        write(d, "big.txt", &big);
+        commit(d, "big");
+        write(d, "big.txt", &big.replace("line 700\n", "changed\n"));
+        let c = changes(d, &Scope::Uncommitted, None).unwrap();
+        assert_eq!(lines(d, &c, "big.txt").len(), 8);
+    }
+}

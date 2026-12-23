@@ -40,6 +40,7 @@ import {
   inScope,
   placeOf,
   type Review,
+  removeComments,
   withDraft,
 } from "../review";
 import { readText, writeText } from "../storedText";
@@ -94,7 +95,7 @@ export default function DiffTab({ issue, onOpenChat }: TabProps) {
     { active: visible },
   );
   const [dir, setDir] = useKept<string | null>(repoKey(taskKey), null);
-  const [review, setReview] = useReview(taskKey);
+  const [review, setReview, unsaved] = useReview(taskKey);
   if (!repos)
     return error ? (
       <ErrorBanner message={error.message} />
@@ -109,33 +110,34 @@ export default function DiffTab({ issue, onOpenChat }: TabProps) {
       </div>
     );
   return (
-    <RepoDiff
-      key={repo.path}
-      taskKey={taskKey}
-      repo={repo}
-      visible={visible}
-      review={review}
-      onReview={setReview}
-      footer={
-        <ReviewBar
-          issue={issue}
-          repos={repos}
-          review={review}
-          onChange={setReview}
-          onOpenChat={onOpenChat}
-        />
-      }
-    >
-      <select
-        aria-label="Repository"
-        value={repo.dir}
-        onChange={(e) => setDir(e.target.value)}
+    <div className="review-tab">
+      <RepoDiff
+        key={repo.path}
+        taskKey={taskKey}
+        repo={repo}
+        visible={visible}
+        review={review}
+        onReview={setReview}
       >
-        {repos.map((r) => (
-          <option key={r.dir}>{r.dir}</option>
-        ))}
-      </select>
-    </RepoDiff>
+        <select
+          aria-label="Repository"
+          value={repo.dir}
+          onChange={(e) => setDir(e.target.value)}
+        >
+          {repos.map((r) => (
+            <option key={r.dir}>{r.dir}</option>
+          ))}
+        </select>
+      </RepoDiff>
+      <ReviewBar
+        issue={issue}
+        repos={repos}
+        review={review}
+        unsaved={unsaved}
+        onChange={setReview}
+        onOpenChat={onOpenChat}
+      />
+    </div>
   );
 }
 
@@ -164,12 +166,8 @@ interface RepoProps {
   visible: boolean;
   review: Review;
   onReview: (change: (r: Review) => Review) => void;
-  footer: ReactNode;
   children: ReactNode;
 }
-
-const without = (r: Review, id: string) =>
-  r.comments.filter((c) => c.id !== id);
 
 function RepoDiff(p: RepoProps) {
   const { taskKey, repo, visible, review, onReview } = p;
@@ -300,7 +298,7 @@ function RepoDiff(p: RepoProps) {
     goTo,
     onArrived,
     onEdit: edit,
-    onDelete: (c) => onReview((r) => ({ ...r, comments: without(r, c.id) })),
+    onDelete: (c) => onReview((r) => removeComments(r, [c])),
     onType: (text) =>
       onReview((r) => (r.draft ? { ...r, draft: { ...r.draft, text } } : r)),
     onSave: () => onReview(closeEditor),
@@ -313,6 +311,8 @@ function RepoDiff(p: RepoProps) {
       dir: repo.dir,
       commit,
       path,
+      ...(scope.kind === "uncommitted" &&
+        anchor.side === "old" && { uncommitted: true }),
       text: "",
     });
 
@@ -438,28 +438,35 @@ function RepoDiff(p: RepoProps) {
           </div>
         </div>
       )}
-      <div className="review-foot">{p.footer}</div>
     </div>
   );
 }
 
+/** The comments of a file whose lines are not shown. */
+const NotesOnly = ({ review }: { review: FileReview }) =>
+  withDraft(review.comments, review.draft).map((c) => (
+    <ReviewNote
+      key={c.id}
+      comment={c}
+      place={placeOf(c, null, [])}
+      gone
+      review={review}
+    />
+  ));
+
 /** A file asked for from a chat or a comment that has no changes here. */
-function MissingFile({ path, review }: { path: string; review: FileReview }) {
-  return (
-    <div className="review-missing">
-      <div className="review-note">{path} has no changes in this view</div>
-      {withDraft(review.comments, review.draft).map((c) => (
-        <ReviewNote
-          key={c.id}
-          comment={c}
-          place={placeOf(c, null, [])}
-          gone
-          review={review}
-        />
-      ))}
-    </div>
-  );
-}
+const MissingFile = ({
+  path,
+  review,
+}: {
+  path: string;
+  review: FileReview;
+}) => (
+  <div className="review-missing">
+    <div className="review-note">{path} has no changes in this view</div>
+    <NotesOnly review={review} />
+  </div>
+);
 
 function Toggle({
   label,
@@ -704,7 +711,10 @@ function OpenFile(p: OpenProps) {
       ) : !data ? (
         !error && <div className="review-note">Loading…</div>
       ) : data.binary ? (
-        <div className="review-note">Binary file</div>
+        <div className="review-missing">
+          <div className="review-note">Binary file</div>
+          <NotesOnly review={p.review} />
+        </div>
       ) : (
         <FileDiffView
           diff={data.diff}

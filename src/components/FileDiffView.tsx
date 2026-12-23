@@ -266,16 +266,21 @@ const ordered = ({ from, to }: Range): Range => ({
  */
 function markLines(el: HTMLElement, drag: Drag | null, notes: Placed[]): void {
   const picked = drag && ordered(drag);
-  const noted = new Set(notes.flatMap((n) => n.lines));
+  // An unchanged line of the split view stands on both sides: only the one
+  // the comment was made on is marked.
+  const on = (side: Side) =>
+    new Set(notes.flatMap((n) => (n.place.side === side ? n.lines : [])));
+  const noted = { old: on("old"), now: on("now") };
   for (const row of el.querySelectorAll<HTMLElement>("[data-line]")) {
     const line = Number(row.dataset.line);
     const { side, mark: before } = row.dataset;
-    // An unchanged line stands on both sides: the comment is on the right.
-    const twin = side === "old" && row.classList.contains("same");
+    const twice = side && row.classList.contains("same");
+    const sides: Side[] = twice ? [side as Side] : ["old", "now"];
+    const isNoted = sides.some((s) => noted[s].has(line));
     const mark =
       picked && picked.from <= line && line <= picked.to && side === drag.side
         ? "picked"
-        : noted.has(line) && !twin
+        : isNoted
           ? "noted"
           : undefined;
     if (mark === before) continue;

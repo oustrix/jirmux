@@ -58,6 +58,8 @@ export function useViewed(o: Options) {
             return all;
           if (now.hash === null)
             return id.stamp === now.stamp ? withMark(all, key, id) : all;
+          // The list is older than the answer: nothing to change yet.
+          if (now.hash === id.hash && now.stamp === id.stamp) return all;
           return withMark(all, key, now.hash === id.hash ? id : null);
         }, r),
       );

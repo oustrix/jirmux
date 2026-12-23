@@ -458,12 +458,21 @@ fn stamp(path: &Path) -> String {
     let Ok(m) = fs::symlink_metadata(path) else {
         return String::new();
     };
+    // A submodule: its files change without a trace on the folder.
+    if m.is_dir() {
+        return submodule_head(path);
+    }
     let changed = m
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .unwrap_or_default();
     format!("{}-{}", changed.as_nanos(), m.len())
+}
+
+/// What a submodule is changed to; empty when it cannot be told.
+fn submodule_head(path: &Path) -> String {
+    line(path, &["rev-parse", "HEAD"]).unwrap_or_default()
 }
 
 /// Tells whether a file has other content than before. `path` is from the UI:
@@ -481,7 +490,7 @@ pub fn file_id(repo: &Path, path: &str) -> Result<FileId, String> {
     if !folder.starts_with(fs::canonicalize(repo).map_err(|e| e.to_string())?) {
         return Err(outside());
     }
-    let stamp = stamp(&full);
+    let before = stamp(&full);
     let mut hash = Sha256::new();
     match fs::symlink_metadata(&full) {
         Err(_) => return Ok(FileId::default()),
@@ -499,11 +508,19 @@ pub fn file_id(repo: &Path, path: &str) -> Result<FileId, String> {
                 }
             }
         }
+        Ok(m) if m.is_dir() => hash.update(&before),
         // A pipe is not read.
         Ok(_) => {}
     }
+    // The stamp must be of the content that was read.
+    if stamp(&full) != before {
+        return Err(format!("{path} changes right now"));
+    }
     let hash = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    Ok(FileId { stamp, hash })
+    Ok(FileId {
+        stamp: before,
+        hash,
+    })
 }
 
 /// The changes of `scope` in a worktree. `base` is the user's choice of the
@@ -1188,6 +1205,23 @@ mod tests {
         fs::remove_file(d.join("a.go")).unwrap();
         assert_eq!(file_id(d, "a.go").unwrap(), FileId::default());
         assert_eq!(file_id(d, "no/such.go").unwrap(), FileId::default());
+    }
+
+    #[test]
+    fn a_submodule_is_known_by_its_commit() {
+        let t = fixture();
+        let d = t.path();
+        fs::create_dir(d.join("sub")).unwrap();
+        run(&d.join("sub"), &["init", "-q"]);
+        write(d, "sub/a", "1");
+        commit(&d.join("sub"), "one");
+        let first = file_id(d, "sub").unwrap();
+        assert_eq!(first.stamp, stamp(&d.join("sub")));
+        write(d, "sub/a", "2");
+        commit(&d.join("sub"), "two");
+        let second = file_id(d, "sub").unwrap();
+        assert_ne!(first.stamp, second.stamp);
+        assert_ne!(first.hash, second.hash);
     }
 
     #[test]

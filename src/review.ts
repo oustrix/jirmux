@@ -8,18 +8,26 @@ export interface Comment extends Anchor {
   /** Made to a single commit; null for the files on disk. */
   commit: string | null;
   path: string;
+  /** Made to old lines of the uncommitted changes: the whole branch may start
+   * from others. */
+  uncommitted?: boolean;
   text: string;
 }
 
 export interface Anchor {
   lines: { mark: "+" | "-" | " "; text: string }[];
+  /** The file they are looked for in. */
+  side: Side;
   /** The number of the first line, on the side of the comment. */
   start: number;
-  /** The nearest line first. */
+  /** What is around them, the nearest line first. */
   above: string[];
   below: string[];
-  /** No other place of the file had the same lines. */
-  only: boolean;
+  /** What told this place from all others with the same lines. */
+  proofs: Proof[];
+  /** Which of the places with these lines it was, and how many there were. */
+  nth: number;
+  twins: number;
 }
 
 /** What is kept of a task's review. */
@@ -39,7 +47,7 @@ export interface Range {
   to: number;
 }
 
-/** Line numbers. `old`: lines that are removed. */
+/** Line numbers. `old`: in the file before the changes. */
 export interface Place {
   side: "old" | "now";
   first: number;
@@ -50,7 +58,7 @@ type Side = Place["side"];
 
 /** How many lines around a comment are remembered. */
 const CONTEXT = 4;
-/** How far from the comment such a line may have moved. */
+/** How far from the comment such a line may be by now. */
 const NEAR = 8;
 /** A comment quotes no more lines than this. */
 const QUOTE_MAX = 20;
@@ -59,24 +67,73 @@ const MARK = { add: "+", del: "-", same: " " } as const;
 /** Tells one place from another, unlike `}`. */
 const telling = (text: string) => /[\p{L}\p{N}_]{3}/u.test(text);
 
-/** Only removed lines are looked for in the old file. */
-const sideOf = (lines: Anchor["lines"]): Side =>
-  lines.some((l) => l.mark !== "-") ? "now" : "old";
-const wanted = (a: Anchor) => {
-  const side = sideOf(a.lines);
-  return a.lines.filter((l) => side === "old" || l.mark !== "-");
-};
+/** The commented lines that stand in the file of the comment's side. */
+const wanted = (a: Anchor) =>
+  a.lines.filter((l) => a.side === "old" || l.mark !== "-").map((l) => l.text);
 
 /** One side of the diff; gaps stay, as lines are missing there. */
 const sideLines = (all: Line[], side: Side) =>
   all.filter((l) => isGap(l) || l[side] !== null);
 const textOf = (l: Line | undefined) => (l && !isGap(l) ? l.text : null);
 
+/** Where `texts` stand one after another. */
 function matches(side: Line[], texts: string[]): number[] {
   const out: number[] = [];
   for (let at = 0; at + texts.length <= side.length; at++)
     if (texts.every((t, i) => textOf(side[at + i]) === t)) out.push(at);
   return out;
+}
+
+/** Lines beside a place, the nearest first, up to a gap. */
+function beside(side: Line[], from: number, step: 1 | -1, most: number) {
+  const out: string[] = [];
+  for (let i = from; out.length < most; i += step) {
+    const text = textOf(side[i]);
+    if (text === null) break;
+    out.push(text);
+  }
+  return out;
+}
+
+/** The same lines, also where the file begins or ends. */
+const same = (a: string[], b: string[]) =>
+  a.length === b.length && a.every((t, i) => t === b[i]);
+
+/** All telling lines are there in the same order, maybe with new ones. */
+function inOrder(known: string[], now: string[]): boolean {
+  const left = known.filter(telling);
+  for (const text of now) if (text === left[0]) left.shift();
+  return left.length === 0;
+}
+
+type Around = Pick<Anchor, "above" | "below">;
+/** What a place with the commented lines may have in common with the one the
+ * comment was made on. */
+const PROOFS = {
+  text: (_: Around, _seq: Line[], _at: number, texts: string[]) =>
+    texts.some(telling),
+  above: ({ above }: Around, seq: Line[], at: number) =>
+    above.some(telling) && same(above, beside(seq, at - 1, -1, CONTEXT)),
+  below: ({ below }: Around, seq: Line[], at: number, texts: string[]) =>
+    below.some(telling) &&
+    same(below, beside(seq, at + texts.length, 1, CONTEXT)),
+  around: (a: Around, seq: Line[], at: number, texts: string[]) =>
+    [...a.above, ...a.below].some(telling) &&
+    inOrder(a.above, beside(seq, at - 1, -1, NEAR)) &&
+    inOrder(a.below, beside(seq, at + texts.length, 1, NEAR)),
+};
+type Proof = keyof typeof PROOFS;
+
+/** The only place the proof holds for; undefined when it tells none. */
+function single(
+  proof: Proof,
+  a: Around,
+  seq: Line[],
+  texts: string[],
+  found: number[],
+): number | undefined {
+  const places = found.filter((at) => PROOFS[proof](a, seq, at, texts));
+  return places.length === 1 ? places[0] : undefined;
 }
 
 /**
@@ -95,62 +152,63 @@ export function anchorAt(
         !isGap(l) && l.kind !== "note" && (!only || l[only] !== null),
     );
   if (rows.length === 0) return null;
-  const lines = rows.map((r) => ({ mark: MARK[r.kind], text: r.text }));
-  const side = sideOf(lines);
+  // Without a chosen side only removed lines are looked for in the old file.
+  const side = only ?? (rows.some((r) => r.now !== null) ? "now" : "old");
   const own = rows.filter((r) => r[side] !== null);
   const seq = sideLines(all, side);
   const first = seq.indexOf(own[0]);
-  const texts = (part: Line[]) =>
-    part.map(textOf).filter((t): t is string => t !== null);
+  const texts = own.map((r) => r.text);
+  const around = {
+    above: beside(seq, first - 1, -1, CONTEXT),
+    below: beside(seq, first + own.length, 1, CONTEXT),
+  };
+  const found = matches(seq, texts);
   return {
-    lines,
+    ...around,
+    lines: rows.map((r) => ({ mark: MARK[r.kind], text: r.text })),
+    side,
     start: own[0][side] ?? 1,
-    above: texts(seq.slice(Math.max(0, first - CONTEXT), first)).reverse(),
-    below: texts(seq.slice(first + own.length, first + own.length + CONTEXT)),
-    only:
-      matches(
-        seq,
-        own.map((r) => r.text),
-      ).length === 1,
+    proofs: (Object.keys(PROOFS) as Proof[]).filter(
+      (p) => single(p, around, seq, texts, found) === first,
+    ),
+    nth: found.indexOf(first),
+    twins: found.length,
   };
 }
 
 /**
  * Where the commented lines are now; null when they are gone. Never a guess:
- * a comment beside other code is worse than one that says so.
+ * a comment beside other code is worse than one that says so. A similar place
+ * had the same lines before too, so only what no such place had counts.
  */
 export function locate(a: Anchor, all: Line[]): Range | null {
-  const side = sideOf(a.lines);
-  const seq = sideLines(all, side);
-  const texts = wanted(a).map((l) => l.text);
+  const seq = sideLines(all, a.side);
+  const texts = wanted(a);
   const found = matches(seq, texts);
-  const around = [a.above.filter(telling), a.below.filter(telling)];
-  const total = around[0].length + around[1].length;
-  const known = (at: number) => {
-    const end = at + texts.length;
-    const near = [
-      seq.slice(Math.max(0, at - NEAR), at),
-      seq.slice(end, end + NEAR),
-    ].map((part) => new Set(part.map(textOf)));
-    return around.reduce(
-      (n, side, i) => n + side.filter((t) => near[i].has(t)).length,
-      0,
-    );
-  };
-  const shift = (at: number) =>
-    Math.abs(((seq[at] as Row)[side] ?? 0) - a.start);
-  const best = found
-    .map((at) => ({ at, score: known(at) }))
-    .sort((x, y) => y.score - x.score || shift(x.at) - shift(y.at))[0];
-  if (!best) return null;
-  const sure =
-    best.score * 2 >= total ||
-    (a.only && found.length === 1 && texts.some(telling));
-  if (!sure) return null;
+  // Where a place is missing, its neighbour may stand beside what was beside
+  // it: one side proves nothing then.
+  const proofs = a.proofs.filter(
+    (p) => found.length >= a.twins || p === "text" || p === "around",
+  );
+  const places = new Set(
+    proofs.flatMap((p) => single(p, a, seq, texts, found) ?? []),
+  );
+  if (places.size > 1) return null;
+  let [at] = places;
+  // Nothing told it from its twins: it is there as long as all of them are.
+  if (a.proofs.length === 0 && found.length === a.twins) {
+    const twin = found[a.nth];
+    if (
+      same(a.above, beside(seq, twin - 1, -1, CONTEXT)) &&
+      same(a.below, beside(seq, twin + texts.length, 1, CONTEXT))
+    )
+      at = twin;
+  }
+  if (at === undefined) return null;
 
-  let from = (seq[best.at] as Row).index;
-  let to = (seq[best.at + texts.length - 1] as Row).index;
-  if (side === "now") {
+  let from = (seq[at] as Row).index;
+  let to = (seq[at + texts.length - 1] as Row).index;
+  if (a.side === "now") {
     // Removed lines at the ends of the comment, if they are still shown.
     const removed = new Set(
       a.lines.filter((l) => l.mark === "-").map((l) => l.text),
@@ -171,13 +229,15 @@ export function linesIn(a: Anchor, range: Range, all: Line[]): number[] {
   return all
     .slice(range.from, range.to + 1)
     .flatMap((l) =>
-      !isGap(l) && (l.kind === "del" ? removed : now) ? [l.index] : [],
+      !isGap(l) && (l.kind === "del" ? removed : now && l[a.side] !== null)
+        ? [l.index]
+        : [],
     );
 }
 
 /** The numbers of a comment's lines: now, or as they were when it was made. */
 export function placeOf(a: Anchor, range: Range | null, all: Line[]): Place {
-  const side = sideOf(a.lines);
+  const { side } = a;
   const numbers = range
     ? all
         .slice(range.from, range.to + 1)
@@ -188,9 +248,9 @@ export function placeOf(a: Anchor, range: Range | null, all: Line[]): Place {
     : { side, first: a.start, last: a.start + wanted(a).length - 1 };
 }
 
-/** "line 4", "removed lines 4–6". */
+/** "line 4", "old lines 4–6". */
 export const placeText = ({ side, first, last }: Place) =>
-  (side === "old" ? "removed " : "") +
+  (side === "old" ? "old " : "") +
   (first === last ? `line ${first}` : `lines ${first}–${last}`);
 
 export const inScope = (c: Comment, dir: string, commit: string | null) =>
@@ -208,6 +268,18 @@ export function withMark(
   const { [key]: _, ...viewed } = r.viewed;
   if (mark) viewed[key] = mark;
   return { ...r, viewed };
+}
+
+/** Without these comments, unless they were edited since. */
+export function removeComments(r: Review, gone: Comment[]): Review {
+  const isGone = (c: Comment | null) =>
+    gone.some((g) => g.id === c?.id && g.text === c.text.trim());
+  return {
+    ...r,
+    comments: r.comments.filter((c) => !isGone(c)),
+    // An editor that changed nothing would bring its comment back.
+    draft: isGone(r.draft) ? null : r.draft,
+  };
 }
 
 const isNew = (draft: Comment, comments: Comment[]) =>
@@ -239,16 +311,18 @@ export function unsaved({ draft, comments }: Review): boolean {
 export interface Note {
   comment: Comment;
   place: Place;
-  gone: boolean;
+  /** `unchecked`: the lines could not be read. */
+  state: "found" | "gone" | "unchecked";
 }
 
-function noteText({ comment: c, place, gone }: Note): string {
+function noteText({ comment: c, place, state }: Note): string {
   const { side, first, last } = place;
   const numbers = first === last ? `${first}` : `${first}-${last}`;
   const about = [
     side === "old" && placeText(place),
     c.commit && `in commit ${c.commit.slice(0, 8)}`,
-    gone && "these lines are different by now",
+    state === "gone" && "these lines are different by now",
+    state === "unchecked" && "line numbers from when this was written",
   ].filter(Boolean);
   const where =
     `${c.dir}/${c.path}${side === "now" ? `:${numbers}` : ""}` +

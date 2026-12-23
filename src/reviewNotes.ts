@@ -1,70 +1,84 @@
-import { getChanges, getFileDiff, type Scope, type TaskRepo } from "./api";
+import {
+  type Changes,
+  getChanges,
+  getFileDiff,
+  type Scope,
+  type TaskRepo,
+} from "./api";
 import { readBase } from "./diffPlace";
 import { diffLines, type Line } from "./diffRows";
-import { type Comment, inScope, locate, type Note, placeOf } from "./review";
+import { type Comment, locate, type Note, placeOf } from "./review";
+
+const BRANCH: Scope = { kind: "branch" };
 
 /** The changes the comment was made on. */
 export const scopeOf = (c: Comment): Scope =>
-  c.commit ? { kind: "commit", sha: c.commit } : { kind: "branch" };
+  c.commit
+    ? { kind: "commit", sha: c.commit }
+    : c.uncommitted
+      ? { kind: "uncommitted" }
+      : BRANCH;
 
-/** Where the comments of one repository and scope are now. */
-async function findNotes(
-  taskKey: string,
-  repo: TaskRepo,
-  comments: Comment[],
-): Promise<Note[]> {
-  const changes = await getChanges(
-    taskKey,
-    repo.dir,
-    scopeOf(comments[0]),
-    readBase(repo.path),
-  );
-  const diffs = new Map<string, Promise<Line[]>>();
-  return Promise.all(
-    comments.map(async (comment) => {
-      const file = changes.files.find((f) => f.path === comment.path);
-      if (!file) return { ...asWritten(comment), gone: !changes.cut };
-      const lines =
-        diffs.get(file.path) ??
-        getFileDiff(taskKey, repo.dir, changes, file).then((d) =>
-          diffLines(d.diff),
-        );
-      diffs.set(file.path, lines);
-      const all = await lines;
-      const range = locate(comment, all);
-      return { comment, place: placeOf(comment, range, all), gone: !range };
-    }),
-  );
-}
-
-const asWritten = (comment: Comment): Note => ({
+const asWritten = (comment: Comment, state: Note["state"]): Note => ({
   comment,
   place: placeOf(comment, null, []),
-  gone: false,
+  state,
 });
 
-/** The comments and where they are now: the agent may have moved the lines of files that are not open. */
-export async function currentNotes(
+/**
+ * The comments with their lines as they are now: the agent may have moved
+ * those of files that are not open. What cannot be read says so.
+ */
+export function currentNotes(
   taskKey: string,
   repos: TaskRepo[],
   comments: Comment[],
 ): Promise<Note[]> {
-  const groups: Comment[][] = [];
-  for (const c of comments) {
-    const group = groups.find(([o]) => inScope(o, c.dir, c.commit));
-    if (group) group.push(c);
-    else groups.push([c]);
-  }
-  const found = await Promise.all(
-    groups.map(async (group) => {
-      const repo = repos.find((r) => r.dir === group[0].dir);
-      try {
-        if (repo) return await findNotes(taskKey, repo, group);
-      } catch {
-        // The code is quoted: the numbers it was written with will do.
+  // Each list of changes and each file is asked for once.
+  const asked = new Map<string, Promise<unknown>>();
+  const once = <T>(about: unknown[], ask: () => Promise<T>): Promise<T> => {
+    const key = JSON.stringify(about);
+    const answer = (asked.get(key) as Promise<T> | undefined) ?? ask();
+    asked.set(key, answer);
+    return answer;
+  };
+  const linesOf = async (
+    repo: TaskRepo,
+    scope: Scope,
+    path: string,
+  ): Promise<Line[] | null> => {
+    const changes: Changes = await once([repo.dir, scope], () =>
+      getChanges(taskKey, repo.dir, scope, readBase(repo.path)),
+    );
+    const file = changes.files.find((f) => f.path === path);
+    if (!file && changes.cut) throw new Error("not in the list");
+    if (!file) return null;
+    return once([repo.dir, scope, path], async () =>
+      diffLines((await getFileDiff(taskKey, repo.dir, changes, file)).diff),
+    );
+  };
+  const find = async (comment: Comment): Promise<Note> => {
+    const repo = repos.find((r) => r.dir === comment.dir);
+    if (!repo) return asWritten(comment, "unchecked");
+    // What was uncommitted then may be committed by now.
+    const scopes = comment.uncommitted
+      ? [scopeOf(comment), BRANCH]
+      : [scopeOf(comment)];
+    try {
+      for (const scope of scopes) {
+        const all = await linesOf(repo, scope, comment.path);
+        const range = all && locate(comment, all);
+        if (range)
+          return {
+            comment,
+            place: placeOf(comment, range, all),
+            state: "found",
+          };
       }
-      return group.map(asWritten);
-    }),
-  );
-  return found.flat();
+      return asWritten(comment, "gone");
+    } catch {
+      return asWritten(comment, "unchecked");
+    }
+  };
+  return Promise.all(comments.map(find));
 }

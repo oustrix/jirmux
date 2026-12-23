@@ -5,10 +5,14 @@ import {
   anchorAt,
   type Comment,
   closeEditor,
+  linesIn,
   locate,
   NO_REVIEW,
+  type Note,
   placeOf,
   placeText,
+  type Range,
+  removeComments,
   reviewMessage,
   unsaved,
 } from "./review";
@@ -68,10 +72,8 @@ describe("locate", () => {
     ];
     const all = lines(...block("Alpha"), ...block("Beta"));
     expect(on(at(all, 1), lines(...block("Beta")))).toBeNull();
-    expect(locate(at(all, 5), lines(...block("Beta")))).toEqual({
-      from: 1,
-      to: 1,
-    });
+    const later = lines(" x := 1", ...block("Alpha"), ...block("Beta"));
+    expect(locate(at(all, 5), later)).toEqual({ from: 6, to: 6 });
   });
 
   it("finds a unique line whose surroundings are all new", () => {
@@ -103,18 +105,70 @@ describe("locate", () => {
     const all = lines(...code);
     const a = at(all, 5);
     expect(on(a, all)).toEqual(["del  check(two)"]);
-    expect(placeText(placeOf(a, locate(a, all), all))).toBe("removed line 5");
+    expect(placeText(placeOf(a, locate(a, all), all))).toBe("old line 5");
     expect(on(a, lines(...code.filter((l) => l[0] !== "-")))).toBeNull();
   });
 
   it("takes one side of a range in the split view", () => {
     const all = lines(...code);
-    expect(at(all, 4, 7, "old").lines.map((l) => l.mark)).toEqual([
-      " ",
-      "-",
-      " ",
-    ]);
+    const a = at(all, 4, 7, "old");
+    expect(a.lines.map((l) => l.mark)).toEqual([" ", "-", " "]);
+    const range = locate(a, all) as Range;
+    expect(range).toEqual({ from: 4, to: 7 });
+    // Not the line that was added between them.
+    expect(linesIn(a, range, all)).toEqual([4, 5, 7]);
+    expect(placeText(placeOf(a, range, all))).toBe("old lines 4–6");
     expect(at(all, 5, 5, "now")).toBeNull();
+  });
+
+  describe("among blocks that are alike", () => {
+    const names = ["alpha", "beta", "gamma", "delta"];
+    const file = (body: (name: string) => string[]) => [
+      " func all() error {",
+      ...names.flatMap(body),
+      " return nil",
+      " }",
+    ];
+    const block = (name: string) => [
+      ` ${name}, err := load${name}()`,
+      " if err != nil {",
+      " return err",
+      " }",
+    ];
+    const all = lines(...file(block));
+    const returns = names.map((_, i) => 3 + 4 * i);
+
+    it("finds each one, also when lines come beside it", () => {
+      for (const [i, line] of returns.entries()) {
+        expect(locate(at(all, line), all)).toEqual({ from: line, to: line });
+        const name = names[i];
+        const more = lines(
+          ...file((n) =>
+            n === name ? block(n).toSpliced(2, 0, " log(err)") : block(n),
+          ),
+        );
+        expect(locate(at(all, line), more)?.from).toBe(line + 1);
+      }
+    });
+
+    it("does not go to a twin when its own line is edited or deleted", () => {
+      for (const [i, line] of returns.entries()) {
+        const change = (to: string[]) =>
+          lines(...file((n) => (n === names[i] ? to : block(n))));
+        const edited = block(names[i]).with(2, " return wrap(err)");
+        expect(locate(at(all, line), change(edited))).toBeNull();
+        expect(locate(at(all, line - 1, line + 1), change(edited))).toBeNull();
+        expect(locate(at(all, line), change([]))).toBeNull();
+      }
+    });
+  });
+
+  it("counts places that nothing tells apart", () => {
+    const braces = lines(" func a() {", ...Array(9).fill(" }"));
+    const a = at(braces, 5);
+    expect(locate(a, braces)).toEqual({ from: 5, to: 5 });
+    expect(locate(a, lines(" func other() {", " y()", " }"))).toBeNull();
+    expect(locate(at(braces, 9), lines(" func b() {", " }"))).toBeNull();
   });
 
   it("has nothing to stand on in a note or an empty file", () => {
@@ -133,16 +187,16 @@ const comment = (over: Partial<Comment> = {}): Comment => ({
   ...at(lines(...code), 6),
   ...over,
 });
-const note = (over: Partial<Comment> = {}, gone = false) => {
+const note = (over: Partial<Comment> = {}, state: Note["state"] = "found") => {
   const c = comment(over);
-  return { comment: c, place: placeOf(c, null, []), gone };
+  return { comment: c, place: placeOf(c, null, []), state };
 };
 
 describe("reviewMessage", () => {
   it("puts the comments in order, with file, lines and code", () => {
     const text = reviewMessage(
       [
-        note({ dir: "proto", path: "b.go", commit: "abcdef0123" }, true),
+        note({ dir: "proto", path: "b.go", commit: "abcdef0123" }, "gone"),
         note(),
         note({ text: "Gone?", ...at(lines(...code), 5) }),
       ],
@@ -152,7 +206,7 @@ describe("reviewMessage", () => {
       [
         "Review comments on the code. The paths are from /wt/A-1.",
         "",
-        "1. api/a.go (removed line 5)\n```diff\n-  check(two)\n```\nGone?",
+        "1. api/a.go (old line 5)\n```diff\n-  check(two)\n```\nGone?",
         "",
         "2. api/a.go:6\n```diff\n+  check(three)\n```\nWhy?",
         "",
@@ -169,6 +223,22 @@ describe("reviewMessage", () => {
     expect(long).toContain("a.go:1-21");
     expect(long).toContain("(and 1 more line)");
     expect(long).not.toContain("line 20");
+  });
+});
+
+describe("removeComments", () => {
+  it("keeps what was edited since", () => {
+    const [sent, other] = [comment(), comment({ id: "2" })];
+    const edited = { ...sent, text: "Because" };
+    const all = { ...NO_REVIEW, comments: [sent, other] };
+    expect(removeComments(all, [sent]).comments).toEqual([other]);
+    const changed = { ...NO_REVIEW, comments: [edited] };
+    expect(removeComments(changed, [sent])).toEqual(changed);
+    // Of open editors only one that changed nothing goes too.
+    expect(removeComments({ ...all, draft: sent }, [sent]).draft).toBeNull();
+    expect(removeComments({ ...all, draft: edited }, [sent]).draft).toBe(
+      edited,
+    );
   });
 });
 

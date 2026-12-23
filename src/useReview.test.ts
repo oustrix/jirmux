@@ -1,5 +1,5 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { forgetKept } from "./useKept";
 import { useReview } from "./useReview";
 
@@ -28,8 +28,24 @@ it("is shared by all who show it, and outlives a restart", () => {
 });
 
 it("starts anew when what is stored cannot be read", () => {
-  localStorage.setItem("jirmux.review:A-1", "{oops");
+  localStorage.setItem("jirmux.review-comments:A-1", "{oops");
   expect(renderHook(() => useReview("A-1")).result.current[0].comments).toEqual(
     [],
   );
+});
+
+it("tells when comments cannot be stored, until they are", () => {
+  const { result } = renderHook(() => useReview("A-1"));
+  const write = () =>
+    act(() => result.current[1]((r) => ({ ...r, comments: [] })));
+  const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw new Error("full");
+  });
+  act(() => result.current[1]((r) => ({ ...r, viewed: seen })));
+  expect(result.current[2]).toBe(false);
+  write();
+  expect(result.current[2]).toBe(true);
+  full.mockRestore();
+  write();
+  expect(result.current[2]).toBe(false);
 });

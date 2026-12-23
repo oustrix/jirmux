@@ -477,7 +477,7 @@ describe("DiffTab", () => {
       fireEvent.mouseUp(window);
       type("Keep it");
       save();
-      expect(notes()).toEqual([["Comment, removed line 2", "Keep it"]]);
+      expect(notes()).toEqual([["Comment, old line 2", "Keep it"]]);
       expect(marked("noted")).toEqual(["two"]);
       // The right half; the mouse goes over the left one on the way.
       fireEvent.mouseDown(num("TWO"));
@@ -673,6 +673,119 @@ describe("DiffTab", () => {
       expect(api.sendChatMessage.mock.calls[0][0]).toBe("c9");
     });
 
+    /** The message arrives when the test says so. */
+    const slow = () => {
+      let arrive = () => {};
+      api.sendChatMessage.mockReturnValue(
+        new Promise<void>((r) => {
+          arrive = r;
+        }),
+      );
+      return () => act(async () => arrive());
+    };
+
+    it("made or edited while others are sent stay", async () => {
+      const arrive = slow();
+      tab();
+      await write("three", "Why?");
+      await write("four", "Fine");
+      await send(/Fix it/);
+      await waitFor(() => expect(api.sendChatMessage).toHaveBeenCalled());
+      fireEvent.click(screen.getAllByText("Edit")[0]);
+      type("Why not?");
+      save();
+      await write("one", "New");
+      await arrive();
+      expect(notes().map((n) => n[1])).toEqual(["New", "Why not?"]);
+    });
+
+    it("are not sent twice when the tab is left meanwhile", async () => {
+      const arrive = slow();
+      const first = tab();
+      await write("three", "Why?");
+      await send(/Fix it/);
+      await waitFor(() => expect(api.sendChatMessage).toHaveBeenCalled());
+      first.unmount();
+      tab();
+      expect(
+        (await screen.findByText<HTMLButtonElement>("Sending…")).disabled,
+      ).toBe(true);
+      await arrive();
+      expect(notes()).toEqual([]);
+      expect(screen.queryByText("Sending…")).toBeNull();
+      expect(onOpenChat).not.toHaveBeenCalled();
+    });
+
+    it("do not come back through an editor that changed nothing", async () => {
+      tab();
+      await write("three", "Why?");
+      fireEvent.click(button("Edit"));
+      await send(/Fix it/);
+      await waitFor(() => expect(onOpenChat).toHaveBeenCalled());
+      expect(screen.queryByRole("textbox")).toBeNull();
+      expect(screen.queryByText("Unfinished comment")).toBeNull();
+    });
+
+    it("say when their lines could not be checked", async () => {
+      api.getChanges.mockResolvedValue(changes([file("a.txt"), file("b.txt")]));
+      tab();
+      await write("three", "First");
+      press("KeyJ");
+      await waitFor(() => expect(opened()).toBe("b.txt"));
+      await write("three", "Second");
+      api.getFileDiff.mockImplementation(async (_k, _d, _c, f) => {
+        if (f.path === "a.txt") throw { code: "error", message: "busy" };
+        return diff("+zero", " one", "-two", "+TWO", " three", " four");
+      });
+      await send(/Fix it/);
+      await waitFor(() => expect(api.sendChatMessage).toHaveBeenCalled());
+      const text = api.sendChatMessage.mock.calls[0][2];
+      expect(text).toContain(
+        "a.txt:3 (line numbers from when this was written)",
+      );
+      expect(text).toContain("b.txt:4\n");
+    });
+
+    it("to old uncommitted lines are looked for there first", async () => {
+      tab();
+      await screen.findByText("one");
+      pick("What to show", "uncommitted");
+      await write("two", "Why gone?");
+      api.getChanges.mockClear();
+      await send(/Fix it/);
+      await waitFor(() => expect(api.sendChatMessage).toHaveBeenCalled());
+      expect(api.getChanges.mock.calls[0][2]).toEqual({ kind: "uncommitted" });
+      expect(api.sendChatMessage.mock.calls[0][2]).toContain(
+        "api/a.txt (old line 2)\n",
+      );
+    });
+
+    it("can be reached when their file is binary by now", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      tab();
+      await write("three", "Why?");
+      api.getFileDiff.mockResolvedValue({ ...diff(), binary: true });
+      api.getChanges.mockResolvedValue(
+        changes([file("a.txt", { stamp: "2", binary: true })]),
+      );
+      await act(() => vi.advanceTimersByTimeAsync(3_500));
+      expect(screen.getByText("Binary file")).toBeTruthy();
+      expect(notes()[0][1]).toBe("Why?");
+    });
+
+    it("of a repository that is gone do not block the others", async () => {
+      const first = tab();
+      await screen.findByText("one");
+      drag("three");
+      type("Half");
+      first.unmount();
+      api.listTaskRepos.mockResolvedValue([repo("proto")]);
+      tab();
+      fireEvent.click(await screen.findByText("Unfinished comment"));
+      expect(button("1 comment ▾")).toBeTruthy();
+      expect(button(/Send to chat/).disabled).toBe(false);
+    });
+
     it("stay after a failure", async () => {
       api.sendChatMessage.mockRejectedValue({ code: "error", message: "Dead" });
       tab();
@@ -739,6 +852,17 @@ describe("DiffTab", () => {
       // Content that is back was not looked at again.
       await poll("4", "h1");
       expect(screen.getByText("0/2 viewed")).toBeTruthy();
+    });
+
+    it("do not ask again and again when the answer is newer", async () => {
+      tab();
+      await waitFor(() => expect(opened()).toBe("a.go"));
+      await act(async () => press("KeyV"));
+      api.getFileId.mockClear();
+      api.getFileId.mockResolvedValue({ stamp: "3", hash: "h1" });
+      api.getChanges.mockResolvedValue(changes([file("a.go", { stamp: "2" })]));
+      await act(() => vi.advanceTimersByTimeAsync(3_500));
+      expect(api.getFileId.mock.calls.length).toBeLessThanOrEqual(3);
     });
 
     it("ask for the content only when it is needed", async () => {

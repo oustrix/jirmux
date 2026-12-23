@@ -342,7 +342,7 @@ button {
   font-weight: 600;
 }
 .task-head .link,
-.review .link,
+.review-tab .link,
 .chat-action .link {
   background: none;
   border: none;
@@ -1984,11 +1984,17 @@ button {
     --code-builtin: #ed8796;
   }
 }
-.tab-content:has(> .review) {
+.tab-content:has(> .review-tab) {
   overflow: hidden;
 }
-.review {
+.review-tab {
   height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.review {
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
 }
@@ -2228,7 +2234,7 @@ div.review-dir {
   text-decoration: line-through;
   text-overflow: ellipsis;
 }
-.review .link:not(:hover) {
+.review-tab .link:not(:hover) {
   color: var(--muted);
 }
 /* First in the row, so that a long name does not push it out. */
@@ -2295,10 +2301,8 @@ div.review-dir {
 .tab-content button.review-row.viewed .review-name {
   color: var(--muted);
 }
-.review-foot {
-  flex: none;
-}
 .send-bar {
+  flex: none;
   position: relative;
   display: flex;
   align-items: center;

@@ -759,22 +759,18 @@ describe("pipelines", () => {
     expect(onScreen()).toContain("A-1 pipeline");
   });
 
-  it("those off the board are listed there, and the task stays open", async () => {
+  it("those off the board are listed there, and the task opens", async () => {
     api.pipelines.mockResolvedValue([
       at("A-1", { state: "not_running", label: "interrupted" }),
       at("A-2"),
-    ]);
-    api.activeChats.mockResolvedValue([
-      { issue: { key: "A-1" }, state: "working" },
     ]);
     api.getBoard.mockResolvedValue({ issues: [{ key: "A-2" }], columns: [] });
     render(<App />);
     const off = await screen.findByText("interrupted");
     expect(screen.getAllByText(/^off /)).toHaveLength(1);
-    // No chat of it is active any more: the pipeline alone keeps it.
-    api.activeChats.mockResolvedValue([]);
+    // It has no chat: the pipeline alone tells which task this is.
     fireEvent.click(off);
-    expect(onScreen()).toContain("Back");
+    expect(onScreen()).toBe("Backrow A-1row A-2Other tab");
   });
 
   it("a chat that needs the user is told there before a working pipeline", async () => {

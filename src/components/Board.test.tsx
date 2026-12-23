@@ -4,6 +4,20 @@ import type { Board as BoardData, Issue } from "../api";
 import { pipeline } from "../chat.fixture";
 import Board from "./Board";
 
+// A card calls it each time it is drawn; calls inside the module are not
+// counted.
+const drawn = vi.hoisted(() => vi.fn());
+vi.mock("../taskKind", async (original) => {
+  const real = await original<typeof import("../taskKind")>();
+  return {
+    ...real,
+    taskKind: (i: Issue) => {
+      drawn(i.key);
+      return real.taskKind(i);
+    },
+  };
+});
+
 vi.mock("./TopBar", () => ({ default: () => null }));
 afterEach(() => {
   cleanup();
@@ -151,4 +165,36 @@ it("tells on a card what the pipeline of its task does", () => {
   expect(container.querySelector(".card-chat.working")?.textContent).toBe(
     "pipeline: code",
   );
+});
+
+it("draws again only the cards whose pipeline line changed", () => {
+  const data = {
+    issues: [mk("A-1", "Story"), mk("A-2", "Story")],
+    status_order: [],
+  } as unknown as BoardData;
+  const same = {
+    board: data,
+    error: null,
+    summaries: {},
+    analyses: {},
+    lastOk: null,
+    onSelect: vi.fn(),
+    updater: {} as never,
+    onView: vi.fn(),
+    chats: new Map(),
+    offBoard: [],
+  };
+  const pipelines = (label: string) =>
+    new Map([
+      ["A-1", pipeline("A-1", { label })],
+      ["A-2", pipeline("A-2")],
+    ]);
+  const { rerender } = render(
+    <Board {...same} pipelines={pipelines("pipeline: code")} />,
+  );
+  drawn.mockClear();
+  rerender(<Board {...same} pipelines={pipelines("pipeline: code")} />);
+  expect(drawn).not.toHaveBeenCalled();
+  rerender(<Board {...same} pipelines={pipelines("silent")} />);
+  expect([...new Set(drawn.mock.calls.flat())]).toEqual(["A-1"]);
 });

@@ -1880,7 +1880,7 @@ button {
   padding-left: 14px;
 }
 
-/* Tasks with an active chat that are not on the board */
+/* Tasks with a pipeline or a chat at work that are not on the board */
 .off-board {
   display: flex;
   flex-wrap: wrap;

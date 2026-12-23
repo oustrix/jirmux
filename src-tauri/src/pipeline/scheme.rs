@@ -382,7 +382,8 @@ mod tests {
     fn agents() -> Vec<Agent> {
         let tmp = tempfile::tempdir().unwrap();
         let store = AgentStore::new(tmp.path().to_path_buf());
-        store.list().into_iter().map(|e| e.agent).collect()
+        let list = store.list().unwrap();
+        list.into_iter().map(|e| e.agent).collect()
     }
 
     fn step<'a>(s: &'a mut Scheme, id: &str) -> &'a mut PipeStep {

@@ -54,6 +54,14 @@ vi.mock("./AgentSection", () => ({
 vi.mock("./BitbucketSection", () => ({
   default: () => <div>bitbucket stub</div>,
 }));
+const activeStub = vi.hoisted(
+  () =>
+    (name: string) =>
+    ({ active }: { active: boolean }) =>
+      `${name} stub ${active ? "on" : "off"}`,
+);
+vi.mock("./AgentsSection", () => ({ default: activeStub("agents") }));
+vi.mock("./PipelineSection", () => ({ default: activeStub("pipeline") }));
 vi.mock("./BoardSection", () => ({ default: () => <div>board stub</div> }));
 
 import { createJiraStore, type JiraStore } from "../../jiraStore";
@@ -114,6 +122,30 @@ describe("SettingsScreen", () => {
     expect(hidden(/jira stub/)).toBe(true);
   });
 
+  it("lists the sections in order and tells a pane when it is shown", async () => {
+    await open();
+    const names = screen
+      .getAllByRole("button")
+      .map((b) => b.querySelector(".st-glyph + span")?.textContent)
+      .filter(Boolean);
+    expect(names).toEqual([
+      "Jira",
+      "Bitbucket",
+      "Repositories",
+      "Claude Code",
+      "Agents",
+      "Pipeline",
+      "Board",
+      "About",
+    ]);
+    expect(screen.getByText("agents stub off")).toBeTruthy();
+    fireEvent.click(item("Agents"));
+    expect(screen.getByText("agents stub on")).toBeTruthy();
+    expect(screen.getByText("pipeline stub off")).toBeTruthy();
+    fireEvent.change(search(), { target: { value: "zzz" } });
+    expect(screen.getByText("agents stub off")).toBeTruthy();
+  });
+
   it("Back to board and Esc close", async () => {
     await open();
     fireEvent.click(screen.getByText("‹ Back to board"));
@@ -165,7 +197,7 @@ describe("SettingsScreen", () => {
     expect(hidden("repos stub")).toBe(true);
     expect(item("Jira").getAttribute("aria-current")).toBe("page");
     expect(item("Repositories").getAttribute("aria-current")).toBeNull();
-    expect(item("Agent").getAttribute("aria-disabled")).toBe("true");
+    expect(item("Claude Code").getAttribute("aria-disabled")).toBe("true");
     expect(item("Jira").getAttribute("aria-disabled")).toBe("false");
   });
 
@@ -264,13 +296,13 @@ describe("SettingsScreen", () => {
 
   it("switching sections and searching keep each section's state", async () => {
     await open();
-    fireEvent.click(item("Agent"));
+    fireEvent.click(item("Claude Code"));
     fireEvent.click(screen.getByText("agent stub 0"));
     fireEvent.click(item("Jira"));
     fireEvent.change(search(), { target: { value: "zzz" } });
     expect(screen.getByText("No results")).toBeTruthy();
     fireEvent.change(search(), { target: { value: "" } });
-    fireEvent.click(item("Agent"));
+    fireEvent.click(item("Claude Code"));
     expect(screen.getByText("agent stub 1")).toBeTruthy();
   });
 });

@@ -1,0 +1,167 @@
+.ag-box {
+  display: flex;
+}
+.ag-box.st-hit .ag-list {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.ag-list {
+  width: 190px;
+  flex: none;
+  padding: 8px;
+  border-right: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.ag-list > button {
+  display: block;
+  width: 100%;
+  padding: 6px 9px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+}
+.ag-list > button[aria-current="true"] {
+  background: var(--col);
+}
+.ag-list small {
+  display: block;
+  font-size: 11px;
+}
+.ag-list small:not(.err-text) {
+  color: var(--muted);
+}
+.ag-list > button.ag-new {
+  color: var(--accent);
+}
+.ag-create {
+  padding: 6px 4px;
+}
+.ag-create .ag-acts {
+  margin-top: 6px;
+}
+.ag-forms {
+  flex: 1;
+  min-width: 0;
+}
+.ag-form {
+  padding: 16px;
+}
+.ag-f {
+  min-width: 0;
+  margin: 0 0 12px;
+  padding: 0;
+  border: 0;
+}
+.ag-f > legend,
+.ag-f > label > span {
+  display: block;
+  margin-bottom: 3px;
+  padding: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.ag-f > .err-text {
+  font-size: 12px;
+}
+.ag-in {
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: inherit;
+  font: inherit;
+}
+.ag-in[aria-invalid="true"] {
+  border-color: var(--err);
+}
+textarea.ag-in {
+  display: block;
+  max-height: 480px;
+  field-sizing: content;
+  min-height: 110px;
+  line-height: 1.5;
+  resize: vertical;
+}
+.ag-two {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.ag-note {
+  margin: -4px 0 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.ag-added {
+  margin-bottom: 12px;
+  padding: 7px 10px;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ag-added b {
+  font-weight: 600;
+}
+.ag-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.ag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 2px 4px 2px 8px;
+  border-radius: 5px;
+  background: var(--col);
+  overflow-wrap: anywhere;
+}
+.ag-chip small {
+  color: var(--warn);
+}
+.ag-chip button {
+  padding: 0 4px;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+.ag-chip button:hover {
+  color: var(--err);
+}
+.ag-skill {
+  width: 180px;
+}
+.ag-acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.ag-broken {
+  margin: 0 0 12px;
+  overflow-wrap: anywhere;
+}
+.ag-acts button,
+.ag-chips > button {
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--card);
+  cursor: pointer;
+}
+.ag-acts button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.ag-acts button:not(:disabled):hover,
+.ag-chips > button:hover {
+  border-color: var(--accent);
+}

@@ -16,6 +16,14 @@ describe("searchSettings", () => {
     expect([...searchSettings("order").sections]).toEqual(["board"]);
   });
 
+  it("finds the agents, their settings apart from Claude Code's", () => {
+    const r = searchSettings("architect");
+    expect(r.sections.has("agents")).toBe(true);
+    expect(r.rows.has("agents.list")).toBe(true);
+    expect([...searchSettings("env").sections]).toEqual(["agent"]);
+    expect([...searchSettings("start by").sections]).toEqual(["pipeline"]);
+  });
+
   it("returns nothing for unknown text", () => {
     const r = searchSettings("zzz");
     expect(r.sections.size).toBe(0);
@@ -28,9 +36,11 @@ describe("searchSettings", () => {
       expect([...r.sections].sort()).toEqual([
         "about",
         "agent",
+        "agents",
         "bitbucket",
         "board",
         "jira",
+        "pipeline",
         "repos",
       ]);
       expect(r.rows.size).toBe(0);

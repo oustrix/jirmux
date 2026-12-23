@@ -110,7 +110,7 @@ mod tests {
     use crate::pipeline::scheme::{PipeKind, Scheme};
 
     fn run(key: &str) -> Run {
-        let agents = AgentStore::new("/nowhere".into()).list();
+        let agents = AgentStore::new("/nowhere".into()).list().unwrap();
         let agents = agents.into_iter().map(|e| e.agent).collect();
         let issue = Issue {
             key: key.into(),

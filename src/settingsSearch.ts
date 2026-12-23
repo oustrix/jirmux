@@ -4,6 +4,8 @@ export const SECTION_IDS = [
   "bitbucket",
   "repos",
   "agent",
+  "agents",
+  "pipeline",
   "board",
   "about",
 ] as const;
@@ -83,6 +85,32 @@ const SETTINGS_INDEX: SearchEntry[] = [
     section: "agent",
     title: "Environment variables",
     keywords: ["env", "variable", "proxy", "claude"],
+  },
+  {
+    id: "agents.list",
+    section: "agents",
+    title: "Agents",
+    keywords: [
+      "agent",
+      "prompt",
+      "skill",
+      "model",
+      "architect",
+      "implementer",
+      "mcp",
+    ],
+  },
+  {
+    id: "pipeline.auto",
+    section: "pipeline",
+    title: "Start by itself",
+    keywords: ["pipeline", "automatic"],
+  },
+  {
+    id: "pipeline.limits",
+    section: "pipeline",
+    title: "At the same time",
+    keywords: ["pipeline", "limit", "tasks after approval", "architects"],
   },
   {
     id: "board.order",

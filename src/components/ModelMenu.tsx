@@ -12,7 +12,7 @@ interface Props {
 }
 
 /** An alias, or the full id it stands for. */
-const find = (models: ModelInfo[], model: string | null) =>
+export const findModel = (models: ModelInfo[], model: string | null) =>
   models.find((m) => m.value === model) ?? models.find((m) => m.id === model);
 
 /** The model and the effort of a chat, and the menu that changes them. */
@@ -23,7 +23,7 @@ export default function ModelMenu({ current, info, error, onPick }: Props) {
 
   const models = info?.models ?? [];
   const id = current.model ?? info?.model ?? null;
-  const model = find(models, id);
+  const model = findModel(models, id);
   const efforts = model?.efforts ?? [];
   const effort = current.effort ?? info?.effort ?? null;
   const shownEffort = !model || efforts.length > 0 ? effort : null;

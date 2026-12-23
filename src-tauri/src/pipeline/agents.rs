@@ -1,7 +1,7 @@
 //! Agents: a prompt, a model and an access level each, one file per agent, and
 //! the skills this machine has for them.
 
-use std::fs::{DirBuilder, Permissions};
+use std::fs::{DirBuilder, DirEntry, Permissions};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -258,12 +258,17 @@ impl AgentStore {
         }
     }
 
-    /// Built-ins first, then by name.
-    pub fn list(&self) -> Vec<AgentEntry> {
-        let mut own: Vec<AgentEntry> = std::fs::read_dir(&self.dir)
-            .into_iter()
-            .flatten()
-            .flatten()
+    /// Built-ins first, then by name. Fails when the folder cannot be read:
+    /// the user's agents would seem to be gone.
+    pub fn list(&self) -> Result<Vec<AgentEntry>, String> {
+        let files = match std::fs::read_dir(&self.dir) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            files => files.and_then(Iterator::collect),
+        };
+        let files: Vec<DirEntry> =
+            files.map_err(|e| format!("cannot read {}: {e}", self.dir.display()))?;
+        let mut own: Vec<AgentEntry> = files
+            .iter()
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
                 let id = name.strip_suffix(".md")?;
@@ -272,11 +277,11 @@ impl AgentStore {
             })
             .collect();
         own.sort_by_cached_key(|e| (e.agent.name.to_lowercase(), e.agent.id.clone()));
-        BUILT_IN
+        Ok(BUILT_IN
             .iter()
             .map(|id| self.entry(id))
             .chain(own)
-            .collect()
+            .collect())
     }
 
     pub fn get(&self, id: &str) -> Result<Agent, String> {
@@ -290,6 +295,12 @@ impl AgentStore {
 
     pub fn save(&self, agent: &Agent) -> Result<(), String> {
         check(agent)?;
+        if built_in(&agent.id).as_ref() == Some(agent) {
+            // Without a file it follows the defaults of a newer jirmux.
+            return self
+                .remove(&agent.id)
+                .map_err(|e| format!("cannot save the agent: {e}"));
+        }
         let text = write(agent)?;
         DirBuilder::new()
             .recursive(true)
@@ -305,11 +316,15 @@ impl AgentStore {
         if built_in(id).is_none() {
             return Err(format!("`{id}` is not a built-in agent"));
         }
+        self.remove(id)
+            .map_err(|e| format!("cannot reset the agent: {e}"))
+    }
+
+    /// One that is not there is removed already.
+    fn remove(&self, id: &str) -> std::io::Result<()> {
         match std::fs::remove_file(self.path(id)) {
-            Err(e) if e.kind() != ErrorKind::NotFound => {
-                Err(format!("cannot reset the agent: {e}"))
-            }
-            _ => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            done => done,
         }
     }
 
@@ -433,11 +448,13 @@ mod tests {
     }
 
     fn ids(store: &AgentStore) -> Vec<String> {
-        store.list().into_iter().map(|e| e.agent.id).collect()
+        let list = store.list().unwrap();
+        list.into_iter().map(|e| e.agent.id).collect()
     }
 
     fn entry(store: &AgentStore, id: &str) -> AgentEntry {
-        store.list().into_iter().find(|e| e.agent.id == id).unwrap()
+        let mut list = store.list().unwrap().into_iter();
+        list.find(|e| e.agent.id == id).unwrap()
     }
 
     fn put(store: &AgentStore, file: &str, text: &str) {
@@ -472,7 +489,7 @@ mod tests {
     #[test]
     fn built_ins_need_no_files() {
         let (_tmp, store) = store();
-        let list = store.list();
+        let list = store.list().unwrap();
         assert_eq!(ids(&store), ["architect", "implementer"]);
         assert!(
             list.iter()
@@ -505,6 +522,41 @@ mod tests {
         assert_eq!(store.get("architect"), Ok(original));
         // Nothing to remove is not a failure.
         store.reset("architect").unwrap();
+    }
+
+    #[test]
+    fn a_built_in_saved_as_it_was_keeps_no_file() {
+        let (_tmp, store) = store();
+        let original = store.get("architect").unwrap();
+        store.save(&original).unwrap();
+        assert!(!store.dir.exists());
+        store
+            .save(&Agent {
+                prompt: "Other.".into(),
+                ..original.clone()
+            })
+            .unwrap();
+        assert!(store.has_file("architect"));
+        // Typed back by hand: it follows the defaults to come again.
+        store.save(&original).unwrap();
+        assert!(!store.has_file("architect"));
+        assert_eq!(store.get("architect"), Ok(original));
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_listed_is_told() {
+        let (_tmp, store) = store();
+        store.save(&custom()).unwrap();
+        let allow = |mode| {
+            std::fs::set_permissions(&store.dir, Permissions::from_mode(mode)).unwrap();
+        };
+        // Its files can still be opened by name.
+        allow(0o300);
+        let list = store.list();
+        allow(0o700);
+        let error = list.unwrap_err();
+        assert!(error.contains(&store.dir.display().to_string()), "{error}");
+        assert_eq!(store.list().unwrap().len(), 3);
     }
 
     #[test]
@@ -545,7 +597,7 @@ mod tests {
         put(&store, ".hidden.md", "x");
         put(&store, "notes.txt", "x");
 
-        let list = store.list();
+        let list = store.list().unwrap();
         let custom = &list[2..];
         let mut names: Vec<_> = custom.iter().map(|e| e.agent.id.as_str()).collect();
         names.sort();

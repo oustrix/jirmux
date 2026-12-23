@@ -9,6 +9,12 @@ export type SectionProps = {
   highlight: Set<string>;
 };
 
+/** For a section that reads files, or has text to save when it is left. */
+export type PaneProps = SectionProps & {
+  /** It is the one on screen. */
+  active: boolean;
+};
+
 export function Group({
   children,
   footer,

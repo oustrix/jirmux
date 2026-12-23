@@ -1,0 +1,172 @@
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
+import { useState } from "react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { Settings } from "../../bindings/Settings";
+import { pipeRun } from "../../pipeline.fixture";
+
+const api = vi.hoisted(() => ({
+  setPipelineSettings: vi.fn(),
+  pipelineScheme: vi.fn(),
+}));
+vi.mock("../../api", () => api);
+
+import PipelineSection from "./PipelineSection";
+
+const { scheme } = pipeRun();
+const SAVED = { auto: true, tasks: 2, architects: 2 };
+let told: Settings["pipeline"];
+
+function Screen({ active = true }) {
+  const [settings, setSettings] = useState({ pipeline: SAVED } as Settings);
+  told = settings.pipeline;
+  return (
+    <PipelineSection
+      settings={settings}
+      onChanged={(p) => setSettings((s) => ({ ...s, ...p }))}
+      highlight={new Set()}
+      active={active}
+    />
+  );
+}
+
+beforeEach(() => {
+  api.setPipelineSettings.mockResolvedValue(undefined);
+  api.pipelineScheme.mockResolvedValue({ scheme, error: null });
+});
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
+
+const open = async () => {
+  const view = render(<Screen />);
+  await act(async () => {});
+  return view;
+};
+const limit = (name: string) =>
+  screen.getByRole("textbox", { name }) as HTMLInputElement;
+const type = (name: string, value: string) =>
+  fireEvent.change(limit(name), { target: { value } });
+const auto = () => screen.getByRole("switch", { name: "Start by itself" });
+
+it("saves the toggle at once", async () => {
+  await open();
+  await act(async () => void fireEvent.click(auto()));
+  expect(api.setPipelineSettings.mock.calls).toEqual([
+    [{ ...SAVED, auto: false }],
+  ]);
+  expect(auto().getAttribute("aria-checked")).toBe("false");
+  expect(told).toEqual({ ...SAVED, auto: false });
+});
+
+it("saves a limit on blur, once, and on Enter", async () => {
+  await open();
+  type("Tasks after approval", "3");
+  expect(api.setPipelineSettings).not.toHaveBeenCalled();
+  fireEvent.blur(limit("Tasks after approval"));
+  await act(async () => {});
+  fireEvent.blur(limit("Tasks after approval"));
+  type("Architects", "9");
+  fireEvent.keyDown(limit("Architects"), { key: "Enter" });
+  await act(async () => {});
+  expect(api.setPipelineSettings.mock.calls).toEqual([
+    [{ auto: true, tasks: 3, architects: 2 }],
+    [{ auto: true, tasks: 3, architects: 9 }],
+  ]);
+});
+
+it("does not send a bad limit, says why and keeps it", async () => {
+  await open();
+  for (const bad of ["", "0", "10", "1.5", "two"]) {
+    type("Architects", bad);
+    fireEvent.blur(limit("Architects"));
+    expect(limit("Architects").value).toBe(bad);
+    expect(limit("Architects").getAttribute("aria-invalid")).toBe("true");
+    expect(screen.getByText("Whole numbers from 1 to 9")).toBeTruthy();
+  }
+  expect(api.setPipelineSettings).not.toHaveBeenCalled();
+  // The rest is saved with the last good one.
+  await act(async () => void fireEvent.click(auto()));
+  expect(api.setPipelineSettings).toHaveBeenLastCalledWith({
+    ...SAVED,
+    auto: false,
+  });
+  expect(limit("Architects").value).toBe("two");
+});
+
+it("a failure is told, and the toggle shows what is saved", async () => {
+  api.setPipelineSettings.mockRejectedValueOnce({
+    code: "error",
+    message: "no disk",
+  });
+  await open();
+  await act(async () => void fireEvent.click(auto()));
+  expect(screen.getByText("no disk")).toBeTruthy();
+  expect(auto().getAttribute("aria-checked")).toBe("true");
+  await act(async () => void fireEvent.click(auto()));
+  expect(api.setPipelineSettings).toHaveBeenCalledTimes(2);
+  expect(told.auto).toBe(false);
+});
+
+it("saves a typed limit when it is left without a blur", async () => {
+  const view = await open();
+  type("Architects", "4");
+  view.rerender(<Screen active={false} />);
+  expect(api.setPipelineSettings).toHaveBeenLastCalledWith({
+    ...SAVED,
+    architects: 4,
+  });
+  await act(async () => {});
+  view.rerender(<Screen />);
+  type("Architects", "5");
+  view.unmount();
+  expect(api.setPipelineSettings).toHaveBeenCalledTimes(2);
+  await act(async () => {});
+});
+
+it("draws the scheme, not to be clicked", async () => {
+  await open();
+  expect(screen.getByText("Solution")).toBeTruthy();
+  expect(screen.queryAllByRole("button")).toEqual([]);
+  expect(screen.getByText("~/.jirmux/pipeline.toml")).toBeTruthy();
+  expect(
+    screen.getByText("Tasks already started keep their pipeline"),
+  ).toBeTruthy();
+});
+
+it("shows the scheme's error with its step, and still draws it", async () => {
+  api.pipelineScheme.mockResolvedValue({
+    scheme,
+    error: { step: "code", message: "there is no agent `bob`" },
+  });
+  await open();
+  expect(screen.getByText("Step `code`: there is no agent `bob`")).toBeTruthy();
+  expect(screen.getByText("Solution")).toBeTruthy();
+});
+
+it("a file that cannot be read shows its error alone", async () => {
+  api.pipelineScheme.mockResolvedValue({
+    scheme: null,
+    error: { step: null, message: "expected `=`" },
+  });
+  await open();
+  expect(screen.getByText("expected `=`")).toBeTruthy();
+  expect(screen.queryByText("Solution")).toBeNull();
+});
+
+it("reads the scheme anew when it is shown again", async () => {
+  const view = await open();
+  view.rerender(<Screen active={false} />);
+  api.pipelineScheme.mockResolvedValue({
+    scheme: null,
+    error: { step: null, message: "broken" },
+  });
+  view.rerender(<Screen />);
+  expect(await screen.findByText("broken")).toBeTruthy();
+});

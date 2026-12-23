@@ -16,8 +16,10 @@ vi.mock("@tauri-apps/api/menu", () => ({
 }));
 
 import {
+  confirmDeleteAgent,
   confirmDeleteChat,
   confirmDeleteComments,
+  confirmResetAgent,
   pickFolder,
   showChatMenu,
   tildify,
@@ -88,5 +90,21 @@ describe("confirmDeleteComments", () => {
     expect(ask.mock.calls[0][1].title).toBe("Delete 3 comments?");
     await confirmDeleteComments(1);
     expect(ask.mock.calls[1][1].title).toBe("Delete the comment?");
+  });
+});
+
+describe("confirming what is done to an agent", () => {
+  it("names the agent", async () => {
+    ask.mockReset().mockResolvedValue(true);
+    expect(await confirmResetAgent("Architect")).toBe(true);
+    expect(ask.mock.calls[0][1]).toMatchObject({
+      title: 'Reset "Architect"?',
+      okLabel: "Reset",
+    });
+    expect(await confirmDeleteAgent("Docs")).toBe(true);
+    expect(ask.mock.calls[1][1]).toMatchObject({
+      title: 'Delete "Docs"?',
+      okLabel: "Delete",
+    });
   });
 });

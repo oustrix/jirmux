@@ -15,8 +15,9 @@ interface Props {
   scheme: Scheme;
   /** Without one the steps have no states. */
   run?: Run;
-  selected: string | null;
-  onSelect: (id: string) => void;
+  selected?: string | null;
+  /** Without it the steps are not to be clicked. */
+  onSelect?: (id: string) => void;
 }
 
 const whoDoes = (step: PipeStep) =>
@@ -73,16 +74,13 @@ export default function PipelineGraph({
           const s = run?.steps[step.id];
           const offered = step.id === offers;
           const [x, y] = at(step);
-          return (
-            <button
-              type="button"
-              key={step.id}
-              className={`pl-node ${offered ? "needs_you" : (s?.state ?? "")}`}
-              aria-pressed={step.id === selected}
-              title={step.name}
-              style={{ left: x, top: y, ...NODE }}
-              onClick={() => onSelect(step.id)}
-            >
+          const look = {
+            className: `pl-node ${offered ? "needs_you" : (s?.state ?? "")}`,
+            title: step.name,
+            style: { left: x, top: y, ...NODE },
+          };
+          const body = (
+            <>
               <b>{step.name}</b>
               <small>
                 {offered
@@ -91,6 +89,24 @@ export default function PipelineGraph({
                     ? stepLine(s, now)
                     : whoDoes(step)}
               </small>
+            </>
+          );
+          if (!onSelect) {
+            return (
+              <div key={step.id} {...look}>
+                {body}
+              </div>
+            );
+          }
+          return (
+            <button
+              type="button"
+              key={step.id}
+              {...look}
+              aria-pressed={step.id === selected}
+              onClick={() => onSelect(step.id)}
+            >
+              {body}
             </button>
           );
         })}

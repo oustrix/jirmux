@@ -651,7 +651,7 @@ pub async fn retry_step(state: Shared<'_>, key: String, step: String) -> Result<
 
 #[tauri::command]
 pub async fn list_agents() -> Result<Vec<AgentEntry>, CmdError> {
-    blocking(|| Ok(agent_store().list())).await
+    blocking(|| Ok(agent_store().list()?)).await
 }
 
 #[tauri::command]

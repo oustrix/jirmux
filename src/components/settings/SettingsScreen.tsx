@@ -19,11 +19,13 @@ import { formatVersion } from "../../updater";
 import type { useUpdater } from "../../useUpdater";
 import AboutSection from "./AboutSection";
 import AgentSection from "./AgentSection";
+import AgentsSection from "./AgentsSection";
 import BitbucketSection from "./BitbucketSection";
 import BoardSection from "./BoardSection";
 import JiraSection from "./JiraSection";
+import PipelineSection from "./PipelineSection";
 import ReposSection from "./ReposSection";
-import type { SectionProps } from "./ui";
+import type { PaneProps } from "./ui";
 
 type Updater = ReturnType<typeof useUpdater>;
 
@@ -50,10 +52,22 @@ const META: Record<
     color: "#22a06b",
   },
   agent: {
-    title: "Agent",
+    title: "Claude Code",
     desc: "Environment passed to Claude Code in chats and the task analysis.",
-    glyph: "A",
+    glyph: "C",
     color: "#a855f7",
+  },
+  agents: {
+    title: "Agents",
+    desc: "Roles the pipeline uses: what each is told and what it may do.",
+    glyph: "A",
+    color: "#ec4899",
+  },
+  pipeline: {
+    title: "Pipeline",
+    desc: "What happens to a task after its analysis.",
+    glyph: "⇉",
+    color: "#6366f1",
   },
   board: {
     title: "Board",
@@ -69,14 +83,13 @@ const META: Record<
   },
 };
 
-const PANES: Record<
-  Exclude<SectionId, "about">,
-  ComponentType<SectionProps>
-> = {
+const PANES: Record<Exclude<SectionId, "about">, ComponentType<PaneProps>> = {
   jira: JiraSection,
   bitbucket: BitbucketSection,
   repos: ReposSection,
   agent: AgentSection,
+  agents: AgentsSection,
+  pipeline: PipelineSection,
   board: BoardSection,
 };
 
@@ -198,12 +211,14 @@ export default function SettingsScreen({
     settings &&
     PANE_IDS.map((id) => {
       const Pane = PANES[id];
+      const active = !noResults && id === section;
       return (
-        <div key={id} hidden={noResults || id !== section}>
+        <div key={id} hidden={!active}>
           <Pane
             settings={settings}
             onChanged={onChanged}
             highlight={result.rows}
+            active={active}
           />
         </div>
       );

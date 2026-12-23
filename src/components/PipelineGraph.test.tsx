@@ -38,11 +38,11 @@ it("marks the solution when a new one is offered", () => {
   expect(screen.getByRole("button", { name: /new solution/ })).toBeTruthy();
 });
 
-it("shows who does what without a run", () => {
-  render(
-    <PipelineGraph scheme={run.scheme} selected={null} onSelect={vi.fn()} />,
-  );
-  expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual([
+it("shows who does what without a run, and nothing to click", () => {
+  const { container } = render(<PipelineGraph scheme={run.scheme} />);
+  expect(screen.queryAllByRole("button")).toEqual([]);
+  const steps = [...container.querySelectorAll(".pl-node")];
+  expect(steps.map((s) => s.textContent)).toEqual([
     "Analysisbuilt in",
     "Solutionarchitect",
     "Approvalyou",

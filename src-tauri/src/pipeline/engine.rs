@@ -1197,7 +1197,8 @@ mod tests {
     fn agents() -> Vec<Agent> {
         let tmp = tempfile::tempdir().unwrap();
         let store = AgentStore::new(tmp.path().to_path_buf());
-        store.list().into_iter().map(|e| e.agent).collect()
+        let list = store.list().unwrap();
+        list.into_iter().map(|e| e.agent).collect()
     }
 
     fn run_of(scheme: Scheme) -> Run {

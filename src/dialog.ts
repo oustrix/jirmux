@@ -59,6 +59,24 @@ export function confirmDeleteChat(
   );
 }
 
+/** Asks before a built-in agent gets back what jirmux came with. */
+export const confirmResetAgent = (name: string): Promise<boolean> =>
+  ask("What you changed in it is lost.", {
+    title: `Reset "${name}"?`,
+    kind: "warning",
+    okLabel: "Reset",
+    cancelLabel: "Cancel",
+  });
+
+/** Asks before the file of the user's own agent is deleted. */
+export const confirmDeleteAgent = (name: string): Promise<boolean> =>
+  ask("Its prompt cannot be brought back.", {
+    title: `Delete "${name}"?`,
+    kind: "warning",
+    okLabel: "Delete",
+    cancelLabel: "Cancel",
+  });
+
 /** Asks before the comments of a review are deleted. */
 export const confirmDeleteComments = (count: number): Promise<boolean> =>
   ask("They were not sent to a chat and cannot be brought back.", {

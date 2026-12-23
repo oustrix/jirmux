@@ -61,7 +61,7 @@
 .pl-stage marker path {
   fill: var(--muted);
 }
-.pl-scroll .pl-stage button.pl-node {
+.pl-scroll .pl-stage :is(button, div).pl-node {
   position: absolute;
   padding: 6px 8px;
   text-align: left;
@@ -69,6 +69,8 @@
   border-left: 4px solid var(--state, var(--muted));
   border-radius: 8px;
   background: var(--card);
+}
+.pl-scroll .pl-stage button.pl-node {
   cursor: pointer;
 }
 .pl-scroll .pl-stage button.pl-node:not(:disabled):hover {

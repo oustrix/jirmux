@@ -1027,7 +1027,7 @@ mod tests {
             if let Some(e) = lock(&self.plan).clone() {
                 return Err(e);
             }
-            let agents = AgentStore::new("/nowhere".into()).list();
+            let agents = AgentStore::new("/nowhere".into()).list().unwrap();
             let scheme = lock(&self.scheme).clone();
             let scheme = scheme.unwrap_or_else(Scheme::default_scheme);
             Ok((scheme, agents.into_iter().map(|e| e.agent).collect()))

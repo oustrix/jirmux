@@ -120,13 +120,15 @@ fn groups_below(ps: &str, pid: i32) -> Vec<i32> {
 }
 
 /// Groups led by commands `pid` started, directly or not. A command that has
-/// its own group does not end with the group of its parent.
-pub fn descendant_groups(pid: i32) -> Vec<i32> {
+/// its own group does not end with the group of its parent. `None`: could not
+/// find out.
+pub fn descendant_groups(pid: i32) -> Option<Vec<i32>> {
     let mut cmd = Command::new("/bin/ps");
     cmd.args(["-axo", "pid=,ppid=,pgid="]);
     output(cmd, "ps", Some(Duration::from_secs(2)))
+        .ok()
+        .filter(|o| o.status.success())
         .map(|o| groups_below(&String::from_utf8_lossy(&o.stdout), pid))
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

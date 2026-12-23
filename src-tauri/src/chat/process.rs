@@ -193,7 +193,7 @@ impl ChatProcess {
                 ended.store(true, Ordering::SeqCst);
                 return;
             }
-            let groups = proc::descendant_groups(pid);
+            let groups = proc::descendant_groups(pid).unwrap_or_default();
             drop(stdin);
             // SAFETY: plain signal syscall. The process is a child of ours that
             // was not reaped yet, so the pid is still its own.

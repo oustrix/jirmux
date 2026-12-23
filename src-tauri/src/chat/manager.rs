@@ -30,7 +30,9 @@ const UNQUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 const TITLE_MAX_CHARS: usize = 200;
 
 /// Tools whose schedule lives in the `claude` process.
-const SCHEDULING: [&str; 2] = ["CronCreate", "ScheduleWakeup"];
+const SCHEDULING: [&str; 2] = [CRON, "ScheduleWakeup"];
+/// Its schedules come back when a chat is resumed.
+const CRON: &str = "CronCreate";
 
 pub const DEFAULT_MODE: &str = "auto";
 const PLAN: &str = "plan";
@@ -79,7 +81,7 @@ impl ChatError {
     }
 }
 
-/// A message Claude has not read yet.
+/// A message Claude has not read yet, or lost.
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
 pub struct QueuedMessage {
@@ -289,8 +291,9 @@ struct Chat {
     before_plan: String,
     error: Option<ChatError>,
     pending: Vec<Pending>,
-    /// Sent while Claude worked and not read yet. Claude Code keeps the queue;
-    /// this copy outlives its process.
+    /// Sent while Claude worked and not read yet: Claude Code keeps the queue,
+    /// this copy outlives its process. And, `held`, what was lost with a
+    /// process, or given back.
     queue: Vec<QueuedMessage>,
     /// Who waits for a message to be given back, by its id: told `true` when
     /// it was.
@@ -610,7 +613,7 @@ impl Chat {
             && !self.background
             && !self.tied
             // Commands left running that Claude Code does not tell about.
-            && proc::descendant_groups(p.pid() as i32).is_empty()
+            && proc::descendant_groups(p.pid() as i32).is_some_and(|g| g.is_empty())
     }
 
     /// Takes note of what ends with the process.
@@ -619,6 +622,8 @@ impl Chat {
             (Some("system"), Some("background_tasks_changed")) => {
                 let tasks = v.get("tasks").and_then(Value::as_array);
                 self.background = tasks.is_some_and(|t| !t.is_empty());
+                // When one ends, Claude soon starts a turn about it.
+                self.active = Instant::now();
             }
             (Some("assistant"), _) => {
                 let blocks = v.pointer("/message/content").and_then(Value::as_array);
@@ -668,6 +673,11 @@ fn wait(ending: Option<JoinHandle<()>>) {
 /// `source_uuid` of one read in the middle of a turn.
 fn mentions(transcript: &str, uuid: &str) -> bool {
     transcript.contains(&format!("uuid\":\"{uuid}\""))
+}
+
+/// Whether Claude called the tool.
+fn uses(transcript: &str, tool: &str) -> bool {
+    transcript.contains(&format!("\"name\":\"{tool}\""))
 }
 
 fn stamp_of(path: &Path) -> Option<(SystemTime, u64)> {
@@ -1195,6 +1205,7 @@ impl Manager {
             model: c.model.choice().clone(),
             context: launch.context,
         };
+        let cron = spec.resume && uses(&self.transcript_text(c), CRON);
         c.generation += 1;
         let generation = c.generation;
         let (line_to, exit_to) = (
@@ -1223,6 +1234,7 @@ impl Manager {
         .map_err(|e| ChatError::new("error", e))?;
         // Before the message: during a turn it may be answered late.
         c.process = Some(p);
+        c.tied = cron;
         let request = c.model.started();
         c.tell(request);
         let p = c.process.as_ref().expect("just set");
@@ -1385,10 +1397,11 @@ impl Manager {
         };
         // Claude had the messages of this turn, written down or not.
         c.earlier.clear();
-        if !c.last_waits() {
-            c.last = None;
-        }
+        // One it never said it read may still be lost, as when it could not
+        // resume the chat.
+        c.last.take_if(|l| l.read);
         if !failed {
+            c.stale = false;
             c.end_turn(Phase::Finished);
             return closed;
         }
@@ -1606,7 +1619,7 @@ impl Manager {
     }
 
     /// Ends the processes of chats nothing has happened in for `idle`; the next
-    /// message starts them again. Not of the one on screen: the user may be
+    /// message starts them again. Not of the watched one: the user may be
     /// writing in it.
     pub fn stop_idle(&self, idle: Duration) {
         for chat in self.all() {
@@ -1899,6 +1912,13 @@ ask() { printf '{"type":"control_request","request_id":"%s","request":{"subtype"
                     return u;
                 }
             }
+        }
+        /// As if nothing had happened in any chat for long.
+        fn stop_idle(&self, id: &str) {
+            // An update leaves while the reader still holds the chat, and a
+            // chat that is held is skipped.
+            drop(lock(&*self.m.get(id).unwrap()));
+            self.m.stop_idle(Duration::ZERO);
         }
         fn snap(&self, id: &str) -> ChatSnapshot {
             self.m.snapshot(id, 200).unwrap()
@@ -2291,7 +2311,7 @@ read -r l; uuid_of "$l" uuid; life $u queued; ok; life $u started; read -r l"#,
     fn a_late_stop_ends_the_turn_of_the_waiting_message() {
         let f = fx(&format!(
             r#"{}
-read -r l; read -r l; uuid_of "$l" uuid; w=$u; read -r l; uuid_of "$l" request_id
+read -r l; uuid_of "$l" uuid; life $u started; read -r l; uuid_of "$l" uuid; w=$u; read -r l; uuid_of "$l" request_id
 ok; life $w started
 printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{}}}}}}\n' "$u"
 stopped; read -r l; ok; read -r l"#,
@@ -2357,11 +2377,16 @@ read -r l; uuid_of "$l" uuid; life $u started; exit 3"#,
 
     #[test]
     fn a_command_claude_code_does_not_write_down_is_not_lost() {
-        let f = fx("read -r l; ok; read -r l; exit 0");
+        let f = fx(&format!(
+            r#"{}
+read -r l; uuid_of "$l" uuid; life $u started; ok; read -r l"#,
+            queue_lib()
+        ));
         let id = f.chat();
         f.send(&id, "/context").unwrap();
         f.until(ChatState::Finished);
-        f.m.stop_idle(Duration::ZERO);
+        f.stop_idle(&id);
+        assert!(!f.m.is_running(&id));
         assert_eq!(f.queue(&id), []);
     }
 
@@ -3083,7 +3108,6 @@ sleep 0.2; ok; read -r l"#);
         assert!(f.m.pids().is_empty() && !f.m.is_running(&id));
     }
 
-    /// Whether the process ends within a while.
     fn append(f: &Fx, id: &str, line: &str) {
         use std::io::Write;
         let path = f.host.dir.join(format!("{id}.jsonl"));
@@ -3638,7 +3662,7 @@ read -r l; uuid_of "$l" uuid; life $u queued; exit 1"#,
 
     /// The process of a chat at rest has ended, and the chat goes on in a new one.
     fn stopped_and_goes_on(f: &Fx, id: &str) {
-        f.m.stop_idle(Duration::ZERO);
+        f.stop_idle(id);
         assert!(!f.m.is_running(id));
         f.send(id, "again").unwrap();
         f.lines_of("starts", 2);
@@ -3655,10 +3679,10 @@ read -r l; uuid_of "$l" uuid; life $u queued; exit 1"#,
         f.m.stop_idle(Duration::from_secs(60));
         assert!(f.m.is_running(&id), "too early");
         f.m.watch(Some(&id));
-        f.m.stop_idle(Duration::ZERO);
+        f.stop_idle(&id);
         assert!(f.m.is_running(&id), "on screen");
         f.m.watch(None);
-        f.m.stop_idle(Duration::ZERO);
+        f.stop_idle(&id);
         let meta = f.snap(&id).meta;
         assert_eq!((meta.state, meta.error), (ChatState::NotRunning, None));
         assert_eq!(
@@ -3676,7 +3700,7 @@ read -r l; uuid_of "$l" uuid; life $u queued; exit 1"#,
         let id = f.chat();
         f.send(&id, "a").unwrap();
         f.until(ChatState::Finished);
-        f.m.stop_idle(Duration::ZERO);
+        f.stop_idle(&id);
         assert!(!f.m.is_running(&id));
         assert_eq!(active(&f), [(id, ChatState::Finished)]);
         assert_eq!(told(&f).len(), 1);
@@ -3704,16 +3728,22 @@ ok; read -r l"#
             let id = f.chat();
             f.send(&id, "a").unwrap();
             f.until(ChatState::Finished);
-            f.m.stop_idle(Duration::ZERO);
+            f.stop_idle(&id);
             assert_eq!(f.m.is_running(&id), kept, "{what}");
         }
-        // Working, or waiting for the user.
-        for body in ["read -r l; read -r l", ASKS] {
+        // Working, or waiting for the user after the turn has ended.
+        for (body, state) in [
+            ("read -r l; read -r l", ChatState::Working),
+            (
+                "read -r l; ok; ask r1 Bash t1 '{}'; read -r l",
+                ChatState::NeedsYou,
+            ),
+        ] {
             let f = fx(body);
             let id = f.chat();
             f.send(&id, "a").unwrap();
-            f.lines_of("starts", 1);
-            f.m.stop_idle(Duration::ZERO);
+            f.until(state);
+            f.stop_idle(&id);
             assert!(f.m.is_running(&id));
         }
     }
@@ -3728,7 +3758,7 @@ read -r a; ok; read -r l"#);
         f.until(ChatState::NeedsYou);
         f.m.answer(&id, "perm:t1", Answer::AllowInChat).unwrap();
         f.until(ChatState::Finished);
-        f.m.stop_idle(Duration::ZERO);
+        f.stop_idle(&id);
         assert!(f.m.is_running(&id));
     }
 
@@ -3789,5 +3819,47 @@ while read -r l; do rec "$l"
         f.until(ChatState::Finished);
         assert_eq!(f.file("starts").lines().count(), 2);
         assert_eq!(f.sent(&id), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_message_outlives_a_chat_that_cannot_be_resumed() {
+        // An error comes before anything is read.
+        let f = fx("stopped; read -r l; exit 1");
+        let id = f.chat();
+        append(&f, &id, &mode_line("auto"));
+        f.send(&id, "do it").unwrap();
+        f.eventually("back", || f.queue(&id) == [held("do it")]);
+        assert_eq!((f.sent(&id).len(), f.m.unfinished()), (0, 1));
+    }
+
+    #[test]
+    fn the_end_of_a_background_task_counts_as_activity() {
+        let f = fx(r#"read -r l; rec "$l"
+echo '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b"}]}'; ok
+until [ -f "$OUT/go" ]; do sleep 0.02; done
+echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'; echo x > "$OUT/told"; read -r l"#);
+        let id = f.chat();
+        f.send(&id, "a").unwrap();
+        f.until(ChatState::Finished);
+        let chat = f.m.get(&id).unwrap();
+        let before = lock(&chat).active;
+        std::fs::write(f.host.dir.join("go"), "").unwrap();
+        f.eventually("ended", || !lock(&chat).background);
+        assert!(lock(&chat).active > before);
+    }
+
+    #[test]
+    fn a_schedule_comes_back_with_a_resumed_chat() {
+        let f = fx(LOOP_OK);
+        let id = f.chat();
+        append(
+            &f,
+            &id,
+            r#"{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"t","name":"CronCreate","input":{}}]}}"#,
+        );
+        f.send(&id, "a").unwrap();
+        f.until(ChatState::Finished);
+        f.stop_idle(&id);
+        assert!(f.m.is_running(&id));
     }
 }

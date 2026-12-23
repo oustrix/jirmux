@@ -113,6 +113,19 @@ impl Recording {
     }
 }
 
+#[cfg(test)]
+impl Recording {
+    /// One with a file, and with the microphone off.
+    pub fn silent(path: &Path) -> Self {
+        let recorder = recorder(path).unwrap();
+        std::fs::write(path, "said").unwrap();
+        Recording {
+            recorder,
+            path: path.into(),
+        }
+    }
+}
+
 impl Drop for Recording {
     fn drop(&mut self) {
         self.stop();
@@ -147,12 +160,7 @@ mod tests {
     fn a_dropped_recording_deletes_its_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.wav");
-        let recording = Recording {
-            recorder: recorder(&path).unwrap(),
-            path: path.clone(),
-        };
-        std::fs::write(&path, "said").unwrap();
-        drop(recording);
+        drop(Recording::silent(&path));
         assert!(!path.exists());
     }
 }

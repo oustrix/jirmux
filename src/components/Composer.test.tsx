@@ -140,6 +140,17 @@ describe("holding Space", () => {
     expect([box().selectionStart, box().selectionEnd]).toEqual([5, 9]);
   });
 
+  it("takes back the period macOS makes of two spaces", async () => {
+    show();
+    type("Fix it ");
+    fireEvent.keyDown(box(), SPACE);
+    type("Fix it. ");
+    await wait(400);
+    expect(box().value).toBe("Fix it ");
+    await release();
+    expect(box().value).toBe("Fix it said this");
+  });
+
   it("another key before Space is up is quick typing", async () => {
     show();
     type("a");

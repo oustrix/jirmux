@@ -396,9 +396,7 @@ fn is_binary(bytes: &[u8]) -> bool {
 
 /// Notes and archives of revmux in the repository: not a part of the work under
 /// review, never listed.
-fn is_hidden(path: &str) -> bool {
-    path.starts_with(".revmux/")
-}
+const HIDDEN: &str = ".revmux/";
 
 /// Code of dependencies, which the UI folds away.
 fn is_foreign(path: &str) -> bool {
@@ -555,7 +553,9 @@ pub fn changes(repo: &Path, scope: &Scope, base: Option<&str>) -> Result<Changes
     let mut args = DIFF.to_vec();
     args.extend(["--raw", "--numstat", "-z", from.as_str()]);
     args.extend(to.as_deref());
-    args.push("--");
+    // Left out by git itself: a file moved there is then told as deleted.
+    let hidden = format!(":(top,exclude,literal){HIDDEN}");
+    args.extend(["--", hidden.as_str()]);
     let on_disk = to.is_none();
     let (diff, new, unmerged) = std::thread::scope(|s| {
         let new = s.spawn(|| on_disk.then(|| untracked(repo, None)).transpose());
@@ -573,8 +573,7 @@ pub fn changes(repo: &Path, scope: &Scope, base: Option<&str>) -> Result<Changes
         let there: HashSet<&String> = new.iter().collect();
         files.retain(|f| !there.contains(&f.path));
     }
-    files.retain(|f| !is_hidden(&f.path));
-    new.retain(|p| !is_hidden(p));
+    new.retain(|p| !p.starts_with(HIDDEN));
     let cut = files.len() + new.len() > FILES_MAX;
     if cut {
         // The task's own files must not give way to somebody else's.
@@ -1087,6 +1086,11 @@ mod tests {
         for scope in [Scope::Uncommitted, Scope::Commit { sha }] {
             assert!(!hidden(&changes(d, &scope, None).unwrap()));
         }
+
+        run(d, &["mv", "docs/.revmux.md", ".revmux/moved.md"]);
+        let c = changes(d, &Scope::Uncommitted, None).unwrap();
+        assert!(!hidden(&c));
+        assert_eq!(file(&c, "docs/.revmux.md").status, FileStatus::Deleted);
     }
 
     #[test]

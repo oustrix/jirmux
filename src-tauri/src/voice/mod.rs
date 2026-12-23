@@ -170,7 +170,10 @@ pub struct Voice {
 
 impl Voice {
     pub(crate) fn new() -> Self {
-        let home = config::home_dir().join(".jirmux");
+        Self::in_home(&config::home_dir().join(".jirmux"))
+    }
+
+    fn in_home(home: &Path) -> Self {
         let dir = home.join("voice");
         // Left by a jirmux that did not get to delete them.
         let _ = std::fs::remove_dir_all(&dir);
@@ -200,16 +203,21 @@ impl Voice {
         let path = self.dir.join(format!("{}.wav", uuid::Uuid::new_v4()));
         let number = self.end();
         // Long, while macOS asks the user: another may be asked for meanwhile.
-        let recording = Recording::start(&path, LIMIT)?;
+        self.keep(number, Recording::start(&path, LIMIT)?)?;
+        Ok(VoiceTake {
+            number,
+            limit_s: LIMIT.as_secs() as u32,
+        })
+    }
+
+    /// Makes it the recording under way, unless it was ended meanwhile.
+    fn keep(&self, number: u32, recording: Recording) -> Result<(), VoiceError> {
         let mut current = lock(&self.current);
         if current.0 != number {
             return Err(VoiceError::Failed("The recording was cancelled".into()));
         }
         current.1 = Some(recording);
-        Ok(VoiceTake {
-            number,
-            limit_s: LIMIT.as_secs() as u32,
-        })
+        Ok(())
     }
 
     /// Ends a recording under way, or one that is being started, unheard; tells
@@ -277,6 +285,39 @@ mod tests {
             "{out}"
         );
         assert!(task_hints(dir.path(), "ABC-2").ends_with(" Задача ABC-2."));
+    }
+
+    #[test]
+    fn only_the_last_recording_asked_for_is_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let voice = Voice::in_home(home.path());
+        std::fs::create_dir(&voice.dir).unwrap();
+        let [late, live] = ["late.wav", "live.wav"].map(|n| voice.dir.join(n));
+        let (first, second) = (voice.end(), voice.end());
+        voice.keep(second, Recording::silent(&live)).unwrap();
+        // The first one was cancelled while macOS still asked the user.
+        assert!(voice.keep(first, Recording::silent(&late)).is_err());
+        assert!(voice.take(first).is_none());
+        assert_eq!((late.exists(), live.exists()), (false, true));
+
+        voice.end();
+        assert!(!live.exists());
+        assert!(voice.take(second).is_none());
+    }
+
+    #[test]
+    fn nothing_said_outlives_jirmux() {
+        let home = tempfile::tempdir().unwrap();
+        let voice = Voice::in_home(home.path());
+        std::fs::create_dir(&voice.dir).unwrap();
+        // One is recognised, one is under way.
+        let recognised = Recording::silent(&voice.dir.join("a.wav"));
+        let number = voice.end();
+        let running = Recording::silent(&voice.dir.join("b.wav"));
+        voice.keep(number, running).unwrap();
+        voice.shutdown();
+        assert!(!voice.dir.exists());
+        drop(recognised);
     }
 
     #[test]

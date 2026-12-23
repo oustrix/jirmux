@@ -61,10 +61,13 @@ export function useHoldSpace(
       forget();
       timer.current = window.setTimeout(() => {
         holding.current = true;
-        const typed = `${value.slice(0, selectionStart)} ${value.slice(selectionEnd)}`;
+        const before = value.slice(0, selectionStart);
+        const after = value.slice(selectionEnd);
+        // macOS makes a period of the second space in a row.
+        const period = `${before.replace(/ $/, ".")} ${after}`;
         // Else something else was put in meanwhile, as a message that was not
         // sent: it stays.
-        if (el.value === typed)
+        if (el.value === `${before} ${after}` || el.value === period)
           latest.current.restore(value, selectionStart, selectionEnd);
         latest.current.start();
       }, HOLD_MS);

@@ -1,6 +1,6 @@
 import { cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AnalysisSummary, Issue } from "../api";
+import type { AnalysisSummary, ChatState, Issue } from "../api";
 import TaskCard from "./TaskCard";
 
 afterEach(cleanup);
@@ -95,4 +95,50 @@ it("counts chats", () => {
     ).container.querySelector(".badge")?.textContent;
   expect(badge(1)).toBe("1 chat");
   expect(badge(2)).toBe("2 chats");
+});
+
+describe("a task with a pipeline", () => {
+  const line = (
+    pipelineState: ChatState,
+    pipelineLabel: string,
+    chatState?: ChatState,
+  ) => {
+    const c = render(
+      <TaskCard
+        issue={issue}
+        count={2}
+        latest={null}
+        pipelineState={pipelineState}
+        pipelineLabel={pipelineLabel}
+        chatState={chatState}
+        asks={chatState === "needs_you" ? "permission" : null}
+        onSelect={vi.fn()}
+      />,
+    ).container;
+    expect(c.querySelector(".badge")).toBeNull();
+    const row = c.querySelector(".card-chat");
+    return [row?.className, row?.textContent];
+  };
+
+  it("tells what the pipeline does, not the chat", () => {
+    expect(line("working", "pipeline: code", "finished")).toEqual([
+      "card-chat working",
+      "pipeline: code",
+    ]);
+    expect(line("finished", "ready")).toEqual(["card-chat finished", "ready"]);
+  });
+
+  it("tells about a chat that needs the user when the pipeline does not", () => {
+    expect(line("working", "pipeline: code", "needs_you")).toEqual([
+      "card-chat needs_you",
+      "needs you: permission",
+    ]);
+  });
+
+  it("tells about the pipeline when both need the user", () => {
+    expect(line("needs_you", "approve the solution", "needs_you")).toEqual([
+      "card-chat needs_you",
+      "needs you: approve the solution",
+    ]);
+  });
 });

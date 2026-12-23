@@ -14,11 +14,12 @@ import {
   onOpenChat,
   onOpenSettings,
   onQuitRequested,
+  type PipelineSummary,
   type Planning,
   quitApp,
 } from "./api";
-import { atWork, openChatKey } from "./chats";
-import Board from "./components/Board";
+import { atWork, chatLabel, openChatKey, URGENCY } from "./chats";
+import Board, { type OffBoard } from "./components/Board";
 import { ChatSwitch } from "./components/ChatSwitcher";
 import Onboarding from "./components/Onboarding";
 import Pager from "./components/Pager";
@@ -29,10 +30,12 @@ import TaskView from "./components/TaskView";
 import type { View } from "./components/TopBar";
 import type { ApiError } from "./errors";
 import { createJiraStore } from "./jiraStore";
+import { chatFirst, pipelineLine } from "./pipeline";
 import type { SectionId } from "./settingsSearch";
 import { useActiveChats } from "./useActiveChats";
 import { useAnalysisStates } from "./useAnalysisStates";
 import { keep } from "./useKept";
+import { usePipelineSummaries } from "./usePipelines";
 import { usePoll } from "./usePoll";
 import { useSessionSummaries } from "./useSessionSummaries";
 import { useTauriEvent } from "./useTauriEvent";
@@ -40,6 +43,36 @@ import { useUpdater } from "./useUpdater";
 import "./styles.css";
 
 const notConfigured = (e: ApiError) => e.code === "not_configured";
+
+/** One line for each, the most urgent first. */
+function listOffBoard(
+  issues: Issue[],
+  chats: ActiveChat[],
+  pipelines: PipelineSummary[],
+): OffBoard[] {
+  const listed = new Set(issues.map((i) => i.key));
+  // Of each task, its most urgent chat at work: an unseen end does not hide it.
+  const working = new Map<string, ActiveChat>();
+  for (const c of chats)
+    if (atWork(c.state) && !working.has(c.issue.key))
+      working.set(c.issue.key, c);
+  const ofChat = (c: ActiveChat) => ({
+    issue: c.issue,
+    state: c.state,
+    line: chatLabel(c.state, c.asks),
+  });
+  const all: OffBoard[] = pipelines.map((p) => {
+    const chat = working.get(p.issue.key);
+    working.delete(p.issue.key);
+    return chat && chatFirst(chat.state, p.state)
+      ? ofChat(chat)
+      : { issue: p.issue, state: p.state, line: pipelineLine(p) };
+  });
+  return all
+    .concat([...working.values()].map(ofChat))
+    .filter((t) => !listed.has(t.issue.key))
+    .sort((a, b) => URGENCY[a.state] - URGENCY[b.state]);
+}
 
 export default function App() {
   // Polling pauses on `not_configured`: only onboarding's refresh can end it,
@@ -49,12 +82,14 @@ export default function App() {
   });
   // The task's page stays mounted until it has slid off the screen; `from`
   // keeps its left neighbour, the view it was opened from; `jump` is new each
-  // time one of its chats is to be shown; `pinned` is the issue as it was, for
-  // a task that stays open although the board does not have it.
+  // time one of its chats or its pipeline (`jumpTo`) is to be shown; `pinned`
+  // is the issue as it was, for a task that stays open although the board does
+  // not have it.
   const [task, setTask] = useState<{
     key: string;
     from: View;
     jump: number;
+    jumpTo: "chats" | "pipeline";
     pinned: Issue | null;
   } | null>(null);
   const [taskOpen, setTaskOpen] = useState(false);
@@ -161,7 +196,7 @@ export default function App() {
   const closeTask = useCallback(() => setTaskOpen(false), []);
   // Stable: a new identity would render every card in the middle of a swipe.
   const openTask = useCallback((key: string, from: View) => {
-    setTask({ key, from, jump: 0, pinned: null });
+    setTask({ key, from, jump: 0, jumpTo: "chats", pinned: null });
     setTaskOpen(true);
   }, []);
   const selectIssue = useCallback(
@@ -169,11 +204,15 @@ export default function App() {
     [openTask],
   );
   const active = useActiveChats();
-  // The task view closes by itself when the issue leaves the sprint, unless a
-  // chat is active in it or was opened: then it stays until the user leaves, with the
-  // issue as it was.
+  const pipelines = usePipelineSummaries();
+  // The task view closes by itself when the issue leaves the sprint, unless it
+  // has a pipeline, a chat is active in it or it was opened for one: then it
+  // stays until the user leaves, with the issue as it was.
   const onBoard = data?.issues.find((i) => i.key === task?.key);
-  const liveIssue = active.find((t) => t.issue.key === task?.key)?.issue;
+  const liveIssue = (
+    active.find((t) => t.issue.key === task?.key) ??
+    pipelines.find((p) => p.issue.key === task?.key)
+  )?.issue;
   if (task && liveIssue && !onBoard && task.pinned?.key !== task.key)
     setTask({ ...task, pinned: liveIssue });
   const selected = onBoard ?? liveIssue ?? task?.pinned ?? null;
@@ -181,15 +220,10 @@ export default function App() {
   const chatByTask = new Map<string, ActiveChat>();
   for (const c of active)
     if (!chatByTask.has(c.issue.key)) chatByTask.set(c.issue.key, c);
-  // Not from `chatByTask`: there an unseen end hides a chat still at work.
-  const offBoard = active.filter(
-    (c, at) =>
-      atWork(c.state) &&
-      !data?.issues.some((i) => i.key === c.issue.key) &&
-      active.findIndex(
-        (o) => atWork(o.state) && o.issue.key === c.issue.key,
-      ) === at,
+  const pipelineByTask = new Map<string, PipelineSummary>(
+    pipelines.map((p) => [p.issue.key, p]),
   );
+  const offBoard = listOffBoard(data?.issues ?? [], active, pipelines);
 
   const openChat = ({ id, issue }: OpenChat) => {
     // What was saved there is not known here: the board asks again.
@@ -200,6 +234,8 @@ export default function App() {
       // An open task leaves `view` as it was.
       from: view,
       jump: (t?.jump ?? 0) + 1,
+      // News without a chat are about the pipeline.
+      jumpTo: id === null ? "pipeline" : "chats",
       // The task may have left the sprint, and the chat may be at rest.
       pinned: issue,
     }));
@@ -238,7 +274,14 @@ export default function App() {
   const boardError = jiraFailure ?? error?.message ?? null;
   const page = selected && taskOpen ? "task" : view;
   return withDialog(
-    <ChatSwitch value={{ chats: active, open: openChat }}>
+    <ChatSwitch
+      value={{
+        chats: active,
+        open: openChat,
+        pipelines,
+        openPipeline: (issue) => openChat({ id: null, issue }),
+      }}
+    >
       <Pager
         current={page}
         onChange={(id) => {
@@ -261,6 +304,7 @@ export default function App() {
                 lastOk={lastOk}
                 onSelect={selectIssue}
                 chats={chatByTask}
+                pipelines={pipelineByTask}
                 offBoard={offBoard}
                 updater={updater}
               />
@@ -292,6 +336,10 @@ export default function App() {
                       chatCount={summaries[selected.key]?.count ?? 0}
                       boardError={boardError}
                       jump={task?.jump ?? 0}
+                      jumpTo={task?.jumpTo ?? "chats"}
+                      needsYou={
+                        pipelineByTask.get(selected.key)?.state === "needs_you"
+                      }
                       onBack={closeTask}
                       onConnectBitbucket={() => openSettings("bitbucket")}
                     />

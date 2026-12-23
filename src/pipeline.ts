@@ -1,4 +1,6 @@
 import type {
+  ChatState,
+  PipelineSummary,
   PipeStep,
   Place,
   PlaceCard,
@@ -10,6 +12,17 @@ import type {
 } from "./api";
 import { plural } from "./plural";
 import { hhmm, shortDate } from "./time";
+
+// ---- outside the task ----
+
+/** What a card says about a task's pipeline. */
+export const pipelineLine = (p: Pick<PipelineSummary, "state" | "label">) =>
+  p.state === "needs_you" ? `needs you: ${p.label}` : p.label;
+
+/** A task tells about its pipeline, unless a chat of it calls the user and the
+ * pipeline does not. */
+export const chatFirst = (chat: ChatState | undefined, pipeline: ChatState) =>
+  chat === "needs_you" && pipeline !== "needs_you";
 
 // ---- the diagram ----
 

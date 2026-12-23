@@ -174,6 +174,8 @@ pub struct ActiveChat {
     pub state: ChatState,
     /// With `needs_you`.
     pub asks: Option<Ask>,
+    /// The chat of a pipeline's agent.
+    pub agent: bool,
 }
 
 #[derive(Deserialize, Clone, Debug, TS)]
@@ -939,6 +941,7 @@ impl Manager {
                 None => self.host.title(&c.id, &c.key).or_else(|| c.first_message()),
             },
             issue: c.issue.clone()?,
+            agent: c.agent.is_some(),
         })
     }
 
@@ -4208,6 +4211,7 @@ while read -r l; do case "$l" in *'"type":"user"'*) rec "$l"; started "$l"; done
         let title = lock(&f.host.told)[0].title.clone();
         assert_eq!(title.as_deref(), Some("Architect"));
         assert_eq!(f.m.active()[0].title.as_deref(), Some("Architect"));
+        assert!(f.m.active()[0].agent);
     }
 
     #[test]

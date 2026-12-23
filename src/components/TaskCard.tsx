@@ -1,6 +1,7 @@
 import { memo } from "react";
 import type { AnalysisSummary, Ask, ChatState, Issue } from "../api";
 import { chatLabel } from "../chats";
+import { chatFirst, pipelineLine } from "../pipeline";
 import { plural } from "../plural";
 import { taskKind } from "../taskKind";
 import { relativeTime } from "../time";
@@ -14,6 +15,10 @@ interface Props {
   /** Of the most urgent active chat. */
   chatState?: ChatState;
   asks?: Ask | null;
+  /** Of the task's pipeline. Not its summary, which is made anew with every
+   * load: the card is memoized. */
+  pipelineState?: ChatState;
+  pipelineLabel?: string;
   onSelect: (issue: Issue) => void;
 }
 
@@ -24,10 +29,22 @@ export default memo(function TaskCard({
   analysis,
   chatState,
   asks,
+  pipelineState,
+  pipelineLabel = "",
   onSelect,
 }: Props) {
   const when = latest ? relativeTime(latest) : "";
   const dot = analysis && analysisDot(analysis);
+  const line =
+    pipelineState && !chatFirst(chatState, pipelineState)
+      ? {
+          state: pipelineState,
+          text: pipelineLine({ state: pipelineState, label: pipelineLabel }),
+        }
+      : chatState && {
+          state: chatState,
+          text: chatLabel(chatState, asks ?? null),
+        };
   return (
     <button
       type="button"
@@ -43,10 +60,10 @@ export default memo(function TaskCard({
       </div>
       <div className="card-summary">{issue.summary}</div>
       {issue.priority && <div className="card-meta">{issue.priority}</div>}
-      {chatState ? (
-        <div className={`card-chat ${chatState}`}>
-          <span className={`chat-dot ${chatState}`} />
-          {chatLabel(chatState, asks ?? null)}
+      {line ? (
+        <div className={`card-chat ${line.state}`}>
+          <span className={`chat-dot ${line.state}`} />
+          {line.text}
         </div>
       ) : (
         count > 0 && (

@@ -201,6 +201,7 @@ mod tests {
             },
             state,
             asks,
+            agent: false,
         };
         let of = |c| {
             let (title, body) = text(&c);

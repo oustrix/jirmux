@@ -5,6 +5,7 @@ import type {
   ChatSnapshot,
   ChatUpdate,
   Issue,
+  PipelineSummary,
 } from "./api";
 
 export const issue: Issue = {
@@ -85,5 +86,19 @@ export const active = (
   issue,
   state: "working",
   asks: null,
+  agent: false,
+  ...over,
+});
+
+export const pipeline = (
+  key: string,
+  over: Partial<PipelineSummary> = {},
+): PipelineSummary => ({
+  issue: { ...issue, key },
+  step: "Code",
+  state: "working",
+  label: "pipeline: code",
+  chat: null,
+  since: null,
   ...over,
 });

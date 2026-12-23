@@ -10,4 +10,8 @@ export type ActiveChat = { id: string, title: string | null, issue: Issue, state
 /**
  * With `needs_you`.
  */
-asks: Ask | null, };
+asks: Ask | null, 
+/**
+ * The chat of a pipeline's agent.
+ */
+agent: boolean, };

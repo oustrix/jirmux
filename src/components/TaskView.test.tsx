@@ -107,6 +107,7 @@ const show = (
     chatCount: number;
     boardError: string | null;
     jump: number;
+    needsYou: boolean;
     onBack: () => void;
   }>,
 ) =>
@@ -116,6 +117,8 @@ const show = (
       chatCount={props.chatCount ?? 0}
       boardError={props.boardError ?? null}
       jump={props.jump ?? 0}
+      jumpTo="chats"
+      needsYou={props.needsYou ?? false}
       onBack={props.onBack ?? vi.fn()}
       onConnectBitbucket={vi.fn()}
     />,
@@ -123,12 +126,14 @@ const show = (
 
 describe("TaskView", () => {
   it("shows the chats when one of them is to be shown", async () => {
-    const view = (jump: number) => (
+    const view = (jump: number, jumpTo: "chats" | "pipeline" = "chats") => (
       <TaskView
         issue={issue}
         chatCount={0}
         boardError={null}
         jump={jump}
+        jumpTo={jumpTo}
+        needsYou={false}
         onBack={vi.fn()}
         onConnectBitbucket={vi.fn()}
       />
@@ -139,7 +144,10 @@ describe("TaskView", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Description" }));
     rerender(view(1));
     expect(on()).toBe("Description");
-    rerender(view(2));
+    api.getPipeline.mockResolvedValue({ run: null, can_start: "Not yet" });
+    rerender(view(2, "pipeline"));
+    expect(on()).toBe("Pipeline");
+    rerender(view(3));
     expect(on()).toBe("Chats");
     expect(await screen.findByText("+ New chat")).toBeTruthy();
   });
@@ -187,32 +195,20 @@ describe("TaskView", () => {
   });
 
   it("marks the Pipeline tab when it needs the user, without opening it", async () => {
-    const waits = (key: string, state: string) => ({
-      issue: { ...issue, key },
-      state,
-    });
-    api.pipelines.mockResolvedValue([
-      waits("A-2", "needs_you"),
-      waits("A-1", "working"),
-    ]);
-    let changed = (_: string) => {};
-    api.onPipelineChanged.mockImplementation(async (cb) => {
-      changed = cb;
-      return () => {};
-    });
-    show({});
+    show({ needsYou: true });
     const tabs = screen.getAllByRole("tab").map((t) => t.textContent);
     expect(tabs.slice(0, 3)).toEqual(["Description", "Analysis", "Pipeline"]);
-    await waitFor(() => expect(api.pipelines).toHaveBeenCalled());
-    expect(screen.queryByRole("img", { name: "needs you" })).toBeNull();
-    api.pipelines.mockResolvedValue([waits("A-1", "needs_you")]);
-    changed("A-1");
-    expect(await screen.findByRole("img", { name: "needs you" })).toBeTruthy();
+    expect(screen.getByRole("img", { name: "needs you" })).toBeTruthy();
     expect(api.getPipeline).not.toHaveBeenCalled();
 
     api.getPipeline.mockResolvedValue({ run: null, can_start: "Not yet" });
     fireEvent.click(screen.getByRole("tab", { name: /Pipeline/ }));
     expect(await screen.findByText("Not yet")).toBeTruthy();
+  });
+
+  it("has no mark otherwise", () => {
+    show({});
+    expect(screen.queryByRole("img", { name: "needs you" })).toBeNull();
   });
 
   it("switches to Chats", async () => {

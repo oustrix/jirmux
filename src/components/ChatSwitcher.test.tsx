@@ -1,15 +1,16 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
-import type { ActiveChat } from "../api";
-import { active } from "../chat.fixture";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ActiveChat, PipelineSummary } from "../api";
+import { active, issue, pipeline } from "../chat.fixture";
 import ChatSwitcher, { ChatSwitch } from "./ChatSwitcher";
 
 afterEach(cleanup);
 
-const show = (chats: ActiveChat[]) => {
+const show = (chats: ActiveChat[], pipelines: PipelineSummary[] = []) => {
   const open = vi.fn();
+  const openPipeline = vi.fn();
   render(
-    <ChatSwitch value={{ chats, open }}>
+    <ChatSwitch value={{ chats, open, pipelines, openPipeline }}>
       <div inert>
         <ChatSwitcher />
       </div>
@@ -23,7 +24,7 @@ const show = (chats: ActiveChat[]) => {
     [...main.querySelectorAll(".chat-switch-pop button")].map(
       (b) => b.textContent,
     );
-  return { open, main, rows };
+  return { open, openPipeline, main, rows };
 };
 const cmdJ = () => fireEvent.keyDown(window, { code: "KeyJ", metaKey: true });
 const chats = [
@@ -65,4 +66,68 @@ it("Escape closes the menu and goes no further", () => {
   expect(esc).toBe(false);
   expect(rows()).toEqual([]);
   expect(main.querySelector(".chat-switch-pop")).toBeNull();
+});
+
+describe("with pipelines", () => {
+  const of = (key: string) => ({ ...issue, key });
+  const pipelines = [
+    pipeline("A-2", {
+      step: "Approve",
+      state: "needs_you",
+      label: "approve the solution",
+    }),
+    pipeline("A-3", { step: "Ready", state: "finished", label: "ready" }),
+    pipeline("A-4", { since: Date.now() / 1000 - 12 * 60 - 5 }),
+    pipeline("A-5", { state: "not_running", label: "usage limit" }),
+  ];
+  const chats = [
+    active("asks", { state: "needs_you", asks: "permission" }),
+    active("broke", { state: "failed" }),
+    active("own", { issue: of("A-4"), agent: true }),
+    active("mine", { issue: of("A-4") }),
+    // Nothing is listed about A-5, so its agent's chat is all there is.
+    active("paused", { issue: of("A-5"), agent: true }),
+  ];
+  const task = (key: string) => `${key} · Do the thing`;
+
+  it("lists them with the chats by state, a working agent's chat left out", () => {
+    const { main, rows } = show(chats, pipelines);
+    cmdJ();
+    expect(rows()).toEqual([
+      `Approveneeds you: approve the solution${task("A-2")}`,
+      `Title asksneeds you: permission${task("A-1")}`,
+      `Title brokefailed${task("A-1")}`,
+      `Readyready${task("A-3")}`,
+      `Code12m${task("A-4")}`,
+      `Title mineworking${task("A-4")}`,
+      `Title pausedworking${task("A-5")}`,
+    ]);
+    // Each row is counted once.
+    expect(main.querySelector("button")?.textContent).toBe("43Chats ▾");
+  });
+
+  it("keeps an agent's chat with an open request", () => {
+    const { rows } = show(
+      [
+        active("own", {
+          issue: of("A-4"),
+          agent: true,
+          state: "needs_you",
+          asks: "question",
+        }),
+      ],
+      [pipeline("A-4")],
+    );
+    cmdJ();
+    expect(rows()).toHaveLength(2);
+  });
+
+  it("opens the pipeline of a row", () => {
+    const { open, openPipeline, main } = show([], pipelines);
+    cmdJ();
+    fireEvent.click(document.activeElement as Element);
+    expect(openPipeline).toHaveBeenCalledWith(pipelines[0].issue);
+    expect(open).not.toHaveBeenCalled();
+    expect(main.querySelector(".chat-switch-pop")).toBeNull();
+  });
 });

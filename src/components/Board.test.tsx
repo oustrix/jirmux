@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Board as BoardData, Issue } from "../api";
-import { active } from "../chat.fixture";
+import { pipeline } from "../chat.fixture";
 import Board from "./Board";
 
 vi.mock("./TopBar", () => ({ default: () => null }));
@@ -36,6 +36,7 @@ const view = (issues: Issue[]) => (
     updater={{} as never}
     onView={vi.fn()}
     chats={new Map()}
+    pipelines={new Map()}
     offBoard={[]}
   />
 );
@@ -116,9 +117,38 @@ it("lists tasks with a live chat that are not on the board", () => {
       updater={{} as never}
       onView={vi.fn()}
       chats={new Map()}
-      offBoard={[active("c", { issue, state: "needs_you" })]}
+      pipelines={new Map()}
+      offBoard={[{ issue, state: "needs_you", line: "needs you: question" }]}
     />,
   );
-  fireEvent.click(screen.getByRole("button", { name: "A-9 needs you" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "A-9 needs you: question" }),
+  );
   expect(onSelect).toHaveBeenCalledWith(issue);
+});
+
+it("tells on a card what the pipeline of its task does", () => {
+  const { container } = render(
+    <Board
+      board={
+        {
+          issues: [mk("A-1", "Story")],
+          status_order: [],
+        } as unknown as BoardData
+      }
+      error={null}
+      summaries={{}}
+      analyses={{}}
+      lastOk={null}
+      onSelect={vi.fn()}
+      updater={{} as never}
+      onView={vi.fn()}
+      chats={new Map()}
+      pipelines={new Map([["A-1", pipeline("A-1")]])}
+      offBoard={[]}
+    />,
+  );
+  expect(container.querySelector(".card-chat.working")?.textContent).toBe(
+    "pipeline: code",
+  );
 });

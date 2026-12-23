@@ -1287,6 +1287,9 @@ button {
 .chat-dot.working {
   animation: analysis-pulse 1.2s ease-in-out infinite;
 }
+.card-chat.not_running {
+  color: var(--muted);
+}
 :is(.chat-dot, .card-chat).working {
   color: var(--accent);
 }

@@ -19,6 +19,8 @@ const api = vi.hoisted(() => ({
   quitApp: vi.fn(),
   onChatUpdate: vi.fn(),
   onQuitRequested: vi.fn(),
+  pipelines: vi.fn(),
+  onPipelineChanged: vi.fn(),
   onOpenSettings: async (cb: () => void) => {
     menu.openSettings = cb;
     return () => {};
@@ -38,7 +40,7 @@ vi.mock("./components/Board", () => ({
     onSelect,
   }: {
     error: string | null;
-    offBoard: { issue: { key: string }; state: string }[];
+    offBoard: { issue: { key: string }; state: string; line: string }[];
     updater: { restart: () => void };
     onView: (v: string) => void;
     onSelect: (i: { key: string }) => void;
@@ -54,7 +56,7 @@ vi.mock("./components/Board", () => ({
           key={t.issue.key}
           onClick={() => onSelect(t.issue)}
         >
-          off {t.issue.key} {t.state}
+          off {t.issue.key} {t.state} <small>{t.line}</small>
         </button>
       ))}
       <button type="button" onClick={updater.restart}>
@@ -102,23 +104,52 @@ vi.mock("./components/PlanningView", async () => {
 vi.mock("./components/TaskView", async () => {
   const { useKept } =
     await vi.importActual<typeof import("./useKept")>("./useKept");
+  const { useContext, useEffect, useState } =
+    await vi.importActual<typeof import("react")>("react");
+  const { ChatSwitch } = await vi.importActual<
+    typeof import("./components/ChatSwitcher")
+  >("./components/ChatSwitcher");
   return {
     default: ({
       issue,
       jump,
+      jumpTo,
+      needsYou,
       onBack,
     }: {
       issue: { key: string };
       jump: number;
+      jumpTo: string;
+      needsYou: boolean;
       onBack: () => void;
     }) => {
+      // As the real one: it follows a jump, and the user may move on.
+      const [tab, setTab] = useState("description");
+      useEffect(() => {
+        if (jump > 0) setTab(jumpTo);
+      }, [jump, jumpTo]);
+      const { pipelines, openPipeline } = useContext(ChatSwitch);
       const [open] = useKept<string | null>(`open/${issue.key}`, null);
       return (
         <>
           <button type="button" onClick={onBack}>
             Back
           </button>
-          {jump > 0 && ` ${issue.key} chat ${open}`}
+          {tab === "chats" && ` ${issue.key} chat ${open}`}
+          {tab === "pipeline" && ` ${issue.key} pipeline`}
+          {needsYou && " (dot)"}
+          {pipelines.map((p) => (
+            <button
+              type="button"
+              key={p.issue.key}
+              onClick={() => openPipeline(p.issue)}
+            >
+              row {p.issue.key}
+            </button>
+          ))}
+          <button type="button" onClick={() => setTab("description")}>
+            Other tab
+          </button>
         </>
       );
     },
@@ -178,7 +209,7 @@ vi.mock("./components/settings/SettingsScreen", async () => {
 });
 
 import App from "./App";
-import { active } from "./chat.fixture";
+import { active, pipeline } from "./chat.fixture";
 import type { JiraStore } from "./jiraStore";
 import { stubScrolling, swipeTo } from "./pager.fixture";
 import { forgetKept } from "./useKept";
@@ -209,6 +240,8 @@ beforeEach(() => {
   api.quitApp.mockReset().mockResolvedValue(undefined);
   api.onChatUpdate.mockReset().mockResolvedValue(() => {});
   api.onQuitRequested.mockReset().mockResolvedValue(() => {});
+  api.pipelines.mockReset().mockResolvedValue([]);
+  api.onPipelineChanged.mockReset().mockResolvedValue(() => {});
 });
 afterEach(cleanup);
 
@@ -285,7 +318,7 @@ describe("App", () => {
     it("leave a task for the board; swiping on goes to planning", async () => {
       await start();
       fireEvent.click(screen.getByText("Open from board"));
-      expect(onScreen()).toBe("Back");
+      expect(onScreen()).toBe("BackOther tab");
       swipe(0.4); // still under the fingers: the task must not vanish yet
       expect(onScreen()).toContain("board");
       expect(screen.getByText("Back")).toBeTruthy();
@@ -299,7 +332,7 @@ describe("App", () => {
       await start();
       swipe(1);
       fireEvent.click(screen.getByText("Open from planning"));
-      expect(onScreen()).toBe("Back");
+      expect(onScreen()).toBe("BackOther tab");
       swipe(1);
       expect(onScreen()).toMatch(/^planning/);
       expect(screen.queryByText("Back")).toBeNull();
@@ -345,7 +378,7 @@ describe("App", () => {
       fireEvent.click(screen.getByText("Open from board"));
       chooseSettings();
       fireEvent.click(await screen.findByText("Close unchanged"));
-      expect(onScreen()).toBe("Back");
+      expect(onScreen()).toBe("BackOther tab");
     });
 
     it("a task that left the sprint closes on its view", async () => {
@@ -611,11 +644,11 @@ describe("tasks with a live chat", () => {
     render(<App />);
     fireEvent.click(await screen.findByText("Open from board"));
     await leaveSprint();
-    expect(onScreen()).toBe("Back");
+    expect(onScreen()).toBe("BackOther tab");
     // The chat ends: the answer can still be read.
     api.activeChats.mockResolvedValue([]);
     await act(async () => emit({ id: "c", meta: { state: "finished" } }));
-    expect(onScreen()).toBe("Back");
+    expect(onScreen()).toBe("BackOther tab");
     fireEvent.click(screen.getByText("Back"));
     expect(onScreen()).toContain("board");
     expect(screen.queryByText("Back")).toBeNull();
@@ -629,7 +662,7 @@ describe("tasks with a live chat", () => {
     api.getBoard.mockResolvedValue({ issues: [{ key: "A-2" }], columns: [] });
     render(<App />);
     fireEvent.click(await screen.findByText("off A-1 needs_you"));
-    expect(onScreen()).toBe("Back");
+    expect(onScreen()).toBe("BackOther tab");
     expect(screen.queryByText(/off A-2/)).toBeNull();
   });
 
@@ -664,9 +697,9 @@ describe("opening a chat from a notification", () => {
     const click = await start([{ key: "A-1" }, { key: "A-2" }]);
     fireEvent.click(screen.getByText("To planning"));
     click("c1", "A-1");
-    expect(onScreen()).toBe("Back A-1 chat c1");
+    expect(onScreen()).toBe("Back A-1 chat c1Other tab");
     click("c2", "A-2");
-    expect(onScreen()).toBe("Back A-2 chat c2");
+    expect(onScreen()).toBe("Back A-2 chat c2Other tab");
     fireEvent.click(screen.getByText("Back"));
     expect(onScreen()).toMatch(/^planning/);
   });
@@ -674,15 +707,22 @@ describe("opening a chat from a notification", () => {
   it("works for a task that left the sprint", async () => {
     const click = await start([]);
     click("c1", "A-9");
-    expect(onScreen()).toBe("Back A-9 chat c1");
+    expect(onScreen()).toBe("Back A-9 chat c1Other tab");
   });
 
   it("opens the task when it is about no chat", async () => {
     const click = await start([{ key: "A-1" }]);
     click("c1", "A-1");
     click(null, "A-1");
-    // The chat that was open there stays.
-    expect(onScreen()).toBe("Back A-1 chat c1");
+    expect(onScreen()).toBe("Back A-1 pipelineOther tab");
+  });
+
+  it("shows the Pipeline tab for no chat and Chats for one", async () => {
+    const click = await start([{ key: "A-1" }]);
+    click(null, "A-1");
+    expect(onScreen()).toBe("Back A-1 pipelineOther tab");
+    click("c1", "A-1");
+    expect(onScreen()).toBe("Back A-1 chat c1Other tab");
   });
 
   it("closes settings", async () => {
@@ -690,7 +730,62 @@ describe("opening a chat from a notification", () => {
     chooseSettings();
     await screen.findByText("Settings screen");
     click("c1", "A-1");
-    expect(onScreen()).toBe("Back A-1 chat c1");
+    expect(onScreen()).toBe("Back A-1 chat c1Other tab");
+  });
+});
+
+describe("pipelines", () => {
+  const at = (key: string, over = {}) => pipeline(key, over);
+
+  it("are loaded once and mark the open task that needs the user", async () => {
+    api.pipelines.mockResolvedValue([at("A-1", { state: "needs_you" })]);
+    api.getBoard.mockResolvedValue({ issues: [{ key: "A-1" }], columns: [] });
+    render(<App />);
+    fireEvent.click(await screen.findByText("Open from board"));
+    await waitFor(() => expect(onScreen()).toContain("(dot)"));
+    expect(api.pipelines).toHaveBeenCalledTimes(1);
+  });
+
+  it("a row of the open task switches its tab, every time", async () => {
+    api.pipelines.mockResolvedValue([at("A-1")]);
+    api.getBoard.mockResolvedValue({ issues: [{ key: "A-1" }], columns: [] });
+    render(<App />);
+    fireEvent.click(await screen.findByText("Open from board"));
+    fireEvent.click(await screen.findByText("row A-1"));
+    expect(onScreen()).toContain("A-1 pipeline");
+    fireEvent.click(screen.getByText("Other tab"));
+    expect(onScreen()).not.toContain("A-1 pipeline");
+    fireEvent.click(screen.getByText("row A-1"));
+    expect(onScreen()).toContain("A-1 pipeline");
+  });
+
+  it("those off the board are listed there, and the task stays open", async () => {
+    api.pipelines.mockResolvedValue([
+      at("A-1", { state: "not_running", label: "interrupted" }),
+      at("A-2"),
+    ]);
+    api.activeChats.mockResolvedValue([
+      { issue: { key: "A-1" }, state: "working" },
+    ]);
+    api.getBoard.mockResolvedValue({ issues: [{ key: "A-2" }], columns: [] });
+    render(<App />);
+    const off = await screen.findByText("interrupted");
+    expect(screen.getAllByText(/^off /)).toHaveLength(1);
+    // No chat of it is active any more: the pipeline alone keeps it.
+    api.activeChats.mockResolvedValue([]);
+    fireEvent.click(off);
+    expect(onScreen()).toContain("Back");
+  });
+
+  it("a chat that needs the user is told there before a working pipeline", async () => {
+    api.pipelines.mockResolvedValue([at("A-1")]);
+    api.activeChats.mockResolvedValue([
+      { issue: { key: "A-1" }, state: "needs_you", asks: "permission" },
+    ]);
+    api.getBoard.mockResolvedValue(board);
+    render(<App />);
+    expect(await screen.findByText("needs you: permission")).toBeTruthy();
+    expect(screen.getAllByText(/^off /)).toHaveLength(1);
   });
 });
 

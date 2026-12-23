@@ -10,7 +10,6 @@ import { openChatKey } from "../chats";
 import { showInDiff } from "../diffPlace";
 import { toApiError } from "../errors";
 import { keep } from "../useKept";
-import { usePipelineSummaries } from "../usePipelines";
 import { usePoll } from "../usePoll";
 import { useReview } from "../useReview";
 import AnalysisTab from "./AnalysisTab";
@@ -30,8 +29,13 @@ interface Props {
   chatCount: number;
   /** The last board poll's error: the header fields come from the board. */
   boardError: string | null;
-  /** Changes when a chat of the task is to be shown; 0: none was. */
+  /** Changes when a chat or the pipeline of the task is to be shown; 0: none
+   * was. */
   jump: number;
+  /** The tab a jump goes to. */
+  jumpTo: "chats" | "pipeline";
+  /** The task's pipeline waits for the user. */
+  needsYou: boolean;
   onBack: () => void;
   onConnectBitbucket: () => void;
 }
@@ -53,14 +57,16 @@ export default function TaskView({
   chatCount,
   boardError,
   jump,
+  jumpTo,
+  needsYou,
   onBack,
   onConnectBitbucket,
 }: Props) {
   const key = issue.key;
   const [tab, setTab] = useState<TabId>("description");
   useLayoutEffect(() => {
-    if (jump > 0) setTab("chats");
-  }, [jump]);
+    if (jump > 0) setTab(jumpTo);
+  }, [jump, jumpTo]);
   const [error, setError] = useState<string | null>(null);
   const details = usePoll(
     useCallback(() => getIssueDetails(key), [key]),
@@ -72,10 +78,6 @@ export default function TaskView({
     chats: chatCount,
     diff: comments.length,
   };
-
-  const needsYou = usePipelineSummaries().some(
-    (p) => p.issue.key === key && p.state === "needs_you",
-  );
 
   const openDiff = useCallback(
     (repo: TaskRepo, path: string) => {

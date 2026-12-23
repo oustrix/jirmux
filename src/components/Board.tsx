@@ -3,11 +3,12 @@ import type {
   ActiveChat,
   AnalysisSummary,
   Board as BoardData,
+  ChatState,
   Issue,
+  PipelineSummary,
   SessionSummary,
 } from "../api";
 import { toColumns } from "../board";
-import { chatLabel } from "../chats";
 import { readList, writeList } from "../storedList";
 import { groupByKind, KIND_LABELS } from "../taskKind";
 import type { useUpdater } from "../useUpdater";
@@ -28,8 +29,16 @@ interface Props {
   onView: (v: View) => void;
   /** The most urgent active chat of each task. */
   chats: Map<string, ActiveChat>;
-  /** Those at work in tasks that the board does not show. */
-  offBoard: ActiveChat[];
+  /** The unfinished pipelines, and the ready ones not looked at yet. */
+  pipelines: Map<string, PipelineSummary>;
+  /** The tasks the board does not show that have one or a chat at work. */
+  offBoard: OffBoard[];
+}
+
+export interface OffBoard {
+  issue: Issue;
+  state: ChatState;
+  line: string;
 }
 
 export default function Board(p: Props) {
@@ -63,7 +72,7 @@ export default function Board(p: Props) {
               onClick={() => p.onSelect(t.issue)}
             >
               <span className={`chat-dot ${t.state}`} />
-              {t.issue.key} {chatLabel(t.state, t.asks)}
+              {t.issue.key} {t.line}
             </button>
           ))}
         </div>
@@ -118,6 +127,8 @@ export default function Board(p: Props) {
                           analysis={p.analyses[i.key]}
                           chatState={p.chats.get(i.key)?.state}
                           asks={p.chats.get(i.key)?.asks}
+                          pipelineState={p.pipelines.get(i.key)?.state}
+                          pipelineLabel={p.pipelines.get(i.key)?.label}
                           onSelect={p.onSelect}
                         />
                       ))}

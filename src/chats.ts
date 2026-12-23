@@ -8,6 +8,15 @@ export const STATES: Record<ChatState, string> = {
   failed: "Failed",
 };
 
+/** The order of lists: what calls the user first. */
+export const URGENCY: Record<ChatState, number> = {
+  needs_you: 0,
+  failed: 1,
+  finished: 2,
+  working: 3,
+  not_running: 4,
+};
+
 /** "working", "needs you: permission". */
 export const chatLabel = (state: ChatState, asks: Ask | null) =>
   STATES[state].toLowerCase() + (asks ? `: ${asks}` : "");

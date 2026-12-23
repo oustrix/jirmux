@@ -13,7 +13,8 @@ import "./connection.css";
 export const TLS_LABEL = "Skip TLS verification";
 export const TLS_WARNING =
   "Insecure: the connection to Jira is not protected against interception. Enable only if the certificate is signed by a corporate authority that the system does not trust.";
-const AUTH_HINT = "This server rejected the saved token. Enter a token for it.";
+const AUTH_HINT =
+  "The saved token is for another server. Enter a token for this one.";
 
 /** The URL as the backend stores it: trimmed, without trailing slashes. */
 export const normalizeUrl = (u: string) => u.trim().replace(/\/+$/, "");

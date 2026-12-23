@@ -10,7 +10,8 @@ export type JiraStatus = "idle" | "checking" | "ok" | "error";
 export type JiraView = {
   status: JiraStatus;
   error: ApiError | null;
-  /** The token was rejected after a URL change: a new one is needed. */
+  /** The URL changed and the saved token is not sent there: a new one is
+   * needed. */
   authRejected: boolean;
   /** A TLS error was seen, so the "skip verification" toggle is offered. */
   tlsSeen: boolean;
@@ -18,7 +19,7 @@ export type JiraView = {
    * URL and TLS flag of the latest apply while it is queued, running or
    * failed; null once it succeeded, the draft was reverted, or it failed
    * carrying a new token (a form mounted later has no token draft, so it
-   * would re-send the URL with the saved token). A form mounted meanwhile
+   * would send the URL without one). A form mounted meanwhile
    * shows these instead of the saved values.
    */
   pending: { url: string; insecure: boolean } | null;
@@ -198,8 +199,8 @@ export function createJiraStore() {
     },
 
     /**
-     * A draft changed: "Connected" no longer describes it, and a new URL is
-     * worth trying with the saved token again.
+     * A draft changed: "Connected" no longer describes it, and the new URL
+     * may be the one the saved token is for.
      */
     edited({ url }: { url?: boolean } = {}) {
       edits++;

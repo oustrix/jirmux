@@ -460,14 +460,12 @@ pub(crate) fn checked_plan(
 }
 
 /// Validates the connection before persisting anything: the Jira check runs
-/// first, then the Keychain write, then `config.toml`. A failed check writes
-/// nothing and a failed Keychain write leaves `config.toml` untouched, but a
-/// failed config write leaves the new token in Keychain while the config keeps
-/// the old URL and TLS flag. Without a new token the saved one is checked and
-/// kept. Only the Jira fields are applied, to the config as it is when the
-/// check finishes, so changes saved meanwhile by other sections survive. The whole run holds `st.connect`, so concurrent connects apply
-/// one after another and never pair one call's URL with another's token. On
-/// success the checked client becomes the shared one.
+/// first, then `save_connection`. Without a new token the saved one is checked
+/// and kept, see `token_for`. Only the Jira fields are applied, to the config as
+/// it is when the check finishes, so changes saved meanwhile by other sections
+/// survive. The whole run holds `st.connect`, so concurrent connects apply one
+/// after another and never pair one call's URL with another's token. On success
+/// the checked client becomes the shared one.
 #[allow(clippy::too_many_arguments)]
 async fn apply_jira<F, Fut>(
     st: &Arc<AppState>,
@@ -518,31 +516,83 @@ where
 {
     let url = server_url("Jira", url)?;
     let new_token = token.and_then(typed_token);
-    let effective = match new_token.clone() {
-        Some(t) => t,
-        None => blocking(move || Ok(saved_token()))
-            .await?
-            .filter(|t| !t.is_empty())
-            .ok_or_else(CmdError::not_configured)?,
-    };
+    let saved_url = lock(&st.config).jira_url.clone();
+    let effective = token_for(&url, &saved_url, new_token.clone(), saved_token)
+        .await?
+        .ok_or_else(CmdError::not_configured)?;
     let client = Arc::new(JiraClient::new(url.clone(), effective, insecure));
     check(client.clone()).await?;
+    let put = move |c: &mut Config, url: &str| {
+        c.jira_url = url.to_string();
+        c.jira_insecure_tls = insecure;
+    };
+    let moved = url != saved_url;
+    save_connection(st, config_path, url, moved, new_token, set_token, put).await?;
+    Ok(client)
+}
+
+/// The token to check `url` with; `None` when there is none. The saved one goes
+/// to no other address than it was entered for: for that a new one is asked, with
+/// the code `auth`, which makes the settings show the field.
+async fn token_for(
+    url: &str,
+    saved_url: &str,
+    new: Option<String>,
+    saved_token: impl FnOnce() -> Option<String> + Send + 'static,
+) -> Result<Option<String>, CmdError> {
+    if new.is_some() {
+        return Ok(new);
+    }
+    if url != saved_url {
+        return Err(CmdError::new("auth", "Enter a token for this server"));
+    }
+    blocking(move || Ok(saved_token())).await
+}
+
+/// Saves a checked connection: the token, then what `put` changes. Whatever
+/// fails halfway, a new token is never left with the address of another server.
+/// `moved`: the address is not the saved one.
+async fn save_connection(
+    st: &Arc<AppState>,
+    config_path: PathBuf,
+    url: String,
+    moved: bool,
+    new_token: Option<String>,
+    set_token: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
+    put: impl Fn(&mut Config, &str) + Send + 'static,
+) -> Result<(), CmdError> {
     let st = st.clone();
     blocking(move || {
+        let with = |cfg: &Config, url: &str| {
+            update_config(&config_path, cfg, |c| {
+                put(c, url);
+                Ok(())
+            })
+        };
         if let Some(t) = new_token {
-            set_token(&t)?;
+            if moved {
+                // Only in the file: until the end the app goes on as it was.
+                with(&lock(&st.config), "")?;
+            }
+            // Not under the config's lock: macOS may ask the user first.
+            if let Err(e) = set_token(&t) {
+                config::save_config(&config_path, &lock(&st.config)).map_err(|e| e.to_string())?;
+                return Err(e.into());
+            }
         }
-        let mut guard = lock(&st.config);
-        let cfg = update_config(&config_path, &guard, |c| {
-            c.jira_url = url;
-            c.jira_insecure_tls = insecure;
-            Ok(())
-        })?;
-        *guard = cfg;
+        let mut cfg = lock(&st.config);
+        match with(&cfg, &url) {
+            Ok(saved) => *cfg = saved,
+            Err(e) => {
+                if moved {
+                    put(&mut cfg, "");
+                }
+                return Err(e);
+            }
+        }
         Ok(())
     })
-    .await?;
-    Ok(client)
+    .await
 }
 
 /// The address of `server` as it is saved.
@@ -713,42 +763,20 @@ async fn apply_bitbucket(
     let _connect = st.connect.lock().await;
     let url = server_url("Bitbucket", url)?;
     let new = typed_token(token);
-    let same = lock(&st.config).bitbucket_url == url;
-    let token = match new.clone() {
-        Some(t) => Some(t),
-        None if same => blocking(move || Ok(saved_token())).await?,
-        None => None,
-    };
+    let saved_url = lock(&st.config).bitbucket_url.clone();
+    let token = token_for(&url, &saved_url, new.clone(), saved_token).await?;
     let token = token.ok_or_else(|| CmdError::from("Enter a token for this server".to_string()))?;
     let client = Bitbucket::new(&url, token, insecure);
     client.check().await?;
     let mut guard = st.bitbucket.lock().await;
     // Read again if the rest fails halfway.
     *guard = None;
-    let state = st.clone();
-    blocking(move || {
-        let save = |url: String| {
-            let mut cfg = lock(&state.config);
-            *cfg = update_config(&config_path, &cfg, |c| {
-                c.bitbucket_url = url;
-                c.bitbucket_insecure_tls = insecure;
-                Ok(())
-            })?;
-            Ok::<_, CmdError>(())
-        };
-        if let Some(t) = new {
-            if !same {
-                // A failure in between must not leave the token with the
-                // address of another server.
-                save(String::new())?;
-            }
-            // Not under the config's lock: macOS may ask the user first.
-            set_token(&t)?;
-        }
-        save(url)?;
-        Ok(())
-    })
-    .await?;
+    let put = move |c: &mut Config, url: &str| {
+        c.bitbucket_url = url.to_string();
+        c.bitbucket_insecure_tls = insecure;
+    };
+    let moved = url != saved_url;
+    save_connection(st, config_path, url, moved, new, set_token, put).await?;
     *guard = Some(Arc::new(client));
     Ok(())
 }
@@ -2003,7 +2031,9 @@ mod tests {
             || None,
             |_| async { Ok(()) },
             move |t| {
-                assert!(!p2.exists(), "config written before token");
+                let written = config::load_config(&p2);
+                assert_eq!(written.jira_url, "", "never with another address");
+                assert_eq!(written.repo_root, base_cfg().repo_root);
                 *got2.lock().unwrap() = Some(t.to_string());
                 Ok(())
             },
@@ -2059,21 +2089,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_jira_without_any_token_is_not_configured() {
+    async fn apply_jira_without_a_token_for_the_address_checks_nothing() {
         let t = tempfile::tempdir().unwrap();
-        let err = apply_jira(
-            &state_with(base_cfg()),
-            t.path().join("config.toml"),
-            "https://jira.example",
-            None,
-            false,
-            || None,
-            |_| async { panic!("check must not run") },
-            |_| panic!("token must not be set"),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.code, "not_configured");
+        let path = t.path().join("config.toml");
+        for (url, code) in [
+            (base_cfg().jira_url, "not_configured"),
+            ("https://jira.example".into(), "auth"),
+        ] {
+            let moved = code == "auth";
+            let err = apply_jira(
+                &state_with(base_cfg()),
+                path.clone(),
+                &url,
+                None,
+                false,
+                move || {
+                    assert!(!moved, "the saved token is for another address");
+                    None
+                },
+                |_| async { panic!("check must not run") },
+                |_| panic!("token must not be set"),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, code);
+            assert!(!path.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failure_while_saving_never_pairs_a_token_with_another_address() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("config.toml");
+        let st = state_with(base_cfg());
+        let connect = async |fails: bool| {
+            let at = path.clone();
+            apply_jira(
+                &st,
+                path.clone(),
+                "https://jira.example",
+                Some("t"),
+                false,
+                || None,
+                |_| async { Ok(()) },
+                move |_| {
+                    if fails {
+                        return Err("denied".into());
+                    }
+                    // The next write finds a folder in its place.
+                    std::fs::remove_file(&at).unwrap();
+                    std::fs::create_dir(&at).unwrap();
+                    Ok(())
+                },
+            )
+            .await
+        };
+        assert_eq!(connect(true).await.unwrap_err().message, "denied");
+        assert_eq!(config::load_config(&path), base_cfg());
+        assert_eq!(*lock(&st.config), base_cfg());
+
+        assert!(connect(false).await.is_err());
+        assert_eq!(lock(&st.config).jira_url, "");
     }
 
     #[tokio::test]
@@ -2140,7 +2216,7 @@ mod tests {
                 apply_jira(
                     &st,
                     path,
-                    "https://b.example",
+                    "https://a.example",
                     None,
                     true,
                     move || {
@@ -2166,7 +2242,7 @@ mod tests {
             ["check a", "token a", "read token b", "check b"]
         );
         let cfg = lock(&st.config).clone();
-        assert_eq!(cfg.jira_url, "https://b.example");
+        assert_eq!(cfg.jira_url, "https://a.example");
         assert!(cfg.jira_insecure_tls);
     }
 

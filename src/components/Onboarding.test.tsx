@@ -136,7 +136,7 @@ describe("Onboarding", () => {
     );
   });
 
-  it("uses the saved token when only the URL is typed", async () => {
+  it("sends no token when none was typed", async () => {
     api.getSettings.mockResolvedValue({
       ...empty,
       jira_url: "https://old",
@@ -153,7 +153,7 @@ describe("Onboarding", () => {
     );
   });
 
-  it("shows a message when the saved token is rejected", async () => {
+  it("asks for a token when the saved one is for another server", async () => {
     api.getSettings.mockResolvedValue({
       ...empty,
       jira_url: "https://old",
@@ -163,7 +163,9 @@ describe("Onboarding", () => {
     await setup();
     fill("https://new", "");
     fireEvent.click(screen.getByRole("button", { name: "Connect" }));
-    await screen.findByText("Jira rejected the token. Enter a valid token.");
+    await screen.findByText(
+      "The saved token is for another server. Enter a token for this one.",
+    );
     expect(document.activeElement).toBe(screen.getByLabelText("Token"));
     expect(screen.queryByText("Where are your repositories?")).toBeNull();
   });

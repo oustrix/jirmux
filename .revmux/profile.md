@@ -2,7 +2,7 @@
 
 ## What it is
 - Personal macOS desktop app (Tauri 2: Rust backend in `src-tauri/src`, React/TS frontend in `src`), single user, runs locally.
-- Kanban of the user's tasks in the active Jira sprint (corporate Jira Server/DC, PAT auth); per task, git worktrees at `~/.jirmux/worktrees/<KEY>/<repo>` and chats with Claude Code. A chat is an ordinary Claude Code session that jirmux runs as a background `claude -p` process speaking `stream-json` both ways; it can also be opened in a Rex terminal.
+- Kanban of the user's tasks in the active Jira sprint (corporate Jira Server/DC, PAT auth); per task, git worktrees at `~/.jirmux/worktrees/<KEY>/<repo>` and chats with Claude Code. A chat is an ordinary Claude Code session that jirmux runs as a background `claude -p` process speaking `stream-json` both ways; it can also be continued in a terminal.
 - `claude` runs in two ways that share no permissions: the task analysis (read-only sandbox) and the chats (the user's own settings, may change files).
 - Agent notes: `AGENTS.md`. Plans: `docs/roadmap.md`.
 
@@ -17,7 +17,7 @@
 - A review comment lost without the user knowing, shown at a line it is not about, or sent twice; a file shown as viewed though its content changed.
 - A permission granted that the user did not give, or a permission mode wider than the user chose.
 - The analysis's sandbox weakened by anything done for the chats.
-- Shell injection through paths/ids/names passed to `zsh -lc` for `rex run`, the analysis or a chat.
+- Shell injection through paths/ids/names passed to `zsh -lc` for the analysis or a chat.
 - The user locked out of Settings, or the board silently stuck/blank after an error; frontend↔Tauri contract mismatches (command names, camelCase args, snake_case DTO fields, `ApiError {code, message}`).
 - Breaks when launched from Finder (minimal PATH; `config::augmented_path()` exists for this).
 

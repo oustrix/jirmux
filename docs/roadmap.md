@@ -6,8 +6,8 @@ A task goes from "open it on the board" to "the pull request is in Bitbucket"
 inside jirmux. The code is worked on through chats with Claude Code; Rex,
 a terminal and revdiff are not needed.
 
-Today "New session" and "Resume" start an interactive `claude` in a Rex window,
-and jirmux only lists the sessions.
+Before stage 1, "New session" and "Resume" started an interactive `claude` in a
+Rex window, and jirmux only listed the sessions.
 
 The flow to support:
 
@@ -37,7 +37,6 @@ Principles:
 - Chats use the user's normal Claude Code settings. The task analysis keeps its
   own read-only sandbox; the two launch paths do not share permissions.
 - Each stage is useful by itself and gets its own design doc before any code.
-- "Open in Rex" stays as a fallback until stage 4.
 
 The sketches below show content and behaviour, not the final look.
 
@@ -88,7 +87,7 @@ The stage ships in two parts, each with its own design doc, review and merge.
 - [x] A chat that is still open elsewhere (Rex) is marked as such; continuing it
       asks for confirmation first
 - [x] Clear errors: `claude` not found, not logged in, usage limit, process died
-- [x] "Open in Rex" on every chat
+- [x] "Open in Rex" on every chat (removed in stage 4)
 
 ### Part 1b: comfort (next)
 
@@ -113,10 +112,6 @@ Small fixes left from the review of part 1a:
 
 - [x] Leaving a chat while Send is in flight and coming back keeps the sent
       text in the composer: the draft is cleared only by the composer that sent it
-- [ ] (goes away with Open in Rex in stage 4) A Send made while Open in Rex is starting can start a second process on
-      the same chat: only the Open in Rex button is disabled meanwhile
-- [ ] (goes away with Open in Rex in stage 4) Open in Rex on a failed chat whose process is dead asks "Stop here and
-      open in Rex", as if it were running (`running` counts every `failed`)
 - [x] Ending a process a second time returns once `claude` exits, before the
       groups of its commands are killed
 - [x] Quit from the Dock's menu asks too (`applicationShouldTerminate:`), and so
@@ -301,9 +296,9 @@ The stage ships in two parts.
       task has seen is not shown; a squash merge is not recognized
 - [x] Refresh fetches `origin`, only by a click
 
-### Part 4b: no Rex (next)
+### Part 4b: no Rex (done)
 
-- [ ] Remove the Rex launch code, "Open in Rex" and the Rex requirement from the
+- [x] Remove the Rex launch code, "Open in Rex" and the Rex requirement from the
       README
 
 ### Decisions

@@ -13,8 +13,7 @@ use super::modes::{ModeStore, SavedMode};
 use super::notify::{self, OpenChat};
 use crate::analysis;
 use crate::commands::{
-    AppState, CmdError, Shared, blocking, checked_plan, refresh_index, repo_from_path,
-    safe_component,
+    AppState, CmdError, Shared, blocking, checked_plan, repo_from_path, safe_component,
 };
 use crate::config::{self, lock};
 use crate::jira::Issue;
@@ -238,7 +237,7 @@ impl Chats {
 fn check_elsewhere(open: &HashMap<String, Elsewhere>, id: &str) -> Result<(), CmdError> {
     let place = match open.get(id) {
         None => return Ok(()),
-        Some(Elsewhere::Rex) => "in Rex",
+        Some(Elsewhere::Terminal) => "in a terminal",
         Some(Elsewhere::Other) => "elsewhere",
     };
     Err(CmdError::new(
@@ -470,40 +469,6 @@ pub async fn chat_action_output(
     blocking(move || Ok(m.output(&id, &action_id)?)).await
 }
 
-/// Moves a chat to a Rex window. `anyway`: the user agreed to stop it here,
-/// or to have it open twice.
-#[tauri::command]
-pub async fn open_chat_in_rex(
-    app: AppHandle,
-    state: Shared<'_>,
-    chats: SharedChats<'_>,
-    id: String,
-    issue: Issue,
-    anyway: bool,
-) -> Result<(), CmdError> {
-    let (st, m) = (state.inner().clone(), chats.manager.clone());
-    blocking(move || {
-        safe_component(&issue.key)?;
-        refresh_index(&app, &st);
-        if m.is_running(&id) && !anyway {
-            return Err(CmdError::new("running", "This chat is running in jirmux"));
-        }
-        check_start(&m, &id, anyway)?;
-        let cwd = m.release(&id)?;
-        if !cwd.is_dir() {
-            return Err(CmdError::new(
-                "folder",
-                "The chat's folder has been deleted",
-            ));
-        }
-        let env = lock(&st.config).agent_env.clone();
-        let extra = context_of(&st, &issue, &cwd).args();
-        let cmd = launch::resume_command(&cwd, &id, &env, &extra);
-        Ok(launch::launch(&issue.key, &cmd)?)
-    })
-    .await
-}
-
 #[tauri::command]
 pub async fn create_worktree(
     key: String,
@@ -564,13 +529,13 @@ mod tests {
     #[test]
     fn names_where_a_chat_is_open() {
         let open = HashMap::from([
-            ("a".to_string(), Elsewhere::Rex),
+            ("a".to_string(), Elsewhere::Terminal),
             ("b".to_string(), Elsewhere::Other),
         ]);
         let e = check_elsewhere(&open, "a").unwrap_err();
         assert_eq!(
             (e.code.as_str(), e.message.as_str()),
-            ("open_elsewhere", "This chat is open in Rex")
+            ("open_elsewhere", "This chat is open in a terminal")
         );
         let e = check_elsewhere(&open, "b").unwrap_err();
         assert_eq!(e.message, "This chat is open elsewhere");

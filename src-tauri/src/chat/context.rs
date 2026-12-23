@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 const WHY_MAX_CHARS: usize = 200;
 
-/// What a chat is started with, in jirmux and in Rex alike.
+/// What a chat is started with.
 #[derive(Clone, Debug, Default)]
 pub struct ChatContext {
     /// See `context_note`.

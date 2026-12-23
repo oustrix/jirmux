@@ -110,7 +110,6 @@ pub fn run() {
             chat::commands::stop_chat,
             chat::commands::dismiss_chat_error,
             chat::commands::chat_action_output,
-            chat::commands::open_chat_in_rex,
             chat::commands::create_worktree,
             chat::commands::active_chats,
             chat::commands::take_open_chat,

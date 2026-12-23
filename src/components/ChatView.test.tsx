@@ -649,6 +649,14 @@ describe("composer", () => {
     expect(screen.getByText("after this turn")).toBeTruthy();
   });
 
+  it('a read-only chat shows "Read only" and no mode select', async () => {
+    await open([], { meta: meta({ mode: "manual", read_only: true }) });
+    expect(screen.getByText("Read only")).toBeTruthy();
+    expect(screen.queryByRole("combobox", { name: "Mode" })).toBeNull();
+    // It is written to as any other.
+    expect(box().disabled).toBe(false);
+  });
+
   it("is off when the folder is gone", async () => {
     await open([user("u", "old")], { writable: false });
     expect(box().disabled).toBe(true);

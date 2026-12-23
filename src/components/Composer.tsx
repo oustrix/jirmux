@@ -170,17 +170,21 @@ export default function Composer({
           }}
         />
         <div className="composer-bar">
-          <select
-            aria-label="Mode"
-            value={meta.pending_mode ?? meta.mode}
-            onChange={(e) => onMode(e.target.value)}
-          >
-            {MODES.map(([id, label]) => (
-              <option key={id} value={id}>
-                {label}
-              </option>
-            ))}
-          </select>
+          {meta.read_only ? (
+            <span className="muted">Read only</span>
+          ) : (
+            <select
+              aria-label="Mode"
+              value={meta.pending_mode ?? meta.mode}
+              onChange={(e) => onMode(e.target.value)}
+            >
+              {MODES.map(([id, label]) => (
+                <option key={id} value={id}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          )}
           <ModelMenu
             current={meta.model}
             info={info}

@@ -3,13 +3,16 @@
 //! here, so it goes on when its page is closed.
 
 use super::account::{self, Limits};
+use super::agent::{AgentChat, AgentLaunch};
 use super::context::ChatContext;
 use super::feed::{self, ActionOutput, Feed, Item, Request, str_of};
 use super::model::{ContextUse, ModelChoice, ModelState, SavedModel};
 use super::modes::SavedMode;
 use super::process::{self, ChatProcess, ChatSpec};
+use crate::analysis::agent::usage;
 use crate::config::lock;
 use crate::jira::Issue;
+use crate::pipeline::agents::Access;
 use crate::proc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,6 +38,8 @@ const SCHEDULING: [&str; 2] = [CRON, "ScheduleWakeup"];
 const CRON: &str = "CronCreate";
 
 pub const DEFAULT_MODE: &str = "auto";
+/// What a chat that only reads shows: its process runs in `dontAsk`.
+const READ_MODE: &str = "manual";
 const PLAN: &str = "plan";
 
 /// From the least urgent to the most.
@@ -60,7 +65,7 @@ pub enum Ask {
 }
 
 /// `code`: `not_found`, `auth`, `limit`, `died`, `folder`, `busy`, `empty`,
-/// `new_chat`, `gone`, `taken` or `error`.
+/// `new_chat`, `gone`, `taken`, `fixed_mode` or `error`.
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
 pub struct ChatError {
@@ -101,6 +106,8 @@ pub struct ChatMeta {
     pub unseen: bool,
     /// `auto`, `manual`, `acceptEdits` or `plan`.
     pub mode: String,
+    /// An agent's chat that may change nothing: its mode is fixed.
+    pub read_only: bool,
     /// Chosen during a turn, applied when it ends.
     pub pending_mode: Option<String>,
     /// What answers now, or will after this turn.
@@ -198,6 +205,21 @@ pub struct Launch {
     pub bin: PathBuf,
     pub env: BTreeMap<String, String>,
     pub context: ChatContext,
+    /// With an agent's chat only.
+    pub agent: Option<AgentLaunch>,
+}
+
+/// How a turn of an agent's chat ended. Turns that waiting messages join
+/// together count as one.
+#[derive(Clone, Debug)]
+pub struct TurnEnd {
+    pub chat: String,
+    /// The last answer.
+    pub text: String,
+    pub error: Option<ChatError>,
+    /// The user stopped it, or jirmux quits.
+    pub stopped: bool,
+    pub tokens: u64,
 }
 
 /// The rest of the app, as the chats see it.
@@ -206,7 +228,21 @@ pub trait Host: Send + Sync + 'static {
     /// The transcript, if it exists.
     fn transcript(&self, id: &str, cwd: &Path) -> Option<PathBuf>;
     fn task_dir(&self, key: &str) -> PathBuf;
-    fn launch(&self, issue: &Issue, cwd: &Path) -> Result<Launch, ChatError>;
+    /// `agent`: whose chat it is; `Launch.agent` is made from it.
+    fn launch(
+        &self,
+        agent: Option<&AgentChat>,
+        issue: &Issue,
+        cwd: &Path,
+    ) -> Result<Launch, ChatError>;
+    /// The agent the chat belongs to. An error when that cannot be told: the
+    /// chat may not pass for the user's own then.
+    fn agent(&self, id: &str) -> Result<Option<AgentChat>, ChatError>;
+    fn save_agent(&self, id: &str, chat: &AgentChat) -> Result<(), ChatError>;
+    /// A turn of an agent's chat started; exactly one `turn_ended` follows.
+    /// Both are called with the chat locked: they must not wait.
+    fn turn_started(&self, chat: &str);
+    fn turn_ended(&self, end: TurnEnd);
     fn saved_mode(&self, id: &str) -> Option<SavedMode>;
     fn save_mode(&self, id: &str, mode: &SavedMode);
     fn saved_model(&self, id: &str) -> Option<SavedModel>;
@@ -270,6 +306,12 @@ struct Chat {
     id: String,
     key: String,
     cwd: PathBuf,
+    /// Never changes once the chat is in the manager.
+    agent: Option<AgentChat>,
+    /// The host was told of a turn's start and not of its end yet.
+    told_start: bool,
+    /// How that turn ended, until the host is told.
+    ended: Option<TurnEnd>,
     /// Known once a message is sent from here.
     issue: Option<Issue>,
     feed: Feed,
@@ -345,6 +387,9 @@ impl Chat {
             id: id.into(),
             key: key.into(),
             cwd,
+            agent: None,
+            told_start: false,
+            ended: None,
             issue: None,
             feed: Feed::new(task_dir),
             read: None,
@@ -377,6 +422,21 @@ impl Chat {
             told: false,
             deleted: false,
         }
+    }
+
+    /// Makes it a chat of `agent`.
+    fn assign(&mut self, agent: AgentChat) {
+        if agent.access == Access::Read {
+            self.mode = READ_MODE.into();
+            self.before_plan = READ_MODE.into();
+        }
+        self.agent = Some(agent);
+    }
+
+    /// What the agent may do is fixed for the chat's whole life.
+    fn read_only(&self) -> bool {
+        let agent = self.agent.as_ref();
+        agent.is_some_and(|a| a.access == Access::Read)
     }
 
     fn state(&self) -> ChatState {
@@ -422,6 +482,7 @@ impl Chat {
             asks: self.pending.first().map(|p| p.asks),
             unseen: self.unseen.is_some(),
             mode: self.mode.clone(),
+            read_only: self.read_only(),
             pending_mode: self.pending_mode.clone(),
             model: self.model.shown(&self.feed.reply),
             model_pending: self.model.is_pending(),
@@ -538,6 +599,9 @@ impl Chat {
     }
 
     fn enter_mode(&mut self, mode: &str) {
+        if self.read_only() {
+            return;
+        }
         if mode == PLAN && self.mode != PLAN {
             self.before_plan = self.mode.clone();
         }
@@ -648,10 +712,28 @@ impl Chat {
     }
 
     fn end_turn(&mut self, phase: Phase) {
+        self.end_turn_with(phase, "", 0);
+    }
+
+    /// `text` and `tokens` are of the turn that ends.
+    fn end_turn_with(&mut self, phase: Phase, text: &str, tokens: u64) {
+        if self.agent.is_some() && self.phase == Phase::Turn {
+            let before = self.ended.take().map_or(0, |e| e.tokens);
+            self.ended = Some(TurnEnd {
+                chat: self.id.clone(),
+                text: text.into(),
+                error: self.error.clone().filter(|_| phase == Phase::Failed),
+                // `Idle`: cut off by a stop or a quit.
+                stopped: self.stopping || phase == Phase::Idle,
+                tokens: before + tokens,
+            });
+        }
         self.phase = phase;
         let how = self.how_ended();
         if how.is_some() {
-            self.unseen = how.filter(|_| !self.stopping && !self.goes_on());
+            // The pipeline tells about its agents' turns itself.
+            let news = !self.stopping && !self.goes_on() && self.agent.is_none();
+            self.unseen = how.filter(|_| news);
             self.told = false;
         }
         self.stopping = false;
@@ -722,7 +804,19 @@ impl Manager {
             .ok_or_else(|| ChatError::new("gone", "Chat not found"))?;
         let dir = self.host.task_dir(&known.key);
         let mut chat = Chat::new(id, &known.key, known.cwd, &dir);
-        if let Some(saved) = self.host.saved_mode(id) {
+        let agent = self.host.agent(id)?;
+        let saved_mode = self.host.saved_mode(id);
+        if agent.is_none() && saved_mode.as_ref().is_some_and(|s| s.agent) {
+            return Err(ChatError::new(
+                "error",
+                "This is an agent's chat, but the record of what the agent may do is lost: \
+                 start a new one",
+            ));
+        }
+        if let Some(agent) = agent {
+            chat.assign(agent);
+        }
+        if let Some(saved) = saved_mode.filter(|_| !chat.read_only()) {
             chat.mode = saved.mode.clone();
             chat.before_plan = saved.before_plan.clone();
             chat.mode_since = saved.since;
@@ -744,6 +838,7 @@ impl Manager {
         self.save_mode(c);
         self.save_model(c);
         self.tell_news(c);
+        self.tell_turn(c);
         c.active = Instant::now();
         c.seq += 1;
         let items = items
@@ -759,6 +854,30 @@ impl Manager {
             meta: c.meta(),
             items,
         });
+    }
+
+    /// Tells the host about an agent's turn, once per start and end. Has to be
+    /// called after everything that may start or end one, or give back the
+    /// message its end waits for.
+    fn tell_turn(&self, c: &mut Chat) {
+        if c.agent.is_none() {
+            return;
+        }
+        if c.phase == Phase::Turn {
+            if !c.told_start {
+                c.told_start = true;
+                self.host.turn_started(&c.id);
+            }
+            return;
+        }
+        // After a success a waiting message goes on with the same work.
+        let goes_on = c.goes_on();
+        let over = |e: &mut TurnEnd| e.error.is_some() || e.stopped || !goes_on;
+        if let Some(end) = c.ended.take_if(over)
+            && std::mem::take(&mut c.told_start)
+        {
+            self.host.turn_ended(end);
+        }
     }
 
     /// Tells the user what is new, unless they are looking at the chat.
@@ -800,7 +919,10 @@ impl Manager {
             id: c.id.clone(),
             state: c.news().or(working)?,
             asks: c.pending.first().map(|p| p.asks),
-            title: self.host.title(&c.id, &c.key).or_else(|| c.first_message()),
+            title: match &c.agent {
+                Some(a) => Some(a.title.clone()),
+                None => self.host.title(&c.id, &c.key).or_else(|| c.first_message()),
+            },
             issue: c.issue.clone()?,
         })
     }
@@ -832,6 +954,7 @@ impl Manager {
             mode,
             before_plan,
             since: c.mode_since,
+            agent: c.agent.is_some(),
         };
         if c.saved.as_ref() != Some(&saved) {
             self.host.save_mode(&c.id, &saved);
@@ -928,6 +1051,9 @@ impl Manager {
 
     /// Takes over the mode the chat was given elsewhere.
     fn adopt_mode(&self, c: &mut Chat) {
+        if c.read_only() {
+            return;
+        }
         let modes = &c.feed.modes;
         let Some((mode, at)) = &modes.last else {
             return;
@@ -994,8 +1120,10 @@ impl Manager {
         let draft = chats.values().find_map(|c| {
             let c = lock(c);
             // A chat whose feed was let go looks empty, but has a transcript.
-            let draft =
-                c.key == key && c.is_draft() && self.host.transcript(&c.id, &c.cwd).is_none();
+            let draft = c.key == key
+                && c.agent.is_none()
+                && c.is_draft()
+                && self.host.transcript(&c.id, &c.cwd).is_none();
             draft.then(|| c.id.clone())
         });
         if let Some(id) = draft {
@@ -1008,9 +1136,46 @@ impl Manager {
         id
     }
 
+    /// A new chat of an agent, with what it is started with for its whole life.
+    /// Fails when that cannot be kept: after a restart the chat would pass for
+    /// the user's own.
+    pub fn create_agent(&self, chat: AgentChat, model: ModelChoice) -> Result<String, ChatError> {
+        if !model.is_valid() {
+            return Err(ChatError::new("error", "Unknown model or effort"));
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        self.host.save_agent(&id, &chat)?;
+        let dir = self.host.task_dir(&chat.key);
+        let mut c = Chat::new(&id, &chat.key, dir.clone(), &dir);
+        c.assign(chat);
+        c.model = ModelState::load(SavedModel {
+            choice: model,
+            ..Default::default()
+        });
+        self.save_mode(&mut c);
+        self.save_model(&mut c);
+        lock(&self.chats).insert(id.clone(), Arc::new(Mutex::new(c)));
+        Ok(id)
+    }
+
+    /// For how long nothing has come from a turn that waits for nobody: no
+    /// open request, no commands or agents in the background.
+    pub fn quiet_for(&self, id: &str) -> Option<Duration> {
+        let chat = lock(&self.chats).get(id).cloned()?;
+        let c = lock(&chat);
+        let silent = c.phase == Phase::Turn && c.pending.is_empty() && !c.background;
+        silent.then(|| c.active.elapsed())
+    }
+
     /// Chats of a task: new ones the index does not have yet, then `indexed`.
     pub fn list(&self, key: &str, indexed: Vec<ChatSummary>) -> Vec<ChatSummary> {
         let mut indexed = indexed;
+        for s in &mut indexed {
+            // One that cannot be told keeps the index's title.
+            if let Ok(Some(agent)) = self.host.agent(&s.id) {
+                s.title = Some(agent.title);
+            }
+        }
         let mut out = Vec::new();
         for chat in self.all() {
             let c = lock(&chat);
@@ -1021,7 +1186,10 @@ impl Manager {
                 let sent = sent.filter(|i| matches!(i, Item::User { .. })).count();
                 out.push(ChatSummary {
                     id: c.id.clone(),
-                    title: c.first_message(),
+                    title: match &c.agent {
+                        Some(a) => Some(a.title.clone()),
+                        None => c.first_message(),
+                    },
                     last_activity: None,
                     user_messages: sent as u32,
                     state: c.state(),
@@ -1200,7 +1368,7 @@ impl Manager {
             std::fs::create_dir_all(&c.cwd)
                 .map_err(|e| ChatError::new("folder", format!("{}: {e}", c.cwd.display())))?;
         }
-        let launch = self.host.launch(&issue, &c.cwd)?;
+        let launch = self.host.launch(c.agent.as_ref(), &issue, &c.cwd)?;
         let spec = ChatSpec {
             bin: launch.bin,
             cwd: c.cwd.clone(),
@@ -1210,7 +1378,7 @@ impl Manager {
             mode: c.mode.clone(),
             model: c.model.choice().clone(),
             context: launch.context,
-            agent: None,
+            agent: launch.agent,
         };
         let cron = spec.resume && uses(&self.transcript_text(c), CRON);
         c.generation += 1;
@@ -1260,6 +1428,10 @@ impl Manager {
         let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
         let before = c.meta();
         let mut items = Vec::new();
+        if c.phase == Phase::Turn {
+            // For `quiet_for`: also what changes nothing on screen.
+            c.active = Instant::now();
+        }
         c.note_ties(v);
         match kind {
             "control_request" => items.extend(self.on_request(c, v)),
@@ -1276,7 +1448,9 @@ impl Manager {
                 if text("subtype") == Some("error")
                     && let Some(old) = text("request_id").and_then(|i| i.strip_prefix("mode:"))
                 {
-                    c.mode = old.split(':').next().unwrap_or(DEFAULT_MODE).into();
+                    if !c.read_only() {
+                        c.mode = old.split(':').next().unwrap_or(DEFAULT_MODE).into();
+                    }
                     let why = text("error").unwrap_or("The mode was refused");
                     c.error = Some(ChatError::new("error", why));
                 } else if let Some(id) = text("request_id") {
@@ -1351,6 +1525,7 @@ impl Manager {
         if !items.is_empty() || c.meta() != before {
             self.push(c, items);
         }
+        self.tell_turn(c);
     }
 
     fn on_request(&self, c: &mut Chat, v: &Value) -> Option<Item> {
@@ -1365,7 +1540,9 @@ impl Manager {
             return None;
         }
         let input = r.get("input").cloned().unwrap_or(Value::Null);
-        let rules = process::chat_rules(r.get("permission_suggestions"));
+        // Nothing may widen what a chat that only reads may do.
+        let suggested = r.get("permission_suggestions").filter(|_| !c.read_only());
+        let rules = process::chat_rules(suggested);
         let item = c.feed.open_request(
             text("tool_use_id").unwrap_or(&request_id),
             text("tool_name").unwrap_or("a tool"),
@@ -1407,12 +1584,15 @@ impl Manager {
         // One it never said it read may still be lost, as when it could not
         // resume the chat.
         c.last.take_if(|l| l.read);
+        let text = |k: &str| v.get(k).and_then(Value::as_str);
+        let answer = text("result").unwrap_or_default();
+        let (read, written) = v.get("usage").map_or((0, 0), usage);
+        let tokens = read + written;
         if !failed {
             c.stale = false;
-            c.end_turn(Phase::Finished);
+            c.end_turn_with(Phase::Finished, answer, tokens);
             return closed;
         }
-        let text = |k: &str| v.get(k).and_then(Value::as_str);
         let mut e = ChatError::new(
             "error",
             text("result")
@@ -1428,13 +1608,13 @@ impl Manager {
             e.resets_at = resets_at;
         }
         c.error = Some(e);
-        c.end_turn(Phase::Failed);
+        c.end_turn_with(Phase::Failed, answer, tokens);
         closed
     }
 
     fn on_exit(&self, c: &mut Chat, stderr: Option<String>) {
         // The next turn was to bring the news; now it will not come.
-        let untold = c.how_ended().filter(|_| c.goes_on());
+        let untold = c.how_ended().filter(|_| c.goes_on() && c.agent.is_none());
         let items = self.end_process(c);
         if c.phase == Phase::Turn && !c.stopping {
             let why = stderr.unwrap_or_else(|| "claude exited".into());
@@ -1495,6 +1675,9 @@ impl Manager {
                 input["answers"] = answers;
                 (process::allow(&request_id, &input, None), text)
             }
+            (Request::Plan { .. }, Answer::Approve) if c.read_only() => {
+                (process::allow(&request_id, &input, None), "Approved".into())
+            }
             (Request::Plan { .. }, Answer::Approve) => {
                 let back = c.before_plan.clone();
                 let rule = json!([{"type": "setMode", "mode": back, "destination": "session"}]);
@@ -1544,6 +1727,12 @@ impl Manager {
         }
         let chat = self.get(id)?;
         let mut c = lock(&chat);
+        if c.read_only() {
+            return Err(ChatError::new(
+                "fixed_mode",
+                "This agent only reads: the mode of its chat cannot be changed",
+            ));
+        }
         if c.phase == Phase::Turn {
             c.pending_mode = (c.mode != mode).then(|| mode.to_string());
         } else {
@@ -1659,6 +1848,7 @@ impl Manager {
         if c.unseen.take().is_some() {
             self.push(&mut c, closed);
         }
+        self.tell_turn(&mut c);
         // Gone from the map only once nothing of it runs: `shutdown` waits
         // for what the map holds.
         wait(ending);
@@ -1740,7 +1930,9 @@ impl Manager {
             .filter_map(|chat| {
                 let mut c = lock(&chat);
                 c.end_turn(Phase::Idle);
-                let ending = c.drop_process().1?;
+                let ending = c.drop_process().1;
+                self.tell_turn(&mut c);
+                let ending = ending?;
                 drop(c);
                 Some((chat, ending))
             })
@@ -1756,6 +1948,7 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::agent;
     use crate::chat::model::Window;
     use crate::chat::process::tests::fake_claude;
     use crate::testing::gone;
@@ -1769,6 +1962,11 @@ mod tests {
         models: Mutex<HashMap<String, SavedModel>>,
         limits: Mutex<Vec<Limits>>,
         told: Mutex<Vec<ActiveChat>>,
+        agents: Mutex<HashMap<String, AgentChat>>,
+        /// The records of agents can be neither read nor saved.
+        unreadable: std::sync::atomic::AtomicBool,
+        /// `None`: a turn started.
+        turns: Mutex<Vec<(String, Option<TurnEnd>)>>,
         /// `hide` fails.
         stuck: std::sync::atomic::AtomicBool,
     }
@@ -1783,7 +1981,12 @@ mod tests {
         fn task_dir(&self, key: &str) -> PathBuf {
             self.dir.join("wt").join(key)
         }
-        fn launch(&self, _i: &Issue, _cwd: &Path) -> Result<Launch, ChatError> {
+        fn launch(
+            &self,
+            agent: Option<&AgentChat>,
+            _i: &Issue,
+            _cwd: &Path,
+        ) -> Result<Launch, ChatError> {
             if !self.bin.is_file() {
                 return Err(ChatError::new("not_found", "claude not found"));
             }
@@ -1791,7 +1994,23 @@ mod tests {
                 bin: self.bin.clone(),
                 env: BTreeMap::from([("OUT".into(), self.dir.to_string_lossy().into())]),
                 context: ChatContext::default(),
+                agent: agent.map(|a| agent::launch(a, "{}", "atlassian", &[]).unwrap()),
             })
+        }
+        fn agent(&self, id: &str) -> Result<Option<AgentChat>, ChatError> {
+            self.readable()?;
+            Ok(lock(&self.agents).get(id).cloned())
+        }
+        fn save_agent(&self, id: &str, chat: &AgentChat) -> Result<(), ChatError> {
+            self.readable()?;
+            lock(&self.agents).insert(id.into(), chat.clone());
+            Ok(())
+        }
+        fn turn_started(&self, chat: &str) {
+            lock(&self.turns).push((chat.into(), None));
+        }
+        fn turn_ended(&self, end: TurnEnd) {
+            lock(&self.turns).push((end.chat.clone(), Some(end)));
         }
         fn saved_mode(&self, id: &str) -> Option<SavedMode> {
             lock(&self.modes).get(id).cloned()
@@ -1823,6 +2042,15 @@ mod tests {
         }
         fn notify(&self, chat: &ActiveChat) {
             lock(&self.told).push(chat.clone());
+        }
+    }
+
+    impl Fake {
+        fn readable(&self) -> Result<(), ChatError> {
+            if self.unreadable.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ChatError::new("error", "unreadable"));
+            }
+            Ok(())
         }
     }
 
@@ -1865,6 +2093,9 @@ ask() { printf '{"type":"control_request","request_id":"%s","request":{"subtype"
             models: Mutex::default(),
             limits: Mutex::default(),
             told: Mutex::default(),
+            agents: Mutex::default(),
+            unreadable: Default::default(),
+            turns: Mutex::default(),
             stuck: Default::default(),
         });
         let m = Arc::new(Manager::with_stop_timeout(host.clone(), stop_timeout));
@@ -3852,5 +4083,442 @@ echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'; echo x
         f.until(ChatState::Finished);
         f.stop_idle(&id);
         assert!(f.m.is_running(&id));
+    }
+
+    fn agent_chat(access: Access) -> AgentChat {
+        AgentChat {
+            key: "K-1".into(),
+            step: "design".into(),
+            title: "Architect".into(),
+            access,
+            note: "Propose.".into(),
+            mcp: Vec::new(),
+        }
+    }
+
+    impl Fx {
+        fn agent(&self, access: Access) -> String {
+            self.m
+                .create_agent(agent_chat(access), ModelChoice::default())
+                .unwrap()
+        }
+        /// What the host was told of turns, one word or line for each.
+        fn turns(&self) -> Vec<String> {
+            let turns = lock(&self.host.turns);
+            let line = |end: &Option<TurnEnd>| match end {
+                None => "start".into(),
+                Some(e) if e.stopped => {
+                    assert_eq!(e.error, None);
+                    "stopped".into()
+                }
+                Some(e) => match &e.error {
+                    Some(error) => error.code.clone(),
+                    None => format!("ok {} {}", e.text, e.tokens),
+                },
+            };
+            turns.iter().map(|(_, end)| line(end)).collect()
+        }
+        fn until_turns(&self, n: usize) -> Vec<String> {
+            self.eventually("turns", || self.turns().len() >= n);
+            self.turns()
+        }
+        fn set_unreadable(&self, on: bool) {
+            let flag = &self.host.unreadable;
+            flag.store(on, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Every message is answered with `done` and 7 tokens.
+    const DONE: &str = r#"done_() { echo '{"type":"result","subtype":"success","is_error":false,"result":"done","usage":{"input_tokens":3,"output_tokens":4}}'; }
+while read -r l; do case "$l" in *'"type":"user"'*) rec "$l"; started "$l"; done_;; esac; done"#;
+
+    #[test]
+    fn an_agents_turn_is_reported_with_its_text() {
+        let f = fx(DONE);
+        let id = f.agent(Access::Edit);
+        assert_eq!(f.turns(), [""; 0]);
+        f.send(&id, "go").unwrap();
+        assert!(!f.until(ChatState::Finished).meta.unseen);
+        assert_eq!(f.until_turns(2), ["start", "ok done 7"]);
+        assert!(lock(&f.host.turns).iter().all(|(chat, _)| *chat == id));
+        assert!(told(&f).is_empty());
+        f.send(&id, "again").unwrap();
+        assert_eq!(f.until_turns(4)[2..], ["start", "ok done 7"]);
+        // The process at rest ends without a word.
+        f.until(ChatState::Finished);
+        f.stop_idle(&id);
+        f.m.shutdown(Duration::ZERO);
+        assert_eq!(f.turns().len(), 4);
+    }
+
+    #[test]
+    fn an_agents_request_is_news() {
+        let f = fx(r#"read -r l; ask r1 Bash t1 '{"command":"x"}'; read -r l"#);
+        let id = f.agent(Access::Edit);
+        f.send(&id, "go").unwrap();
+        f.until(ChatState::NeedsYou);
+        assert_eq!(told(&f), [(ChatState::NeedsYou, Some(Ask::Permission))]);
+        let title = lock(&f.host.told)[0].title.clone();
+        assert_eq!(title.as_deref(), Some("Architect"));
+        assert_eq!(f.m.active()[0].title.as_deref(), Some("Architect"));
+    }
+
+    #[test]
+    fn a_waiting_message_delays_the_end() {
+        let f = fx(QUEUE);
+        let id = f.agent(Access::Edit);
+        f.send(&id, "one").unwrap();
+        f.send(&id, "end").unwrap();
+        f.eventually("both ended", || {
+            let s = f.snap(&id);
+            s.meta.queue.is_empty() && s.meta.state == ChatState::Finished
+        });
+        assert_eq!(f.turns(), ["start", "ok  0"]);
+        assert!(told(&f).is_empty());
+    }
+
+    #[test]
+    fn an_end_does_not_wait_for_a_message_that_never_comes() {
+        // The first result says `done`; `two` is still in the queue then.
+        let first = r#"read -r l; rec "$l"; started "$l"; read -r l
+echo '{"type":"result","subtype":"success","is_error":false,"result":"done","usage":{"input_tokens":3,"output_tokens":4}}'"#;
+        let waits = |rest: &str| {
+            let f = fx(&format!("{first}\n{rest}"));
+            let id = f.agent(Access::Edit);
+            f.send(&id, "one").unwrap();
+            f.send(&id, "two").unwrap();
+            (f, id)
+        };
+        // The process dies.
+        let (f, id) = waits("exit 1");
+        assert_eq!(f.until_turns(2), ["start", "ok done 7"]);
+        assert_eq!(f.queue(&id), [held("two")]);
+        assert!(told(&f).is_empty());
+
+        // The message is dropped.
+        let (f, id) = waits(
+            r#"while [ ! -f "$OUT/go" ]; do sleep 0.02; done
+u=${l#*\"uuid\":\"}; echo '{"type":"command_lifecycle","state":"cancelled","command_uuid":"'${u%%\"*}'"}'; read -r l"#,
+        );
+        f.until(ChatState::Finished);
+        assert_eq!(f.turns(), ["start"]);
+        std::fs::write(f.host.dir.join("go"), "").unwrap();
+        assert_eq!(f.until_turns(2), ["start", "ok done 7"]);
+        assert_eq!(f.queue(&id), [held("two")]);
+
+        // The chat is deleted, or jirmux quits.
+        let (f, id) = waits("read -r l");
+        f.until(ChatState::Finished);
+        f.m.delete(&id).unwrap();
+        assert_eq!(f.turns(), ["start", "ok done 7"]);
+        let (f, _) = waits("read -r l");
+        f.until(ChatState::Finished);
+        f.m.shutdown(Duration::ZERO);
+        assert_eq!(f.turns(), ["start", "ok done 7"]);
+    }
+
+    #[test]
+    fn a_dead_process_and_a_stop_are_told_apart() {
+        let f = fx(r#"read -r l; started "$l"; exit 3"#);
+        let id = f.agent(Access::Edit);
+        f.send(&id, "go").unwrap();
+        assert_eq!(f.until_turns(2), ["start", "died"]);
+        assert!(f.snap(&id).meta.error.is_some());
+        assert!(told(&f).is_empty());
+
+        // Claude Code ends the turn itself, or is killed.
+        for body in [
+            r#"read -r l; started "$l"; read -r l; stopped; read -r l"#,
+            r#"read -r l; started "$l"; sleep 30"#,
+        ] {
+            let f = fx_with(body, Duration::from_millis(100));
+            let id = f.agent(Access::Edit);
+            f.send(&id, "go").unwrap();
+            f.m.stop(&id).unwrap();
+            assert_eq!(f.until_turns(2), ["start", "stopped"]);
+            f.m.shutdown(Duration::ZERO);
+            assert_eq!(f.turns().len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_quit_ends_an_agents_turn() {
+        let f = fx(r#"read -r l; started "$l"; sleep 30"#);
+        let id = f.agent(Access::Read);
+        f.send(&id, "go").unwrap();
+        f.m.shutdown(Duration::ZERO);
+        assert_eq!(f.turns(), ["start", "stopped"]);
+        // The callbacks of the process that was replaced are not heard.
+        f.eventually("gone", || !f.m.is_running(&id));
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(f.turns().len(), 2);
+    }
+
+    #[test]
+    fn a_turn_that_starts_while_jirmux_quits_is_stopped_too() {
+        let f = fx(&format!(
+            r#"{}
+read -r l; uuid_of "$l" uuid; life $u started; read -r l; uuid_of "$l" uuid
+read -r l; ok; life $u started; sleep 30"#,
+            queue_lib()
+        ));
+        let id = f.agent(Access::Edit);
+        f.send(&id, "one").unwrap();
+        f.send(&id, "two").unwrap();
+        f.m.shutdown(Duration::from_secs(1));
+        assert_eq!(f.turns(), ["start", "stopped", "start", "stopped"]);
+    }
+
+    #[test]
+    fn a_turn_that_changes_nothing_on_screen_is_reported() {
+        // The request of a background agent stays open between the turns.
+        let f = fx(r#"read -r l; started "$l"
+echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"t1","agent_id":"a","input":{"command":"x"}}}'
+ok; echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1"}}}'; read -r l"#);
+        let id = f.agent(Access::Edit);
+        f.send(&id, "go").unwrap();
+        assert_eq!(f.until_turns(3), ["start", "ok  0", "start"]);
+    }
+
+    #[test]
+    fn a_failed_turn_is_reported_before_a_waiting_message() {
+        let f = fx(&format!(
+            r#"{}
+read -r l; uuid_of "$l" uuid; life $u started; read -r l; uuid_of "$l" uuid
+stopped; life $u started; ok; read -r l"#,
+            queue_lib()
+        ));
+        let id = f.agent(Access::Edit);
+        f.send(&id, "one").unwrap();
+        f.send(&id, "two").unwrap();
+        assert_eq!(f.until_turns(4), ["start", "error", "start", "ok  0"]);
+    }
+
+    #[test]
+    fn a_failed_start_is_reported() {
+        let f = fx("");
+        std::fs::remove_file(&f.host.bin).unwrap();
+        let id = f.agent(Access::Edit);
+        f.send(&id, "go").unwrap();
+        assert_eq!(f.turns(), ["start", "not_found"]);
+        f.send(&id, "go").unwrap();
+        assert_eq!(f.turns().len(), 4);
+    }
+
+    #[test]
+    fn an_ordinary_chat_reports_nothing() {
+        let f = fx(DONE);
+        let id = f.chat();
+        f.send(&id, "go").unwrap();
+        assert!(f.until(ChatState::Finished).meta.unseen);
+        f.m.shutdown(Duration::ZERO);
+        assert!(f.turns().is_empty());
+    }
+
+    #[test]
+    fn an_agents_chat_is_not_the_draft() {
+        let f = fx(DONE);
+        let id = f.agent(Access::Read);
+        let draft = f.chat();
+        assert_ne!(id, draft);
+        assert_eq!(f.chat(), draft);
+        let title_in = |m: &Manager, indexed| {
+            let all = m.list("K-1", indexed);
+            all.into_iter().find(|s| s.id == id).unwrap().title
+        };
+        assert_eq!(title_in(&f.m, vec![]).as_deref(), Some("Architect"));
+        // From the index too, also before the chat was opened.
+        let indexed = || {
+            vec![ChatSummary {
+                id: id.clone(),
+                title: Some("go".into()),
+                last_activity: None,
+                user_messages: 1,
+                state: ChatState::NotRunning,
+            }]
+        };
+        assert_eq!(title_in(&f.m, indexed()).as_deref(), Some("Architect"));
+        let again = restart(&f, &id);
+        assert_eq!(title_in(&again, indexed()).as_deref(), Some("Architect"));
+    }
+
+    /// The arguments of the last start.
+    fn last_args(f: &Fx) -> String {
+        f.file("args").lines().last().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_read_only_chat_keeps_its_mode() {
+        let f = fx(
+            r#"while read -r l; do printf '%s\n' "$l" >> "$OUT/in"; case "$l" in *'"type":"user"'*)
+rec "$l"; started "$l"
+echo '{"type":"system","subtype":"status","permissionMode":"auto"}'
+echo '{"type":"control_response","response":{"subtype":"error","request_id":"mode:auto:1","error":"no"}}'
+say m1 hi; ok;; esac; done"#,
+        );
+        let id = f.agent(Access::Read);
+        let fixed = |m: &Manager| {
+            let meta = m.snapshot(&id, 10).unwrap().meta;
+            assert!(meta.read_only);
+            assert_eq!((meta.mode.as_str(), meta.pending_mode), ("manual", None));
+            for mode in ["auto", "manual", "plan"] {
+                assert_eq!(m.set_mode(&id, mode).unwrap_err().code, "fixed_mode");
+            }
+        };
+        fixed(&f.m);
+        f.send(&id, "go").unwrap();
+        f.until(ChatState::Finished);
+        fixed(&f.m);
+        assert!(last_args(&f).contains("--permission-mode dontAsk"));
+        f.stop_idle(&id);
+
+        // Neither the transcript nor a saved mode counts, now or later.
+        append(&f, &id, &mode_line("auto"));
+        fixed(&f.m);
+        lock(&f.host.modes).insert(
+            id.clone(),
+            SavedMode {
+                mode: "auto".into(),
+                before_plan: "auto".into(),
+                since: 0,
+                agent: false,
+            },
+        );
+        let again = restart(&f, &id);
+        fixed(&again);
+        again.send(&id, &issue("K-1"), "more").unwrap();
+        f.lines_of("starts", 2);
+        let args = last_args(&f);
+        assert!(args.contains("--permission-mode dontAsk"), "{args}");
+        assert!(args.contains("--strict-mcp-config"), "{args}");
+        assert!(args.contains(&format!("--resume {id}")), "{args}");
+        assert!(!f.file("in").contains("set_permission_mode"));
+        again.shutdown(Duration::ZERO);
+    }
+
+    #[test]
+    fn an_agent_that_edits_keeps_its_bans() {
+        let f = fx(LOOP_OK);
+        let id = f.agent(Access::Edit);
+        f.m.set_mode(&id, "acceptEdits").unwrap();
+        assert!(!f.snap(&id).meta.read_only);
+        f.send(&id, "go").unwrap();
+        f.until(ChatState::Finished);
+        f.stop_idle(&id);
+        f.send(&id, "more").unwrap();
+        f.until(ChatState::Finished);
+        assert_eq!(f.file("starts").lines().count(), 2);
+        for args in f.file("args").lines() {
+            assert!(args.contains("--permission-mode acceptEdits"), "{args}");
+            assert!(args.contains("Bash(git push*)"), "{args}");
+        }
+    }
+
+    #[test]
+    fn an_answer_does_not_widen_a_read_only_chat() {
+        let f = fx(r#"read -r l; rec "$l"; started "$l"
+ask r1 Bash t1 '{"command":"npm test"}' '[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"npm test"}],"behavior":"allow","destination":"session"}]'
+read -r a; printf '%s\n' "$a" >> "$OUT/answers"
+ask r2 ExitPlanMode t2 '{"plan":"P"}'
+read -r a; printf '%s\n' "$a" >> "$OUT/answers"; ok; read -r l"#);
+        let id = f.agent(Access::Read);
+        f.send(&id, "go").unwrap();
+        f.until(ChatState::NeedsYou);
+        let request = f.open_request(&id);
+        assert!(f.m.answer(&id, &request, Answer::AllowInChat).is_err());
+        f.m.answer(&id, &request, Answer::Allow).unwrap();
+        f.eventually("the plan", || f.snap(&id).meta.asks == Some(Ask::Plan));
+        f.m.answer(&id, &f.open_request(&id), Answer::Approve)
+            .unwrap();
+        f.until(ChatState::Finished);
+        let answers = f.file("answers");
+        assert_eq!(answers.matches("\"allow\"").count(), 2);
+        assert!(!answers.contains("updatedPermissions"), "{answers}");
+        assert_eq!(f.snap(&id).meta.mode, "manual");
+    }
+
+    #[test]
+    fn an_agents_chat_never_becomes_an_ordinary_one() {
+        for access in [Access::Read, Access::Edit] {
+            let f = fx(LOOP_OK);
+            let id = f.agent(access);
+            f.send(&id, "go").unwrap();
+            f.until(ChatState::Finished);
+            f.m.shutdown(Duration::ZERO);
+
+            // The records cannot be read: once they can, the chat is back.
+            f.set_unreadable(true);
+            let again = restart(&f, &id);
+            assert!(again.snapshot(&id, 10).is_err());
+            assert!(again.send(&id, &issue("K-1"), "x").is_err());
+            // The user's new chats go on.
+            let own = again.create("K-1");
+            again.send(&own, &issue("K-1"), "x").unwrap();
+            f.lines_of("starts", 2);
+            f.set_unreadable(false);
+            assert!(again.snapshot(&id, 10).is_ok());
+
+            // This one is lost.
+            lock(&f.host.agents).clear();
+            let again = restart(&f, &id);
+            let e = again.send(&id, &issue("K-1"), "x").unwrap_err();
+            assert!(e.message.contains("agent"), "{e:?}");
+            assert_eq!(f.file("starts").lines().count(), 2);
+        }
+    }
+
+    #[test]
+    fn an_agent_that_cannot_be_saved_gets_no_chat() {
+        let f = fx(LOOP_OK);
+        f.set_unreadable(true);
+        let made =
+            f.m.create_agent(agent_chat(Access::Read), ModelChoice::default());
+        assert!(made.is_err());
+        assert!(f.m.list("K-1", vec![]).is_empty());
+    }
+
+    #[test]
+    fn an_agents_model_is_used_from_the_start() {
+        let f = fx(LOOP_OK);
+        let make = |model| f.m.create_agent(agent_chat(Access::Read), model);
+        assert!(make(pick("--x", "high")).is_err());
+        let id = make(pick("opus", "high")).unwrap();
+        assert_eq!(f.snap(&id).meta.model, pick("opus", "high"));
+        assert_eq!(
+            f.host.saved_model(&id).unwrap().choice.model.unwrap(),
+            "opus"
+        );
+        f.send(&id, "go").unwrap();
+        f.until(ChatState::Finished);
+        assert!(last_args(&f).contains("--model opus --effort high"));
+        f.stop_idle(&id);
+        f.m.set_model(&id, pick("haiku", "low")).unwrap();
+        f.send(&id, "go").unwrap();
+        f.until(ChatState::Finished);
+        assert!(last_args(&f).contains("--model haiku --effort low"));
+    }
+
+    #[test]
+    fn quiet_for_counts_only_silent_work() {
+        let f = fx(r#"read -r l; started "$l"
+echo '{"type":"system","subtype":"background_tasks_changed","tasks":[{"id":"b"}]}'; read -r l
+echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'; read -r l
+echo '{"type":"nothing_to_show"}'; ask r1 Bash t1 '{"command":"x"}'; read -r l; ok; read -r l"#);
+        let id = f.agent(Access::Edit);
+        assert_eq!(f.m.quiet_for(&id), None);
+        assert_eq!(f.m.quiet_for("unknown"), None);
+        f.send(&id, "go").unwrap();
+        f.eventually("background", || f.m.quiet_for(&id).is_none());
+        f.send(&id, "a").unwrap();
+        f.eventually("silent", || {
+            f.m.quiet_for(&id) > Some(Duration::from_millis(50))
+        });
+        f.send(&id, "b").unwrap();
+        f.until(ChatState::NeedsYou);
+        assert_eq!(f.m.quiet_for(&id), None);
+        f.m.answer(&id, &f.open_request(&id), Answer::Allow)
+            .unwrap();
+        f.until(ChatState::Finished);
+        assert_eq!(f.m.quiet_for(&id), None);
     }
 }

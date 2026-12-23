@@ -24,6 +24,20 @@ impl<V: Serialize + DeserializeOwned + Clone + PartialEq> JsonMap<V> {
         }
     }
 
+    /// Fails when there is a file that cannot be read, and leaves it as it is.
+    /// Without this check such a file counts as an empty map.
+    pub fn check(&self) -> io::Result<()> {
+        let mut all = lock(&self.all);
+        if all.is_none() {
+            *all = Some(match fs::read(&self.path) {
+                Ok(bytes) => serde_json::from_slice(&bytes)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => HashMap::new(),
+                Err(e) => return Err(e),
+            });
+        }
+        Ok(())
+    }
+
     fn with<T>(&self, f: impl FnOnce(&mut HashMap<String, V>) -> T) -> T {
         let mut all = lock(&self.all);
         let all = all.get_or_insert_with(|| {
@@ -75,6 +89,23 @@ impl<V: Serialize + DeserializeOwned + Clone + PartialEq> JsonMap<V> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_checked_map_keeps_a_broken_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map.json");
+        assert!(JsonMap::<u64>::new(path.clone()).check().is_ok());
+        fs::write(&path, "{").unwrap();
+        let map = JsonMap::<u64>::new(path.clone());
+        assert!(map.check().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+        // Mended by hand: read without a restart.
+        fs::write(&path, r#"{"c1":7}"#).unwrap();
+        map.check().unwrap();
+        assert_eq!(map.get("c1"), Some(7));
+        // There, but not a file.
+        assert!(JsonMap::<u64>::new(dir.path().into()).check().is_err());
+    }
 
     #[test]
     fn keeps_values_across_maps() {

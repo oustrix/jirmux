@@ -1,12 +1,13 @@
 //! Tauri commands of the chats, and what the chats need from the app.
 
 use super::account::{self, Account, ClaudeInfo, Limits};
+use super::agent::{self, AgentChat, AgentChats};
 use super::agents::{self, Elsewhere};
 use super::context::{self, ChatContext, ContextInput};
 use super::feed::ActionOutput;
 use super::manager::{
     ActiveChat, Answer, ChatError, ChatSnapshot, ChatState, ChatSummary, ChatUpdate, Host, Known,
-    Launch, Manager,
+    Launch, Manager, TurnEnd,
 };
 use super::model::{ModelChoice, ModelStore, SavedModel};
 use super::modes::{ModeStore, SavedMode};
@@ -18,7 +19,7 @@ use crate::commands::{
 use crate::config::{self, lock};
 use crate::jira::Issue;
 use crate::worktree::{self, WorktreePlan};
-use crate::{launch, menu, sessions};
+use crate::{code_index, launch, menu, sessions};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,6 +51,7 @@ struct AppHost {
     state: Arc<AppState>,
     modes: ModeStore,
     models: ModelStore,
+    agents: AgentChats,
     account: Arc<Account>,
     app: Arc<OnceLock<AppHandle>>,
 }
@@ -86,13 +88,54 @@ fn context_of(st: &AppState, issue: &Issue, cwd: &Path) -> ChatContext {
     ChatContext { note, settings }
 }
 
+/// The checkouts the note of the chat names: those the analysis picked, and the
+/// task's worktrees.
+fn repos_of(st: &AppState, key: &str) -> Vec<PathBuf> {
+    let root = lock(&st.config).repo_root.clone();
+    let picked = st.analysis.store().load(key).map(|s| s.repos);
+    let picked = picked.unwrap_or_default().into_iter();
+    let mut repos: Vec<PathBuf> = root
+        .iter()
+        .flat_map(|root| picked.clone().map(|r| root.join(r.name)))
+        .collect();
+    let added = worktree::task_repos(&st.worktrees.path.join(key));
+    repos.extend(added.into_iter().map(|r| r.path));
+    repos
+}
+
 impl AppHost {
-    fn launch_with(&self, bin: PathBuf, issue: &Issue, cwd: &Path) -> Launch {
+    /// `claude_json` is the text of `~/.claude.json`.
+    fn launch_with(
+        &self,
+        bin: PathBuf,
+        agent: Option<&AgentChat>,
+        claude_json: &str,
+        issue: &Issue,
+        cwd: &Path,
+    ) -> Result<Launch, ChatError> {
         // Apart: a guard in the literal would live until its end, and
         // `context_of` locks the config too.
-        let env = lock(&self.state.config).agent_env.clone();
-        let context = context_of(&self.state, issue, cwd);
-        Launch { bin, env, context }
+        let (env, jira) = {
+            let config = lock(&self.state.config);
+            let jira = config.analysis.jira_mcp_server.clone();
+            (config.agent_env.clone(), jira)
+        };
+        let mut context = context_of(&self.state, issue, cwd);
+        let agent = match agent {
+            None => None,
+            Some(a) => {
+                context.note = format!("{}\n{}", context.note, a.note);
+                let repos = repos_of(&self.state, &a.key);
+                let launch = agent::launch(a, claude_json, &jira, &repos);
+                Some(launch.map_err(|e| ChatError::new("error", e))?)
+            }
+        };
+        Ok(Launch {
+            bin,
+            env,
+            context,
+            agent,
+        })
     }
 }
 
@@ -116,11 +159,36 @@ impl Host for AppHost {
         self.state.worktrees.path.join(key)
     }
 
-    fn launch(&self, issue: &Issue, cwd: &Path) -> Result<Launch, ChatError> {
+    fn launch(
+        &self,
+        agent: Option<&AgentChat>,
+        issue: &Issue,
+        cwd: &Path,
+    ) -> Result<Launch, ChatError> {
         let bin = launch::find_claude()
             .ok_or_else(|| ChatError::new("not_found", analysis::agent::CLAUDE_NOT_FOUND))?;
-        Ok(self.launch_with(bin, issue, cwd))
+        let claude_json = code_index::read_claude_json(&config::home_dir());
+        self.launch_with(bin, agent, &claude_json, issue, cwd)
     }
+
+    fn agent(&self, id: &str) -> Result<Option<AgentChat>, ChatError> {
+        self.agents.get(id).map_err(|e| {
+            let why = "Cannot tell whether this chat is an agent's and what it may do";
+            ChatError::new("error", format!("{why}: ~/.jirmux/agent-chats.json: {e}"))
+        })
+    }
+
+    fn save_agent(&self, id: &str, chat: &AgentChat) -> Result<(), ChatError> {
+        self.agents.put(id, chat).map_err(|e| {
+            let what = "Could not save the agent's chat";
+            ChatError::new("error", format!("{what}: ~/.jirmux/agent-chats.json: {e}"))
+        })
+    }
+
+    // The pipeline is not connected yet.
+    fn turn_started(&self, _chat: &str) {}
+
+    fn turn_ended(&self, _end: TurnEnd) {}
 
     fn saved_mode(&self, id: &str) -> Option<SavedMode> {
         self.modes.get(id)
@@ -182,6 +250,7 @@ impl Chats {
             state,
             modes: ModeStore::new(config::home_dir().join(".jirmux/chat-modes.json")),
             models: ModelStore::new(config::home_dir().join(".jirmux/chat-models.json")),
+            agents: AgentChats::new(config::home_dir().join(".jirmux/agent-chats.json")),
             account: account.clone(),
             app: app.clone(),
         };
@@ -525,6 +594,8 @@ pub fn quit(app: AppHandle, chats: SharedChats<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::store::AnalysisState;
+    use crate::pipeline::agents::{Access, McpServer};
 
     #[test]
     fn names_where_a_chat_is_open() {
@@ -561,28 +632,102 @@ mod tests {
         assert!(p.to_string_lossy().ends_with("-real-dir/id.jsonl"), "{p:?}");
     }
 
+    fn host(dir: &Path) -> AppHost {
+        AppHost {
+            state: Arc::new(AppState::for_tests(dir.join("wt"))),
+            modes: ModeStore::new(dir.join("modes.json")),
+            models: ModelStore::new(dir.join("models.json")),
+            agents: AgentChats::new(dir.join("agent-chats.json")),
+            account: Arc::default(),
+            app: Arc::default(),
+        }
+    }
+
+    fn issue() -> Issue {
+        serde_json::from_value(serde_json::json!({
+            "key": "K-1", "summary": "s", "status": "Open"
+        }))
+        .unwrap()
+    }
+
+    fn architect() -> AgentChat {
+        AgentChat {
+            key: "K-1".into(),
+            step: "design".into(),
+            title: "Architect".into(),
+            access: Access::Read,
+            note: "Propose one solution.".into(),
+            mcp: vec![McpServer::Jira],
+        }
+    }
+
     #[test]
     fn launch_does_not_lock_the_config_twice() {
         let dir = tempfile::tempdir().unwrap();
-        let host = AppHost {
-            state: Arc::new(AppState::for_tests(dir.path().join("wt"))),
-            modes: ModeStore::new(dir.path().join("modes.json")),
-            models: ModelStore::new(dir.path().join("models.json")),
-            account: Arc::default(),
-            app: Arc::default(),
-        };
-        let issue: Issue = serde_json::from_value(serde_json::json!({
-            "key": "K-1", "summary": "s", "status": "Open"
-        }))
-        .unwrap();
+        let host = host(dir.path());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let l = host.launch_with(PathBuf::from("/bin/claude"), &issue, Path::new("/x"));
-            let _ = tx.send(l.bin);
+            let bin = PathBuf::from("/bin/claude");
+            for agent in [None, Some(&architect())] {
+                let l = host.launch_with(bin.clone(), agent, "{}", &issue(), Path::new("/x"));
+                let _ = tx.send(l.unwrap().agent.is_some());
+            }
         });
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            Path::new("/bin/claude")
-        );
+        for is_agents in [false, true] {
+            let got = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(got, is_agents);
+        }
+    }
+
+    #[test]
+    fn an_agent_is_launched_with_its_note_repositories_and_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host(dir.path());
+        {
+            let mut config = lock(&host.state.config);
+            config.repo_root = Some("/root".into());
+            config.analysis.jira_mcp_server = "my-jira".into();
+        }
+        let mut analysis = AnalysisState::new("K-1");
+        analysis.repos = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "api", "branch": "main", "head": "h", "indexed": false
+            }))
+            .unwrap(),
+        ];
+        host.state.analysis.store().save(&analysis).unwrap();
+        let worktree = dir.path().join("wt/K-1/web");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            "gitdir: /root/web/.git/worktrees/web",
+        )
+        .unwrap();
+
+        let claude_json = r#"{"mcpServers":{"my-jira":{"command":"uvx"}}}"#;
+        let bin = PathBuf::from("/bin/claude");
+        let cwd = dir.path().join("wt/K-1");
+        let l = host
+            .launch_with(bin, Some(&architect()), claude_json, &issue(), &cwd)
+            .unwrap();
+        assert!(l.context.note.starts_with("You are working on"));
+        assert!(l.context.note.ends_with("\nPropose one solution."));
+        let agent = l.agent.unwrap();
+        assert!(agent.fixed_mode);
+        let args = agent.args.join(" ");
+        assert!(args.contains("Bash(git -C /root/api log *)"), "{args}");
+        let rule = format!("Bash(git -C {} log *)", worktree.display());
+        assert!(args.contains(&rule), "{args}");
+        assert!(args.contains("mcp__my-jira__jira_get_issue"), "{args}");
+    }
+
+    #[test]
+    fn an_unreadable_record_of_an_agent_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("agent-chats.json"), "{").unwrap();
+        let host = host(dir.path());
+        let e = host.agent("c1").unwrap_err();
+        assert!(e.message.contains("agent-chats.json"), "{e:?}");
+        assert!(host.save_agent("c1", &architect()).is_err());
     }
 }

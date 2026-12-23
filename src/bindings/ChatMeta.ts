@@ -20,6 +20,10 @@ unseen: boolean,
  */
 mode: string, 
 /**
+ * An agent's chat that may change nothing: its mode is fixed.
+ */
+read_only: boolean, 
+/**
  * Chosen during a turn, applied when it ends.
  */
 pending_mode: string | null, 

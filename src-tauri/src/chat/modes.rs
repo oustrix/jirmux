@@ -12,6 +12,10 @@ pub struct SavedMode {
     pub before_plan: String,
     /// Modes the transcript records past this byte are newer.
     pub since: u64,
+    /// The chat is an agent's. Tells a chat whose record in `AgentChats` is
+    /// lost from the user's own.
+    #[serde(default)]
+    pub agent: bool,
 }
 
 /// Best effort: a mode not saved is the transcript's after a restart.

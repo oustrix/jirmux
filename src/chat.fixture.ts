@@ -44,6 +44,7 @@ const meta = (over: Partial<ChatMeta> = {}): ChatMeta => ({
   asks: null,
   unseen: false,
   mode: "auto",
+  read_only: false,
   pending_mode: null,
   model: { model: null, effort: null },
   model_pending: false,

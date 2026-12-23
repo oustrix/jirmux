@@ -3,9 +3,11 @@
 //! chat with a list of bans: it guards against mistakes, not against an agent
 //! that tries to get around it.
 
+use std::io;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::store::JsonMap;
 use crate::analysis::agent::{
@@ -43,8 +45,27 @@ pub struct AgentChat {
     pub mcp: Vec<McpServer>,
 }
 
-/// `~/.jirmux/agent-chats.json`, by chat id.
-pub type AgentChats = JsonMap<AgentChat>;
+/// `~/.jirmux/agent-chats.json`, by chat id. What cannot be read is an error,
+/// never "not an agent's": the chat would lose its boundary. Records are parsed
+/// one by one, so a bad one fails its own chat only.
+pub struct AgentChats(JsonMap<Value>);
+
+impl AgentChats {
+    pub fn new(path: PathBuf) -> Self {
+        AgentChats(JsonMap::new(path))
+    }
+
+    pub fn get(&self, id: &str) -> io::Result<Option<AgentChat>> {
+        self.0.check()?;
+        let chat = self.0.get(id).map(serde_json::from_value);
+        Ok(chat.transpose()?)
+    }
+
+    pub fn put(&self, id: &str, chat: &AgentChat) -> io::Result<()> {
+        self.0.check()?;
+        self.0.put(id, &serde_json::to_value(chat)?)
+    }
+}
 
 /// What an agent's access adds to the launch of its chat.
 pub struct AgentLaunch {
@@ -260,7 +281,34 @@ mod tests {
     #[test]
     fn what_is_kept_reads_back() {
         let c = chat(Access::Read, &[McpServer::Jira]);
-        let json = serde_json::to_string(&c).unwrap();
-        assert_eq!(serde_json::from_str::<AgentChat>(&json).unwrap(), c);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-chats.json");
+        AgentChats::new(path.clone()).put("c1", &c).unwrap();
+        let again = AgentChats::new(path);
+        assert_eq!(again.get("c1").unwrap(), Some(c));
+        assert_eq!(again.get("c2").unwrap(), None);
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-chats.json");
+        let good = serde_json::to_value(chat(Access::Read, &[])).unwrap();
+        let mut bad = good.clone();
+        bad["access"] = "commands".into();
+        let all = serde_json::json!({"good": good, "bad": bad}).to_string();
+        std::fs::write(&path, all).unwrap();
+        let chats = AgentChats::new(path.clone());
+        assert!(chats.get("bad").is_err());
+        assert!(chats.get("good").unwrap().is_some());
+        // A new record does not drop the bad one.
+        chats.put("new", &chat(Access::Edit, &[])).unwrap();
+        assert!(AgentChats::new(path.clone()).get("bad").is_err());
+
+        std::fs::write(&path, "{").unwrap();
+        let broken = AgentChats::new(path.clone());
+        assert!(broken.get("good").is_err());
+        assert!(broken.put("new", &chat(Access::Read, &[])).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
     }
 }

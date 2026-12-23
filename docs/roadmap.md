@@ -218,7 +218,8 @@ hand.
 ### Decisions
 
 - An idle process is one of a finished turn with nothing waiting, nothing running
-  in the background and no schedule: all of these would end with it. The chat on screen keeps its process too.
+  in the background and no schedule: all of these would end with it. The chat on
+  screen keeps its process too.
 
 ## Stage 3: Diff
 

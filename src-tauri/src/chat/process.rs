@@ -35,7 +35,7 @@ pub struct ChatSpec {
     pub mode: String,
     /// What is not chosen is left to the user's settings.
     pub model: ModelChoice,
-    /// Allowed in this chat before, as `saved_rules` writes them.
+    /// Allowed in this chat before, as `settings_rules` writes them.
     pub rules: Vec<String>,
     pub context: ChatContext,
 }
@@ -288,10 +288,10 @@ pub fn allow(request_id: &str, input: &Value, permissions: Option<Value>) -> Val
 }
 
 /// The rules a permission request suggests for the rest of the chat, given to
-/// the running process only (the next one gets `saved_rules`): a suggestion's
-/// own destination may be a settings file
-/// in the worktree, and the same list may suggest switching the whole chat's
-/// mode, which is not applied. Only what `rule_texts` can show is kept.
+/// the running process only (the next one gets `settings_rules`): a
+/// suggestion's own destination may be a settings file in the worktree, and the
+/// same list may suggest switching the whole chat's mode, which is not applied.
+/// Only what `rule_texts` can show is kept.
 pub fn chat_rules(suggestions: Option<&Value>) -> Vec<Value> {
     suggestions
         .and_then(Value::as_array)
@@ -301,7 +301,7 @@ pub fn chat_rules(suggestions: Option<&Value>) -> Vec<Value> {
         .filter_map(|s| {
             let mut s = s.clone();
             let rules = s.get_mut("rules")?.as_array_mut()?;
-            rules.retain(|r| rule_text(r).is_some());
+            rules.retain(|r| rule_text(r, str::to_string).is_some());
             if rules.is_empty() {
                 return None;
             }
@@ -311,43 +311,39 @@ pub fn chat_rules(suggestions: Option<&Value>) -> Vec<Value> {
         .collect()
 }
 
-/// `Bash(npm test)`; `None` for a rule that does not say its tool, or says
-/// what it allows in a way that cannot be shown.
-fn rule_text(rule: &Value) -> Option<String> {
+/// `Bash(npm test)`, its content as `write` puts it; `None` for a rule that does
+/// not say its tool, or says what it allows in a way that cannot be shown.
+fn rule_text(rule: &Value, write: fn(&str) -> String) -> Option<String> {
     let tool = str_of(rule, "toolName")?;
     match rule.get("ruleContent") {
         None | Some(Value::Null) => Some(tool.to_string()),
-        Some(content) => Some(format!("{tool}({})", content.as_str()?)),
+        Some(content) => Some(format!("{tool}({})", write(content.as_str()?))),
     }
 }
 
-/// One per rule.
-pub fn rule_texts(rules: &[Value]) -> Vec<String> {
+/// One per rule of `chat_rules`.
+fn each_rule(rules: &[Value], write: fn(&str) -> String) -> Vec<String> {
     rules
         .iter()
         .flat_map(|s| s["rules"].as_array().into_iter().flatten())
-        .filter_map(rule_text)
+        .filter_map(|r| rule_text(r, write))
         .collect()
 }
 
-/// The same rules as Claude Code's settings have them: brackets of a command
-/// are told from those of the rule.
-pub fn saved_rules(rules: &[Value]) -> Vec<String> {
-    rules
-        .iter()
-        .flat_map(|s| s["rules"].as_array().into_iter().flatten())
-        .filter_map(|r| {
-            let mut r = r.clone();
-            if let Some(content) = str_of(&r, "ruleContent") {
-                let content = content
-                    .replace('\\', r"\\")
-                    .replace('(', r"\(")
-                    .replace(')', r"\)");
-                r["ruleContent"] = json!(content);
-            }
-            rule_text(&r)
-        })
-        .collect()
+/// As the user sees them.
+pub fn rule_texts(rules: &[Value]) -> Vec<String> {
+    each_rule(rules, str::to_string)
+}
+
+/// As Claude Code's settings have them: brackets of a command are told from
+/// those of the rule.
+pub fn settings_rules(rules: &[Value]) -> Vec<String> {
+    each_rule(rules, |content| {
+        content
+            .replace('\\', r"\\")
+            .replace('(', r"\(")
+            .replace(')', r"\)")
+    })
 }
 
 /// The answer to a request of a kind jirmux does not know.
@@ -446,7 +442,7 @@ pub(crate) mod tests {
         want.extend(["--session-id", "id-1"]);
         assert_eq!(chat_args(&s), want);
         s.resume = true;
-        s.context.settings = Some("{}".into());
+        s.context.settings = Some(json!({}));
         let mut want = common.to_vec();
         want.extend(["--settings", "{}", "--resume", "id-1"]);
         assert_eq!(chat_args(&s), want);
@@ -522,12 +518,12 @@ read -r line; printf '{"got":%s}\n' "$line""#,
             {"toolName": "Bash", "ruleContent": r"echo 'a\b (c)'"},
         ]}]);
         assert_eq!(
-            saved_rules(rules.as_array().unwrap()),
+            settings_rules(rules.as_array().unwrap()),
             ["Read", r"Bash(echo 'a\\b \(c\)')"]
         );
-        let args = |settings: Option<&str>, rules: &[&str]| {
+        let args = |settings: Option<Value>, rules: &[&str]| {
             let mut s = spec("claude".into(), Path::new("/"));
-            s.context.settings = settings.map(String::from);
+            s.context.settings = settings;
             s.rules = rules.iter().map(|r| r.to_string()).collect();
             let args = chat_args(&s);
             assert!(args.iter().filter(|a| *a == "--settings").count() <= 1);
@@ -536,7 +532,7 @@ read -r line; printf '{"got":%s}\n' "$line""#,
         };
         assert_eq!(args(None, &[]), None);
         assert_eq!(
-            args(Some(r#"{"autoMemoryDirectory":"/m"}"#), &["Read"]),
+            args(Some(json!({"autoMemoryDirectory": "/m"})), &["Read"]),
             Some(json!({"autoMemoryDirectory": "/m", "permissions": {"allow": ["Read"]}}))
         );
         assert_eq!(

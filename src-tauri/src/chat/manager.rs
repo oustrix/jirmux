@@ -317,8 +317,8 @@ struct Chat {
     earlier: Vec<Sent>,
     /// Commands or agents go on after the turn.
     background: bool,
-    /// Something of the chat lives only in its process: a schedule.
-    tied: bool,
+    /// It has a schedule, which lives only in its process.
+    scheduled: bool,
     /// Allowed in this chat, for its next process.
     rules: Vec<String>,
     /// The process does not know that the user has logged in since.
@@ -373,7 +373,7 @@ impl Chat {
             last: None,
             earlier: Vec::new(),
             background: false,
-            tied: false,
+            scheduled: false,
             rules: Vec::new(),
             stale: false,
             active: Instant::now(),
@@ -588,7 +588,7 @@ impl Chat {
         self.model.stopped();
         self.interrupting = false;
         self.background = false;
-        self.tied = false;
+        self.scheduled = false;
         self.stale = false;
         let ending = self.process.take().map(|p| p.end());
         let waiting: Vec<_> = self.queue.iter().map(|q| q.id.clone()).collect();
@@ -616,7 +616,7 @@ impl Chat {
             && !self.at_work()
             && !self.goes_on()
             && !self.background
-            && !self.tied
+            && !self.scheduled
             // Commands left running that Claude Code does not tell about.
             && proc::descendant_groups(p.pid() as i32).is_some_and(|g| g.is_empty())
     }
@@ -632,7 +632,7 @@ impl Chat {
             }
             (Some("assistant"), _) => {
                 let blocks = v.pointer("/message/content").and_then(Value::as_array);
-                self.tied |= blocks
+                self.scheduled |= blocks
                     .into_iter()
                     .flatten()
                     .any(|b| str_of(b, "name").is_some_and(|n| SCHEDULING.contains(&n)));
@@ -1246,7 +1246,7 @@ impl Manager {
         .map_err(|e| ChatError::new("error", e))?;
         // Before the message: during a turn it may be answered late.
         c.process = Some(p);
-        c.tied = cron;
+        c.scheduled = cron;
         let request = c.model.started();
         c.tell(request);
         let p = c.process.as_ref().expect("just set");
@@ -1534,7 +1534,7 @@ impl Manager {
         c.pending.remove(at);
         c.stopping |= denied;
         if in_chat {
-            for rule in process::saved_rules(&rules) {
+            for rule in process::settings_rules(&rules) {
                 if !c.rules.contains(&rule) {
                     c.rules.push(rule);
                 }

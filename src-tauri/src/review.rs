@@ -279,8 +279,10 @@ fn commits_since(repo: &Path, from: &str) -> Vec<CommitInfo> {
 }
 
 /// Output of `diff --raw --numstat -z`: every raw record, then the counts.
-fn parse_files(out: &[u8], unmerged: &HashSet<String>) -> Vec<ChangedFile> {
+/// Also the binary files git only thinks were changed: see `only_touched`.
+fn parse_files(out: &[u8], unmerged: &HashSet<String>) -> (Vec<ChangedFile>, HashSet<String>) {
     let mut files: Vec<ChangedFile> = Vec::new();
+    let mut unsure = HashSet::new();
     let mut fields = out
         .split(|b| *b == 0)
         .map(|f| String::from_utf8_lossy(f).into_owned());
@@ -301,6 +303,11 @@ fn parse_files(out: &[u8], unmerged: &HashSet<String>) -> Vec<ChangedFile> {
             };
             if files.iter().any(|f| f.path == path) {
                 continue;
+            }
+            // Without an id: the index has another time for the file on disk.
+            let id = field.split(' ').nth(3).unwrap_or_default();
+            if status == FileStatus::Modified && id.bytes().all(|b| b == b'0') {
+                unsure.insert(path.clone());
             }
             files.push(ChangedFile {
                 path,
@@ -346,41 +353,33 @@ fn parse_files(out: &[u8], unmerged: &HashSet<String>) -> Vec<ChangedFile> {
         f.added = f.added.or(Some(0));
         f.removed = f.removed.or(Some(0));
     }
-    files
+    let binary = |f: &&ChangedFile| f.binary && f.status == FileStatus::Modified;
+    let binary = files.iter().filter(binary).map(|f| f.path.clone());
+    let unsure = binary.filter(|p| unsure.contains(p)).collect();
+    (files, unsure)
 }
 
-/// Binary files of `files` whose time alone changed. The patch has nothing to
-/// say about them, while the list of files does not tell them apart.
-fn only_touched(repo: &Path, from: &str, files: &[ChangedFile]) -> Result<HashSet<String>, String> {
-    let binary: Vec<&str> = files
-        .iter()
-        .filter(|f| f.binary && f.status == FileStatus::Modified)
-        .map(|f| f.path.as_str())
-        .collect();
-    if binary.is_empty() {
-        return Ok(HashSet::new());
+/// Those of `unsure` that did not change: the patch has nothing to say about
+/// them, while the list of files does not tell them apart.
+fn only_touched(
+    repo: &Path,
+    from: &str,
+    mut unsure: HashSet<String>,
+) -> Result<HashSet<String>, String> {
+    // Git would quote these: they stay listed.
+    unsure.retain(|p| !p.contains(|c: char| c.is_control() || c == '"' || c == '\\'));
+    if unsure.is_empty() {
+        return Ok(unsure);
     }
-    let changed = |paths: &[&str]| {
-        let mut args = DIFF.to_vec();
-        args.extend(["--patch", from, "--"]);
-        let paths: Vec<String> = paths.iter().map(|p| literal(p)).collect();
-        args.extend(paths.iter().map(String::as_str));
-        let patch = stdout(repo, &args)?;
-        let header = b"diff --git ";
-        let lines = patch.split(|b| *b == b'\n');
-        Ok::<_, String>(lines.filter(|l| l.starts_with(header)).count())
-    };
-    // Mostly all of them did change: asked at once.
-    if changed(&binary)? >= binary.len() {
-        return Ok(HashSet::new());
-    }
-    let mut touched = HashSet::new();
-    for path in binary {
-        if changed(&[path])? == 0 {
-            touched.insert(path.to_string());
-        }
-    }
-    Ok(touched)
+    let mut args = vec!["-c", "core.quotePath=false"];
+    args.extend(DIFF);
+    args.extend(["--src-prefix=a/", "--dst-prefix=b/", "--patch", from, "--"]);
+    let paths: Vec<String> = unsure.iter().map(|p| literal(p)).collect();
+    args.extend(paths.iter().map(String::as_str));
+    let patch = stdout(repo, &args)?;
+    let headers: HashSet<&[u8]> = patch.split(|b| *b == b'\n').collect();
+    unsure.retain(|p| !headers.contains(format!("diff --git a/{p} b/{p}").as_bytes()));
+    Ok(unsure)
 }
 
 /// Files left with a conflict: compared with a commit they look modified.
@@ -602,9 +601,9 @@ pub fn changes(repo: &Path, scope: &Scope, base: Option<&str>) -> Result<Changes
         )
     });
     let mut new = new?.unwrap_or_default();
-    let mut files = parse_files(&diff?, &unmerged?.unwrap_or_default());
+    let (mut files, unsure) = parse_files(&diff?, &unmerged?.unwrap_or_default());
     if on_disk {
-        let touched = only_touched(repo, &from, &files)?;
+        let touched = only_touched(repo, &from, unsure)?;
         files.retain(|f| !touched.contains(&f.path));
         // Taken out of the index but still on disk: it is there, not deleted.
         let there: HashSet<&String> = new.iter().collect();
@@ -1211,7 +1210,7 @@ mod tests {
     fn a_binary_file_that_was_only_touched_is_not_listed() {
         let t = fixture();
         let d = t.path();
-        for name in ["same.png", "new.png", "mode.png", "*.png"] {
+        for name in ["same.png", "new.png", "mode.png", "*.png", "ё 1.png"] {
             write(d, name, "a\0b");
         }
         commit(d, "images");
@@ -1226,6 +1225,7 @@ mod tests {
         };
         touch("same.png");
         touch("*.png");
+        touch("ё 1.png");
         assert!(listed().is_empty());
         write(d, "new.png", "a\0c");
         assert_eq!(listed(), ["new.png"]);

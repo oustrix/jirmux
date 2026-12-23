@@ -5,6 +5,7 @@ pub mod commands;
 mod mic;
 pub mod model;
 
+use crate::analysis::store::private_dir;
 use crate::config::{self, lock};
 use crate::worktree::TaskRepo;
 use crate::{proc, worktree};
@@ -193,14 +194,6 @@ impl Folder {
         let _lock = make().ok();
         Folder { path, _lock }
     }
-}
-
-fn private_dir(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
 }
 
 /// Voice typing of the whole app, managed by Tauri.

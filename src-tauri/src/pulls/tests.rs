@@ -427,6 +427,8 @@ fn worktrees_on_a_base_branch_or_on_none_and_uncommitted_files() {
     let a = f.worktree("a", &["-b", "K-1", "master"]);
     let b = f.worktree("b", &["test"]);
     let c = f.worktree("c", &["--detach"]);
+    // The user may have set git not to list new files.
+    run(&f.repo, &["config", "status.showUntrackedFiles", "no"]);
     std::fs::write(a.path.join("new"), "x").unwrap();
     std::fs::write(a.path.join("new 2"), "x").unwrap();
     let all = read(&[a, b, c], "K-1", &HashMap::new(), None).remove(0);

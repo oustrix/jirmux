@@ -163,7 +163,7 @@ impl CmdError {
             "Jira is not configured: enter the URL and token",
         )
     }
-    fn plan_changed() -> Self {
+    pub(crate) fn plan_changed() -> Self {
         Self::new("plan_changed", "The plan has changed, please confirm again")
     }
 }

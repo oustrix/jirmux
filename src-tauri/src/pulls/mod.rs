@@ -1029,9 +1029,11 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// How many files `git status` lists. The index is not refreshed.
-fn uncommitted(worktree: &Path) -> Result<u64, String> {
-    let files = stdout(worktree, &["status", "--porcelain"])?;
+/// How many files `git status` lists. The index is not refreshed. The user may
+/// have set git not to list new files, which count all the same.
+pub(crate) fn uncommitted(worktree: &Path) -> Result<u64, String> {
+    let args = ["status", "--porcelain", "--untracked-files=normal"];
+    let files = stdout(worktree, &args)?;
     Ok(files.iter().filter(|b| **b == b'\n').count() as u64)
 }
 

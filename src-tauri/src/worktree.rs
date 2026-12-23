@@ -85,7 +85,8 @@ pub struct TaskRepo {
 /// `<repo>` of a worktree's `.git` file (`gitdir: <repo>/.git/worktrees/<id>`).
 fn parent_repo(worktree: &Path) -> Option<PathBuf> {
     let text = fs::read_to_string(worktree.join(".git")).ok()?;
-    let gitdir = Path::new(text.trim().strip_prefix("gitdir:")?.trim());
+    // With `worktree.useRelativePaths` it is relative to the worktree.
+    let gitdir = worktree.join(text.trim().strip_prefix("gitdir:")?.trim());
     let git = gitdir.parent()?.parent()?;
     (git.file_name()? == ".git").then(|| git.parent().map(Path::to_path_buf))?
 }

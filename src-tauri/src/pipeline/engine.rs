@@ -167,7 +167,7 @@ pub struct Run {
     pub started_at: i64,
     pub paused: bool,
     pub steps: BTreeMap<String, StepRun>,
-    /// Grows with every new solution.
+    /// Grows with every new solution, also when the run is made anew.
     pub solution_version: u32,
     pub approved: Option<Solution>,
     /// A later solution, which changes nothing until it is approved.
@@ -424,6 +424,26 @@ impl Run {
             .any(|s| s.kind == PipeKind::Ready && self.is(&s.id, PipeState::Done))
     }
 
+    /// The solution an approval of `version` is about: the first one, or a later
+    /// one that is offered.
+    pub fn to_approve(&self, version: u32) -> Result<&Solution, String> {
+        let solution = match self.open_approval() {
+            Some(_) => {
+                let step = self.solution_step().and_then(|id| self.steps.get(&id));
+                match step.and_then(|s| s.result.as_ref()) {
+                    Some(StepResult::Solution(solution)) => Some(solution),
+                    _ => return Err("There is no solution to approve".into()),
+                }
+            }
+            None => self.offered.as_ref(),
+        };
+        let solution = solution.ok_or("No solution waits for an approval")?;
+        if version != self.solution_version {
+            return Err("The solution has changed: look at the new one".into());
+        }
+        Ok(solution)
+    }
+
     pub fn place_notes(&self) -> Vec<PlaceNote> {
         notes(&self.places)
     }
@@ -556,7 +576,13 @@ impl Run {
                 self.user_said(&solution, Owed::SentBack(comment), actions)?;
             }
             Event::ReposAdded { step, places } => {
-                self.asked_for_repos(&step)?;
+                let asked = self.asked_for_repos(&step)?;
+                if !asked
+                    .iter()
+                    .all(|r| places.iter().any(|p| p.repo == r.name))
+                {
+                    return Err(format!("The step `{step}` asks for other repositories"));
+                }
                 let repos = places.iter().map(|p| p.repo.clone()).collect();
                 self.add_places(places);
                 self.user_said(&step, Owed::ReposAdded(repos), actions)?;
@@ -988,28 +1014,14 @@ impl Run {
         now: i64,
         actions: &mut Vec<Action>,
     ) -> Result<(), String> {
-        let approval = self.open_approval();
-        if approval.is_none() && self.offered.is_none() {
-            return Err("No solution waits for an approval".into());
-        }
-        if version != self.solution_version {
-            return Err("The solution has changed: look at the new one".into());
-        }
-        if let Some(approval) = approval {
-            let result = self
-                .solution_step()
-                .and_then(|id| self.steps.get(&id)?.result.clone());
-            let Some(StepResult::Solution(solution)) = result else {
-                return Err("There is no solution to approve".into());
-            };
-            self.approved = Some(solution);
-            self.add_places(places);
-            self.step_mut(&approval)?.finish(now);
-            return Ok(());
-        }
-        self.approved = self.offered.take();
+        self.approved = Some(self.to_approve(version)?.clone());
         self.add_places(places);
-        self.replace_solution(actions);
+        if let Some(approval) = self.open_approval() {
+            self.step_mut(&approval)?.finish(now);
+        } else {
+            self.offered = None;
+            self.replace_solution(actions);
+        }
         Ok(())
     }
 
@@ -1062,9 +1074,10 @@ impl Run {
         }
     }
 
-    fn asked_for_repos(&mut self, id: &str) -> Result<(), String> {
-        match self.step_mut(id)?.why {
-            Some(Why::Repos { .. }) => Ok(()),
+    /// What the step waits for.
+    pub fn asked_for_repos(&self, id: &str) -> Result<&[WantedRepo], String> {
+        match self.steps.get(id).and_then(|s| s.why.as_ref()) {
+            Some(Why::Repos { repos }) => Ok(repos),
             _ => Err(format!("The step `{id}` does not ask for a repository")),
         }
     }
@@ -1659,6 +1672,10 @@ mod tests {
             step: "code".into(),
             places: vec![place("web")],
         };
+        // Those of an earlier request, say.
+        let step = "code".to_string();
+        let places = vec![place("docs")];
+        refused(&mut run, Event::ReposAdded { step, places });
         let told = prompts::repos_added(&notes(&[place("web")]));
         assert_eq!(ok(&mut run, added()), [send("code", told)]);
         assert_eq!(run.places, [place("api"), place("web")]);

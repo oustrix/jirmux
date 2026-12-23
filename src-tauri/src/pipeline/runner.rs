@@ -9,21 +9,23 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::agents::Agent;
 use super::engine::{Action, Event, News, PipeState, Place, Run, StepRun, Why};
+use super::places::{self, PlaceChoice};
 use super::prompts;
+use super::result::WantedRepo;
 use super::scheme::{PipeKind, PipeStep, Scheme};
 use super::store::RunStore;
 use crate::chat::manager::{ChatError, TurnEnd};
-use crate::commands::safe_component;
+use crate::commands::{CmdError, safe_component};
 use crate::config::{PipelineConfig, lock};
-use crate::git;
 use crate::jira::Issue;
+use crate::pulls;
 
 const TICK: Duration = Duration::from_secs(30);
 /// After how long without a word a working chat is called silent.
@@ -119,7 +121,21 @@ pub struct Pipelines {
     troubles: Mutex<HashMap<String, Trouble>>,
     gate: Mutex<Gate>,
     idle: Condvar,
+    /// The tasks whose worktrees are being made.
+    claims: Mutex<BTreeSet<String>>,
     tick: Duration,
+}
+
+/// While it lives, no other worktrees are made for the task.
+struct Claim<'a> {
+    pipes: &'a Pipelines,
+    key: String,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        lock(&self.pipes.claims).remove(&self.key);
+    }
 }
 
 /// While it lives, `shutdown` waits.
@@ -147,6 +163,7 @@ impl Pipelines {
             troubles: Mutex::default(),
             gate: Mutex::default(),
             idle: Condvar::new(),
+            claims: Mutex::default(),
             tick,
         })
     }
@@ -211,6 +228,79 @@ impl Pipelines {
         })
     }
 
+    /// The user approves the solution they saw, the first or an offered one,
+    /// and the worktrees in `choices`, which are made here: on the thread of who
+    /// calls, with nothing locked. `plan_changed`: what they saw is no more.
+    pub fn approve(
+        &self,
+        key: &str,
+        version: u32,
+        choices: &[PlaceChoice],
+        root: Option<&Path>,
+        worktrees_root: &Path,
+    ) -> Result<(), CmdError> {
+        let _claim = self.claim(key)?;
+        let run = self.run_to_change(key)?;
+        let solution = run.to_approve(version);
+        let solution = solution.map_err(|_| CmdError::plan_changed())?;
+        let places = places_for(&run, &solution.repos, choices, root, worktrees_root)?;
+        self.ask(key, Event::Approved { version, places })
+            .map_err(|e| {
+                // Another solution may have come while git worked.
+                let run = self.run(key);
+                match run.is_some_and(|run| run.to_approve(version).is_ok()) {
+                    true => e.into(),
+                    false => CmdError::plan_changed(),
+                }
+            })
+    }
+
+    /// The user lets a step have the repositories it asks for, as `approve`.
+    pub fn add_repos(
+        &self,
+        key: &str,
+        step: &str,
+        choices: &[PlaceChoice],
+        root: Option<&Path>,
+        worktrees_root: &Path,
+    ) -> Result<(), CmdError> {
+        let _claim = self.claim(key)?;
+        let run = self.run_to_change(key)?;
+        let asked = run.asked_for_repos(step);
+        let asked = asked.map_err(|_| CmdError::plan_changed())?;
+        let places = places_for(&run, asked, choices, root, worktrees_root)?;
+        let step = step.to_string();
+        let added = Event::ReposAdded {
+            step: step.clone(),
+            places,
+        };
+        self.ask(key, added).map_err(|e| {
+            let run = self.run(key);
+            match run.is_some_and(|run| run.asked_for_repos(&step) == Ok(asked)) {
+                true => e.into(),
+                false => CmdError::plan_changed(),
+            }
+        })
+    }
+
+    /// Worktrees of a task are made by one click at a time.
+    fn claim(&self, key: &str) -> Result<Claim<'_>, CmdError> {
+        if !lock(&self.claims).insert(key.into()) {
+            let e = format!("The worktrees of {key} are being made");
+            return Err(CmdError::new("busy", e));
+        }
+        Ok(Claim {
+            pipes: self,
+            key: key.into(),
+        })
+    }
+
+    /// Refuses what `ask` would, before anything is made.
+    fn run_to_change(&self, key: &str) -> Result<Run, String> {
+        self.at_work()?;
+        self.run(key).ok_or_else(|| no_pipeline(key))
+    }
+
     pub fn analysis_done(&self, key: &str) {
         self.tell(Message::AnalysisDone(key.into()));
     }
@@ -257,15 +347,7 @@ impl Pipelines {
     }
 
     fn wait_for(&self, message: impl FnOnce(Answer) -> Message) -> Result<(), String> {
-        {
-            let gate = lock(&self.gate);
-            if gate.stopped {
-                return Err(QUITTING.into());
-            }
-            if !gate.started {
-                return Err(NOT_STARTED.into());
-            }
-        }
+        self.at_work()?;
         let (answer, answered) = mpsc::channel();
         self.tell(message(answer));
         loop {
@@ -283,6 +365,17 @@ impl Pipelines {
                 }
             }
         }
+    }
+
+    fn at_work(&self) -> Result<(), String> {
+        let gate = lock(&self.gate);
+        if gate.stopped {
+            return Err(QUITTING.into());
+        }
+        if !gate.started {
+            return Err(NOT_STARTED.into());
+        }
+        Ok(())
     }
 
     fn stopped(&self) -> bool {
@@ -392,7 +485,7 @@ impl Worker {
     fn apply(&self, key: &str, event: Event) -> Result<Vec<Todo>, String> {
         let _busy = self.pipes.enter().ok_or(QUITTING)?;
         let before = self.pipes.run(key);
-        let before = before.ok_or_else(|| format!("{key} has no pipeline"))?;
+        let before = before.ok_or_else(|| no_pipeline(key))?;
         let mut run = before.clone();
         let applied = caught(|| run.apply(event, self.world.now())).unwrap_or_else(|e| {
             // Not in place of `Unsaved`, which has the run saved again.
@@ -612,7 +705,7 @@ impl Worker {
                 return Err("The solution is already approved".into());
             }
         }
-        let run = {
+        let mut run = {
             let _busy = self.pipes.enter().ok_or(QUITTING)?;
             caught(|| {
                 let analysis = self.world.analysis(&key);
@@ -621,6 +714,10 @@ impl Worker {
                 Ok::<_, String>(Run::new(issue, scheme, agents, at, self.world.now()))
             })??
         };
+        if let Some(old) = &old {
+            // A card of the old run must not approve a solution of the new one.
+            run.solution_version = old.solution_version;
+        }
         {
             // Asked again: `shutdown` does not wait for a slow plan for ever.
             let _busy = self.pipes.enter().ok_or(QUITTING)?;
@@ -752,15 +849,41 @@ fn agent_of(run: &Run, step: &PipeStep) -> Result<Agent, String> {
     }
 }
 
+fn no_pipeline(key: &str) -> String {
+    format!("{key} has no pipeline")
+}
+
+/// The worktrees of `wanted`: those the run has as they are, the others by the
+/// user's choices.
+fn places_for(
+    run: &Run,
+    wanted: &[WantedRepo],
+    choices: &[PlaceChoice],
+    root: Option<&Path>,
+    worktrees_root: &Path,
+) -> Result<Vec<Place>, CmdError> {
+    let mut there = run.places.clone();
+    there.retain(|p| wanted.iter().any(|w| w.name == p.repo));
+    if choices
+        .iter()
+        .any(|c| there.iter().any(|p| p.repo == c.repo))
+    {
+        // Approved since the card was opened.
+        return Err(CmdError::plan_changed());
+    }
+    let missing = places::missing(wanted, &there);
+    let key = &run.issue.key;
+    let made = places::make(&missing, choices, root, key, worktrees_root)?;
+    Ok([there, made].concat())
+}
+
 /// The repositories with uncommitted changes. One that cannot be read is an
 /// error, never clean.
 fn uncommitted(places: &[Place]) -> Result<Vec<String>, String> {
-    // The user may have set git not to list new files.
-    let args = ["status", "--porcelain", "--untracked-files=normal"];
     let mut dirty = Vec::new();
     for place in places {
-        let files = git::stdout(&place.path, &args).map_err(|e| format!("{}: {e}", place.repo))?;
-        if !files.is_empty() {
+        let files = pulls::uncommitted(&place.path).map_err(|e| format!("{}: {e}", place.repo))?;
+        if files > 0 {
             dirty.push(place.repo.clone());
         }
     }
@@ -794,15 +917,16 @@ mod tests {
     use std::collections::HashSet;
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
     use std::sync::Weak;
     use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::SeqCst};
 
     use super::*;
     use crate::pipeline::agents::{Access, AgentStore};
     use crate::pipeline::engine::PipeState::{Done, Interrupted, NeedsYou, Waiting, Working};
+    use crate::pipeline::places::PlaceState;
     use crate::pipeline::scheme::ResultKind;
-    use crate::testing::git;
+    use crate::testing::{git, script};
+    use crate::worktree;
 
     const QUESTION: &str = "Which of the two?";
     const SOLUTION: &str =
@@ -1062,7 +1186,7 @@ mod tests {
                 path: place.into(),
                 start: "abc".into(),
             }];
-            let version = 1;
+            let version = self.pipes.run(key).unwrap().solution_version;
             let approved = Event::Approved { version, places };
             self.pipes.ask(key, approved).unwrap();
             self.settle();
@@ -1128,7 +1252,7 @@ mod tests {
 
     fn repo(dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
-        git(dir, &["init", "-q"]);
+        git(dir, &["init", "-q", "-b", "master"]);
         git(dir, &["commit", "-q", "--allow-empty", "-m", "first"]);
     }
 
@@ -1807,6 +1931,261 @@ mod tests {
         f.end(&new, SOLUTION);
         f.approve("K-1", f.tmp.path());
         assert!(start("K-1", true).unwrap_err().contains("already approved"));
+    }
+
+    /// The repositories under one root, and the click on Approve.
+    impl Fixture {
+        fn root(&self) -> PathBuf {
+            self.tmp.path().join("root")
+        }
+
+        fn trees(&self) -> PathBuf {
+            self.tmp.path().join("trees")
+        }
+
+        fn repo(&self, name: &str) -> PathBuf {
+            let dir = self.root().join(name);
+            repo(&dir);
+            dir
+        }
+
+        /// What a user who agrees to everything sends.
+        fn choices(&self, key: &str, repos: &[&str]) -> Vec<PlaceChoice> {
+            let wanted: Vec<_> = repos.iter().map(|r| wanted(r)).collect();
+            let cards = places::cards(&wanted, Some(&self.root()), key, &self.trees());
+            let choice = |card: places::PlaceCard| {
+                let (plan, dir) = match card.state {
+                    PlaceState::New { plan } => (Some(plan), None),
+                    PlaceState::There { trees } => (None, Some(trees[0].dir.clone())),
+                    PlaceState::Problem { message } => panic!("{message}"),
+                };
+                PlaceChoice {
+                    repo: card.repo,
+                    plan,
+                    base: None,
+                    dir,
+                }
+            };
+            cards.into_iter().map(choice).collect()
+        }
+
+        fn click(&self, key: &str, version: u32, choices: &[PlaceChoice]) -> Result<(), String> {
+            let done = self
+                .pipes
+                .approve(key, version, choices, Some(&self.root()), &self.trees());
+            self.settle();
+            done.map_err(|e| e.code)
+        }
+
+        fn add(&self, key: &str, choices: &[PlaceChoice]) -> Result<(), String> {
+            let (root, trees) = (self.root(), self.trees());
+            let done = self
+                .pipes
+                .add_repos(key, "code", choices, Some(&root), &trees);
+            self.settle();
+            done.map_err(|e| e.code)
+        }
+
+        /// At the approval of a solution that needs `api`.
+        fn proposed(&self, key: &str) -> String {
+            let chat = self.start(key);
+            self.end(&chat, SOLUTION);
+            self.sent();
+            chat
+        }
+    }
+
+    fn wanted(name: &str) -> WantedRepo {
+        WantedRepo {
+            name: name.into(),
+            why: "why".into(),
+        }
+    }
+
+    fn solution(text: &str, repos: &[&str]) -> String {
+        let repos: Vec<_> = repos.iter().map(|r| wanted(r)).collect();
+        let block = serde_json::json!({ "text": text, "repos": repos });
+        format!("```jirmux-result\n{block}\n```")
+    }
+
+    /// Making a worktree of `repo` waits: until it does, and what lets it go on.
+    fn slow_checkout(repo: &Path) -> (impl Fn(), impl Fn()) {
+        let hooks = repo.with_extension("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let (began, go) = (hooks.join("began"), hooks.join("go"));
+        let body = format!(
+            "touch '{}'; i=0; while [ ! -e '{}' ] && [ $i -lt 1500 ]; do sleep 0.02; i=$((i+1)); done",
+            began.display(),
+            go.display()
+        );
+        script(&hooks.join("post-checkout"), &body);
+        git(repo, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+        let wait = move || {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !began.exists() {
+                assert!(Instant::now() < end, "no checkout");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        (wait, move || std::fs::write(&go, "").unwrap())
+    }
+
+    #[test]
+    fn two_approvals_make_one() {
+        let f = Fixture::started();
+        let api = f.repo("api");
+        f.proposed("K-1");
+        let choices = f.choices("K-1", &["api"]);
+        let (wait, go) = slow_checkout(&api);
+        std::thread::scope(|s| {
+            let first = s.spawn(|| f.click("K-1", 1, &choices));
+            wait();
+            assert_eq!(f.click("K-1", 1, &choices), Err("busy".into()));
+            assert_eq!(f.add("K-1", &[]), Err("busy".into()));
+            // Neither the worker nor another task waits for git.
+            f.start("K-2");
+            f.is("K-2", "solution", Working, None);
+            assert_eq!(f.click("K-2", 1, &[]), Err("plan_changed".into()));
+            go();
+            assert_eq!(first.join().unwrap(), Ok(()));
+        });
+        // One that comes later is refused too.
+        assert_eq!(f.click("K-1", 1, &choices), Err("plan_changed".into()));
+        let code = f.chat("K-1", "code");
+        let sent = f.sent();
+        let told: Vec<_> = sent.iter().filter(|(chat, _)| *chat == code).collect();
+        assert_eq!(told.len(), 1);
+        let tree = f.trees().join("K-1/api");
+        assert!(told[0].1.contains(tree.to_str().unwrap()));
+        let trees = worktree::task_repos(&f.trees().join("K-1"));
+        assert_eq!(trees.len(), 1);
+        let place = Place {
+            repo: "api".into(),
+            path: tree,
+            start: git(&api, &["rev-parse", "HEAD"]),
+        };
+        assert_eq!(f.pipes.run("K-1").unwrap().places, [place]);
+    }
+
+    #[test]
+    fn what_cannot_be_approved_makes_nothing() {
+        let f = Fixture::started();
+        f.repo("api");
+        let chat = f.start("K-1");
+        let choices = f.choices("K-1", &["api"]);
+        // Nothing is proposed yet.
+        assert_eq!(f.click("K-1", 0, &choices), Err("plan_changed".into()));
+        assert_eq!(f.add("K-1", &choices), Err("plan_changed".into()));
+        f.end(&chat, SOLUTION);
+        f.world.begin_turn(&chat);
+        f.end(&chat, &solution("Two", &["api"]));
+        assert_eq!(f.click("K-1", 1, &choices), Err("plan_changed".into()));
+        // A choice that does not fit; the claim is not kept.
+        assert_eq!(f.click("K-1", 2, &[]), Err("error".into()));
+        assert_eq!(f.click("nobody", 1, &choices), Err("error".into()));
+        assert!(!f.trees().exists());
+        f.is("K-1", "approval", NeedsYou, Some(Why::Approval));
+        assert_eq!(f.click("K-1", 2, &choices), Ok(()));
+        f.is("K-1", "code", Working, None);
+        f.pipes.shutdown();
+        let quit = f.pipes.approve("K-1", 2, &choices, None, &f.trees());
+        assert_eq!(quit.unwrap_err().message, QUITTING);
+    }
+
+    #[test]
+    fn a_solution_that_comes_while_git_works_is_not_approved() {
+        let f = Fixture::started();
+        let api = f.repo("api");
+        let chat = f.proposed("K-1");
+        let choices = f.choices("K-1", &["api"]);
+        let (wait, go) = slow_checkout(&api);
+        std::thread::scope(|s| {
+            let first = s.spawn(|| f.click("K-1", 1, &choices));
+            wait();
+            f.world.begin_turn(&chat);
+            f.end(&chat, &solution("Two", &["api"]));
+            go();
+            assert_eq!(first.join().unwrap(), Err("plan_changed".into()));
+        });
+        f.is("K-1", "approval", NeedsYou, Some(Why::Approval));
+        assert_eq!(f.pipes.run("K-1").unwrap().places, []);
+        // What was made is used by the next one.
+        let choices = f.choices("K-1", &["api"]);
+        assert_eq!(choices[0].dir.as_deref(), Some("api"));
+        assert_eq!(f.click("K-1", 2, &choices), Ok(()));
+        f.is("K-1", "code", Working, None);
+    }
+
+    #[test]
+    fn a_run_made_anew_is_not_approved_by_an_old_card() {
+        let f = Fixture::started();
+        f.repo("api");
+        f.proposed("K-1");
+        let choices = f.choices("K-1", &["api"]);
+        f.pipes.start(&issue("K-1", None), true).unwrap();
+        f.settle();
+        f.end(&f.chat("K-1", "solution"), &solution("Two", &["api"]));
+        assert_eq!(f.click("K-1", 1, &choices), Err("plan_changed".into()));
+        assert_eq!(f.click("K-1", 2, &choices), Ok(()));
+    }
+
+    #[test]
+    fn what_was_approved_is_not_asked_again() {
+        let f = Fixture::started();
+        let api = f.repo("api");
+        f.repo("web");
+        f.repo("docs");
+        let chat = f.proposed("K-1");
+        assert_eq!(f.click("K-1", 1, &f.choices("K-1", &["api"])), Ok(()));
+        let start = git(&api, &["rev-parse", "HEAD"]);
+        // The Implementer has committed, and is in the middle of more.
+        let tree = f.trees().join("K-1/api");
+        git(&tree, &["commit", "-q", "--allow-empty", "-m", "work"]);
+        std::fs::write(tree.join("new"), "x").unwrap();
+        f.world.begin_turn(&chat);
+        f.end(&chat, &solution("Two", &["api", "web"]));
+        // The card was opened before `api` was approved.
+        let both = f.choices("K-1", &["api", "web"]);
+        assert_eq!(f.click("K-1", 2, &both), Err("plan_changed".into()));
+        assert!(!f.trees().join("K-1/web").exists());
+        assert_eq!(f.click("K-1", 2, &both[1..]), Ok(()));
+        let run = f.pipes.run("K-1").unwrap();
+        assert_eq!(run.approved.as_ref().unwrap().text, "Two");
+        let names: Vec<_> = run.places.iter().map(|p| p.repo.as_str()).collect();
+        assert_eq!(names, ["api", "web"]);
+        assert_eq!(run.places[0].start, start);
+
+        // One more, asked for together with one that is there.
+        f.sent();
+        let code = f.chat("K-1", "code");
+        f.end(
+            &code,
+            "```jirmux-result\n{\"needs_repos\": [{\"name\": \"docs\"}, {\"name\": \"api\"}]}\n```",
+        );
+        assert_eq!(f.add("K-1", &[]), Err("error".into()));
+        assert_eq!(f.add("K-1", &f.choices("K-1", &["docs"])), Ok(()));
+        f.is("K-1", "code", Working, None);
+        let sent = f.sent();
+        assert_eq!(sent.len(), 1);
+        for repo in ["docs", "api"] {
+            let path = f.trees().join("K-1").join(repo);
+            assert!(sent[0].1.contains(path.to_str().unwrap()), "{}", sent[0].1);
+        }
+        assert_eq!(f.pipes.run("K-1").unwrap().places[0].start, start);
+        assert_eq!(f.add("K-1", &[]), Err("plan_changed".into()));
+    }
+
+    #[test]
+    fn a_panic_gives_the_claim_back() {
+        let f = Fixture::new();
+        let caught = caught(|| {
+            let _claim = f.pipes.claim("K-1").unwrap();
+            assert_eq!(f.pipes.claim("K-1").err().unwrap().code, "busy");
+            assert!(f.pipes.claim("K-2").is_ok());
+            panic!("git");
+        });
+        assert!(caught.is_err());
+        assert!(f.pipes.claim("K-1").is_ok());
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 pub mod agents;
 pub mod engine;
+pub mod places;
 pub mod prompts;
 pub mod result;
 pub mod runner;

@@ -16,6 +16,7 @@ pub mod review;
 pub mod sessions;
 #[cfg(test)]
 mod testing;
+pub mod voice;
 pub mod worktree;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -33,6 +34,7 @@ pub fn run() {
         .on_menu_event(menu::on_event)
         .manage(state.clone())
         .manage(chats.clone())
+        .manage(std::sync::Arc::new(voice::Voice::new()))
         .setup(move |app| {
             menu::add_settings_icon();
             let handle = app.handle().clone();
@@ -123,6 +125,13 @@ pub fn run() {
             chat::commands::watch_chat,
             chat::commands::busy_chats,
             chat::commands::quit,
+            voice::commands::start_voice,
+            voice::commands::stop_voice,
+            voice::commands::cancel_voice,
+            voice::commands::get_voice_model,
+            voice::commands::download_voice_model,
+            voice::commands::cancel_voice_download,
+            voice::commands::open_microphone_settings,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

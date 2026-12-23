@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "scripts/whisper.sh && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -46,7 +46,15 @@
     "active": true,
     "createUpdaterArtifacts": false,
     "targets": ["app"],
-    "macOS": { "signingIdentity": "-" },
+    "macOS": {
+      "signingIdentity": "-",
+      "entitlements": "./Entitlements.plist",
+      "files": {
+        "MacOS/whisper-cli": "./whisper/whisper-cli",
+        "MacOS/whisper-vad-speech-segments": "./whisper/whisper-vad-speech-segments",
+        "Resources/silero.bin": "./whisper/silero.bin"
+      }
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

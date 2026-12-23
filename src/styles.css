@@ -1696,6 +1696,29 @@ button {
 .chat-status .grow {
   flex: 1;
 }
+.voice-button svg {
+  display: block;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+}
+.tab-content .voice-button[aria-pressed="true"] {
+  border-color: var(--err);
+  color: var(--err);
+}
+.voice-state {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.voice-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--err);
+}
 .model-menu {
   position: relative;
   font-size: 12px;

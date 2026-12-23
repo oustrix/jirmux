@@ -89,7 +89,7 @@ The stage ships in two parts, each with its own design doc, review and merge.
 - [x] Clear errors: `claude` not found, not logged in, usage limit, process died
 - [x] "Open in Rex" on every chat (removed in stage 4)
 
-### Part 1b: comfort (next)
+### Part 1b: comfort (done)
 
 - [x] Delete a chat from its menu (right click in the list): jirmux hides it,
       Claude Code keeps the transcript
@@ -102,11 +102,10 @@ The stage ships in two parts, each with its own design doc, review and merge.
       process they stay as "Not sent"
 - [x] Slash commands and skills with completion after `/`. Known gap: the
       prompts of MCP servers are not offered
-- [ ] Voice typing: speech becomes text in the composer, where it can be
-      corrected; it is never sent by itself. To find out before the design:
-      whether macOS dictation already works in the composer and is enough, how
-      well Russian with English terms is recognised, and whether it can stay on
-      the device
+- [x] Voice typing: hold Space in the composer, or click the microphone; the
+      text can be corrected and is never sent by itself. Known gaps: macOS asks
+      for the microphone again after every update of jirmux; names from the code
+      (`useKept`) are recognised as words
 
 Small fixes left from the review of part 1a:
 
@@ -161,6 +160,11 @@ Left from the review of "Allow in this chat":
   go. A queue in jirmux, or the priority `later`, would hold them until the turn
   ends. jirmux keeps a copy, because the queue dies with the process. "Not sent"
   messages live in memory only; quitting asks first.
+- Voice typing is Whisper (`large-v3`) on this machine. macOS dictation knows
+  Russian but not English terms in it ("pull request в Bitbucket" became "Pull
+  Quest в питбайк"), and Claude Code's `/voice` is not offered outside its
+  terminal. `whisper-cli` is a program of its own: a crash in it cannot take the
+  chats down, and its 2.2 GB of memory are free after each answer.
 - The backend owns the `claude` processes and the state of each chat; the UI
   attaches to a running chat. The tab and the task page unmount when
   left, so nothing about a running chat may live only there. This also prepares

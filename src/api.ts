@@ -35,6 +35,7 @@ import type { Settings } from "./bindings/Settings";
 import type { Step } from "./bindings/Step";
 import type { TaskBranch } from "./bindings/TaskBranch";
 import type { TaskRepo } from "./bindings/TaskRepo";
+import type { VoiceModel } from "./bindings/VoiceModel";
 import type { WorktreePlan } from "./bindings/WorktreePlan";
 import { type ApiError, toApiError } from "./errors";
 
@@ -87,6 +88,7 @@ export type { Sprint } from "./bindings/Sprint";
 export type { Step } from "./bindings/Step";
 export type { TaskBranch } from "./bindings/TaskBranch";
 export type { TaskRepo } from "./bindings/TaskRepo";
+export type { VoiceModel } from "./bindings/VoiceModel";
 export type { WorktreePlan } from "./bindings/WorktreePlan";
 
 /** Every command rejects with a normalized `{code, message}` (see errors.ts). */
@@ -409,3 +411,28 @@ export const connectBitbucket = (
 
 /** Forgets the address and the token. */
 export const disconnectBitbucket = () => call<void>("disconnect_bitbucket");
+
+/** Starts recording; resolves to the recording's number. */
+export const startVoice = () => call<number>("start_voice");
+
+/** Ends the recording; resolves to what was said, empty without speech. */
+export const stopVoice = (number: number, key: string) =>
+  call<string>("stop_voice", { number, key });
+
+export const cancelVoice = (number: number) =>
+  call<void>("cancel_voice", { number });
+
+export const getVoiceModel = () => call<VoiceModel>("get_voice_model");
+
+/** Resolves when the model is here, or its download was cancelled. */
+export const downloadVoiceModel = () => call<void>("download_voice_model");
+
+export const cancelVoiceDownload = () => call<void>("cancel_voice_download");
+
+export const onVoiceModel = (
+  cb: (m: VoiceModel) => void,
+): Promise<UnlistenFn> =>
+  listen<VoiceModel>("voice-model", (e) => cb(e.payload));
+
+export const openMicrophoneSettings = () =>
+  call<void>("open_microphone_settings");

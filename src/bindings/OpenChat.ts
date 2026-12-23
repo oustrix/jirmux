@@ -2,6 +2,6 @@
 import type { Issue } from "./Issue";
 
 /**
- * Sent as `open-chat` when a notification is clicked.
+ * What a clicked notification opens.
  */
 export type OpenChat = { id: string, issue: Issue, };

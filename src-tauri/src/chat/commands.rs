@@ -10,7 +10,7 @@ use super::manager::{
 };
 use super::model::{ModelChoice, ModelStore, SavedModel};
 use super::modes::{ModeStore, SavedMode};
-use super::notify;
+use super::notify::{self, OpenChat};
 use crate::analysis;
 use crate::commands::{
     AppState, CmdError, Shared, blocking, checked_plan, refresh_index, repo_from_path,
@@ -19,16 +19,20 @@ use crate::commands::{
 use crate::config::{self, lock};
 use crate::jira::Issue;
 use crate::worktree::{self, WorktreePlan};
-use crate::{launch, sessions};
+use crate::{launch, menu, sessions};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 
 /// How long an interrupted turn may take to end when the app quits.
 const QUIT_GRACE: Duration = Duration::from_secs(2);
+
+/// How long a chat keeps its process after the last thing that happened in it.
+const IDLE: Duration = Duration::from_secs(15 * 60);
+const IDLE_CHECK: Duration = Duration::from_secs(60);
 
 /// The chats, managed by Tauri. Made before the app is, hence the late handle.
 pub struct Chats {
@@ -36,6 +40,9 @@ pub struct Chats {
     account: Arc<Account>,
     app: Arc<OnceLock<AppHandle>>,
     quitting: AtomicBool,
+    /// The chat of a clicked notification, until the UI takes it: a click may
+    /// be what started jirmux.
+    clicked: Mutex<Option<OpenChat>>,
 }
 
 type SharedChats<'a> = State<'a, Arc<Chats>>;
@@ -184,12 +191,29 @@ impl Chats {
             account,
             app,
             quitting: AtomicBool::new(false),
+            clicked: Mutex::default(),
         }
     }
 
     pub fn set_app(&self, app: AppHandle) {
         notify::init(&app);
         let _ = self.app.set(app);
+        let manager = Arc::downgrade(&self.manager);
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(IDLE_CHECK);
+                let Some(m) = manager.upgrade() else { return };
+                m.stop_idle(IDLE);
+            }
+        });
+    }
+
+    /// A notification was clicked.
+    pub fn clicked(&self, chat: OpenChat) {
+        *lock(&self.clicked) = Some(chat);
+        if let Some(app) = self.app.get() {
+            let _ = app.emit("open-chat", ());
+        }
     }
 
     /// True when the app may quit now; otherwise the UI is told to ask.
@@ -199,6 +223,7 @@ impl Chats {
             return true;
         }
         if let Some(app) = self.app.get() {
+            menu::raise_window(app);
             let _ = app.emit("quit-requested", busy);
         }
         false
@@ -430,13 +455,9 @@ pub async fn delete_chat(
 }
 
 #[tauri::command]
-pub async fn retry_chat(chats: SharedChats<'_>, id: String, anyway: bool) -> Result<(), CmdError> {
+pub async fn dismiss_chat_error(chats: SharedChats<'_>, id: String) -> Result<(), CmdError> {
     let m = chats.manager.clone();
-    blocking(move || {
-        check_start(&m, &id, anyway)?;
-        Ok(m.retry(&id)?)
-    })
-    .await
+    blocking(move || Ok(m.dismiss_error(&id)?)).await
 }
 
 #[tauri::command]
@@ -503,6 +524,12 @@ pub async fn create_worktree(
 pub async fn active_chats(chats: SharedChats<'_>) -> Result<Vec<ActiveChat>, CmdError> {
     let m = chats.manager.clone();
     blocking(move || Ok(m.active())).await
+}
+
+/// The chat of the notification clicked last, once.
+#[tauri::command]
+pub fn take_open_chat(chats: SharedChats<'_>) -> Option<OpenChat> {
+    lock(&chats.clicked).take()
 }
 
 /// `id`: the chat on screen while the window has the focus.

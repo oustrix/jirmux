@@ -98,6 +98,8 @@ pub struct ChatProcess {
     pid: u32,
     exited: Arc<AtomicBool>,
     ending: AtomicBool,
+    /// The first `end` has done its work.
+    ended: Arc<AtomicBool>,
 }
 
 impl ChatProcess {
@@ -152,6 +154,7 @@ impl ChatProcess {
             pid,
             exited,
             ending: AtomicBool::new(false),
+            ended: Arc::default(),
         })
     }
 
@@ -173,19 +176,21 @@ impl ChatProcess {
     pub fn end(&self) -> JoinHandle<()> {
         let again = self.ending.swap(true, Ordering::SeqCst);
         let (pid, exited) = (self.pid as i32, self.exited.clone());
+        let ended = self.ended.clone();
         // Kept open for now: `claude` may exit when it closes, and its commands
         // can be found only while it lives.
         let stdin = self.stdin.clone();
         std::thread::spawn(move || {
             if again {
-                // The first call ends it.
+                // The first call ends it, and then the commands it started.
                 let deadline = Instant::now() + TERM_GRACE + Duration::from_secs(3);
-                while !exited.load(Ordering::SeqCst) && Instant::now() < deadline {
+                while !ended.load(Ordering::SeqCst) && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 return;
             }
             if exited.load(Ordering::SeqCst) {
+                ended.store(true, Ordering::SeqCst);
                 return;
             }
             let groups = proc::descendant_groups(pid);
@@ -203,6 +208,7 @@ impl ChatProcess {
                 kill_group(pid);
             }
             groups.into_iter().for_each(kill_group);
+            ended.store(true, Ordering::SeqCst);
         })
     }
 }
@@ -282,33 +288,42 @@ pub fn allow(request_id: &str, input: &Value, permissions: Option<Value>) -> Val
 /// The rules a permission request suggests for the rest of the chat, kept to
 /// the running process: a suggestion's own destination may be a settings file
 /// in the worktree, and the same list may suggest switching the whole chat's
-/// mode, which is not applied.
+/// mode, which is not applied. Only what `rule_texts` can show is kept.
 pub fn chat_rules(suggestions: Option<&Value>) -> Vec<Value> {
     suggestions
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter(|s| str_of(s, "type") == Some("addRules") && str_of(s, "behavior") == Some("allow"))
-        .map(|s| {
+        .filter_map(|s| {
             let mut s = s.clone();
+            let rules = s.get_mut("rules")?.as_array_mut()?;
+            rules.retain(|r| rule_text(r).is_some());
+            if rules.is_empty() {
+                return None;
+            }
             s["destination"] = json!("session");
-            s
+            Some(s)
         })
         .collect()
 }
 
-/// `Bash(npm test)`, one per rule.
+/// `Bash(npm test)`; `None` for a rule that does not say its tool, or says
+/// what it allows in a way that cannot be shown.
+fn rule_text(rule: &Value) -> Option<String> {
+    let tool = str_of(rule, "toolName")?;
+    match rule.get("ruleContent") {
+        None | Some(Value::Null) => Some(tool.to_string()),
+        Some(content) => Some(format!("{tool}({})", content.as_str()?)),
+    }
+}
+
+/// One per rule.
 pub fn rule_texts(rules: &[Value]) -> Vec<String> {
     rules
         .iter()
         .flat_map(|s| s["rules"].as_array().into_iter().flatten())
-        .filter_map(|r| {
-            let tool = str_of(r, "toolName")?;
-            Some(match str_of(r, "ruleContent") {
-                Some(c) => format!("{tool}({c})"),
-                None => tool.to_string(),
-            })
-        })
+        .filter_map(rule_text)
         .collect()
 }
 
@@ -327,15 +342,11 @@ pub fn deny(request_id: &str, message: &str, interrupt: bool) -> Value {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc;
 
     /// An executable `claude` made of a shell script.
     pub(crate) fn fake_claude(dir: &Path, body: &str) -> PathBuf {
-        let p = dir.join("claude");
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        p
+        crate::testing::script(&dir.join("claude"), body)
     }
 
     fn spec(bin: PathBuf, cwd: &Path) -> ChatSpec {
@@ -485,6 +496,21 @@ read -r line; printf '{"got":%s}\n' "$line""#,
     }
 
     #[test]
+    fn only_rules_that_can_be_shown_are_kept() {
+        let add = |rules: Value| json!({"type":"addRules","behavior":"allow","rules":rules});
+        let kept = chat_rules(Some(&json!([
+            add(json!([{"toolName":"Bash","ruleContent":"ls"}, {"ruleContent":"rm"}, {"toolName":"Read"}])),
+            add(json!([{"ruleContent":"rm"}])),
+            add(json!([{"toolName":"Bash","ruleContent":["rm"]}])),
+            add(json!([])),
+            {"type":"addRules","behavior":"allow"},
+        ])));
+        assert_eq!(rule_texts(&kept), ["Bash(ls)", "Read"]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["rules"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
     fn missing_folder_is_an_error() {
         let d = tempfile::tempdir().unwrap();
         let bin = fake_claude(d.path(), "true");
@@ -545,5 +571,28 @@ read -r line; printf '{"got":%s}\n' "$line""#,
             std::thread::sleep(Duration::from_millis(10));
         }
         first.join().unwrap();
+    }
+
+    #[test]
+    fn ending_twice_waits_for_commands_in_their_own_groups_too() {
+        let dir = tempfile::tempdir().unwrap();
+        // `claude` ends at once, its command only when it is killed.
+        let bin = fake_claude(
+            dir.path(),
+            r#"set -m; (trap '' TERM HUP; while :; do sleep 0.05; done) & printf '{"child":%s}\n' $!; read -r l; sleep 30"#,
+        );
+        for _ in 0..5 {
+            let (p, lines, _exit) = start(&spec(bin.clone(), dir.path()));
+            let child = lines.recv_timeout(WAIT).unwrap()["child"].as_i64().unwrap() as i32;
+            p.end();
+            p.end().join().unwrap();
+            assert!(p.ended.load(Ordering::SeqCst));
+            // SAFETY: signal 0 only asks whether the process exists.
+            let gone = (0..50).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                unsafe { libc::kill(child, 0) != 0 }
+            });
+            assert!(gone);
+        }
     }
 }

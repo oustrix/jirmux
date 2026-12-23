@@ -1,11 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   type ChatError,
+  dismissChatError,
   type Elsewhere,
   type Issue,
   openChatInRex,
   refreshClaudeInfo,
-  retryChat,
   sendChatMessage,
   sendHeldMessages,
   setChatMode,
@@ -199,9 +199,9 @@ export default function ChatView({ id, issue, title, ...props }: Props) {
             <span>{errorText(meta.error)}</span>
             <button
               type="button"
-              onClick={() => void run(() => retryChat(id, agreed))}
+              onClick={() => void run(() => dismissChatError(id))}
             >
-              Try again
+              Dismiss
             </button>
           </div>
         )}

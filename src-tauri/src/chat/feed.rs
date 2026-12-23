@@ -313,7 +313,8 @@ impl Feed {
         &self.items
     }
 
-    /// The item's place in the feed; it never changes.
+    /// The item's place in the feed; it changes only when `remove` takes out
+    /// one before it.
     pub fn position(&self, id: &str) -> Option<usize> {
         self.index.get(id).copied()
     }
@@ -333,6 +334,18 @@ impl Feed {
         let empty = diff.hunks.iter().all(|h| h.lines.is_empty());
         self.outputs.entry(id.to_string()).or_default().diff = (!empty).then(|| diff.cut(DIFF_MAX));
         counts
+    }
+
+    /// Takes the item out; whoever knows places of others must ask again.
+    pub fn remove(&mut self, id: &str) -> bool {
+        let Some(at) = self.index.remove(id) else {
+            return false;
+        };
+        self.items.remove(at);
+        for i in self.index.values_mut().filter(|i| **i > at) {
+            *i -= 1;
+        }
+        true
     }
 
     /// Adds the item, or replaces the one with its id.

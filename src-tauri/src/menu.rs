@@ -2,10 +2,12 @@
 //! our own.
 
 use crate::chat::commands::Chats;
-use objc2::{MainThreadMarker, available};
+use objc2::ffi::class_addMethod;
+use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+use objc2::{MainThreadMarker, available, sel};
 use objc2_app_kit::{NSApplication, NSImage};
 use objc2_foundation::ns_string;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tauri::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tauri::{AppHandle, Emitter, Manager, Wry};
 
@@ -53,6 +55,46 @@ pub fn add_settings_icon() {
         let gear =
             NSImage::imageWithSystemSymbolName_accessibilityDescription(ns_string!("gear"), None);
         item.setImage(gear.as_deref());
+    }
+}
+
+/// The app, for `should_terminate`.
+static APP: OnceLock<AppHandle> = OnceLock::new();
+
+/// `NSTerminateCancel` or `NSTerminateNow`.
+extern "C-unwind" fn should_terminate(_: *mut AnyObject, _: Sel, _: *mut AnyObject) -> usize {
+    APP.get()
+        .is_none_or(|app| app.state::<Arc<Chats>>().may_quit())
+        .into()
+}
+
+/// Quit in the Dock's menu, and logging out, go past the app's menu: macOS asks
+/// the app delegate, and Tauri's does not answer. Gives it the missing method.
+/// Call on the main thread, once the app runs (`setup`).
+pub fn ask_before_terminate(app: &AppHandle) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(delegate) = NSApplication::sharedApplication(mtm).delegate() else {
+        return;
+    };
+    let _ = APP.set(app.clone());
+    let delegate: &AnyObject = (*delegate).as_ref();
+    let class: *const AnyClass = delegate.class();
+    // SAFETY: the function has the signature of `applicationShouldTerminate:`
+    // that the encoding tells: an `NSUInteger` from an object. A class that
+    // has the method already keeps its own.
+    unsafe {
+        let imp: Imp = std::mem::transmute::<
+            extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize,
+            Imp,
+        >(should_terminate);
+        class_addMethod(
+            class.cast_mut(),
+            sel!(applicationShouldTerminate:),
+            imp,
+            c"Q@:@".as_ptr(),
+        );
     }
 }
 

@@ -31,7 +31,7 @@ const api = vi.hoisted(() => ({
   onClaudeInfoChanged: vi.fn(),
   refreshClaudeInfo: vi.fn(),
   stopChat: vi.fn(),
-  retryChat: vi.fn(),
+  dismissChatError: vi.fn(),
   chatActionOutput: vi.fn(),
   openChatInRex: vi.fn(),
   onChatUpdate: vi.fn(),
@@ -750,7 +750,7 @@ describe("errors", () => {
     ["died", "out of memory", /Claude Code stopped: out of memory/],
     ["not_found", "claude not found in PATH", /claude not found in PATH/],
     ["error", "Odd", /^Odd/],
-  ])("%s is explained and can be retried", async (code, message, text) => {
+  ])("%s is explained and can be dismissed", async (code, message, text) => {
     const error = {
       code,
       message,
@@ -758,8 +758,21 @@ describe("errors", () => {
     };
     await open([], { meta: meta({ state: "failed", error }) });
     expect(screen.getByRole("alert").textContent).toMatch(text);
-    fireEvent.click(button("Try again"));
-    expect(api.retryChat).toHaveBeenCalledWith("c1", false);
+    fireEvent.click(button("Dismiss"));
+    expect(api.dismissChatError).toHaveBeenCalledWith("c1");
+  });
+
+  it("a chat not found yet is shown once the sessions are read", async () => {
+    api.getChat.mockRejectedValueOnce({
+      code: "gone",
+      message: "Chat not found",
+    });
+    show();
+    await screen.findByRole("alert");
+    api.getChat.mockResolvedValue(snapshot({ items: [user("u", "Hello")] }));
+    act(() => sessionsChanged());
+    expect(await screen.findByText("Hello")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("a chat that cannot be loaded says why", async () => {

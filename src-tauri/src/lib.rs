@@ -10,6 +10,8 @@ mod menu;
 pub mod proc;
 pub mod review;
 pub mod sessions;
+#[cfg(test)]
+mod testing;
 pub mod worktree;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -30,6 +32,7 @@ pub fn run() {
         .setup(move |app| {
             menu::add_settings_icon();
             let handle = app.handle().clone();
+            menu::ask_before_terminate(&handle);
             chats_setup.set_app(handle.clone());
             let st = state.clone();
             std::thread::spawn(move || {
@@ -100,11 +103,12 @@ pub fn run() {
             chat::commands::get_claude_info,
             chat::commands::refresh_claude_info,
             chat::commands::stop_chat,
-            chat::commands::retry_chat,
+            chat::commands::dismiss_chat_error,
             chat::commands::chat_action_output,
             chat::commands::open_chat_in_rex,
             chat::commands::create_worktree,
             chat::commands::active_chats,
+            chat::commands::take_open_chat,
             chat::commands::watch_chat,
             chat::commands::busy_chats,
             chat::commands::quit,

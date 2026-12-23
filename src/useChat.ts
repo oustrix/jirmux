@@ -106,7 +106,8 @@ export function useChat(id: string): {
   // Without a process the chat may go on in a terminal.
   useSessionsChanged(() => {
     const state = current.current?.meta.state;
-    if (state === "not_running" || state === "failed") load();
+    // None yet: right after the start the chat may not have been found.
+    if (!state || state === "not_running" || state === "failed") load();
   });
 
   const showEarlier = useCallback(() => {

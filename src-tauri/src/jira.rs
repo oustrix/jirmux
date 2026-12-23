@@ -420,7 +420,12 @@ fn error_chain(e: &dyn std::error::Error) -> String {
 impl JiraClient {
     /// `insecure_tls` turns off certificate verification for this client only.
     pub fn new(base: String, token: String, insecure_tls: bool) -> Self {
-        let http = reqwest::Client::builder()
+        let http = reqwest::Client::builder();
+        // The mock server is on this machine: a proxy from the environment
+        // would only lose requests to it.
+        #[cfg(test)]
+        let http = http.no_proxy();
+        let http = http
             .timeout(Duration::from_secs(8))
             .danger_accept_invalid_certs(insecure_tls)
             // Redirects stay on the origin they started from: description

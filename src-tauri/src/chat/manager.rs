@@ -10,6 +10,7 @@ use super::modes::SavedMode;
 use super::process::{self, ChatProcess, ChatSpec};
 use crate::config::lock;
 use crate::jira::Issue;
+use crate::proc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -27,6 +28,9 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long Claude Code may take to give a message back.
 const UNQUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 const TITLE_MAX_CHARS: usize = 200;
+
+/// Tools whose schedule lives in the `claude` process.
+const SCHEDULING: [&str; 2] = ["CronCreate", "ScheduleWakeup"];
 
 pub const DEFAULT_MODE: &str = "auto";
 const PLAN: &str = "plan";
@@ -54,7 +58,7 @@ pub enum Ask {
 }
 
 /// `code`: `not_found`, `auth`, `limit`, `died`, `folder`, `busy`, `empty`,
-/// `unsent`, `new_chat`, `gone`, `taken` or `error`.
+/// `new_chat`, `gone`, `taken` or `error`.
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
 pub struct ChatError {
@@ -233,29 +237,23 @@ struct Pending {
     item_id: String,
     asks: Ask,
     input: Value,
+    /// An agent asks, not the chat itself: a denial ends the agent only.
+    by_agent: bool,
     /// What "Allow in this chat" sends.
     rules: Vec<Value>,
     /// The user was told about it, or saw it come.
     told: bool,
 }
 
-/// What became of a message given to Claude Code.
-#[derive(Clone, Copy, PartialEq)]
-enum Fate {
-    /// Nothing is known yet: Claude may be in a turn of its own, which jirmux
-    /// sees only once the answer starts.
-    Sent,
-    Read,
-    /// Cancelled before Claude read it.
-    Dropped,
-}
-
+/// A message given to Claude Code that is in the feed.
 #[derive(Clone)]
-struct Last {
+struct Sent {
     /// The id of its record.
     uuid: String,
     text: String,
-    fate: Fate,
+    /// Until then Claude may be in a turn of its own, which jirmux sees only
+    /// once the answer starts.
+    read: bool,
     /// Claude Code has put it in its queue.
     queued: bool,
 }
@@ -307,9 +305,18 @@ struct Chat {
     /// runs by then.
     interrupting: bool,
     limit: Option<Option<i64>>,
-    /// The last message sent outside a turn, or read from `queue`. Until its
-    /// `fate` says Claude has read it, it may be waiting too.
-    last: Option<Last>,
+    /// The last message sent outside a turn, or read from `queue`; until it is
+    /// `read` it may be waiting too. `None` once its turn is over.
+    last: Option<Sent>,
+    /// Those Claude read before `last` in the same turn.
+    earlier: Vec<Sent>,
+    /// Commands or agents go on after the turn.
+    background: bool,
+    /// Something of the chat lives only in its process: rules allowed for the
+    /// chat, a schedule.
+    tied: bool,
+    /// When something last happened.
+    active: Instant,
     /// How the last turn ended, until the user looks at the chat.
     unseen: Option<ChatState>,
     /// The user was told about `unseen`.
@@ -356,6 +363,10 @@ impl Chat {
             interrupting: false,
             limit: None,
             last: None,
+            earlier: Vec::new(),
+            background: false,
+            tied: false,
+            active: Instant::now(),
             unseen: None,
             told: false,
             deleted: false,
@@ -382,10 +393,12 @@ impl Chat {
 
     /// What the chat is called until the index has it.
     fn first_message(&self) -> Option<String> {
-        self.feed.items().iter().find_map(|i| match i {
-            Item::User { text, .. } => Some(text.chars().take(TITLE_MAX_CHARS).collect()),
+        let mut sent = self.feed.items().iter().filter_map(|i| match i {
+            Item::User { text, .. } => Some(text),
             _ => None,
-        })
+        });
+        let text = sent.next().or(self.queue.first().map(|q| &q.text))?;
+        Some(text.chars().take(TITLE_MAX_CHARS).collect())
     }
 
     /// What the user has to know about.
@@ -415,28 +428,31 @@ impl Chat {
         }
     }
 
-    /// The last message was cancelled before Claude read it.
-    fn dropped(&self) -> bool {
-        self.last.as_ref().is_some_and(|l| l.fate == Fate::Dropped)
-    }
-
     /// Something a quit would interrupt or lose.
     fn unfinished(&self) -> bool {
-        let unread = self.last.as_ref().is_some_and(|l| l.fate != Fate::Read);
-        let unsent = self.phase == Phase::Failed && unread
-            || self.error.as_ref().is_some_and(|e| e.code == "unsent");
-        self.at_work() || !self.queue.is_empty() || unsent
+        self.at_work() || !self.queue.is_empty()
+    }
+
+    /// Moves messages from the feed to the front of the queue. `held`: they
+    /// did not reach Claude, and wait for the user.
+    fn requeue(&mut self, messages: Vec<Sent>, held: bool) {
+        for m in messages.into_iter().rev() {
+            if self.feed.remove(&m.uuid) {
+                // Places in the feed have changed: a number left out makes the
+                // UI ask for all of it.
+                self.seq += 1;
+            }
+            let (id, text) = (m.uuid, m.text);
+            self.queue.insert(0, QueuedMessage { id, text, held });
+        }
     }
 
     /// Claude Code no longer has the message: the user decides what to do
     /// with it, unless they were just taking it back.
     fn give_back(&mut self, id: &str) {
-        if let Some(l) = self.last.as_mut().filter(|l| l.uuid == id) {
-            // It is in the feed already: Try again sends it.
-            if l.fate == Fate::Sent {
-                l.fate = Fate::Dropped;
-                self.error = Some(unsent());
-            }
+        if self.last.as_ref().is_some_and(|l| l.uuid == id) {
+            let unread = self.last.take_if(|l| !l.read);
+            self.requeue(unread.into_iter().collect(), true);
             return;
         }
         if let Some(asked) = self.taking_back.remove(id) {
@@ -451,7 +467,7 @@ impl Chat {
     /// messages. An interrupt cancels them itself.
     fn cancel_waiting(&self, p: &ChatProcess) {
         let waiting = self.queue.iter().filter(|q| !q.held).map(|q| &q.id);
-        let sent = self.last.iter().filter(|l| l.fate == Fate::Sent);
+        let sent = self.last.iter().filter(|l| !l.read);
         for id in waiting.chain(sent.map(|l| &l.uuid)) {
             let _ = p.send(&process::cancel_message(id));
         }
@@ -461,7 +477,7 @@ impl Chat {
     /// is new in the feed.
     fn take(&mut self, id: &str) -> Option<Item> {
         if let Some(l) = self.last.as_mut().filter(|l| l.uuid == id) {
-            l.fate = Fate::Read;
+            l.read = true;
             self.begin_turn();
             return None;
         }
@@ -471,18 +487,18 @@ impl Chat {
             let _ = asked.send(false);
         }
         self.begin_turn();
-        let read = Last {
+        let read = Sent {
             uuid: id.clone(),
             text: text.clone(),
-            fate: Fate::Read,
+            read: true,
             queued: false,
         };
-        // One sent earlier and not read yet, such as a slash command, goes on
-        // waiting. It stays in the feed too: items never leave it.
-        if let Some(l) = self.last.replace(read).filter(|l| l.fate != Fate::Read) {
-            let held = l.fate == Fate::Dropped;
-            let (id, text) = (l.uuid, l.text);
-            self.queue.insert(0, QueuedMessage { id, text, held });
+        match self.last.replace(read) {
+            Some(l) if l.read => self.earlier.push(l),
+            // Sent earlier and not read yet, such as a slash command: it goes
+            // on waiting.
+            Some(l) => self.requeue(vec![l], false),
+            None => {}
         }
         Some(self.feed.put(Item::User { id, text }))
     }
@@ -512,7 +528,7 @@ impl Chat {
 
     /// Nothing was ever sent, here or elsewhere.
     fn is_draft(&self) -> bool {
-        self.last.is_none() && self.read.is_none() && self.feed.items().is_empty()
+        self.queue.is_empty() && self.read.is_none() && self.feed.items().is_empty()
     }
 
     fn enter_mode(&mut self, mode: &str) {
@@ -561,6 +577,8 @@ impl Chat {
         self.generation += 1;
         self.model.stopped();
         self.interrupting = false;
+        self.background = false;
+        self.tied = false;
         let ending = self.process.take().map(|p| p.end());
         let waiting: Vec<_> = self.queue.iter().map(|q| q.id.clone()).collect();
         for id in waiting {
@@ -569,11 +587,45 @@ impl Chat {
         (self.close_requests(), ending)
     }
 
+    /// The last message is in Claude Code's queue.
+    fn last_waits(&self) -> bool {
+        let waits = self.last.as_ref().is_some_and(|l| l.queued && !l.read);
+        waits && self.process.is_some()
+    }
+
     /// A waiting message starts the next turn at once.
     fn goes_on(&self) -> bool {
-        let last = self.last.as_ref();
-        let last_waits = last.is_some_and(|l| l.queued && l.fate == Fate::Sent);
-        self.queue.iter().any(|q| !q.held) || last_waits && self.process.is_some()
+        self.queue.iter().any(|q| !q.held) || self.last_waits()
+    }
+
+    /// Whether the chat loses nothing with its process: it is started again
+    /// with the next message.
+    fn rests(&self) -> bool {
+        self.process.is_some()
+            && self.phase == Phase::Finished
+            && !self.at_work()
+            && !self.goes_on()
+            && !self.background
+            && !self.tied
+    }
+
+    /// Takes note of what ends with the process.
+    fn note_ties(&mut self, v: &Value) {
+        let text = |k: &str| v.get(k).and_then(Value::as_str);
+        match (text("type"), text("subtype")) {
+            (Some("system"), Some("background_tasks_changed")) => {
+                let tasks = v.get("tasks").and_then(Value::as_array);
+                self.background = tasks.is_some_and(|t| !t.is_empty());
+            }
+            (Some("assistant"), _) => {
+                let blocks = v.pointer("/message/content").and_then(Value::as_array);
+                self.tied |= blocks.into_iter().flatten().any(|b| {
+                    let name = b.get("name").and_then(Value::as_str);
+                    name.is_some_and(|n| SCHEDULING.contains(&n))
+                });
+            }
+            _ => {}
+        }
     }
 
     /// Not `state()`: a background agent's request may still be open.
@@ -600,10 +652,6 @@ impl Chat {
         let requests = self.model.turn_ended(self.process.is_some());
         self.tell(requests);
     }
-}
-
-fn unsent() -> ChatError {
-    ChatError::new("unsent", "The message did not reach Claude")
 }
 
 /// Waits for a process that was told to end.
@@ -682,6 +730,7 @@ impl Manager {
         self.save_mode(c);
         self.save_model(c);
         self.tell_news(c);
+        c.active = Instant::now();
         c.seq += 1;
         let items = items
             .into_iter()
@@ -809,15 +858,21 @@ impl Manager {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
-    /// Whether Claude Code wrote down the last message it was to read.
-    fn is_recorded(&self, c: &Chat) -> bool {
-        c.last
-            .as_ref()
-            .is_none_or(|l| mentions(&self.transcript_text(c), &l.uuid))
+    /// For a chat whose process is gone: the messages of its turn that Claude
+    /// Code never wrote down wait for the user.
+    fn take_back_lost(&self, c: &mut Chat) {
+        let mut sent = std::mem::take(&mut c.earlier);
+        sent.extend(c.last.take());
+        if sent.is_empty() {
+            return;
+        }
+        let text = self.transcript_text(c);
+        sent.retain(|m| !mentions(&text, &m.uuid));
+        c.requeue(sent, true);
     }
 
-    /// Reads the transcript again if it changed. Not while there is a process,
-    /// nor when a message was lost: then the feed is ahead of the file.
+    /// Reads the transcript again if it changed. Not while there is a process:
+    /// then the feed is ahead of the file.
     fn reload(&self, c: &mut Chat) {
         if c.process.is_some() || c.phase == Phase::Turn {
             return;
@@ -827,9 +882,6 @@ impl Manager {
         };
         let Some(stamp) = stamp_of(&path) else { return };
         if c.read.as_ref().is_some_and(|r| r.stamp == stamp) {
-            return;
-        }
-        if !self.is_recorded(c) {
             return;
         }
         if c.mode_since > stamp.1 {
@@ -1065,11 +1117,11 @@ impl Manager {
             self.push(c, Vec::new());
             return Ok(());
         }
-        if c.dropped() || c.process.is_none() && !self.is_recorded(c) {
-            return Err(ChatError::new(
-                "unsent",
-                "The last message did not reach Claude: try again first",
-            ));
+        if c.error.as_ref().is_some_and(|e| e.code == "auth") {
+            // The user has logged in since: only a new process knows.
+            let (_, ending) = c.drop_process();
+            self.wait_for(c, ending);
+            self.settle(c);
         }
         self.reload(c);
         // From here on the feed is ahead of the transcript.
@@ -1079,10 +1131,11 @@ impl Manager {
             id: uuid.clone(),
             text: text.into(),
         });
-        c.last = Some(Last {
+        c.earlier.clear();
+        c.last = Some(Sent {
             uuid,
             text: text.into(),
-            fate: Fate::Sent,
+            read: false,
             queued: false,
         });
         self.start_turn(chat, c, vec![item]);
@@ -1110,7 +1163,7 @@ impl Manager {
         chat: &Arc<Mutex<Chat>>,
         c: &mut MutexGuard<Chat>,
     ) -> Result<(), ChatError> {
-        let Some(Last { uuid, text, .. }) = c.last.clone() else {
+        let Some(Sent { uuid, text, .. }) = c.last.clone() else {
             return Ok(());
         };
         let message = process::user_message(&uuid, &text);
@@ -1176,7 +1229,9 @@ impl Manager {
     fn fail(&self, c: &mut Chat, e: ChatError) {
         c.error = Some(e);
         c.end_turn(Phase::Failed);
-        let (items, _) = c.drop_process();
+        let (items, ending) = c.drop_process();
+        self.wait_for(c, ending);
+        self.take_back_lost(c);
         self.push(c, items);
     }
 
@@ -1184,6 +1239,7 @@ impl Manager {
         let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
         let before = c.meta();
         let mut items = Vec::new();
+        c.note_ties(v);
         match kind {
             "control_request" => items.extend(self.on_request(c, v)),
             "control_cancel_request" => {
@@ -1309,6 +1365,7 @@ impl Manager {
             item_id: item.id().to_string(),
             asks,
             input,
+            by_agent: text("agent_id").is_some(),
             rules,
             told: false,
         });
@@ -1324,10 +1381,10 @@ impl Manager {
         } else {
             Vec::new()
         };
-        if c.dropped() {
-            c.error = Some(unsent());
-            c.end_turn(Phase::Failed);
-            return closed;
+        // Claude had the messages of this turn, written down or not.
+        c.earlier.clear();
+        if !c.last_waits() {
+            c.last = None;
         }
         if !failed {
             c.end_turn(Phase::Finished);
@@ -1356,13 +1413,11 @@ impl Manager {
         // The next turn was to bring the news; now it will not come.
         let untold = c.how_ended().filter(|_| c.goes_on());
         let (items, _) = c.drop_process();
+        self.wait_for(c, None);
+        self.take_back_lost(c);
         if c.phase == Phase::Turn && !c.stopping {
             let why = stderr.unwrap_or_else(|| "claude exited".into());
             c.error = Some(ChatError::new("died", why));
-            c.end_turn(Phase::Failed);
-        } else if c.phase != Phase::Failed && !self.is_recorded(c) {
-            // Stopped before it took the message: Try again sends it.
-            c.error = Some(unsent());
             c.end_turn(Phase::Failed);
         } else if c.phase != Phase::Failed {
             c.end_turn(Phase::Idle);
@@ -1391,11 +1446,14 @@ impl Manager {
         let Pending {
             request_id,
             input,
+            by_agent,
             rules,
             ..
         } = c.pending[at].clone();
-        // Denying ends the turn: its failure is expected.
-        let denied = matches!(answer, Answer::Deny);
+        // Denying ends the turn: its failure is expected. The turn goes on
+        // when it was an agent that asked.
+        let denied = matches!(answer, Answer::Deny) && !by_agent;
+        let tied = matches!(answer, Answer::AllowInChat);
         let mut mode = None;
         let (reply, text) = match (request, answer) {
             (Request::Permission { .. }, Answer::Allow) => {
@@ -1449,6 +1507,7 @@ impl Manager {
         p.send(&reply).map_err(|e| ChatError::new("died", e))?;
         c.pending.remove(at);
         c.stopping |= denied;
+        c.tied |= tied;
         if let Some(m) = mode {
             c.mode = m;
             self.chose_mode(&mut c);
@@ -1527,32 +1586,56 @@ impl Manager {
         Ok(())
     }
 
-    /// After a failure: starts over with a new process. The message that started
-    /// the turn or was read in it is sent again only if Claude Code never recorded it.
-    pub fn retry(self: &Arc<Self>, id: &str) -> Result<(), ChatError> {
+    /// The user has read the error. A chat that failed goes on with a new
+    /// process.
+    pub fn dismiss_error(&self, id: &str) -> Result<(), ChatError> {
         let chat = self.get(id)?;
         let mut c = lock(&chat);
         c.check_alive()?;
-        if c.at_work() {
-            return Err(ChatError::new("busy", "Claude is still working"));
-        }
-        let (closed, ending) = c.drop_process();
-        if ending.is_some() {
-            self.wait_for(&mut c, ending);
-            self.settle(&mut c);
-        }
-        if self.is_recorded(&c) {
-            c.error = None;
-            c.phase = Phase::Idle;
-            self.push(&mut c, closed);
+        c.error = None;
+        let failed = c.phase == Phase::Failed && c.pending.is_empty();
+        let closed = if failed {
+            self.rest(&mut c)
         } else {
-            if let Some(l) = &mut c.last {
-                l.fate = Fate::Sent;
-                l.queued = false;
-            }
-            self.start_turn(&chat, &mut c, closed);
-        }
+            Vec::new()
+        };
+        self.push(&mut c, closed);
         Ok(())
+    }
+
+    /// Ends the process of a chat between turns, if it has one, and waits for
+    /// it. Returns the requests this closed.
+    fn rest(&self, c: &mut Chat) -> Vec<Item> {
+        let (closed, ending) = c.drop_process();
+        c.end_turn(Phase::Idle);
+        if ending.is_some() {
+            self.wait_for(c, ending);
+            self.settle(c);
+        }
+        self.take_back_lost(c);
+        closed
+    }
+
+    /// Ends the processes of chats nothing has happened in for `idle`; the next
+    /// message starts them again. Not of the one on screen: the user may be
+    /// writing in it.
+    pub fn stop_idle(&self, idle: Duration) {
+        for chat in self.all() {
+            let Ok(mut c) = chat.try_lock() else { continue };
+            if !c.rests() || c.active.elapsed() < idle {
+                continue;
+            }
+            if lock(&self.watched).as_ref() == Some(&c.id) {
+                continue;
+            }
+            // Commands left running that Claude Code does not tell about.
+            let pid = c.process.as_ref().map(|p| p.pid() as i32);
+            if pid.is_some_and(|pid| !proc::descendant_groups(pid).is_empty()) {
+                continue;
+            }
+            let closed = self.rest(&mut c);
+            self.push(&mut c, closed);
+        }
     }
 
     /// Ends the chat's process, for the chat to go on in another place;
@@ -1566,16 +1649,11 @@ impl Manager {
         let (closed, ending) = c.drop_process();
         // Whatever happened here, the transcript is the truth from now on.
         c.error = None;
-        // `wait_for` drops it if the transcript has it after all.
-        if let Some(l) = c.last.take().filter(|l| l.fate != Fate::Read) {
-            let (id, text) = (l.uuid, l.text);
-            let held = true;
-            c.queue.insert(0, QueuedMessage { id, text, held });
-        }
         c.read = None;
         c.unseen = None;
         c.end_turn(Phase::Idle);
         self.wait_for(&mut c, ending);
+        self.take_back_lost(&mut c);
         self.settle(&mut c);
         self.push(&mut c, closed);
         Ok(c.cwd.clone())
@@ -2098,20 +2176,17 @@ esac; done"#;
         // Claude was in a turn of its own, so the message had to wait.
         let f = fx(&format!(
             r#"{}
-read -r l; uuid_of "$l" uuid; life $u queued; read -r l; life $u cancelled; stopped; read -r l"#,
+read -r l; uuid_of "$l" uuid; life $u queued; read -r l; life $u cancelled; stopped; read -r l; read -r l"#,
             queue_lib()
         ));
         let id = f.chat();
         f.send(&id, "one").unwrap();
         f.m.stop(&id).unwrap();
-        let u = f.until(ChatState::Failed);
-        assert_eq!(u.meta.error.unwrap().code, "unsent");
-        assert_eq!(f.send(&id, "two").unwrap_err().code, "unsent");
-        assert_eq!(f.m.unfinished(), 1);
-        f.m.retry(&id).unwrap();
-        f.lines_of("starts", 2);
-        assert_eq!(f.sent(&id), ["one"]);
-        assert_eq!(f.snap(&id).meta.error, None);
+        assert_eq!(f.until(ChatState::Finished).meta.error, None);
+        assert_eq!(f.queue(&id), [held("one")]);
+        assert_eq!((f.sent(&id).len(), f.m.unfinished()), (0, 1));
+        f.m.send_held(&id, &issue("K-1")).unwrap();
+        assert_eq!((f.sent(&id), f.queue(&id)), (vec!["one".into()], vec![]));
     }
 
     #[test]
@@ -2127,7 +2202,7 @@ read -r l; uuid_of "$l" uuid; life $u queued; read -r l; life $u cancelled; stop
         f.until(ChatState::Finished);
         f.send(&id, "two").unwrap();
         f.m.stop(&id).unwrap();
-        f.until(ChatState::Failed);
+        f.until(ChatState::Finished);
         f.m.release(&id).unwrap();
         assert_eq!(f.queue(&id), [held("two")]);
         assert_eq!(f.sent(&id), ["one"]);
@@ -2158,10 +2233,8 @@ read -r l; echo "$l" >> "$OUT/in"; life $u cancelled; read -r l; echo "$l" >> "$
         f.send(&id, "one").unwrap();
         f.until(ChatState::NeedsYou);
         f.m.answer(&id, "perm:t1", Answer::Deny).unwrap();
-        assert_eq!(
-            f.until(ChatState::Failed).meta.error.unwrap().code,
-            "unsent"
-        );
+        assert_eq!(f.until(ChatState::Finished).meta.error, None);
+        assert_eq!(f.queue(&id), [held("one")]);
         let sent = f.file("in");
         let (cancel, deny) = sent.split_once('\n').unwrap();
         assert!(cancel.contains("cancel_async_message") && deny.contains("deny"));
@@ -2171,12 +2244,18 @@ read -r l; echo "$l" >> "$OUT/in"; life $u cancelled; read -r l; echo "$l" >> "$
     fn an_unread_message_outlives_one_read_after_it() {
         // A slash command waits for the end of Claude's own turn; plain text
         // sent after it is read before.
-        for (end, state, left) in [
-            ("ok; life $a started", ChatState::Working, vec![]),
+        for (end, state, left, sent) in [
+            (
+                "ok; life $a started",
+                ChatState::Working,
+                vec![],
+                vec!["two", "/compact"],
+            ),
             (
                 "read -r l; life $a cancelled; stopped",
                 ChatState::Finished,
                 vec![held("/compact")],
+                vec!["two"],
             ),
         ] {
             let f = fx(&format!(
@@ -2187,15 +2266,14 @@ read -r l; uuid_of "$l" uuid; a=$u; read -r l; uuid_of "$l" uuid; life $u starte
             let id = f.chat();
             f.send(&id, "/compact").unwrap();
             f.send(&id, "two").unwrap();
-            let read = || f.sent(&id).len() == 2;
-            f.eventually("read", read);
+            f.eventually("read", || f.sent(&id).contains(&"two".to_string()));
             if state == ChatState::Finished {
                 f.m.stop(&id).unwrap();
             }
             f.until(ChatState::Finished);
             f.eventually("settled", || f.snap(&id).meta.state == state);
             f.eventually("settled", || f.queue(&id) == left);
-            assert_eq!(f.sent(&id), ["/compact", "two"]);
+            assert_eq!(f.sent(&id), sent);
         }
     }
 
@@ -2248,7 +2326,7 @@ stopped; read -r l; ok; read -r l"#,
     }
 
     #[test]
-    fn try_again_does_not_repeat_a_message_read_during_a_turn() {
+    fn a_message_read_during_a_turn_is_not_lost_with_the_process() {
         let f = fx(&format!(
             r#"{}
 read -r l; rec "$l"; read -r l; uuid_of "$l" uuid; life $u started
@@ -2259,9 +2337,49 @@ rec '{{"type":"attachment","uuid":"x","attachment":{{"source_uuid":"'$u'"}}}}'; 
         f.send(&id, "one").unwrap();
         f.send(&id, "two").unwrap();
         f.until(ChatState::Failed);
-        f.m.retry(&id).unwrap();
+        assert_eq!(f.queue(&id), []);
+        f.m.dismiss_error(&id).unwrap();
         assert_eq!(f.snap(&id).meta.state, ChatState::NotRunning);
         assert_eq!(f.file("starts").lines().count(), 1);
+    }
+
+    #[test]
+    fn every_message_of_the_turn_that_was_not_written_down_comes_back() {
+        // All three are read in one turn; only the second is recorded.
+        let f = fx(&format!(
+            r#"{}
+read -r l; uuid_of "$l" uuid; life $u started
+read -r l; uuid_of "$l" uuid; life $u started; rec "$l"
+read -r l; uuid_of "$l" uuid; life $u started; exit 3"#,
+            queue_lib()
+        ));
+        let id = f.chat();
+        for text in ["one", "two", "three"] {
+            f.send(&id, text).unwrap();
+        }
+        let u = f.until(ChatState::Failed);
+        assert_eq!(u.meta.error.unwrap().code, "died");
+        assert_eq!(f.queue(&id), [held("one"), held("three")]);
+        assert_eq!(f.sent(&id), ["two"]);
+    }
+
+    #[test]
+    fn a_message_taken_out_of_the_feed_leaves_a_number_out() {
+        let f = fx("read -r l; exit 1");
+        let id = f.chat();
+        f.send(&id, "one").unwrap();
+        let sent = f.until(ChatState::Working).seq;
+        assert_eq!(f.until(ChatState::Failed).seq, sent + 2);
+    }
+
+    #[test]
+    fn a_command_claude_code_does_not_write_down_is_not_lost() {
+        let f = fx("read -r l; ok; read -r l; exit 0");
+        let id = f.chat();
+        f.send(&id, "/context").unwrap();
+        f.until(ChatState::Finished);
+        f.m.stop_idle(Duration::ZERO);
+        assert_eq!(f.queue(&id), []);
     }
 
     #[test]
@@ -2722,15 +2840,17 @@ echo '{"type":"control_cancel_request","request_id":"r1"}'; sleep 0.2; ok; read 
     }
 
     #[test]
-    fn retry_repeats_only_an_unrecorded_message() {
+    fn only_an_unrecorded_message_waits_to_be_sent_again() {
         // Dies before recording, then works.
         let f = fx(r#"read -r l; [ $(wc -l < "$OUT/starts") = 1 ] && exit 1
 echo "$l" >> "$OUT/in"; rec "$l"; ok; read -r l"#);
         let id = f.chat();
         f.send(&id, "do it").unwrap();
         f.until(ChatState::Failed);
-        f.m.retry(&id).unwrap();
+        assert_eq!(f.queue(&id), [held("do it")]);
+        f.m.send_held(&id, &issue("K-1")).unwrap();
         f.until(ChatState::Finished);
+        assert_eq!(f.queue(&id), []);
         assert_eq!(f.file("in").matches("do it").count(), 1);
         assert_eq!(f.snap(&id).items.len(), 1);
 
@@ -2739,7 +2859,8 @@ echo "$l" >> "$OUT/in"; rec "$l"; ok; read -r l"#);
         let id = f.chat();
         f.send(&id, "do it").unwrap();
         f.until(ChatState::Failed);
-        f.m.retry(&id).unwrap();
+        assert_eq!(f.queue(&id), []);
+        f.m.dismiss_error(&id).unwrap();
         assert_eq!(f.until(ChatState::NotRunning).meta.error, None);
         assert_eq!(f.file("starts").lines().count(), 1);
     }
@@ -2820,7 +2941,15 @@ echo '{"type":"result","subtype":"error_max_turns","is_error":true}'; read -r l"
         f.send(&id, "x").unwrap();
         let u = f.until(ChatState::Failed);
         assert_eq!(u.meta.error.unwrap().code, "not_found");
-        assert_eq!(f.snap(&id).items.len(), 1);
+        assert_eq!(f.queue(&id), [held("x")]);
+        // Not the empty chat a new one would reuse, and it has a name.
+        assert_ne!(f.chat(), id);
+        let named = |c: &ChatSummary| c.id == id && c.title.as_deref() == Some("x");
+        assert!(f.m.list("K-1", vec![]).iter().any(named));
+        // Dismissed, the message stays.
+        f.m.dismiss_error(&id).unwrap();
+        assert_eq!(f.snap(&id).meta.error, None);
+        assert_eq!(f.queue(&id), [held("x")]);
     }
 
     #[test]
@@ -2917,7 +3046,7 @@ sleep 0.2; ok; read -r l"#);
         // Someone who got it before the delete may not start it again.
         lock(&f.m.chats).insert(id.clone(), held);
         assert_eq!(f.send(&id, "y").unwrap_err().code, "gone");
-        assert_eq!(f.m.retry(&id).unwrap_err().code, "gone");
+        assert_eq!(f.m.dismiss_error(&id).unwrap_err().code, "gone");
         assert_eq!(f.file("starts").lines().count(), 1);
     }
 
@@ -3081,7 +3210,7 @@ sleep 0.2; ok; read -r l"#);
         f.send(&id, "do it").unwrap();
         f.until(ChatState::Failed);
         append(&f, &id, &mode_line("auto"));
-        assert_eq!(f.snap(&id).items.len(), 1);
+        assert_eq!(f.queue(&id), [held("do it")]);
     }
 
     #[test]
@@ -3155,7 +3284,7 @@ printf '%s\n' '{"type":"stream_event","event":{"type":"message_start"}}'; sleep 
     const MODE_AUTO: &str = r#"{"type":"user","permissionMode":"auto","message":{"content":"x"}}"#;
 
     #[test]
-    fn try_again_keeps_the_mode_chosen_during_the_turn() {
+    fn a_failed_turn_keeps_the_mode_chosen_during_it() {
         let f = fx(&format!(
             r#"read -r l; sleep 0.3; rec "$l"; rec '{MODE_AUTO}'; echo '{{"type":"result","subtype":"success","is_error":true,"result":"boom"}}'; read -r l"#
         ));
@@ -3163,7 +3292,7 @@ printf '%s\n' '{"type":"stream_event","event":{"type":"message_start"}}'; sleep 
         f.send(&id, "x").unwrap();
         f.m.set_mode(&id, "manual").unwrap();
         assert_eq!(f.until(ChatState::Failed).meta.mode, "manual");
-        f.m.retry(&id).unwrap();
+        f.m.dismiss_error(&id).unwrap();
         assert_eq!(f.until(ChatState::NotRunning).meta.mode, "manual");
         assert_eq!(f.snap(&id).meta.mode, "manual");
     }
@@ -3204,13 +3333,15 @@ printf '%s\n' '{"type":"stream_event","event":{"type":"message_start"}}'; sleep 
     }
 
     #[test]
-    fn a_new_message_waits_for_the_lost_one() {
-        let f = fx("read -r l; exit 1");
+    fn a_new_message_goes_before_the_lost_one() {
+        let f = fx(r#"read -r l; case "$l" in *lost*) exit 1;; esac; rec "$l"; ok; read -r l"#);
         let id = f.chat();
-        f.send(&id, "do it").unwrap();
+        f.send(&id, "lost").unwrap();
         f.until(ChatState::Failed);
-        assert_eq!(f.send(&id, "go on").unwrap_err().code, "unsent");
-        assert_eq!(f.snap(&id).items.len(), 1);
+        f.send(&id, "go on").unwrap();
+        f.until(ChatState::Finished);
+        assert_eq!(f.sent(&id), ["go on"]);
+        assert_eq!(f.queue(&id), [held("lost")]);
     }
 
     #[test]
@@ -3225,13 +3356,10 @@ printf '%s\n' '{"type":"stream_event","event":{"type":"message_start"}}'; sleep 
         f.until(ChatState::Working);
         f.lines_of("starts", 1);
         f.m.stop(&id).unwrap();
-        // The way out is Try again.
-        let e = f.until(ChatState::Failed).meta.error.unwrap();
-        assert_eq!(e.code, "unsent");
+        assert_eq!(f.until(ChatState::NotRunning).meta.error, None);
         append(&f, &id, &mode_line("auto"));
-        assert_eq!(f.snap(&id).items.len(), 1);
-        assert_eq!(f.send(&id, "more").unwrap_err().code, "unsent");
-        f.m.retry(&id).unwrap();
+        assert_eq!(f.queue(&id), [held("do it")]);
+        f.m.send_held(&id, &issue("K-1")).unwrap();
         f.lines_of("starts", 2);
     }
 
@@ -3531,5 +3659,126 @@ read -r l; uuid_of "$l" uuid; life $u queued; exit 1"#,
         let states: Vec<_> = active(&f).into_iter().map(|c| c.1).collect();
         use ChatState::*;
         assert_eq!(states, [NeedsYou, Failed, Finished, Working]);
+    }
+
+    /// The process of a chat at rest has ended, and the chat goes on in a new one.
+    fn stopped_and_goes_on(f: &Fx, id: &str) {
+        f.m.stop_idle(Duration::ZERO);
+        assert!(!f.m.is_running(id));
+        f.send(id, "again").unwrap();
+        f.lines_of("starts", 2);
+        assert!(f.file("args").contains(&format!("--resume {id}")));
+    }
+
+    #[test]
+    fn a_chat_at_rest_gives_its_process_back() {
+        let f = fx(LOOP_OK);
+        let id = f.chat();
+        f.m.set_mode(&id, "manual").unwrap();
+        f.send(&id, "a").unwrap();
+        f.until(ChatState::Finished);
+        f.m.stop_idle(Duration::from_secs(60));
+        assert!(f.m.is_running(&id), "too early");
+        f.m.watch(Some(&id));
+        f.m.stop_idle(Duration::ZERO);
+        assert!(f.m.is_running(&id), "on screen");
+        f.m.watch(None);
+        f.m.stop_idle(Duration::ZERO);
+        let meta = f.snap(&id).meta;
+        assert_eq!((meta.state, meta.error), (ChatState::NotRunning, None));
+        assert_eq!(
+            (meta.mode.as_str(), f.sent(&id)),
+            ("manual", vec!["a".into()])
+        );
+        stopped_and_goes_on(&f, &id);
+        f.until(ChatState::Finished);
+        assert_eq!(f.sent(&id), ["a", "again"]);
+    }
+
+    #[test]
+    fn an_unseen_end_outlives_the_process() {
+        let f = fx(LOOP_OK);
+        let id = f.chat();
+        f.send(&id, "a").unwrap();
+        f.until(ChatState::Finished);
+        f.m.stop_idle(Duration::ZERO);
+        assert!(!f.m.is_running(&id));
+        assert_eq!(active(&f), [(id, ChatState::Finished)]);
+        assert_eq!(told(&f).len(), 1);
+    }
+
+    #[test]
+    fn a_chat_with_something_going_on_keeps_its_process() {
+        let tasks = |t: &str| {
+            format!(
+                r#"echo '{{"type":"system","subtype":"background_tasks_changed","tasks":[{t}]}}'"#
+            )
+        };
+        let some = tasks(r#"{"task_id":"b"}"#);
+        let cron = r#"echo '{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"t","name":"CronCreate","input":{}}]}}'"#;
+        for (what, before, kept) in [
+            ("a task", some.clone(), true),
+            ("a task that ended", format!("{some}; {}", tasks("")), false),
+            ("a schedule", cron.into(), true),
+            ("a command", "set -m; sleep 60 &".into(), true),
+        ] {
+            let f = fx(&format!(
+                r#"read -r l; rec "$l"; {before}
+ok; read -r l"#
+            ));
+            let id = f.chat();
+            f.send(&id, "a").unwrap();
+            f.until(ChatState::Finished);
+            f.m.stop_idle(Duration::ZERO);
+            assert_eq!(f.m.is_running(&id), kept, "{what}");
+        }
+        // Working, or waiting for the user.
+        for body in ["read -r l; read -r l", ASKS] {
+            let f = fx(body);
+            let id = f.chat();
+            f.send(&id, "a").unwrap();
+            f.lines_of("starts", 1);
+            f.m.stop_idle(Duration::ZERO);
+            assert!(f.m.is_running(&id));
+        }
+    }
+
+    #[test]
+    fn rules_allowed_in_the_chat_keep_its_process() {
+        let f = fx(r#"read -r l; rec "$l"
+ask r1 Bash t1 '{}' '[{"type":"addRules","rules":[{"toolName":"Bash"}],"behavior":"allow"}]'
+read -r a; ok; read -r l"#);
+        let id = f.chat();
+        f.send(&id, "a").unwrap();
+        f.until(ChatState::NeedsYou);
+        f.m.answer(&id, "perm:t1", Answer::AllowInChat).unwrap();
+        f.until(ChatState::Finished);
+        f.m.stop_idle(Duration::ZERO);
+        assert!(f.m.is_running(&id));
+    }
+
+    #[test]
+    fn denying_an_agent_leaves_the_turn_and_its_messages_alone() {
+        // Claude Code goes on with the turn: only the agent is stopped.
+        let f = fx(&format!(
+            r#"{}
+read -r l; rec "$l"; uuid_of "$l" uuid; life $u started
+echo '{{"type":"control_request","request_id":"r1","request":{{"subtype":"can_use_tool","agent_id":"a1","tool_name":"Bash","tool_use_id":"t1","input":{{}}}}}}'
+read -r w; read -r a; printf '%s\n' "$a" > "$OUT/answer"
+until [ -f "$OUT/go" ]; do sleep 0.02; done; rec "$w"; uuid_of "$w" uuid; life $u started; ok; read -r l"#,
+            queue_lib()
+        ));
+        let id = f.chat();
+        f.send(&id, "one").unwrap();
+        f.until(ChatState::NeedsYou);
+        f.send(&id, "two").unwrap();
+        f.m.answer(&id, "perm:t1", Answer::Deny).unwrap();
+        f.lines_of("answer", 1);
+        assert!(f.file("answer").contains(r#""behavior":"deny""#));
+        assert_eq!(f.queue(&id), [waiting("two")]);
+        assert_eq!(f.snap(&id).meta.state, ChatState::Working);
+        std::fs::write(f.host.dir.join("go"), "").unwrap();
+        assert!(f.until(ChatState::Finished).meta.unseen);
+        assert_eq!(told(&f).last(), Some(&(ChatState::Finished, None)));
     }
 }

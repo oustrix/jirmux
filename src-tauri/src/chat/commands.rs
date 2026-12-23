@@ -3,7 +3,7 @@
 use super::account::{self, Account, ClaudeInfo, Limits};
 use super::agent::{self, AgentChat, AgentChats};
 use super::agents::{self, Elsewhere};
-use super::context::{self, ChatContext, ContextInput};
+use super::context::{self, ChatContext, ContextInput, Work};
 use super::feed::ActionOutput;
 use super::manager::{
     ActiveChat, Answer, ChatError, ChatSnapshot, ChatState, ChatSummary, ChatUpdate, Host, Known,
@@ -18,6 +18,7 @@ use crate::commands::{
 };
 use crate::config::{self, lock};
 use crate::jira::Issue;
+use crate::pipeline::agents::Access;
 use crate::pipeline::engine::Event;
 use crate::pipeline::runner::Pipelines;
 use crate::worktree::{self, WorktreePlan};
@@ -67,8 +68,8 @@ pub(crate) fn transcript_path(projects: &Path, cwd: &Path, id: &str) -> PathBuf 
 }
 
 /// What a chat is started with.
-fn context_of(st: &AppState, issue: &Issue, cwd: &Path) -> ChatContext {
-    let repo_root = lock(&st.config).repo_root.clone();
+fn context_of(st: &AppState, issue: &Issue, cwd: &Path, work: Work) -> ChatContext {
+    let repo_root = lock(&st.config).root();
     let task_dir = st.worktrees.path.join(&issue.key);
     let projects = sessions::projects_dir();
     let store = st.analysis.store();
@@ -83,6 +84,7 @@ fn context_of(st: &AppState, issue: &Issue, cwd: &Path) -> ChatContext {
         suggested: &suggested,
         repos: &worktree::task_repos(&task_dir),
         projects_dir: &projects,
+        work,
     });
     let user = std::fs::read_to_string(config::home_dir().join(".claude/settings.json"))
         .unwrap_or_default();
@@ -93,7 +95,7 @@ fn context_of(st: &AppState, issue: &Issue, cwd: &Path) -> ChatContext {
 /// The checkouts the note of the chat names: those the analysis picked, and the
 /// task's worktrees.
 fn repos_of(st: &AppState, key: &str) -> Vec<PathBuf> {
-    let root = lock(&st.config).repo_root.clone();
+    let root = lock(&st.config).root();
     let picked = st.analysis.store().load(key).map(|s| s.repos);
     let picked = picked.unwrap_or_default().into_iter();
     let mut repos: Vec<PathBuf> = root
@@ -105,11 +107,20 @@ fn repos_of(st: &AppState, key: &str) -> Vec<PathBuf> {
     repos
 }
 
+/// The worktrees an approval gave to the agent of the chat; `None` when its
+/// pipeline is gone.
+fn places_of(st: &AppState, key: &str, chat: &str) -> Option<Vec<PathBuf>> {
+    let run = st.pipelines.run(key)?;
+    run.chat_step(chat)?;
+    Some(run.places.into_iter().map(|p| p.path).collect())
+}
+
 impl AppHost {
     /// `claude_json` is the text of `~/.claude.json`.
     fn launch_with(
         &self,
         bin: PathBuf,
+        id: &str,
         agent: Option<&AgentChat>,
         claude_json: &str,
         issue: &Issue,
@@ -122,7 +133,16 @@ impl AppHost {
             let jira = config.analysis.jira_mcp_server.clone();
             (config.agent_env.clone(), jira)
         };
-        let mut context = context_of(&self.state, issue, cwd);
+        let places = agent
+            .filter(|a| a.access == Access::Edit)
+            .and_then(|a| places_of(&self.state, &a.key, id));
+        let work = match (agent.map(|a| a.access), &places) {
+            (None, _) => Work::All,
+            (Some(Access::Read), _) => Work::Nothing,
+            (Some(Access::Edit), Some(places)) => Work::In(places),
+            (Some(Access::Edit), None) => Work::Closed,
+        };
+        let mut context = context_of(&self.state, issue, cwd, work);
         let agent = match agent {
             None => None,
             Some(a) => {
@@ -163,6 +183,7 @@ impl Host for AppHost {
 
     fn launch(
         &self,
+        id: &str,
         agent: Option<&AgentChat>,
         issue: &Issue,
         cwd: &Path,
@@ -170,7 +191,7 @@ impl Host for AppHost {
         let bin = launch::find_claude()
             .ok_or_else(|| ChatError::new("not_found", analysis::agent::CLAUDE_NOT_FOUND))?;
         let claude_json = code_index::read_claude_json(&config::home_dir());
-        self.launch_with(bin, agent, &claude_json, issue, cwd)
+        self.launch_with(bin, id, agent, &claude_json, issue, cwd)
     }
 
     fn agent(&self, id: &str) -> Result<Option<AgentChat>, ChatError> {
@@ -616,7 +637,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::analysis::store::AnalysisState;
     use crate::chat::store::JsonMap;
-    use crate::pipeline::agents::{Access, McpServer};
+    use crate::pipeline::agents::McpServer;
 
     #[test]
     fn names_where_a_chat_is_open() {
@@ -699,7 +720,7 @@ pub(crate) mod tests {
         std::thread::spawn(move || {
             let bin = PathBuf::from("/bin/claude");
             for agent in [None, Some(&architect())] {
-                let l = host.launch_with(bin.clone(), agent, "{}", &issue(), Path::new("/x"));
+                let l = host.launch_with(bin.clone(), "c1", agent, "{}", &issue(), Path::new("/x"));
                 let _ = tx.send(l.unwrap().agent.is_some());
             }
         });
@@ -713,9 +734,10 @@ pub(crate) mod tests {
     fn an_agent_is_launched_with_its_note_repositories_and_servers() {
         let dir = tempfile::tempdir().unwrap();
         let host = host(dir.path());
+        let root = config::home_dir().join("root");
         {
             let mut config = lock(&host.state.config);
-            config.repo_root = Some("/root".into());
+            config.repo_root = Some("~/root".into());
             config.analysis.jira_mcp_server = "my-jira".into();
         }
         let mut analysis = AnalysisState::new("K-1");
@@ -730,7 +752,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&worktree).unwrap();
         std::fs::write(
             worktree.join(".git"),
-            "gitdir: /root/web/.git/worktrees/web",
+            format!("gitdir: {}/web/.git/worktrees/web", root.display()),
         )
         .unwrap();
 
@@ -738,7 +760,7 @@ pub(crate) mod tests {
         let bin = PathBuf::from("/bin/claude");
         let cwd = dir.path().join("wt/K-1");
         let l = host
-            .launch_with(bin, Some(&architect()), claude_json, &issue(), &cwd)
+            .launch_with(bin, "c1", Some(&architect()), claude_json, &issue(), &cwd)
             .unwrap();
         assert!(l.context.note.starts_with("You are working on"));
         assert!(l.context.note.ends_with("\nPropose one solution."));
@@ -747,10 +769,82 @@ pub(crate) mod tests {
         let agent = l.agent.unwrap();
         assert!(agent.fixed_mode);
         let args = agent.args.join(" ");
-        assert!(args.contains("Bash(git -C /root/api log *)"), "{args}");
+        let rule = format!("Bash(git -C {}/api log *)", root.display());
+        assert!(args.contains(&rule), "{args}");
+        let api = format!("- api: read only at {}/api\n", root.display());
+        assert!(l.context.note.contains(&api), "{}", l.context.note);
         let rule = format!("Bash(git -C {} log *)", worktree.display());
         assert!(args.contains(&rule), "{args}");
         assert!(args.contains("mcp__my-jira__jira_get_issue"), "{args}");
+    }
+
+    #[test]
+    fn an_agent_is_told_the_worktrees_of_its_own_run() {
+        use crate::pipeline::commands::tests::{Quiet, is, until};
+        use crate::pipeline::engine::{PipeState, Place};
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = host(dir.path());
+        for repo in ["api", "web"] {
+            let tree = dir.path().join("wt/K-1").join(repo);
+            std::fs::create_dir_all(&tree).unwrap();
+            let git = format!("gitdir: /root/{repo}/.git/worktrees/{repo}");
+            std::fs::write(tree.join(".git"), git).unwrap();
+        }
+        let st = host.state.clone();
+        st.pipelines.startup(Arc::new(Quiet));
+        st.pipelines.start(&issue(), false).unwrap();
+        until(&st, "the Architect", |run| {
+            is(run, "solution", PipeState::Working)
+        });
+        let solution =
+            "```jirmux-result\n{\"text\": \"One\", \"repos\": [{\"name\": \"api\"}]}\n```";
+        host.turn_ended(TurnEnd {
+            chat: "solution".into(),
+            text: solution.into(),
+            error: None,
+            stopped: false,
+            tokens: 7,
+            background: false,
+        });
+        until(&st, "the approval", |run| {
+            is(run, "approval", PipeState::NeedsYou)
+        });
+        let api = dir.path().join("wt/K-1/api");
+        let approved = Event::Approved {
+            version: 1,
+            places: vec![Place {
+                repo: "api".into(),
+                path: api.clone(),
+                start: "abc".into(),
+            }],
+        };
+        st.pipelines.ask("K-1", approved).unwrap();
+        until(&st, "the code", |run| is(run, "code", PipeState::Working));
+
+        let edits = AgentChat {
+            access: Access::Edit,
+            ..architect()
+        };
+        let note = |id: &str| {
+            let bin = PathBuf::from("/bin/claude");
+            let cwd = dir.path().join("wt/K-1");
+            let l = host.launch_with(bin, id, Some(&edits), "{}", &issue(), &cwd);
+            l.unwrap().context.note
+        };
+        let mine = note("code");
+        assert!(
+            mine.contains(&format!("- api: work in {}\n", api.display())),
+            "{mine}"
+        );
+        assert!(mine.contains("- web: read only"), "{mine}");
+        // Of a run that is gone.
+        let old = note("another");
+        assert!(
+            old.contains("was closed") && !old.contains(": work in"),
+            "{old}"
+        );
+        st.pipelines.shutdown();
     }
 
     #[test]

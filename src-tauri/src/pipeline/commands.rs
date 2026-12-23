@@ -299,8 +299,7 @@ fn why_not(st: &AppState, agents: &AgentStore, scheme: &Path, key: &str) -> Opti
 }
 
 fn repo_root(st: &AppState) -> Option<PathBuf> {
-    let root = lock(&st.config).repo_root.clone();
-    root.map(|root| config::expand_tilde(&root))
+    lock(&st.config).root()
 }
 
 /// What the tab shows; a ready pipeline counts as looked at from here on.

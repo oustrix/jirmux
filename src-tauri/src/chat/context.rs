@@ -3,7 +3,7 @@
 
 use crate::analysis::store::RepoMeta;
 use crate::sessions::encode_project_name;
-use crate::worktree::TaskRepo;
+use crate::worktree::{TaskRepo, canon};
 use std::path::{Path, PathBuf};
 
 const WHY_MAX_CHARS: usize = 200;
@@ -52,6 +52,20 @@ pub struct ContextInput<'a> {
     pub suggested: &'a [RepoMeta],
     pub repos: &'a [TaskRepo],
     pub projects_dir: &'a Path,
+    pub work: Work<'a>,
+}
+
+/// Whose chat it is, and which worktrees it may change.
+#[derive(Clone, Copy, Debug)]
+pub enum Work<'a> {
+    /// The user's own: all of the task.
+    All,
+    /// An agent that only reads.
+    Nothing,
+    /// An agent: those its pipeline was given.
+    In(&'a [PathBuf]),
+    /// An agent whose pipeline is gone.
+    Closed,
 }
 
 /// `s` on one line, at most `max` characters.
@@ -64,13 +78,43 @@ pub(crate) fn one_line(s: &str, max: usize) -> String {
         .collect()
 }
 
+/// What a chat may do in the worktrees of one repository.
+fn place_of(trees: &[&Path], work: Work) -> String {
+    let list = |trees: Vec<&Path>| {
+        let paths: Vec<_> = trees.iter().map(|t| t.display().to_string()).collect();
+        paths.join(", ")
+    };
+    match work {
+        Work::All => format!("work in {}", list(trees.to_vec())),
+        Work::Nothing => format!("read only at {}", list(trees.to_vec())),
+        Work::Closed => format!("worktree at {}", list(trees.to_vec())),
+        Work::In(own) => {
+            let own: Vec<PathBuf> = own.iter().map(|p| canon(p)).collect();
+            let (mine, others): (Vec<&Path>, Vec<&Path>) =
+                trees.iter().partition(|t| own.contains(&canon(t)));
+            let mut parts = Vec::new();
+            if !mine.is_empty() {
+                parts.push(format!("work in {}", list(mine)));
+            }
+            if !others.is_empty() {
+                parts.push(format!("read only, not yours: {}", list(others)));
+            }
+            parts.join("; ")
+        }
+    }
+}
+
 /// The text for `--append-system-prompt`.
 pub fn context_note(c: &ContextInput) -> String {
     let task = c.task_dir.display();
+    // An agent does not look for more by itself: jirmux tells it.
+    let more = match c.work {
+        Work::All => "; more may be added while you talk, so list it again when you need one",
+        _ => "",
+    };
     let mut out = format!(
         "You are working on Jira task {}: {}\n\
-         The task's folder is {task}. It holds the git worktrees of the task's repositories; \
-         more may be added while you talk, so list it again when you need one. \
+         The task's folder is {task}. It holds the git worktrees of the task's repositories{more}. \
          Do not create worktrees for the task yourself. \
          Do not push: the user does it in the Pull requests tab of jirmux.\n",
         c.key,
@@ -106,17 +150,15 @@ pub fn context_note(c: &ContextInput) -> String {
         out.push_str("\nRepositories of the task:\n");
     }
     for (name, repo, why) in &listed {
-        let worktrees: Vec<String> = c
-            .repos
-            .iter()
-            .filter(|r| r.repo == *repo)
-            .map(|r| r.path.display().to_string())
-            .collect();
-        let place = if worktrees.is_empty() {
+        let trees = c.repos.iter().filter(|r| r.repo == *repo);
+        let trees: Vec<&Path> = trees.map(|r| r.path.as_path()).collect();
+        let place = if !trees.is_empty() {
+            place_of(&trees, c.work)
+        } else if matches!(c.work, Work::All) {
             missing = true;
             format!("not added yet, read only at {}", repo.display())
         } else {
-            format!("work in {}", worktrees.join(", "))
+            format!("read only at {}", repo.display())
         };
         let why = why.as_ref().map(|w| format!(" ({w})")).unwrap_or_default();
         out.push_str(&format!("- {name}{why}: {place}\n"));
@@ -127,6 +169,18 @@ pub fn context_note(c: &ContextInput) -> String {
              under the list of chats in jirmux.\n",
         );
     }
+    out.push_str(match c.work {
+        Work::All => "",
+        Work::Nothing => "You only read: change nothing.\n",
+        Work::In(_) => {
+            "Change files only where it says \"work in\", and in a worktree jirmux tells you \
+             later that it was added. All else is read only.\n"
+        }
+        Work::Closed => {
+            "The pipeline you worked in was closed: change files only in the worktrees you \
+             changed before, or where the user tells you to.\n"
+        }
+    });
 
     out.push_str(
         "\nBefore you first work in a repository, read its CLAUDE.md and AGENTS.md if they exist.\n",
@@ -221,6 +275,10 @@ mod tests {
         }
 
         fn note(&self, cwd: &Path, suggested: &[RepoMeta]) -> String {
+            self.note_for(Work::All, cwd, suggested)
+        }
+
+        fn note_for(&self, work: Work, cwd: &Path, suggested: &[RepoMeta]) -> String {
             context_note(&ContextInput {
                 key: "K-1",
                 summary: "Fix quota",
@@ -231,6 +289,7 @@ mod tests {
                 suggested,
                 repos: &task_repos(&self.task),
                 projects_dir: &self.projects,
+                work,
             })
         }
     }
@@ -285,6 +344,77 @@ mod tests {
         let api = n.lines().find(|l| l.starts_with("- api")).unwrap();
         assert!(api.contains(&f.task.join("api").display().to_string()));
         assert_eq!(n.matches("- etcd").count(), 1, "{n}");
+    }
+
+    #[test]
+    fn an_agent_works_only_in_the_worktrees_of_its_pipeline() {
+        let f = fx(&["api", "web", "docs"]);
+        for (repo, dir) in [("api", "api"), ("api", "api-old"), ("web", "web")] {
+            f.worktree(repo, dir);
+        }
+        let own = [f.task.join("api")];
+        let picked = [meta("api", "x"), meta("docs", "y")];
+        let note = |work| f.note_for(work, &f.task, &picked);
+        let line = |n: &str, repo: &str| {
+            let mut lines = n.lines();
+            let start = format!("- {repo}");
+            lines.find(|l| l.starts_with(&start)).unwrap().to_string()
+        };
+        let at = |dir: &str| f.task.join(dir).display().to_string();
+
+        let n = note(Work::In(&own));
+        let expected = format!(
+            "- api (x): work in {}; read only, not yours: {}",
+            at("api"),
+            at("api-old")
+        );
+        assert_eq!(line(&n, "api"), expected);
+        assert_eq!(
+            line(&n, "web"),
+            format!("- web: read only, not yours: {}", at("web"))
+        );
+        assert!(
+            line(&n, "docs").ends_with(&format!("read only at {}", f.root.join("docs").display()))
+        );
+
+        let n = note(Work::Nothing);
+        assert!(line(&n, "api").contains("read only at"), "{n}");
+        for work in [Work::In(&own), Work::Nothing, Work::Closed] {
+            let n = note(work);
+            // Its way is the block of its step.
+            for own in ["ask the user to add", "list of chats", "more may be added"] {
+                assert!(!n.contains(own), "{own}: {n}");
+            }
+            assert!(n.contains("Do not push") && n.contains("Read the analysis."));
+        }
+        for work in [Work::Nothing, Work::Closed] {
+            assert!(!note(work).contains(": work in"));
+        }
+    }
+
+    #[test]
+    fn the_note_of_the_users_chat() {
+        let f = fx(&["api", "web"]);
+        f.worktree("web", "web");
+        let n = f.note(&f.task, &[meta("api", "x")]);
+        let expected = format!(
+            "You are working on Jira task K-1: Fix quota\n\
+             The task's folder is {task}. It holds the git worktrees of the task's repositories; \
+             more may be added while you talk, so list it again when you need one. \
+             Do not create worktrees for the task yourself. \
+             Do not push: the user does it in the Pull requests tab of jirmux.\n\n\
+             Read the analysis.\n\n\
+             Repositories of the task:\n\
+             - api (x): not added yet, read only at {root}/api\n\
+             - web: work in {task}/web\n\
+             Never edit a repository that is not added: ask the user to add it under the list \
+             of chats in jirmux.\n\n\
+             Before you first work in a repository, read its CLAUDE.md and AGENTS.md if they \
+             exist.\n",
+            task = f.task.display(),
+            root = f.root.display(),
+        );
+        assert_eq!(n, expected);
     }
 
     #[test]

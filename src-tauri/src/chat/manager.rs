@@ -235,9 +235,11 @@ pub trait Host: Send + Sync + 'static {
     /// The transcript, if it exists.
     fn transcript(&self, id: &str, cwd: &Path) -> Option<PathBuf>;
     fn task_dir(&self, key: &str) -> PathBuf;
-    /// `agent`: whose chat it is; `Launch.agent` is made from it.
+    /// `agent`: whose the chat `id` is; `Launch.agent` is made from it. Called
+    /// with the chat locked.
     fn launch(
         &self,
+        id: &str,
         agent: Option<&AgentChat>,
         issue: &Issue,
         cwd: &Path,
@@ -1429,7 +1431,7 @@ impl Manager {
             std::fs::create_dir_all(&c.cwd)
                 .map_err(|e| ChatError::new("folder", format!("{}: {e}", c.cwd.display())))?;
         }
-        let launch = self.host.launch(c.agent.as_ref(), &issue, &c.cwd)?;
+        let launch = self.host.launch(&c.id, c.agent.as_ref(), &issue, &c.cwd)?;
         let spec = ChatSpec {
             bin: launch.bin,
             cwd: c.cwd.clone(),
@@ -2080,6 +2082,7 @@ mod tests {
         }
         fn launch(
             &self,
+            _id: &str,
             agent: Option<&AgentChat>,
             _i: &Issue,
             _cwd: &Path,

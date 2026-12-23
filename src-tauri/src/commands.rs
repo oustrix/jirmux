@@ -355,9 +355,8 @@ fn env_map(vars: Vec<EnvVar>) -> Result<BTreeMap<String, String>, CmdError> {
 }
 
 fn repos_for(cfg: &Config) -> Vec<Repo> {
-    cfg.repo_root
-        .as_deref()
-        .map(|r| worktree::list_repos(&config::expand_tilde(r)))
+    cfg.root()
+        .map(|root| worktree::list_repos(&root))
         .unwrap_or_default()
 }
 

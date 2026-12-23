@@ -21,8 +21,8 @@ const GIT_DENY: [&str; 4] = ["push", "fetch", "pull", "worktree"];
 /// message with one of these words after `git -C <repo>` is refused too.
 const GIT_BEFORE: [&str; 4] = ["", "-C * ", "-c * ", "--no-pager "];
 /// The other ways to the same: Claude Code's own worktrees, and pull requests
-/// through an MCP server.
-const EDIT_DENY: [&str; 7] = [
+/// and their comments through an MCP server.
+const EDIT_DENY: [&str; 10] = [
     "Bash(git remote update*)",
     "EnterWorktree",
     "Agent(isolation:worktree)",
@@ -30,6 +30,9 @@ const EDIT_DENY: [&str; 7] = [
     "mcp__*__merge_pull_request",
     "mcp__*__decline_pull_request",
     "mcp__*__delete_branch",
+    "mcp__*__add_comment",
+    "mcp__*__update_pull_request",
+    "mcp__*__set_review_status",
 ];
 
 /// Which agent a chat belongs to, kept so that a resumed chat is started with
@@ -276,8 +279,23 @@ mod tests {
                 "mcp__*__merge_pull_request",
                 "mcp__*__decline_pull_request",
                 "mcp__*__delete_branch",
+                "mcp__*__add_comment",
+                "mcp__*__update_pull_request",
+                "mcp__*__set_review_status",
             ] {
                 assert!(denied.contains(&rule), "{rule}");
+            }
+            // The names are whole ones: tools that read stay.
+            for tool in [
+                "get_pull_request",
+                "list_pull_requests",
+                "get_pull_request_diff",
+            ] {
+                let hit = |rule: &&str| {
+                    let name = rule.strip_prefix("mcp__*__");
+                    name.is_some_and(|name| name.contains('*') || name == tool)
+                };
+                assert!(!denied.iter().any(hit), "{tool}");
             }
         }
     }

@@ -242,6 +242,13 @@ where
     Ok(days)
 }
 
+impl Config {
+    /// The folder of the repositories; written by hand it may begin with `~`.
+    pub fn root(&self) -> Option<PathBuf> {
+        self.repo_root.as_deref().map(expand_tilde)
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Config {

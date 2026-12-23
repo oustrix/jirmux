@@ -624,7 +624,7 @@ impl Runner {
         cancel: &Cancel,
     ) -> Result<(), String> {
         let cfg = env.config();
-        let root = config::expand_tilde(cfg.repo_root.as_deref().ok_or(NO_REPO_ROOT)?);
+        let root = cfg.root().ok_or(NO_REPO_ROOT)?;
         let key = st.key.clone();
         let ctx = env.context(&key)?;
         let hash = schedule::task_hash(&ctx.summary, &ctx.description);

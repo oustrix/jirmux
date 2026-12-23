@@ -1,10 +1,11 @@
 //! Every text sent to an agent.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::agents::{Access, Agent, Skill};
-use super::result::{Solution, WantedRepo};
-use super::scheme::ResultKind;
+use super::engine::Run;
+use super::result::{Solution, StepResult, WantedRepo};
+use super::scheme::{PipeKind, PipeStep, ResultKind};
 
 /// Where an agent works on one repository.
 #[derive(Clone, Debug, PartialEq)]
@@ -74,6 +75,68 @@ pub fn fixed_text(access: Access, kind: Option<ResultKind>) -> String {
 
 const END: &str = "When it is done, end your answer with the `jirmux-result` block.";
 
+/// What a step's chat is told to begin with.
+pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
+    let mut parts = vec![format!("{}: {}", run.issue.key, run.issue.summary)];
+    if let PipeKind::Agent { task, .. } = &step.kind {
+        parts.push(task.trim().to_string());
+    }
+    parts.push(format!(
+        "The analysis of the task is in {}: read it first.",
+        analysis.display()
+    ));
+    if let Some(approved) = &run.approved {
+        parts.push(format!(
+            "The solution the user approved:\n\n{}",
+            solution_text(approved)
+        ));
+    }
+    let before = run.scheme.ancestors(&step.id);
+    for done in run.scheme.steps.iter().filter(|s| before.contains(&s.id)) {
+        let text = match run.steps.get(&done.id).and_then(|s| s.result.as_ref()) {
+            // The last one proposed may not be the one approved.
+            Some(StepResult::Solution(_)) if run.approved.is_some() => continue,
+            Some(result) => result_text(result),
+            None => continue,
+        };
+        parts.push(format!(
+            "The result of the step \"{}\":\n\n{text}",
+            done.name
+        ));
+    }
+    if run.scheme.access_of(&step.id, &run.agents) == Some(Access::Edit) {
+        parts.push(format!("Work in:\n{}", places_list(&run.place_notes())));
+    }
+    parts.push(END.to_string());
+    parts.join("\n\n")
+}
+
+fn result_text(result: &StepResult) -> String {
+    match result {
+        StepResult::Solution(s) => solution_text(s),
+        StepResult::Text { text } => text.clone(),
+        StepResult::Code { repos } => repos
+            .iter()
+            .map(|r| {
+                let mut text = format!("- {}: {}", r.repo, r.done);
+                for deviation in &r.deviations {
+                    text.push_str(&format!("\n  - not as in the solution: {deviation}"));
+                }
+                text
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+pub fn sent_back(comment: &str) -> String {
+    format!(
+        "The user did not approve the solution and says:\n{}\n\nPropose it anew, ending your \
+         answer with the whole `jirmux-result` block.",
+        comment.trim()
+    )
+}
+
 pub fn analysis_redone() -> String {
     "The task has changed and was analysed again: read the new analysis. Then propose the \
      solution anew, ending your answer with the whole `jirmux-result` block."
@@ -133,13 +196,20 @@ fn repo_reason(r: &WantedRepo) -> String {
     }
 }
 
-pub fn new_solution(s: &Solution, places: &[PlaceNote]) -> String {
+fn solution_text(s: &Solution) -> String {
     let repos: Vec<_> = s.repos.iter().map(repo_reason).collect();
     format!(
-        "The user approved a new solution. It replaces the one you worked from.\n\n{}\n\n\
-         Repositories to change:\n{}\n\nWork in:\n{}\n\n{END}",
+        "{}\n\nRepositories to change:\n{}",
         s.text,
-        repos.join("\n"),
+        repos.join("\n")
+    )
+}
+
+pub fn new_solution(s: &Solution, places: &[PlaceNote]) -> String {
+    format!(
+        "The user approved a new solution. It replaces the one you worked from.\n\n{}\n\n\
+         Work in:\n{}\n\n{END}",
+        solution_text(s),
         places_list(places)
     )
 }

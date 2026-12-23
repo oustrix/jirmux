@@ -16,7 +16,7 @@ use super::engine::{Event, News, PipeState, Run, StepRun, Why};
 use super::places::{self, PlaceCard, PlaceChoice};
 use super::prompts;
 use super::result::{StepResult, WantedRepo};
-use super::runner::World;
+use super::runner::{Pipelines, World};
 use super::scheme::{PipeKind, PipeStep, ResultKind, Scheme, SchemeError};
 use crate::analysis::render::to_html;
 use crate::analysis::store::Store;
@@ -455,14 +455,26 @@ struct AppWorld {
 
 /// Loads the pipelines and sets them to work.
 pub fn startup(app: &AppHandle, state: &Arc<AppState>, chats: &Chats) {
-    state.pipelines.startup(Arc::new(AppWorld {
+    let world = Arc::new(AppWorld {
         app: app.clone(),
         state: state.clone(),
         chats: chats.manager.clone(),
-    }));
+    });
+    load(&state.pipelines, world);
+}
+
+fn load(pipelines: &Arc<Pipelines>, world: Arc<dyn World>) {
+    pipelines.startup(world.clone());
+    for run in pipelines.all() {
+        // One that ended while jirmux quit was told to nobody.
+        let key = &run.issue.key;
+        if let Some((at, _)) = world.analysis(key).filter(|(at, _)| *at > run.analysis_at) {
+            pipelines.post(key, Event::AnalysisRedone { at });
+        }
+    }
     // The UI may have asked before they were there.
-    for run in state.pipelines.all() {
-        let _ = app.emit("pipeline-changed", &run.issue.key);
+    for key in pipelines.keys() {
+        world.changed(&key);
     }
 }
 
@@ -486,8 +498,12 @@ impl World for AppWorld {
     }
 
     fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<(), ChatError> {
-        // The user may have it open in a terminal: two would write to it.
-        check_start(&self.chats, chat, false).map_err(|e| ChatError::new(&e.code, e.message))?;
+        // The user may have it open in a terminal: two would write to it. A new
+        // one cannot be, and asking takes a while.
+        if self.chats.has_transcript(chat) {
+            let free = check_start(&self.chats, chat, false);
+            free.map_err(|e| ChatError::new(&e.code, e.message))?;
+        }
         self.chats.send(chat, issue, text)
     }
 
@@ -709,6 +725,7 @@ pub(crate) mod tests {
     use crate::pipeline::engine::Place;
     use crate::pipeline::places::PlaceState;
     use crate::pipeline::result::Solution;
+    use crate::pipeline::store::RunStore;
 
     const SOLUTION: &str =
         "```jirmux-result\n{\"text\": \"**One**\", \"repos\": [{\"name\": \"api\"}]}\n```";
@@ -1120,5 +1137,65 @@ pub(crate) mod tests {
         assert!(bad.error.unwrap().message.contains("no Ready"));
         std::fs::write(&path, "nonsense").unwrap();
         assert_eq!(read_plan(&agents, &path).unwrap_err().scheme, None);
+    }
+
+    #[test]
+    fn at_the_start_all_are_told_and_a_missed_analysis_too() {
+        /// Tells whose pipeline changed.
+        struct Told(std::sync::Mutex<Vec<String>>);
+        impl World for Told {
+            fn config(&self) -> PipelineConfig {
+                Quiet.config()
+            }
+            fn plan(&self) -> Result<(Scheme, Vec<Agent>), String> {
+                Quiet.plan()
+            }
+            fn analysis(&self, _: &str) -> Option<(i64, PathBuf)> {
+                Some((50, "/a.md".into()))
+            }
+            fn start_chat(&self, i: &Issue, s: &PipeStep, a: &Agent) -> Result<String, String> {
+                Quiet.start_chat(i, s, a)
+            }
+            fn send(&self, _: &str, _: &Issue, _: &str) -> Result<(), ChatError> {
+                Ok(())
+            }
+            fn stop_chat(&self, _: &str) {}
+            fn quiet_for(&self, _: &str) -> Option<Duration> {
+                None
+            }
+            fn changed(&self, key: &str) {
+                lock(&self.0).push(key.into());
+            }
+            fn notify(&self, _: &Issue, _: News, _: &str) {}
+            fn now(&self) -> i64 {
+                10
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RunStore::new(tmp.path().into());
+        for (key, analysis_at) in [("K-1", 5), ("K-2", 50)] {
+            let mut run = run_at("code", PipeState::NeedsYou, Some(Why::Question));
+            run.issue.key = key.into();
+            run.analysis_at = analysis_at;
+            run.approved = Some(solution("One", &[]));
+            store.save(&run).unwrap();
+        }
+        std::fs::create_dir(tmp.path().join("K-3")).unwrap();
+        std::fs::write(tmp.path().join("K-3/run.json"), "{").unwrap();
+
+        let pipes = Pipelines::new(store);
+        let world = Arc::new(Told(Default::default()));
+        load(&pipes, world.clone());
+        // Answered after all that was posted at the start.
+        pipes.ask("K-1", Event::Pause).unwrap();
+        for key in ["K-1", "K-2", "K-3"] {
+            assert!(lock(&world.0).iter().any(|k| k == key), "{key}");
+        }
+        // Made while jirmux quit.
+        assert!(pipes.run("K-1").unwrap().task_changed);
+        assert!(!pipes.run("K-2").unwrap().task_changed);
+        assert!(pipes.run("K-3").is_none() && pipes.error("K-3").is_some());
+        pipes.shutdown();
     }
 }

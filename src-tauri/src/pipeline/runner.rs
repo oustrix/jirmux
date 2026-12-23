@@ -319,6 +319,13 @@ impl Pipelines {
         })
     }
 
+    /// Every task with a run or an error.
+    pub fn keys(&self) -> BTreeSet<String> {
+        let mut keys: BTreeSet<_> = lock(&self.runs).keys().cloned().collect();
+        keys.extend(lock(&self.troubles).keys().cloned());
+        keys
+    }
+
     /// By key.
     pub fn all(&self) -> Vec<Run> {
         lock(&self.runs).values().cloned().collect()

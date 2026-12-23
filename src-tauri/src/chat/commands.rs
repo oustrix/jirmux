@@ -801,4 +801,32 @@ mod tests {
         });
         st.pipelines.shutdown();
     }
+
+    #[test]
+    fn an_agents_chat_is_found_after_a_restart_once_the_index_is_filled() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = Manager::new(Arc::new(host(dir.path())));
+        let chat = before.create_agent(architect(), ModelChoice::default());
+        let id = chat.unwrap();
+        let cwd = dir.path().join("wt/K-1");
+        let projects = dir.path().join("projects");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let record = serde_json::json!({
+            "type": "user", "sessionId": id, "cwd": cwd,
+            "timestamp": "2026-01-01T10:00:00.000Z", "message": {"content": "Propose"},
+        });
+        let transcript = transcript_path(&projects, &cwd, &id);
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(&transcript, format!("{record}\n")).unwrap();
+
+        let host = host(dir.path());
+        let st = host.state.clone();
+        let after = Manager::new(Arc::new(host));
+        assert_eq!(after.snapshot(&id, 10).unwrap_err().code, "gone");
+        lock(&st.index).refresh(&projects, &st.worktrees);
+        let chat = after.snapshot(&id, 10).unwrap();
+        assert!(chat.meta.read_only);
+        assert_eq!(chat.items.len(), 1);
+        assert!(after.has_transcript(&id));
+    }
 }

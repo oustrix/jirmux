@@ -43,8 +43,11 @@ pub fn run() {
             std::thread::spawn(move || {
                 st.analysis
                     .startup(commands::analysis_deps(handle.clone(), st.clone()));
-                pipeline::commands::startup(&handle, &st, &chats);
+                // Before the pipelines: they go on in chats of the last start,
+                // which are found only by the index. Without it such a chat
+                // would pass for deleted, and its step would be saved so.
                 commands::refresh_index(&handle, &st);
+                pipeline::commands::startup(&handle, &st, &chats);
                 commands::start_watcher(handle, st);
             });
             Ok(())

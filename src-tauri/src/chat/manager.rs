@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -65,7 +66,7 @@ pub enum Ask {
 }
 
 /// `code`: `not_found`, `auth`, `limit`, `died`, `folder`, `busy`, `empty`,
-/// `new_chat`, `gone`, `taken`, `fixed_mode` or `error`.
+/// `new_chat`, `gone`, `taken`, `fixed_mode`, `quitting` or `error`.
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
 pub struct ChatError {
@@ -776,6 +777,10 @@ pub struct Manager {
     /// The chat on screen while the window has the focus. Locked after a chat.
     watched: Mutex<Option<String>>,
     stop_timeout: Duration,
+    /// Set by `shutdown`: no message is taken and no process started any more.
+    /// Read with the chat locked, so that `shutdown`, which locks each chat
+    /// later, sees what was started before.
+    closed: AtomicBool,
 }
 
 impl Manager {
@@ -789,6 +794,7 @@ impl Manager {
             chats: Mutex::default(),
             watched: Mutex::default(),
             stop_timeout,
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -1285,6 +1291,10 @@ impl Manager {
         text: &str,
     ) -> Result<(), ChatError> {
         c.check_alive()?;
+        if self.closed.load(Ordering::SeqCst) {
+            // Not `died`: nothing of the chat goes on.
+            return Err(ChatError::new("quitting", "jirmux is quitting"));
+        }
         let text = text.trim();
         if text.is_empty() {
             return Err(ChatError::new("error", "The message is empty"));
@@ -1875,6 +1885,15 @@ impl Manager {
         Ok(())
     }
 
+    /// Whether Claude Code has written anything down of the chat: one it has
+    /// not is open nowhere else.
+    pub fn has_transcript(&self, id: &str) -> bool {
+        self.get(id).is_ok_and(|chat| {
+            let c = lock(&chat);
+            self.host.transcript(&c.id, &c.cwd).is_some()
+        })
+    }
+
     /// Has a process, working or not.
     pub fn is_running(&self, id: &str) -> bool {
         let chat = lock(&self.chats).get(id).cloned();
@@ -1928,7 +1947,9 @@ impl Manager {
     }
 
     /// Interrupts what is running, waits up to `grace`, ends every process.
+    /// From here on every message is refused.
     pub fn shutdown(&self, grace: Duration) {
+        self.closed.store(true, Ordering::SeqCst);
         for chat in self.all() {
             let mut c = lock(&chat);
             // An end that is held is of a turn that was not cut off.
@@ -4621,5 +4642,37 @@ echo '{"type":"nothing_to_show"}'; ask r1 Bash t1 '{"command":"x"}'; read -r l; 
             .unwrap();
         f.until(ChatState::Finished);
         assert_eq!(f.m.quiet_for(&id), None);
+    }
+
+    #[test]
+    fn nothing_starts_after_the_shutdown() {
+        let f = fx(LOOP_OK);
+        let agent = agent_chat(Access::Read);
+        let unused = f.m.create_agent(agent, ModelChoice::default()).unwrap();
+        let rests = f.chat();
+        f.send(&rests, "one").unwrap();
+        f.until(ChatState::Finished);
+        f.m.shutdown(Duration::from_secs(1));
+        let feed = f.snap(&rests).items.len();
+        for id in [&rests, &unused] {
+            let e = f.send(id, "two").unwrap_err();
+            assert_eq!(e.code, "quitting");
+            assert!(!f.m.is_running(id));
+        }
+        // The message was not taken: no turn is told of, nothing is shown.
+        assert!(lock(&f.host.turns).is_empty());
+        assert_eq!(f.snap(&rests).items.len(), feed);
+        assert_eq!(f.file("starts").lines().count(), 1);
+    }
+
+    #[test]
+    fn a_chat_has_a_transcript_once_claude_wrote_one() {
+        let f = fx(LOOP_OK);
+        let id = f.chat();
+        assert!(!f.m.has_transcript(&id));
+        assert!(!f.m.has_transcript("nobody"));
+        f.send(&id, "one").unwrap();
+        f.until(ChatState::Finished);
+        assert!(f.m.has_transcript(&id));
     }
 }

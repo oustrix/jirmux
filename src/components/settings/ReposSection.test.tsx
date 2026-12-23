@@ -29,6 +29,8 @@ const settings = (root: string | null) =>
     repo_root: root,
     has_token: false,
     jira_insecure_tls: false,
+    bitbucket_url: "",
+    bitbucket_insecure_tls: false,
     agent_env: [],
     status_order: [],
   }) as unknown as Settings;

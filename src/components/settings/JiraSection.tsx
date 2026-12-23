@@ -8,7 +8,7 @@ import {
 import type { ApiError } from "../../errors";
 import { type JiraStore, JiraStoreContext } from "../../jiraStore";
 import { Group, Row, type SectionProps, Toggle } from "./ui";
-import "./JiraSection.css";
+import "./connection.css";
 
 export const TLS_LABEL = "Skip TLS verification";
 export const TLS_WARNING =
@@ -197,7 +197,7 @@ export default function JiraSection({ settings, highlight }: SectionProps) {
     <Group>
       <Row id="jira.url" label="Server URL" highlight={highlight}>
         <input
-          className="st-jira-input"
+          className="st-conn-input"
           aria-label="Server URL"
           value={d.url}
           placeholder="https://jira.example.com"
@@ -210,7 +210,7 @@ export default function JiraSection({ settings, highlight }: SectionProps) {
         {showToken ? (
           <input
             ref={d.tokenRef}
-            className="st-jira-input"
+            className="st-conn-input"
             type="password"
             aria-label="Token"
             value={d.token}
@@ -251,7 +251,7 @@ export default function JiraSection({ settings, highlight }: SectionProps) {
       </Row>
       <Row id="jira.status" label="Connection" highlight={highlight}>
         {status && (
-          <span className={`st-jira-status${failed ? " err-text" : ""}`}>
+          <span className={`st-conn-status${failed ? " err-text" : ""}`}>
             {status}
           </span>
         )}

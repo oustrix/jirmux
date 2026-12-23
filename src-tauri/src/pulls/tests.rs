@@ -1,5 +1,5 @@
-use super::seen::seen;
 use super::*;
+use crate::bitbucket::tests::pr;
 use crate::testing::git as run;
 use tempfile::TempDir;
 
@@ -109,21 +109,25 @@ impl Fx {
     }
 
     /// The task has the repository itself as its only worktree.
-    fn read(&self, seen: &[Seen]) -> RepoPulls {
-        self.read_with(&HashMap::new(), seen)
+    fn read(&self, prs: &[Pr]) -> RepoPulls {
+        self.read_with(&HashMap::new(), prs)
     }
 
-    fn read_with(&self, targets: &HashMap<String, String>, seen: &[Seen]) -> RepoPulls {
+    fn read_with(&self, targets: &HashMap<String, String>, prs: &[Pr]) -> RepoPulls {
         let tree = TaskRepo {
             dir: "api".into(),
             path: self.repo.clone(),
             repo: self.repo.clone(),
         };
-        read(&[tree], "K-1", targets, seen).remove(0)
+        let site = Site {
+            base: "https://git.x.net".into(),
+            prs: prs.to_vec(),
+        };
+        read(&[tree], "K-1", targets, Some(&site)).remove(0)
     }
 
-    fn only(&self, seen: &[Seen]) -> TaskBranch {
-        let mut all = self.read(seen).branches;
+    fn only(&self, prs: &[Pr]) -> TaskBranch {
+        let mut all = self.read(prs).branches;
         assert_eq!(all.len(), 1, "{all:?}");
         all.remove(0)
     }
@@ -250,7 +254,7 @@ fn without_a_staging_branch_the_base_is_the_target() {
 }
 
 #[test]
-fn pull_requests_of_chats_are_open_until_merged_or_declined() {
+fn pull_requests_are_open_until_merged_or_declined() {
     let f = Fx::new();
     run(
         &f.repo,
@@ -266,33 +270,135 @@ fn pull_requests_of_chats_are_open_until_merged_or_declined() {
         &f.repo,
         &["update-ref", "refs/remotes/origin/feature/K-1", "HEAD"],
     );
-    let one = |id, state| seen("api", id, F, "master", state);
-    let open = f.only(&[one(7, SeenState::Open)]);
+    let one = |id, state| pr("api", id, F, "master", state);
+    let open = f.only(&[one(7, PrState::Open)]);
     assert_eq!(way(&open), [(F, "master", Open, Some(7))]);
     assert_eq!(
         open.steps[0].pr.as_ref().unwrap().url.as_deref(),
         Some("https://git.x.net/projects/IAAS/repos/api/pull-requests/7")
     );
-    for (what, seen) in [
-        ("declined", vec![one(7, SeenState::Declined)]),
-        (
-            "the last is declined",
-            vec![one(6, SeenState::Open), one(7, SeenState::Declined)],
-        ),
+    for (what, prs) in [
+        ("declined", vec![one(7, PrState::Declined)]),
         (
             "another repository",
-            vec![seen("web", 7, F, "master", SeenState::Open)],
+            vec![pr("web", 7, F, "master", PrState::Open)],
         ),
         (
             "another target",
-            vec![seen("api", 7, F, "test", SeenState::Open)],
+            vec![pr("api", 7, F, "test", PrState::Open)],
         ),
     ] {
-        assert_eq!(way(&f.only(&seen))[0].2, Ready, "{what}");
+        assert_eq!(way(&f.only(&prs))[0].2, Ready, "{what}");
     }
     // Merged, but the merge is not fetched: no reason to open another one.
-    let merged = f.only(&[one(7, SeenState::Merged)]);
-    assert_eq!(way(&merged), [(F, "master", Open, Some(7))]);
+    let merged = Pr {
+        tip: Some(open.tip.clone()),
+        merge: Some("1".repeat(40)),
+        closed: Some(Utc::now()),
+        ..one(7, PrState::Merged)
+    };
+    assert_eq!(way(&f.only(&[merged])), [(F, "master", Done, Some(7))]);
+}
+
+#[test]
+fn a_squash_is_a_merge_and_later_work_starts_over() {
+    let f = Fx::new();
+    f.through_test();
+    f.branch("K-1", "master");
+    let tip = f.commit("one");
+    f.push("K-1", F);
+    let made = f.elsewhere("test", "K-1 squashed");
+    run(&f.others, &["push", "-q", "origin", ":feature/K-1"]);
+    assert!(push::fetch_all([f.repo.clone()].into()).is_empty());
+    run(
+        &f.repo,
+        &[
+            "config",
+            "remote.origin.url",
+            "https://git.x.net/scm/iaas/api",
+        ],
+    );
+    let squash = Pr {
+        tip: Some(tip),
+        merge: Some(made),
+        ..pr("api", 9, F, "test", PrState::Merged)
+    };
+    let all = f.read(std::slice::from_ref(&squash));
+    assert_eq!(all.hosting, Hosting::Ready);
+    let b = &all.branches[0];
+    assert_eq!(
+        way(b),
+        [(F, "test", Done, Some(9)), ("test", "master", Ready, None)]
+    );
+    assert_eq!(b.steps[1].brings, Some(Brings { commits: 1, own: 1 }));
+    assert_eq!((b.push, b.to_push), (PushState::Nothing, 0));
+
+    // Not fetched yet: merged, but how far it got is not known.
+    let hour = chrono::Duration::hours(1);
+    let unknown = |closed| Pr {
+        merge: Some("1".repeat(40)),
+        closed: Some(closed),
+        ..squash.clone()
+    };
+    // The clock of the server may be behind.
+    for closed in [Utc::now() + hour, Utc::now() - hour / 30] {
+        let b = f.only(&[unknown(closed)]);
+        assert_eq!((way(&b)[0].2, way(&b)[1].2), (Done, Waiting));
+    }
+    // Or Bitbucket does not name the commit, before the last fetch or after.
+    let nameless = Pr {
+        merge: None,
+        ..unknown(Utc::now() - hour)
+    };
+    let b = f.only(&[nameless]);
+    assert_eq!((way(&b)[0].2, way(&b)[1].2), (Done, Waiting));
+    // Merged before the last fetch, which did not bring it: lost.
+    let b = f.only(&[unknown(Utc::now() - hour)]);
+    assert_eq!((way(&b)[0].2, b.push), (Unpushed, PushState::Ready));
+
+    // `test` was made anew without it.
+    let test = "refs/remotes/origin/test";
+    let now = run(&f.repo, &["rev-parse", test]);
+    run(&f.repo, &["update-ref", test, "origin/master"]);
+    let b = f.only(std::slice::from_ref(&squash));
+    assert_eq!(way(&b)[0].2, Unpushed);
+    run(&f.repo, &["update-ref", test, &now]);
+
+    let tree = f.worktree("base", &["test"]);
+    let site = Site {
+        base: "https://git.x.net".into(),
+        prs: vec![],
+    };
+    let asked = &sources(&[tree], "K-1", &site)[0];
+    assert_eq!(asked.branches, [F.to_string()].into());
+    assert_eq!(asked.staging.as_deref(), Some("test"));
+    assert_eq!(
+        (&*asked.origin.project, &*asked.origin.slug),
+        ("iaas", "api")
+    );
+
+    // On to master, which git does see.
+    let bitbucket = "https://git.x.net/scm/iaas/api";
+    for url in [f.origin.to_str().unwrap(), bitbucket] {
+        run(&f.repo, &["config", "remote.origin.url", url]);
+        if url != bitbucket {
+            f.merge(11, "test", "master");
+        }
+    }
+    let b = f.only(std::slice::from_ref(&squash));
+    assert_eq!(way(&b)[1], ("test", "master", Done, Some(11)));
+
+    f.commit("two");
+    let b = f.only(&[squash]);
+    assert_eq!((way(&b)[0].2, b.push), (Unpushed, PushState::Ready));
+}
+
+#[test]
+fn a_repository_may_be_on_another_server() {
+    let f = Fx::new();
+    let url = ["config", "remote.origin.url", "git@github.com:iaas/api"];
+    run(&f.repo, &url);
+    assert_eq!(f.read(&[]).hosting, Hosting::Elsewhere);
 }
 
 #[test]
@@ -323,7 +429,7 @@ fn worktrees_on_a_base_branch_or_on_none_and_uncommitted_files() {
     let c = f.worktree("c", &["--detach"]);
     std::fs::write(a.path.join("new"), "x").unwrap();
     std::fs::write(a.path.join("new 2"), "x").unwrap();
-    let all = read(&[a, b, c], "K-1", &HashMap::new(), &[]).remove(0);
+    let all = read(&[a, b, c], "K-1", &HashMap::new(), None).remove(0);
     assert_eq!(all.detached, ["c"]);
     let (k, test) = (&all.branches[0], &all.branches[1]);
     assert_eq!(
@@ -373,7 +479,7 @@ fn origins() {
     assert_eq!(o("api"), None);
     let own = Origin::parse("ssh://git@h/~me/x.git").unwrap();
     assert_eq!(
-        own.pull_request(2),
+        own.pull_request(None, 2),
         "https://h/users/me/repos/x/pull-requests/2"
     );
 }
@@ -400,9 +506,9 @@ fn a_merge_on_the_branch_itself_has_to_get_there_too() {
     assert_eq!(way(&b)[1].2, Waiting);
     f.push("K-1", F);
     assert_eq!(way(&f.only(&[]))[0].2, Ready);
-    let open = [seen("api", 12, F, "test", SeenState::Open)];
+    let open = [pr("api", 12, F, "test", PrState::Open)];
     // The fixture's `origin` is a path, which no answer of Bitbucket matches.
-    let url = "ssh://git@h/iaas/api.git";
+    let url = "ssh://git@git.x.net:7999/iaas/api.git";
     run(&f.repo, &["config", "remote.origin.url", url]);
     let b = f.read(&open);
     assert_eq!(b.origin.as_deref(), Some("IAAS/api"));
@@ -469,7 +575,7 @@ fn a_failure_of_git_is_told() {
     let f = Fx::new();
     let tree = f.worktree("a", &["-b", "K-1", "master"]);
     let read =
-        |tree: &TaskRepo| read(std::slice::from_ref(tree), "K-1", &HashMap::new(), &[]).remove(0);
+        |tree: &TaskRepo| read(std::slice::from_ref(tree), "K-1", &HashMap::new(), None).remove(0);
     assert_eq!(read(&tree).error, None);
     let head = f.repo.join(".git/refs/remotes/origin/master");
     std::fs::create_dir_all(head.parent().unwrap()).unwrap();
@@ -541,7 +647,11 @@ fn commits_only_origin_has_count_too() {
     let f = Fx::new();
     run(
         &f.repo,
-        &["config", "remote.origin.url", "ssh://git@h/iaas/api.git"],
+        &[
+            "config",
+            "remote.origin.url",
+            "ssh://git@git.x.net:7999/iaas/api.git",
+        ],
     );
     let url = f.origin.to_str().unwrap().to_string();
     let fetch = || {
@@ -555,7 +665,7 @@ fn commits_only_origin_has_count_too() {
     f.elsewhere(F, "theirs");
     fetch();
     f.branch("K-1", "master");
-    let open = [seen("api", 12, F, "master", SeenState::Open)];
+    let open = [pr("api", 12, F, "master", PrState::Open)];
     let b = f.only(&open);
     assert_eq!((b.published, b.to_push, b.behind), (true, 0, 1));
     assert_eq!(way(&b), [(F, "master", Open, Some(12))]);
@@ -567,11 +677,15 @@ fn an_open_pull_request_of_a_branch_gone_from_origin_waits_for_a_push() {
     let f = Fx::new();
     run(
         &f.repo,
-        &["config", "remote.origin.url", "ssh://git@h/iaas/api.git"],
+        &[
+            "config",
+            "remote.origin.url",
+            "ssh://git@git.x.net:7999/iaas/api.git",
+        ],
     );
     f.branch("K-1", "master");
     f.commit("one");
-    let open = [seen("api", 12, F, "master", SeenState::Open)];
+    let open = [pr("api", 12, F, "master", PrState::Open)];
     assert_eq!(way(&f.only(&open)), [(F, "master", Unpushed, Some(12))]);
 }
 

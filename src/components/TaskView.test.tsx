@@ -112,6 +112,7 @@ const show = (
       boardError={props.boardError ?? null}
       jump={props.jump ?? 0}
       onBack={props.onBack ?? vi.fn()}
+      onConnectBitbucket={vi.fn()}
     />,
   );
 
@@ -124,6 +125,7 @@ describe("TaskView", () => {
         boardError={null}
         jump={jump}
         onBack={vi.fn()}
+        onConnectBitbucket={vi.fn()}
       />
     );
     const on = () => screen.getByRole("tab", { selected: true }).textContent;

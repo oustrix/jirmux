@@ -31,6 +31,7 @@ interface Props {
   /** Changes when a chat of the task is to be shown; 0: none was. */
   jump: number;
   onBack: () => void;
+  onConnectBitbucket: () => void;
 }
 
 const TABS = [
@@ -50,6 +51,7 @@ export default function TaskView({
   boardError,
   jump,
   onBack,
+  onConnectBitbucket,
 }: Props) {
   const key = issue.key;
   const [tab, setTab] = useState<TabId>("description");
@@ -158,8 +160,8 @@ export default function TaskView({
           {tab === "pulls" && (
             <PullsTab
               issue={issue}
-              onOpenChat={openChat}
               onOpenDiff={() => setTab("diff")}
+              onConnectBitbucket={onConnectBitbucket}
             />
           )}
         </div>

@@ -1,6 +1,7 @@
 /** Settings sections in sidebar order. */
 export const SECTION_IDS = [
   "jira",
+  "bitbucket",
   "repos",
   "agent",
   "board",
@@ -40,6 +41,30 @@ const SETTINGS_INDEX: SearchEntry[] = [
     section: "jira",
     title: "Connection",
     keywords: ["test", "connected"],
+  },
+  {
+    id: "bitbucket.url",
+    section: "bitbucket",
+    title: "Server URL",
+    keywords: ["url", "server", "host", "bitbucket"],
+  },
+  {
+    id: "bitbucket.token",
+    section: "bitbucket",
+    title: "HTTP access token",
+    keywords: ["token", "keychain", "password", "pull request"],
+  },
+  {
+    id: "bitbucket.tls",
+    section: "bitbucket",
+    title: "Skip TLS verification",
+    keywords: ["tls", "ssl", "certificate", "https", "insecure"],
+  },
+  {
+    id: "bitbucket.status",
+    section: "bitbucket",
+    title: "Connection",
+    keywords: ["connected", "disconnect"],
   },
   {
     id: "repos.root",

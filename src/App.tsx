@@ -28,6 +28,7 @@ import TaskView from "./components/TaskView";
 import type { View } from "./components/TopBar";
 import type { ApiError } from "./errors";
 import { createJiraStore } from "./jiraStore";
+import type { SectionId } from "./settingsSearch";
 import { useActiveChats } from "./useActiveChats";
 import { useAnalysisStates } from "./useAnalysisStates";
 import { keep } from "./useKept";
@@ -67,7 +68,9 @@ export default function App() {
     setPlanningGen((g) => g + 1);
     refresh();
   }, [refresh]);
-  const [showSettings, setShowSettings] = useState(false);
+  /** The section settings open at; `null`: they are closed. */
+  const [settings, setSettings] = useState<SectionId | null>(null);
+  const showSettings = settings !== null;
   const showSettingsRef = useRef(showSettings);
   showSettingsRef.current = showSettings;
   // Lives as long as the app: a Jira check outlives the settings screen.
@@ -96,16 +99,16 @@ export default function App() {
     dropClosedTask();
     setView(v);
   };
-  const openSettings = () => {
+  const openSettings = (start: SectionId = "jira") => {
     dropClosedTask();
     setJiraFailure(null);
-    setShowSettings(true);
+    setSettings(start);
   };
   const closeSettings = (changed: boolean) => {
     // Here, not in the screen's unmount: StrictMode's mock unmount
     // would drop an outcome the screen has not shown yet.
     jira.endVisit();
-    setShowSettings(false);
+    setSettings(null);
     if (changed) jiraChanged();
   };
   const [quitting, setQuitting] = useState<{
@@ -206,7 +209,12 @@ export default function App() {
   if (onboarding) return withDialog(<Onboarding onDone={refresh} />);
   if (showSettings) {
     return withDialog(
-      <SettingsScreen updater={updater} jira={jira} onClose={closeSettings} />,
+      <SettingsScreen
+        updater={updater}
+        jira={jira}
+        start={settings}
+        onClose={closeSettings}
+      />,
     );
   }
   if (!data) {
@@ -216,7 +224,7 @@ export default function App() {
         {message ? (
           <>
             <span className="err-text">{message}</span>
-            <button type="button" onClick={openSettings}>
+            <button type="button" onClick={() => openSettings()}>
               Settings
             </button>
           </>
@@ -284,6 +292,7 @@ export default function App() {
                       boardError={boardError}
                       jump={task?.jump ?? 0}
                       onBack={closeTask}
+                      onConnectBitbucket={() => openSettings("bitbucket")}
                     />
                   ),
                 },

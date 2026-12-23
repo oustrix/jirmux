@@ -51,6 +51,9 @@ vi.mock("./AgentSection", () => ({
     );
   },
 }));
+vi.mock("./BitbucketSection", () => ({
+  default: () => <div>bitbucket stub</div>,
+}));
 vi.mock("./BoardSection", () => ({ default: () => <div>board stub</div> }));
 
 import { createJiraStore, type JiraStore } from "../../jiraStore";
@@ -76,6 +79,8 @@ beforeEach(() => {
     repo_root: null,
     has_token: false,
     jira_insecure_tls: false,
+    bitbucket_url: "",
+    bitbucket_insecure_tls: false,
     agent_env: [],
     status_order: [],
   });
@@ -83,7 +88,14 @@ beforeEach(() => {
 afterEach(cleanup);
 
 const open = async () => {
-  render(<SettingsScreen onClose={onClose} updater={updater} jira={jira} />);
+  render(
+    <SettingsScreen
+      onClose={onClose}
+      updater={updater}
+      jira={jira}
+      start="jira"
+    />,
+  );
   await screen.findByText(/jira stub/);
 };
 const search = () => screen.getByLabelText("Search settings");

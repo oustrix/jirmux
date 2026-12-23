@@ -1,10 +1,12 @@
 pub mod analysis;
+pub mod bitbucket;
 pub mod chat;
 pub mod code_index;
 pub mod commands;
 pub mod config;
 pub mod description;
 mod git;
+pub mod http;
 pub mod jira;
 pub mod launch;
 mod menu;
@@ -87,6 +89,11 @@ pub fn run() {
             commands::get_pulls,
             commands::push_branch,
             commands::fetch_task_repos,
+            commands::load_pull_requests,
+            commands::draft_pull_request,
+            commands::create_pull_request,
+            commands::connect_bitbucket,
+            commands::disconnect_bitbucket,
             commands::open_in_jira,
             commands::open_url,
             commands::get_analysis_states,

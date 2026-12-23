@@ -4,7 +4,7 @@ import { searchSettings } from "./settingsSearch";
 describe("searchSettings", () => {
   it("matches keywords to their section and row", () => {
     const r = searchSettings("cert");
-    expect([...r.sections]).toEqual(["jira"]);
+    expect([...r.sections]).toEqual(["jira", "bitbucket"]);
     expect(r.rows.has("jira.tls")).toBe(true);
   });
 
@@ -28,6 +28,7 @@ describe("searchSettings", () => {
       expect([...r.sections].sort()).toEqual([
         "about",
         "agent",
+        "bitbucket",
         "board",
         "jira",
         "repos",

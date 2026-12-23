@@ -16,6 +16,12 @@ pub struct Config {
     /// does not trust). Off unless the user turns it on in Settings.
     #[serde(default)]
     pub jira_insecure_tls: bool,
+    /// Bitbucket Server / Data Center, for pull requests; empty: not used.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bitbucket_url: String,
+    /// The same as `jira_insecure_tls`, for Bitbucket.
+    #[serde(default)]
+    pub bitbucket_insecure_tls: bool,
     /// Board column order inside one Jira status category: each entry is a
     /// case-insensitive status name or part of one, earlier entries go first.
     #[serde(default = "default_status_order")]
@@ -211,6 +217,8 @@ impl Default for Config {
             jira_url: String::new(),
             repo_root: None,
             jira_insecure_tls: false,
+            bitbucket_url: String::new(),
+            bitbucket_insecure_tls: false,
             agent_env: BTreeMap::new(),
             status_order: default_status_order(),
             analysis: AnalysisConfig::default(),
@@ -399,20 +407,32 @@ pub fn expand_tilde(p: &Path) -> PathBuf {
 }
 
 const KEYRING_SERVICE: &str = "jirmux";
-const KEYRING_ACCOUNT: &str = "jira-token";
+/// Accounts of the Keychain service.
+pub const JIRA_TOKEN: &str = "jira-token";
+pub const BITBUCKET_TOKEN: &str = "bitbucket-token";
 
-pub fn get_token() -> Option<String> {
-    keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+pub fn get_token(account: &str) -> Option<String> {
+    keyring::Entry::new(KEYRING_SERVICE, account)
         .ok()?
         .get_password()
         .ok()
+        .filter(|t| !t.is_empty())
 }
 
-pub fn set_token(t: &str) -> Result<(), String> {
-    keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+pub fn set_token(account: &str, t: &str) -> Result<(), String> {
+    keyring::Entry::new(KEYRING_SERVICE, account)
         .map_err(|e| e.to_string())?
         .set_password(t)
         .map_err(|e| e.to_string())
+}
+
+/// Forgets the token; there may be none.
+pub fn delete_token(account: &str) -> Result<(), String> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, account).map_err(|e| e.to_string())?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -559,6 +579,8 @@ to = "10000-01-01"
             jira_url: "https://jira.example".into(),
             repo_root: Some(tmp.path().to_path_buf()),
             jira_insecure_tls: false,
+            bitbucket_url: "https://git.example".into(),
+            bitbucket_insecure_tls: true,
             status_order: vec!["progress".into(), "review".into()],
             agent_env: BTreeMap::new(),
             analysis: AnalysisConfig::default(),
@@ -698,6 +720,8 @@ to = "10000-01-01"
             jira_url: "https://jira.example".into(),
             repo_root: None,
             jira_insecure_tls: true,
+            bitbucket_url: String::new(),
+            bitbucket_insecure_tls: false,
             status_order: vec![],
             agent_env: BTreeMap::new(),
             analysis: AnalysisConfig::default(),

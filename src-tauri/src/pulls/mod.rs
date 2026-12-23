@@ -111,7 +111,8 @@ pub enum StepState {
     Ready,
     /// There are commits to push first.
     Unpushed,
-    /// The step before is not done, or its merge is not fetched yet.
+    /// The step before is not done, or the commit its merge made is not known
+    /// here: not fetched yet, or not named by Bitbucket.
     Waiting,
     /// The branch has no commits the target does not have.
     Nothing,
@@ -583,7 +584,8 @@ pub fn sources(repos: &[TaskRepo], key: &str, site: &Site) -> Vec<Sources> {
 /// the branch's commits in the target: a squash, or a merge not fetched yet.
 struct Landed<'a> {
     id: u32,
-    /// The commit that stands for the branch in the target, once fetched.
+    /// The commit that stands for the branch in the target, if it is here and
+    /// Bitbucket names it.
     made: Option<&'a str>,
 }
 
@@ -969,7 +971,7 @@ impl<'a> Reader<'a> {
             return Ok(step(StepState::Waiting, None, None));
         }
         let made = match landed {
-            // Until it is fetched nobody can tell how far it got.
+            // Without the commit nobody can tell how far it got.
             Some(Landed { made: None, .. }) => return Ok(step(StepState::Waiting, None, None)),
             Some(landed) => landed.made,
             None => None,

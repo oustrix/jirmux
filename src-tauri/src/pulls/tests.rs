@@ -293,6 +293,7 @@ fn pull_requests_are_open_until_merged_or_declined() {
     // Merged, but the merge is not fetched: no reason to open another one.
     let merged = Pr {
         tip: Some(open.tip.clone()),
+        merge: Some("1".repeat(40)),
         closed: Some(Utc::now()),
         ..one(7, PrState::Merged)
     };
@@ -339,8 +340,11 @@ fn a_squash_is_a_merge_and_later_work_starts_over() {
         closed: Some(closed),
         ..squash.clone()
     };
-    let b = f.only(&[unknown(Utc::now() + hour)]);
-    assert_eq!((way(&b)[0].2, way(&b)[1].2), (Done, Waiting));
+    // The clock of the server may be behind.
+    for closed in [Utc::now() + hour, Utc::now() - hour / 30] {
+        let b = f.only(&[unknown(closed)]);
+        assert_eq!((way(&b)[0].2, way(&b)[1].2), (Done, Waiting));
+    }
     // Or Bitbucket does not name the commit, before the last fetch or after.
     let nameless = Pr {
         merge: None,

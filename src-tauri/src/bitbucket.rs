@@ -173,23 +173,25 @@ impl Bitbucket {
         let prs = values.iter().filter_map(|v| parse(v, &repo).transpose());
         let mut prs = prs.collect::<Result<Vec<_>, _>>()?;
         let nameless = |p: &&mut Pr| p.state == PrState::Merged && p.merge.is_none();
+        // What the list told is kept whatever becomes of these.
+        let mut outcome = Ok(());
         for pr in prs.iter_mut().filter(nameless) {
             // A server may leave the commit out of a list. It never changes.
-            let known = self.known_merge(&key, pr.id);
-            pr.merge = match known {
-                Some(known) => Some(known),
-                None => {
-                    let one = self.http.get(format!("{url}/{}", pr.id));
-                    let (one, _) = self.send(one).await?;
-                    parse(&one, &repo)?.and_then(|p| p.merge)
-                }
-            };
+            pr.merge = self.known_merge(&key, pr.id);
+            if pr.merge.is_some() || outcome.is_err() {
+                continue;
+            }
+            let one = self.http.get(format!("{url}/{}", pr.id));
+            match self.send(one).await.and_then(|(one, _)| parse(&one, &repo)) {
+                Ok(one) => pr.merge = one.and_then(|p| p.merge),
+                Err(e) => outcome = Err(e),
+            }
         }
         let mut known = lock(&self.known);
         if created(&known) == before {
             known.entry(key).or_default().prs = prs;
         }
-        Ok(())
+        outcome
     }
 
     fn known_merge(&self, key: &(String, String), id: u32) -> Option<String> {
@@ -549,6 +551,18 @@ pub(crate) mod tests {
             b.load("IAAS", "api", NEW.from, false).await.unwrap();
             assert_eq!(b.site().prs[0].merge.as_deref(), Some(SHA));
         }
+    }
+
+    #[tokio::test]
+    async fn a_failure_about_one_does_not_lose_the_list() {
+        let mut bare = told(2, "MERGED", "api");
+        bare["properties"] = json!({});
+        let values = json!({"values": [told(3, "OPEN", "api"), bare]});
+        let server = answers("GET", PULLS, 200, values).await;
+        let b = client(&server);
+        // The mock server answers 404 to the rest.
+        assert!(b.load("IAAS", "api", NEW.from, false).await.is_err());
+        assert_eq!(b.site().prs.len(), 2);
     }
 
     #[tokio::test]

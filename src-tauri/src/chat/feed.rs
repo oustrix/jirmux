@@ -191,7 +191,7 @@ pub struct Feed {
     growing: Option<Growing>,
 }
 
-pub(super) fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key)?.as_str()
 }
 
@@ -203,7 +203,7 @@ fn tool_result(record: &Value) -> Option<&Value> {
         .find_map(|k| record.get(k))
 }
 
-fn flag(v: &Value, key: &str) -> bool {
+pub(crate) fn flag(v: &Value, key: &str) -> bool {
     v.get(key).and_then(Value::as_bool) == Some(true)
 }
 

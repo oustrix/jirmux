@@ -27,12 +27,14 @@ import type { ModelChoice } from "./bindings/ModelChoice";
 import type { OpenChat } from "./bindings/OpenChat";
 import type { Planning } from "./bindings/Planning";
 import type { Repo } from "./bindings/Repo";
+import type { RepoPulls } from "./bindings/RepoPulls";
 import type { Scope } from "./bindings/Scope";
 import type { SessionSummary } from "./bindings/SessionSummary";
 import type { Settings } from "./bindings/Settings";
+import type { TaskBranch } from "./bindings/TaskBranch";
 import type { TaskRepo } from "./bindings/TaskRepo";
 import type { WorktreePlan } from "./bindings/WorktreePlan";
-import { toApiError } from "./errors";
+import { type ApiError, toApiError } from "./errors";
 
 export type { ActionOutput } from "./bindings/ActionOutput";
 export type { ActiveChat } from "./bindings/ActiveChat";
@@ -74,10 +76,13 @@ export type { Question } from "./bindings/Question";
 export type { QueuedMessage } from "./bindings/QueuedMessage";
 export type { Repo } from "./bindings/Repo";
 export type { RepoMeta } from "./bindings/RepoMeta";
+export type { RepoPulls } from "./bindings/RepoPulls";
 export type { Scope } from "./bindings/Scope";
 export type { SessionSummary } from "./bindings/SessionSummary";
 export type { Settings } from "./bindings/Settings";
 export type { Sprint } from "./bindings/Sprint";
+export type { Step } from "./bindings/Step";
+export type { TaskBranch } from "./bindings/TaskBranch";
 export type { TaskRepo } from "./bindings/TaskRepo";
 export type { WorktreePlan } from "./bindings/WorktreePlan";
 
@@ -157,6 +162,29 @@ export const getFileDiff = (
 /** Of the file on disk: tells whether its content is another one. */
 export const getFileId = (key: string, dir: string, path: string) =>
   call<FileId>("get_file_id", { key, dir, path });
+
+/** `targets`: where the user wants pull requests to go, see `pulls.ts`. */
+export const getPulls = (key: string, targets: Record<string, string>) =>
+  call<RepoPulls[]>("get_pulls", { key, targets });
+
+/** Pushes what the user sees in `branch`, never more and never by force. */
+export const pushBranch = (
+  key: string,
+  repo: string,
+  branch: TaskBranch,
+  remote: string,
+) =>
+  call<void>("push_branch", {
+    key,
+    repo,
+    branch: branch.name,
+    remote,
+    tip: branch.tip,
+  });
+
+/** Fetches `origin` of the task's repositories; what failed, by path. */
+export const fetchTaskRepos = (key: string) =>
+  call<Record<string, ApiError>>("fetch_task_repos", { key });
 
 /** Hides the chat from jirmux; Claude Code keeps its transcript. */
 export const deleteChat = (id: string) => call<void>("delete_chat", { id });

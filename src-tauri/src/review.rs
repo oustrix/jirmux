@@ -2,18 +2,17 @@
 //! only read, and nothing in the checkout is written, its index included.
 
 use crate::chat::diff::{Diff, Hunk};
-use crate::{config, proc, worktree};
+use crate::git::{git, line, stdout};
+use crate::worktree;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path};
-use std::process::Command;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 use ts_rs::TS;
 
-const GIT_TIMEOUT: Duration = Duration::from_secs(20);
 /// The empty tree: what a first commit is compared with.
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 /// A file whose diff is larger is shown without the unchanged parts.
@@ -114,42 +113,6 @@ pub struct FileId {
     pub hash: String,
 }
 
-fn git(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    let mut cmd = Command::new("git");
-    cmd.env("PATH", config::augmented_path())
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .arg("-C")
-        .arg(repo)
-        // The user's settings must neither write the index nor start programs.
-        // Only the clean filters of `.gitattributes` still run: without them
-        // git cannot compare a file on disk with what it stores.
-        .args(["-c", "diff.autoRefreshIndex=false"])
-        .args(["-c", "core.fsmonitor=false"])
-        .args(args);
-    proc::output(cmd, "git", Some(GIT_TIMEOUT))
-}
-
-fn stdout(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let o = git(repo, args)?;
-    if o.status.success() {
-        return Ok(o.stdout);
-    }
-    let said = String::from_utf8_lossy(&o.stderr).trim().to_string();
-    Err(if said.is_empty() {
-        format!("git {} failed", args[0])
-    } else {
-        said
-    })
-}
-
-/// The trimmed answer; `None` when git fails or says nothing.
-fn line(repo: &Path, args: &[&str]) -> Option<String> {
-    let text = String::from_utf8_lossy(&stdout(repo, args).ok()?)
-        .trim()
-        .to_string();
-    (!text.is_empty()).then_some(text)
-}
-
 const DIFF: [&str; 7] = [
     "diff",
     "--no-ext-diff",
@@ -183,13 +146,13 @@ fn is_object(id: &str) -> bool {
 }
 
 /// Local branches and those of `origin`, as short names.
-struct Branches {
-    local: HashSet<String>,
-    origin: HashSet<String>,
+pub(crate) struct Branches {
+    pub local: HashSet<String>,
+    pub origin: HashSet<String>,
 }
 
 impl Branches {
-    fn read(repo: &Path) -> Branches {
+    pub fn read(repo: &Path) -> Branches {
         let refs = line(repo, &["show-ref"]).unwrap_or_default();
         let named = |prefix: &str| {
             refs.lines()
@@ -209,18 +172,18 @@ impl Branches {
     }
 }
 
-/// `refs/heads/x`, `refs/remotes/origin/x` and `origin/x` are all `x`.
+/// `refs/heads/x`, `refs/remotes/origin/x`, `remotes/origin/x` and `origin/x`
+/// are all `x`.
 fn short_name(name: &str) -> &str {
     let name = name.strip_prefix("refs/heads/").unwrap_or(name);
-    let name = name.strip_prefix("refs/remotes/").unwrap_or(name);
+    let name = name.strip_prefix("refs/").unwrap_or(name);
+    let name = name.strip_prefix("remotes/").unwrap_or(name);
     name.strip_prefix("origin/").unwrap_or(name)
 }
 
-/// The branch `branch` was made from: what its reflog says, else the default
-/// one. Never `branch` itself, as after a checkout of `origin/<branch>`.
-fn find_base(repo: &Path, branch: &str, all: &Branches) -> Option<String> {
-    let fits = |name: &str| name != branch && all.has(name);
-    let reflog = line(
+/// What the reflog of `branch` says it was created from, while it remembers.
+pub(crate) fn created_from(repo: &Path, branch: &str) -> Result<Option<String>, String> {
+    let reflog = stdout(
         repo,
         &[
             "reflog",
@@ -230,12 +193,20 @@ fn find_base(repo: &Path, branch: &str, all: &Branches) -> Option<String> {
             &format!("refs/heads/{branch}"),
             "--",
         ],
-    );
-    let made_from = reflog
-        .as_deref()
-        .and_then(|r| r.lines().last()?.split_once("Created from "))
-        .map(|(_, from)| short_name(from.trim()).to_string());
-    made_from
+    )?;
+    let reflog = String::from_utf8_lossy(&reflog);
+    let created = reflog.trim().lines().last();
+    let from = created.and_then(|l| l.split_once("Created from "));
+    Ok(from.map(|(_, from)| short_name(from.trim()).to_string()))
+}
+
+/// The branch `branch` was made from: what its reflog says, else the default
+/// one. Never `branch` itself, as after a checkout of `origin/<branch>`.
+pub(crate) fn find_base(repo: &Path, branch: &str, all: &Branches) -> Option<String> {
+    let fits = |name: &str| name != branch && all.has(name);
+    created_from(repo, branch)
+        .ok()
+        .flatten()
         .filter(|n| fits(n))
         .or_else(|| worktree::default_branch_of(repo, fits))
 }
@@ -741,24 +712,10 @@ pub fn file_diff(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::git as run;
+    use std::process::Command;
+    use std::time::Duration;
     use tempfile::TempDir;
-
-    fn run(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-            .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    }
 
     fn write(dir: &Path, name: &str, text: &str) {
         let p = dir.join(name);

@@ -4,10 +4,12 @@ pub mod code_index;
 pub mod commands;
 pub mod config;
 pub mod description;
+mod git;
 pub mod jira;
 pub mod launch;
 mod menu;
 pub mod proc;
+pub mod pulls;
 pub mod review;
 pub mod sessions;
 #[cfg(test)]
@@ -82,6 +84,9 @@ pub fn run() {
             commands::get_changes,
             commands::get_file_diff,
             commands::get_file_id,
+            commands::get_pulls,
+            commands::push_branch,
+            commands::fetch_task_repos,
             commands::open_in_jira,
             commands::open_url,
             commands::get_analysis_states,

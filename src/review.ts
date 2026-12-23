@@ -163,6 +163,18 @@ export function locate(a: Anchor, all: Line[]): Range | null {
   return { from, to };
 }
 
+/** The `index`es of the lines in `range` that the comment is about. */
+export function linesIn(a: Anchor, range: Range, all: Line[]): number[] {
+  const has = (removed: boolean) =>
+    a.lines.some((l) => (l.mark === "-") === removed);
+  const [removed, now] = [has(true), has(false)];
+  return all
+    .slice(range.from, range.to + 1)
+    .flatMap((l) =>
+      !isGap(l) && (l.kind === "del" ? removed : now) ? [l.index] : [],
+    );
+}
+
 /** The numbers of a comment's lines: now, or as they were when it was made. */
 export function placeOf(a: Anchor, range: Range | null, all: Line[]): Place {
   const side = sideOf(a.lines);
@@ -187,17 +199,34 @@ export const inScope = (c: Comment, dir: string, commit: string | null) =>
 export const viewedKey = (dir: string, scope: string, path: string) =>
   JSON.stringify([dir, scope, path]);
 
+/** Changes the mark of a viewed file; null takes it away. */
+export function withMark(
+  r: Review,
+  key: string,
+  mark: Review["viewed"][string] | null,
+): Review {
+  const { [key]: _, ...viewed } = r.viewed;
+  if (mark) viewed[key] = mark;
+  return { ...r, viewed };
+}
+
+const isNew = (draft: Comment, comments: Comment[]) =>
+  !comments.some((c) => c.id === draft.id);
+
+/** The comments, and the one that is being written. */
+export const withDraft = (comments: Comment[], draft: Comment | null) =>
+  draft && isNew(draft, comments) ? [...comments, draft] : comments;
+
 /** With the text of the editor among the comments. An empty one is dropped. */
 export function closeEditor(r: Review): Review {
   const d = r.draft && { ...r.draft, text: r.draft.text.trim() };
   if (!d?.text) return { ...r, draft: null };
-  const known = r.comments.some((c) => c.id === d.id);
   return {
     ...r,
     draft: null,
-    comments: known
-      ? r.comments.map((c) => (c.id === d.id ? d : c))
-      : [...r.comments, d],
+    comments: isNew(d, r.comments)
+      ? [...r.comments, d]
+      : r.comments.map((c) => (c.id === d.id ? d : c)),
   };
 }
 
@@ -217,7 +246,7 @@ function noteText({ comment: c, place, gone }: Note): string {
   const { side, first, last } = place;
   const numbers = first === last ? `${first}` : `${first}-${last}`;
   const about = [
-    side === "old" && `removed ${placeText(place).slice("removed ".length)}`,
+    side === "old" && placeText(place),
     c.commit && `in commit ${c.commit.slice(0, 8)}`,
     gone && "these lines are different by now",
   ].filter(Boolean);

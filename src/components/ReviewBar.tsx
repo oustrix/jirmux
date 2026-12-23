@@ -1,97 +1,22 @@
 import { useEffect, useRef, useState } from "react";
 import {
   type ChatSummary,
-  type FileDiff,
-  getChanges,
-  getFileDiff,
   type Issue,
   listChats,
   newChat,
-  type Scope,
   sendChatMessage,
   type TaskRepo,
 } from "../api";
-import { chatLabel } from "../chats";
+import { chatLabel, titleOf } from "../chats";
 import { confirmDeleteComments } from "../dialog";
-import { readBase, showInDiff } from "../diffPlace";
-import { diffLines } from "../diffRows";
+import { showInDiff } from "../diffPlace";
 import { toApiError } from "../errors";
 import { plural } from "../plural";
-import {
-  type Comment,
-  inScope,
-  locate,
-  type Note,
-  placeOf,
-  type Review,
-  reviewMessage,
-  unsaved,
-} from "../review";
+import { type Comment, type Review, reviewMessage, unsaved } from "../review";
+import { currentNotes, scopeOf } from "../reviewNotes";
 import { relativeTime } from "../time";
 import { usePopup } from "../usePopup";
 import ErrorBanner from "./ErrorBanner";
-
-const scopeOf = (c: Comment): Scope =>
-  c.commit ? { kind: "commit", sha: c.commit } : { kind: "branch" };
-
-/** Where the comments of one repository and scope are now. */
-async function findNotes(
-  taskKey: string,
-  repo: TaskRepo,
-  comments: Comment[],
-): Promise<Note[]> {
-  const changes = await getChanges(
-    taskKey,
-    repo.dir,
-    scopeOf(comments[0]),
-    readBase(repo.path),
-  );
-  const diffs = new Map<string, Promise<FileDiff>>();
-  return Promise.all(
-    comments.map(async (comment) => {
-      const file = changes.files.find((f) => f.path === comment.path);
-      if (!file) return { ...asWritten(comment), gone: !changes.cut };
-      const diff =
-        diffs.get(file.path) ?? getFileDiff(taskKey, repo.dir, changes, file);
-      diffs.set(file.path, diff);
-      const all = diffLines((await diff).diff);
-      const range = locate(comment, all);
-      return { comment, place: placeOf(comment, range, all), gone: !range };
-    }),
-  );
-}
-
-const asWritten = (comment: Comment): Note => ({
-  comment,
-  place: placeOf(comment, null, []),
-  gone: false,
-});
-
-/** The agent may have moved the lines of files that are not open. */
-async function currentNotes(
-  taskKey: string,
-  repos: TaskRepo[],
-  comments: Comment[],
-): Promise<Note[]> {
-  const groups: Comment[][] = [];
-  for (const c of comments) {
-    const group = groups.find(([o]) => inScope(o, c.dir, c.commit));
-    if (group) group.push(c);
-    else groups.push([c]);
-  }
-  const found = await Promise.all(
-    groups.map(async (group) => {
-      const repo = repos.find((r) => r.dir === group[0].dir);
-      try {
-        if (repo) return await findNotes(taskKey, repo, group);
-      } catch {
-        // The code is quoted: the numbers it was written with will do.
-      }
-      return group.map(asWritten);
-    }),
-  );
-  return found.flat();
-}
 
 interface Props {
   issue: Issue;
@@ -119,6 +44,7 @@ export default function ReviewBar({
   const [asking, setAsking] = useState<{ id: string; why: string } | null>(
     null,
   );
+  // Someone who left the tab is not taken to the chat.
   const alive = useRef(true);
   useEffect(() => {
     alive.current = true;
@@ -147,10 +73,7 @@ export default function ReviewBar({
     if (open === "chats") return;
     setError(null);
     setAsking(null);
-    listChats(issue.key).then(
-      (c) => alive.current && setChats(c),
-      (e) => alive.current && setError(toApiError(e).message),
-    );
+    listChats(issue.key).then(setChats, (e) => setError(toApiError(e).message));
   };
   /** `null`: to a new chat. */
   const send = async (chat: string | null, anyway: boolean) => {
@@ -167,12 +90,11 @@ export default function ReviewBar({
       remove(comments);
       if (alive.current) onOpenChat(id);
     } catch (e) {
-      if (!alive.current) return;
       const { code, message } = toApiError(e);
       if (code === "open_elsewhere" && id) setAsking({ id, why: message });
       else setError(message);
     } finally {
-      if (alive.current) setSending(false);
+      setSending(false);
     }
   };
   const removeAll = async () => {
@@ -267,7 +189,7 @@ export default function ReviewBar({
                 key={c.id}
                 onClick={() => void send(c.id, false)}
               >
-                <span>{c.title ?? "New chat"}</span>
+                <span>{titleOf(c)}</span>
                 <small>
                   {c.state === "not_running"
                     ? relativeTime(c.last_activity)

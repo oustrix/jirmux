@@ -7,6 +7,7 @@ export const repoKey = (taskKey: string) => `diff-repo:${taskKey}`;
 export const scopeKey = (repoPath: string) => `diff-scope:${repoPath}`;
 export const pickedKey = (repoPath: string) => `diff-file:${repoPath}`;
 export const openedKey = (repoPath: string) => `diff-opened:${repoPath}`;
+export const foldersKey = (repoPath: string) => `diff-folders:${repoPath}`;
 /** The file asked for from elsewhere: said when it is not among the changes. */
 export const wantedKey = (repoPath: string) => `diff-wanted:${repoPath}`;
 /** The comment to scroll to, by id. */

@@ -17,7 +17,7 @@ import {
   type TaskRepo,
   type WorktreePlan,
 } from "../api";
-import { atWork, openChatKey } from "../chats";
+import { atWork, openChatKey, titleOf } from "../chats";
 import { confirmDeleteChat, showChatMenu } from "../dialog";
 import { DiffLink, fileOf } from "../diffLink";
 import { toApiError } from "../errors";
@@ -35,8 +35,6 @@ import ErrorBanner from "./ErrorBanner";
 import RepoPicker from "./RepoPicker";
 
 const ELSEWHERE_POLL_MS = 5_000;
-
-const titleOf = (c: ChatSummary) => c.title ?? "New chat";
 
 interface Props {
   issue: Issue;
@@ -99,7 +97,13 @@ export default function ChatsTab({ issue, onOpenDiff }: Props) {
       })
       .catch((e) => current() && setError(toApiError(e).message));
     listTaskRepos(key)
-      .then((r) => current() && setRepos(r))
+      .then((r) => {
+        if (!current()) return;
+        // The same ones: the feed is not drawn again.
+        setRepos((old) =>
+          JSON.stringify(old) === JSON.stringify(r) ? old : r,
+        );
+      })
       .catch(() => {});
   }, [key, setOpen]);
   useEffect(load, [load]);
@@ -213,14 +217,12 @@ export default function ChatsTab({ issue, onOpenDiff }: Props) {
     () => repos.map((r) => r.repo.split("/").at(-1) ?? r.dir),
     [repos],
   );
-  const openDiff = useRef(onOpenDiff);
-  openDiff.current = onOpenDiff;
   const diffLink = useCallback(
     (file: string) => {
       const at = fileOf(file, repos);
-      return at && (() => openDiff.current(at.repo, at.path));
+      return at && (() => onOpenDiff(at.repo, at.path));
     },
-    [repos],
+    [repos, onOpenDiff],
   );
   const current = chats?.find((c) => c.id === open);
 

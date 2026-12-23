@@ -4,6 +4,7 @@ import {
   type Issue,
   openInJira,
   refreshSessions,
+  type TaskRepo,
 } from "../api";
 import { openChatKey } from "../chats";
 import { showInDiff } from "../diffPlace";
@@ -64,6 +65,14 @@ export default function TaskView({
     chats: chatCount,
     diff: comments.length,
   };
+
+  const openDiff = useCallback(
+    (repo: TaskRepo, path: string) => {
+      showInDiff(key, repo, { kind: "branch" }, path);
+      setTab("diff");
+    },
+    [key],
+  );
 
   // Rescan once per opened task (not per switch to Chats); the watcher
   // keeps the index fresh afterwards.
@@ -133,14 +142,7 @@ export default function TaskView({
           )}
           {tab === "analysis" && <AnalysisTab issue={issue} />}
           {tab === "chats" && (
-            <ChatsTab
-              key={jump}
-              issue={issue}
-              onOpenDiff={(repo, path) => {
-                showInDiff(key, repo, { kind: "branch" }, path);
-                setTab("diff");
-              }}
-            />
+            <ChatsTab key={jump} issue={issue} onOpenDiff={openDiff} />
           )}
           {tab === "diff" && (
             <DiffTab

@@ -33,9 +33,11 @@ import {
   anchorAt,
   type Comment,
   type Place as LineNumbers,
+  linesIn,
   locate,
   placeOf,
   type Range,
+  withDraft,
 } from "../review";
 import { useKeys } from "../useKeys";
 import ReviewNote, { type FileReview } from "./ReviewNote";
@@ -117,6 +119,8 @@ interface Placed {
   comment: Comment;
   range: Range | null;
   place: LineNumbers;
+  /** By `index`; empty when they are gone. */
+  lines: number[];
 }
 
 /** A context, so that typing draws the editor again and not the lines. */
@@ -136,12 +140,17 @@ function NoteHere({ comment, range, place }: Placed) {
   );
 }
 
-const isLast = (r: Line | Pair, range: Range | null) =>
-  !isGap(r) &&
-  range !== null &&
-  ("left" in r ? [r.left, r.right] : [r]).some((l) => l?.index === range.to);
+/** The lines a row shows, by `index`. */
+const shownIn = (r: Line | Pair): (number | undefined)[] =>
+  isGap(r) ? [] : "left" in r ? [r.left?.index, r.right?.index] : [r.index];
 
-function AnyRow({ row: r, look }: { row: Line | Pair; look: Look }) {
+const AnyRow = memo(function AnyRow({
+  row: r,
+  look,
+}: {
+  row: Line | Pair;
+  look: Look;
+}) {
   if (isGap(r)) return <Gap lines={r.gap} />;
   if (!("left" in r)) return <UnifiedRow row={r} look={look} />;
   const first = r.left ?? r.right;
@@ -155,7 +164,7 @@ function AnyRow({ row: r, look }: { row: Line | Pair; look: Look }) {
       <Half row={r.right} side="now" look={look} />
     </div>
   );
-}
+});
 
 // Every row is laid out, also off screen: heights guessed with
 // `content-visibility` make WebKit scroll to the wrong place.
@@ -169,6 +178,9 @@ const Rows = memo(
     look: Look;
     notes: Placed[];
   }) => {
+    const ends = new Map<number, Placed[]>();
+    for (const n of notes)
+      if (n.range) ends.set(n.range.to, [...(ends.get(n.range.to) ?? []), n]);
     const draw = (n: Placed) => <NoteHere key={n.comment.id} {...n} />;
     return (
       <div>
@@ -178,7 +190,9 @@ const Rows = memo(
           ...rows.flatMap((r, i) => [
             // biome-ignore lint/suspicious/noArrayIndexKey: lines never move
             <AnyRow key={i} row={r} look={look} />,
-            ...notes.filter((n) => isLast(r, n.range)).map(draw),
+            ...[...new Set(shownIn(r))]
+              .flatMap((l) => (l !== undefined && ends.get(l)) || [])
+              .map(draw),
           ]),
         ]}
       </div>
@@ -231,7 +245,7 @@ interface Drag extends Range {
 }
 
 /** The line of the diff under the mouse, on the side the drag began. */
-function lineUnder(target: Element, side?: Side): number | null {
+function lineUnder(target: Element, side: Side | undefined): number | null {
   let row = target.closest<HTMLElement>("[data-line]");
   if (row && side && row.dataset.side !== side)
     row =
@@ -251,28 +265,22 @@ const ordered = ({ from, to }: Range): Range => ({
  * rows for every line the mouse goes over is slow.
  */
 function markLines(el: HTMLElement, drag: Drag | null, notes: Placed[]): void {
-  for (const row of el.querySelectorAll<HTMLElement>("[data-mark]"))
-    delete row.dataset.mark;
   const picked = drag && ordered(drag);
-  const noted = notes.flatMap(({ range, comment }) => {
-    if (!range) return [];
-    const removed = comment.lines.filter((l) => l.mark === "-").length;
-    const now = removed < comment.lines.length;
-    return [{ ...range, removed: removed > 0, now }];
-  });
-  if (!picked && noted.length === 0) return;
-  const inside = (r: Range, line: number) => r.from <= line && line <= r.to;
+  const noted = new Set(notes.flatMap((n) => n.lines));
   for (const row of el.querySelectorAll<HTMLElement>("[data-line]")) {
     const line = Number(row.dataset.line);
-    const { side } = row.dataset;
-    const removed = row.classList.contains("del");
-    if (picked && inside(picked, line) && side === drag.side)
-      row.dataset.mark = "picked";
-    else if (
-      (removed || side !== "old") &&
-      noted.some((n) => inside(n, line) && (removed ? n.removed : n.now))
-    )
-      row.dataset.mark = "noted";
+    const { side, mark: before } = row.dataset;
+    // An unchanged line stands on both sides: the comment is on the right.
+    const twin = side === "old" && row.classList.contains("same");
+    const mark =
+      picked && picked.from <= line && line <= picked.to && side === drag.side
+        ? "picked"
+        : noted.has(line) && !twin
+          ? "noted"
+          : undefined;
+    if (mark === before) continue;
+    if (mark) row.dataset.mark = mark;
+    else delete row.dataset.mark;
   }
 }
 
@@ -305,14 +313,23 @@ export default function FileDiffView(p: Props) {
     [all, path],
   );
   const { comments, draft } = p.review;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: what is typed in the draft moves nothing
-  const notes = useMemo<Placed[]>(() => {
-    const isNew = draft && !comments.some((c) => c.id === draft.id);
-    return (isNew ? [...comments, draft] : comments).map((comment) => {
-      const range = locate(comment, all);
-      return { comment, range, place: placeOf(comment, range, all) };
-    });
-  }, [all, comments, draft?.id]);
+  const written = withDraft(comments, draft);
+  // Typing moves nothing, nor does editing one that has its place already.
+  const newId = written === comments ? null : draft?.id;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: see above
+  const notes = useMemo<Placed[]>(
+    () =>
+      written.map((comment) => {
+        const range = locate(comment, all);
+        return {
+          comment,
+          range,
+          place: placeOf(comment, range, all),
+          lines: range ? linesIn(comment, range, all) : [],
+        };
+      }),
+    [all, comments, newId],
+  );
   const lines = useMemo(() => {
     if (!fold) return all;
     const keep = new Set<number>();
@@ -391,11 +408,11 @@ export default function FileDiffView(p: Props) {
   // biome-ignore lint/correctness/useExhaustiveDependencies: after the rows are drawn
   useLayoutEffect(() => void mark(), [rows, notes]);
   const onMouseDown = (e: MouseEvent) => {
-    const number = (e.target as Element).closest(".diff-num");
-    if (!number || e.button !== 0 || e.ctrlKey) return;
-    const row = number.closest<HTMLElement>("[data-line]");
-    const line = row && lineUnder(row);
-    if (!row || line === null) return;
+    const row = (e.target as Element)
+      .closest(".diff-num")
+      ?.closest<HTMLElement>("[data-line]");
+    if (!row || e.button !== 0 || e.ctrlKey) return;
+    const line = Number(row.dataset.line);
     // Selects no text on the way.
     e.preventDefault();
     const side = row.dataset.side as Side | undefined;

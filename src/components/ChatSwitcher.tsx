@@ -7,7 +7,7 @@ import {
   useState,
 } from "react";
 import type { ActiveChat } from "../api";
-import { chatLabel } from "../chats";
+import { chatLabel, titleOf } from "../chats";
 import { usePopup } from "../usePopup";
 
 interface Switch {
@@ -93,7 +93,7 @@ export default function ChatSwitcher() {
             >
               <div className="chat-switch-title">
                 <span className={`chat-dot ${c.state}`} />
-                <span>{c.title ?? "New chat"}</span>
+                <span>{titleOf(c)}</span>
                 <small>{chatLabel(c.state, c.asks)}</small>
               </div>
               <div className="chat-switch-task">

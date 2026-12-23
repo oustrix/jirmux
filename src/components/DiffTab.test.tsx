@@ -60,6 +60,7 @@ const diff = (...lines: string[]): FileDiff => ({
 });
 
 const onOpenChat = vi.fn();
+const tab = () => render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
 const opened = () => screen.getByRole("region").getAttribute("aria-label");
 const press = (code: string, more = {}) =>
   fireEvent.keyDown(document.body, { code, ...more });
@@ -86,7 +87,7 @@ afterEach(() => {
 
 describe("DiffTab", () => {
   it("shows the first file and moves between files with j and k", async () => {
-    render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
+    tab();
     await waitFor(() => expect(opened()).toBe("a.go"));
     expect(screen.getByText("hunk 1/1")).toBeTruthy();
     expect(api.getChanges).toHaveBeenCalledWith(
@@ -108,7 +109,7 @@ describe("DiffTab", () => {
     // Places in files outlive the tab: a file no other test has read.
     api.getChanges.mockResolvedValue(changes([file("hunks.go")]));
     api.getFileDiff.mockResolvedValue(diff("-a", " x", "+b", " y", "+c"));
-    render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
+    tab();
     await screen.findByText("hunk 1/3");
     press("BracketRight");
     press("BracketRight");
@@ -122,14 +123,14 @@ describe("DiffTab", () => {
     api.getChanges.mockResolvedValue(
       changes([file("a.go"), file("b.go"), file("vendor/x/v.go")]),
     );
-    const first = render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
+    const first = tab();
     await screen.findByText("b.go");
     expect(screen.queryByText("x/v.go")).toBeNull();
     fireEvent.click(screen.getByText(/vendor\/ · 1 file/));
     fireEvent.click(screen.getByText("x/v.go"));
     pick("What to show", "uncommitted");
     first.unmount();
-    render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
+    tab();
     await waitFor(() => expect(opened()).toBe("vendor/x/v.go"));
     expect(api.getChanges).toHaveBeenLastCalledWith(
       "A-1",
@@ -140,7 +141,7 @@ describe("DiffTab", () => {
   });
 
   it("asks for a commit and remembers a chosen base", async () => {
-    const first = render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
+    const first = tab();
     await screen.findByText("a.go", { selector: ".review-name" });
     pick("Base branch", "test");
     await waitFor(() => expect(api.getChanges.mock.lastCall?.[3]).toBe("test"));
@@ -153,7 +154,7 @@ describe("DiffTab", () => {
     );
     first.unmount();
     forgetKept();
-    render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
+    tab();
     await waitFor(() =>
       expect(api.getChanges.mock.lastCall?.slice(2)).toEqual([
         { kind: "branch" },
@@ -163,7 +164,7 @@ describe("DiffTab", () => {
   });
 
   it("never shows files of another scope", async () => {
-    render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
+    tab();
     await screen.findByText("a.go", { selector: ".review-name" });
     let answer = (_: Changes) => {};
     api.getChanges.mockReturnValue(
@@ -179,7 +180,7 @@ describe("DiffTab", () => {
 
   it("reads the open file again only when it changed", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
+    tab();
     await waitFor(() => expect(opened()).toBe("a.go"));
     await act(() => vi.advanceTimersByTimeAsync(7_000));
     expect(api.getChanges.mock.calls.length).toBeGreaterThan(2);
@@ -221,7 +222,7 @@ describe("DiffTab", () => {
     const scrolled = () => screen.getByRole("region").scrollTop;
 
     it("stays while files change, and so does the file", async () => {
-      render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
+      tab();
       await readTo(203);
       api.getFileDiff.mockResolvedValue(longer);
       api.getChanges.mockResolvedValue(
@@ -234,17 +235,17 @@ describe("DiffTab", () => {
     });
 
     it("is found again after the tab was left", async () => {
-      const first = render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
+      const first = tab();
       await readTo(203);
       first.unmount();
       api.getFileDiff.mockResolvedValue(longer);
-      render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
+      tab();
       await screen.findByText("z");
       expect(scrolled()).toBe(233);
     });
 
     it("is followed in the split view when it is edited itself", async () => {
-      render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
+      tab();
       await screen.findByText("line0");
       press("KeyS");
       await readTo(203);
@@ -262,7 +263,7 @@ describe("DiffTab", () => {
 
   it("keeps the file that is read when an earlier pick is back", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
+    tab();
     fireEvent.click(await screen.findByText("c.go"));
     api.getChanges.mockResolvedValue(changes([file("a.go")]));
     await act(() => vi.advanceTimersByTimeAsync(3_500));
@@ -274,7 +275,7 @@ describe("DiffTab", () => {
   });
 
   it("comes back to the picked file after a scope without it", async () => {
-    render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
+    tab();
     fireEvent.click(await screen.findByText("c.go"));
     await waitFor(() => expect(opened()).toBe("b/c.go"));
     api.getChanges.mockResolvedValue(changes([file("a.go")]));
@@ -288,7 +289,7 @@ describe("DiffTab", () => {
   it("reads a file again after a failure", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     api.getFileDiff.mockRejectedValueOnce({ code: "error", message: "busy" });
-    render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
+    tab();
     expect(await screen.findByText("busy")).toBeTruthy();
     await act(() => vi.advanceTimersByTimeAsync(3_500));
     await waitFor(() => expect(opened()).toBe("a.go"));
@@ -300,7 +301,7 @@ describe("DiffTab", () => {
       diff: { hunks: [], cut: true },
       binary: false,
     });
-    render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
+    tab();
     expect(await screen.findByText("Too long to show")).toBeTruthy();
     expect(screen.queryByText(/No changed lines/)).toBeNull();
   });
@@ -313,7 +314,7 @@ describe("DiffTab", () => {
       ]),
     );
     api.getFileDiff.mockResolvedValue({ ...diff(), binary: true });
-    render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
+    tab();
     await screen.findByText(/Large diff: 4001 changed lines/);
     expect(api.getFileDiff).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText("Show"));
@@ -342,14 +343,14 @@ describe("DiffTab", () => {
     api.getChanges.mockResolvedValue(
       changes([], { base: null, forked: false, commits: [] }),
     );
-    render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
+    tab();
     expect(await screen.findByText(/No base branch found/)).toBeTruthy();
     pick("Base branch", "test");
     await waitFor(() => expect(api.getChanges.mock.lastCall?.[3]).toBe("test"));
   });
 
   it("switches repositories, and says when there are none", async () => {
-    const first = render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
+    const first = tab();
     await waitFor(() => expect(opened()).toBe("a.go"));
     pick("Repository", "proto");
     await waitFor(() =>
@@ -357,17 +358,16 @@ describe("DiffTab", () => {
     );
     first.unmount();
     api.listTaskRepos.mockResolvedValue([]);
-    render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
+    tab();
     expect(await screen.findByText(/No repositories yet/)).toBeTruthy();
   });
 
   it("shows an error of git", async () => {
     api.getChanges.mockRejectedValue({ code: "error", message: "bad object" });
-    render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
+    tab();
     expect(await screen.findByText("bad object")).toBeTruthy();
   });
 
-  const tab = () => render(<DiffTab issue={issue} onOpenChat={onOpenChat} />);
   /** The number of the line with this text. */
   const num = (text: string) => {
     const row = [...document.querySelectorAll<HTMLElement>("[data-line]")]
@@ -661,7 +661,7 @@ describe("DiffTab", () => {
       expect(text).toContain("/wt/A-1");
       expect(text).toContain("api/a.txt:4\n```diff\n three\n```\nWhy?");
       expect(notes()).toEqual([]);
-      expect(localStorage.getItem("jirmux.review:A-1")).not.toContain("Why?");
+      expect(JSON.stringify(localStorage)).not.toContain("Why?");
     });
 
     it("go to a new chat", async () => {

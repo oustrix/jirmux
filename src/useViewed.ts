@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { type ChangedFile, type Changes, getFileId } from "./api";
-import { type Review, viewedKey } from "./review";
+import { type Review, viewedKey, withMark } from "./review";
 
 interface Options {
   taskKey: string;
@@ -21,55 +21,67 @@ export function useViewed(o: Options) {
   const { taskKey, dir, scope, changes, marks, onReview } = o;
   const asking = useRef(new Set<string>());
 
-  const setMark = useCallback(
-    (key: string, mark: Review["viewed"][string] | null) =>
-      onReview((r) => {
-        const { [key]: _, ...viewed } = r.viewed;
-        if (mark) viewed[key] = mark;
-        return { ...r, viewed };
-      }),
-    [onReview],
-  );
-
   useEffect(() => {
     // A commit never changes.
     if (!changes || changes.to !== null) return;
-    for (const { path, stamp } of changes.files) {
+    const lost: string[] = [];
+    const questions = changes.files.flatMap(({ path, stamp }) => {
       const key = viewedKey(dir, scope, path);
       const mark = marks[key];
-      if (!mark || (mark.stamp === stamp && mark.hash !== null)) continue;
+      if (!mark || (mark.stamp === stamp && mark.hash !== null)) return [];
       if (mark.stamp !== stamp && mark.hash === null) {
         // Changed before its content was known.
-        setMark(key, null);
-        continue;
+        lost.push(key);
+        return [];
       }
-      const question = `${key} ${mark.stamp} ${stamp}`;
-      if (asking.current.has(question)) continue;
-      asking.current.add(question);
-      getFileId(taskKey, dir, path)
-        .then((id) =>
-          onReview((r) => {
-            const now = r.viewed[key];
-            // Unmarked or marked again by the user meanwhile.
-            if (now?.stamp !== mark.stamp || now.hash !== mark.hash) return r;
-            if (now.hash === null && id.stamp !== now.stamp) return r;
-            const { [key]: _, ...viewed } = r.viewed;
-            if (now.hash === null || now.hash === id.hash) viewed[key] = id;
-            return { ...r, viewed };
-          }),
-        )
+      const name = `${key} ${mark.stamp} ${stamp}`;
+      return asking.current.has(name) ? [] : [{ name, key, mark, path }];
+    });
+    if (lost.length > 0)
+      onReview((r) => lost.reduce((all, key) => withMark(all, key, null), r));
+    if (questions.length === 0) return;
+    for (const q of questions) asking.current.add(q.name);
+    // One change for all answers: a rebase touches many files at once.
+    void Promise.all(
+      questions.map((q) =>
         // Asked again with the next look at the changes.
-        .catch(() => {})
-        .finally(() => asking.current.delete(question));
-    }
-  }, [taskKey, dir, scope, changes, marks, onReview, setMark]);
+        getFileId(taskKey, dir, q.path).catch(() => null),
+      ),
+    ).then((ids) => {
+      for (const q of questions) asking.current.delete(q.name);
+      onReview((r) =>
+        questions.reduce((all, { key, mark }, i) => {
+          const id = ids[i];
+          const now = all.viewed[key];
+          // Unmarked or marked again by the user meanwhile.
+          if (!id || now?.stamp !== mark.stamp || now.hash !== mark.hash)
+            return all;
+          if (now.hash === null)
+            return id.stamp === now.stamp ? withMark(all, key, id) : all;
+          return withMark(all, key, now.hash === id.hash ? id : null);
+        }, r),
+      );
+    });
+  }, [taskKey, dir, scope, changes, marks, onReview]);
 
-  const has = (f: ChangedFile) =>
-    marks[viewedKey(dir, scope, f.path)]?.stamp === f.stamp;
-  const toggle = (f: ChangedFile) =>
-    setMark(
-      viewedKey(dir, scope, f.path),
-      has(f) ? null : { stamp: f.stamp, hash: null },
+  const viewed = useMemo(
+    () =>
+      new Set(
+        changes?.files
+          .filter(
+            (f) => marks[viewedKey(dir, scope, f.path)]?.stamp === f.stamp,
+          )
+          .map((f) => f.path),
+      ),
+    [changes, marks, dir, scope],
+  );
+  const toggle = ({ path, stamp }: ChangedFile) =>
+    onReview((r) =>
+      withMark(
+        r,
+        viewedKey(dir, scope, path),
+        viewed.has(path) ? null : { stamp, hash: null },
+      ),
     );
-  return { has, toggle };
+  return { viewed, toggle };
 }

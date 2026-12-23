@@ -341,7 +341,9 @@ button {
   color: var(--muted);
   font-weight: 600;
 }
-.task-head .link {
+.task-head .link,
+.review .link,
+.chat-action .link {
   background: none;
   border: none;
   color: var(--accent);
@@ -1618,7 +1620,8 @@ button {
 }
 .model-pop,
 .slash-list,
-.chat-switch-pop {
+.chat-switch-pop,
+.review-pop {
   position: absolute;
   z-index: 5;
   padding: 6px;
@@ -2225,17 +2228,8 @@ div.review-dir {
   text-decoration: line-through;
   text-overflow: ellipsis;
 }
-.review .link,
-.chat-action .link {
-  padding: 0;
-  border: none;
-  background: none;
+.review .link:not(:hover) {
   color: var(--muted);
-  cursor: pointer;
-}
-.review .link:hover,
-.chat-action .link {
-  color: var(--accent);
 }
 /* First in the row, so that a long name does not push it out. */
 .chat-action .link {
@@ -2313,18 +2307,11 @@ div.review-dir {
   border-top: 1px solid var(--border);
 }
 .review-pop {
-  position: absolute;
-  z-index: 2;
   bottom: calc(100% + 4px);
   left: 12px;
   width: min(480px, 100% - 24px);
   max-height: 50vh;
   overflow-y: auto;
-  padding: 6px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--card);
-  box-shadow: 0 8px 28px rgb(0 0 0 / 0.25);
 }
 .review-pop.chats-pop {
   right: 12px;

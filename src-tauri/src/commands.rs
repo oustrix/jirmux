@@ -114,9 +114,9 @@ pub(crate) type Shared<'a> = State<'a, Arc<AppState>>;
 
 /// Error returned by every command. `code` is stable and branched on by the
 /// frontend: `not_configured`, `plan_changed`, `auth`, `tls`, `reserved_var`,
-/// `open_elsewhere`, `running`, `branch_moved`, `push_failed`, the codes of `ChatError`, or `error`. `message` is for display; `detail` carries machine-readable
+/// `open_elsewhere`, `running`, `branch_moved`, `git_failed`, the codes of `ChatError`, or `error`. `message` is for display; `detail` carries machine-readable
 /// data for codes that need it (`reserved_var`: the variable name,
-/// `push_failed`: what git said).
+/// `git_failed`: what git said).
 #[derive(Serialize, Debug, Clone, PartialEq, TS)]
 #[ts(export, rename = "ApiError")]
 pub struct CmdError {
@@ -949,8 +949,7 @@ pub async fn get_file_id(key: String, dir: String, path: String) -> Result<FileI
     blocking(move || Ok(review::file_id(&task_worktree(&key, &dir)?, &path)?)).await
 }
 
-/// `targets`: where the user wants a branch's pull request to go, by
-/// `pulls::target_key`.
+/// `targets`: where the user wants a branch's pull request to go, by its `id`.
 #[tauri::command]
 pub async fn get_pulls(
     state: Shared<'_>,

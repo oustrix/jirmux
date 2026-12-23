@@ -9,7 +9,6 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Issue, RepoPulls, Step, TaskBranch } from "../api";
 import { repoKey } from "../diffPlace";
-import { branchKey } from "../pulls";
 import { forgetKept, useKept } from "../useKept";
 
 const api = vi.hoisted(() => ({
@@ -32,11 +31,12 @@ const step = (from: string, to: string, over: Partial<Step> = {}): Step => ({
   to,
   state: "waiting",
   pr: null,
-  commits: 0,
-  own: 0,
+  promotion: from === "test",
+  brings: null,
   ...over,
 });
 const branch = (over: Partial<TaskBranch> = {}): TaskBranch => ({
+  id: "/r/api\nK-1",
   name: "K-1",
   worktree: { dir: "api", path: "/wt/K-1/api", repo: "/r/api" },
   tip: "abc",
@@ -46,7 +46,7 @@ const branch = (over: Partial<TaskBranch> = {}): TaskBranch => ({
   to_push: 0,
   behind: 0,
   uncommitted: 0,
-  base: false,
+  push: "nothing",
   targets: ["test", "master"],
   steps: [step(F, "test", { state: "ready" }), step("test", "master")],
   ...over,
@@ -64,6 +64,7 @@ const unpushed = (over: Partial<TaskBranch> = {}) =>
     renamable: true,
     published: false,
     to_push: 4,
+    push: "ready",
     steps: [step(F, "test", { state: "unpushed" }), step("test", "master")],
     ...over,
   });
@@ -152,7 +153,7 @@ describe("push", () => {
   it("tells what went wrong and what git said", async () => {
     api.getPulls.mockResolvedValue([repo(unpushed())]);
     api.pushBranch.mockRejectedValue({
-      code: "push_failed",
+      code: "git_failed",
       message: "Add the key",
       detail: "Permission denied (publickey).",
     });
@@ -173,8 +174,8 @@ describe("push", () => {
   });
 
   it("is not offered for a base branch or without origin", async () => {
-    const base = branch({ name: "test", base: true, to_push: 3, steps: [] });
-    const lost = branch({ to_push: 3, published: false, steps: [] });
+    const base = branch({ name: "test", push: "base", to_push: 3, steps: [] });
+    const lost = branch({ push: "no_origin", steps: [] });
     api.getPulls.mockResolvedValue([
       repo(base),
       { ...repo(lost), name: "web", path: "/r/web", origin: null },
@@ -191,7 +192,10 @@ describe("the way to master", () => {
     const url = "https://h/pull-requests/41";
     const steps = [
       step(F, "test", { state: "done", pr: { id: 41, url } }),
-      step("test", "master", { state: "ready", commits: 7, own: 3 }),
+      step("test", "master", {
+        state: "ready",
+        brings: { commits: 7, own: 3 },
+      }),
     ];
     api.getPulls.mockResolvedValue([repo(branch({ steps }))]);
     show();
@@ -209,7 +213,7 @@ describe("the way to master", () => {
     show();
     const select = await screen.findByRole("combobox");
     fireEvent.change(select, { target: { value: "master" } });
-    const chosen = { [branchKey("/r/api", "K-1")]: "master" };
+    const chosen = { "/r/api\nK-1": "master" };
     await waitFor(() =>
       expect(api.getPulls).toHaveBeenLastCalledWith("K-1", chosen),
     );
@@ -296,7 +300,7 @@ it("fetches only on a click and tells what failed", async () => {
   await screen.findByText("Not fetched yet");
   expect(api.fetchTaskRepos).not.toHaveBeenCalled();
   api.fetchTaskRepos.mockResolvedValue({
-    "/r/api": { code: "push_failed", message: "Check the VPN" },
+    "/r/api": { code: "git_failed", message: "Check the VPN" },
   });
   fireEvent.click(button("Refresh"));
   expect((await screen.findByRole("alert")).textContent).toContain(

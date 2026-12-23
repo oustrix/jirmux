@@ -1,13 +1,9 @@
 import type { RepoPulls, Step, TaskBranch } from "./api";
 import { readText, writeText } from "./storedText";
 
-/** As the backend names a branch in `targets` (`pulls::target_key`). */
-export const branchKey = (repoPath: string, branch: string) =>
-  `${repoPath}\n${branch}`;
-
 const targetsKey = (taskKey: string) => `jirmux.pr-targets:${taskKey}`;
 
-/** Where the user wants the first pull request of a branch to go. */
+/** Where the user wants the first pull request of a branch to go, by its id. */
 export function readTargets(taskKey: string): Record<string, string> {
   try {
     const stored: unknown = JSON.parse(readText(targetsKey(taskKey)) ?? "{}");
@@ -20,16 +16,10 @@ export function readTargets(taskKey: string): Record<string, string> {
   }
 }
 
-export function writeTarget(taskKey: string, branch: string, to: string): void {
-  const all = { ...readTargets(taskKey), [branch]: to };
+export function writeTarget(taskKey: string, id: string, to: string): void {
+  const all = { ...readTargets(taskKey), [id]: to };
   writeText(targetsKey(taskKey), JSON.stringify(all));
 }
-
-/** Whether a push would bring something to `origin`. A base branch and one
- * without `origin` have no steps. */
-export const canPush = (b: TaskBranch) =>
-  b.steps.length > 0 &&
-  (b.to_push > 0 || (!b.published && b.steps[0].state === "unpushed"));
 
 /** A local branch nobody works on now and `origin` knows nothing about, like
  * a backup before a rebase. */
@@ -46,13 +36,12 @@ export function pullRequestMessage(
   step: Step,
 ): string {
   const at = branch.worktree?.path ?? repo.path;
-  const promotion = step !== branch.steps[0];
   return [
     `Open a pull request with the Bitbucket MCP server: ${repo.origin ?? repo.name}, from \`${step.from}\` to \`${step.to}\`.`,
     "",
     `- The repository is in ${at}. Both branches are on origin already: do not push, merge or change anything.`,
     `- Look at what it brings: \`git log --no-merges origin/${step.to}..origin/${step.from}\`.`,
-    promotion
+    step.promotion
       ? `- It brings everything that is in \`${step.from}\` and not in \`${step.to}\`, not only ${taskKey}: say so in the description, with the keys of all tasks.`
       : `- It is for ${taskKey}: put the key in the title and say in the description what changes and why.`,
     "- Word the title like the latest pull requests of this repository.",

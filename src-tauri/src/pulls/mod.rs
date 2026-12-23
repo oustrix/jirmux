@@ -5,7 +5,8 @@
 pub mod push;
 pub mod seen;
 
-use crate::review::{Branches, find_base, git, line};
+use crate::git::{line, stdout};
+use crate::review::{Branches, find_base};
 use crate::worktree::{self, TaskRepo};
 use seen::{Seen, SeenState};
 use serde::Serialize;
@@ -38,6 +39,8 @@ pub struct RepoPulls {
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
 pub struct TaskBranch {
+    /// Names it in `targets`.
+    pub id: String,
     pub name: String,
     /// The task's worktree it is checked out in.
     pub worktree: Option<TaskRepo>,
@@ -58,11 +61,23 @@ pub struct TaskBranch {
     /// Changed files that are not committed.
     #[ts(type = "number")]
     pub uncommitted: u64,
-    /// A base branch: never pushed from here, so without steps.
-    pub base: bool,
+    pub push: PushState,
     /// Branches the first pull request can go to.
     pub targets: Vec<String>,
     pub steps: Vec<Step>,
+}
+
+/// Whether there is something to push.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum PushState {
+    /// A base branch: never pushed from here, so without steps.
+    Base,
+    NoOrigin,
+    /// Commits, or only the branch: another one may have brought its commits.
+    Ready,
+    Nothing,
 }
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, TS)]
@@ -91,7 +106,16 @@ pub struct Step {
     pub to: String,
     pub state: StepState,
     pub pr: Option<PullRequest>,
-    /// Commits it brings to `to`, merges not counted.
+    /// From the staging branch to the default one, with everyone's changes.
+    pub promotion: bool,
+    /// What an unfinished promotion brings.
+    pub brings: Option<Brings>,
+}
+
+/// Commits, merges not counted.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct Brings {
     #[ts(type = "number")]
     pub commits: u64,
     /// How many of them came from this branch.
@@ -106,13 +130,12 @@ pub struct PullRequest {
     pub url: Option<String>,
 }
 
-/// The key of a branch in `targets`.
-pub fn target_key(repo: &Path, branch: &str) -> String {
+fn branch_id(repo: &Path, branch: &str) -> String {
     format!("{}\n{branch}", repo.display())
 }
 
 /// Every repository of the task. `targets`: where the user wants the first
-/// pull request of a branch to go, by `target_key`.
+/// pull request of a branch to go, by the branch's `id`.
 pub fn read(
     repos: &[TaskRepo],
     key: &str,
@@ -240,17 +263,21 @@ struct Route {
 }
 
 impl Route {
-    fn read(repo: &Path, all: &Branches) -> Route {
+    /// With the merges into the default branch, which tell it.
+    fn read(repo: &Path, all: &Branches) -> (Route, Vec<Merge>) {
         let main = worktree::default_branch_of(repo, |b| all.origin.contains(b));
-        let staging = main
-            .as_deref()
-            .and_then(|m| find_staging(&merges(repo, m), all));
-        Route { main, staging }
+        let merges = main.as_deref().map(|m| merges(repo, m)).unwrap_or_default();
+        let staging = find_staging(&merges, all);
+        (Route { main, staging }, merges)
     }
 
     /// Where work ends up: never pushed to from here.
     fn is_base(&self, branch: &str) -> bool {
-        BASES.contains(&branch) || [&self.main, &self.staging].contains(&&Some(branch.to_string()))
+        BASES.contains(&branch)
+            || [&self.main, &self.staging]
+                .into_iter()
+                .flatten()
+                .any(|b| b == branch)
     }
 }
 
@@ -336,6 +363,8 @@ struct Reader<'a> {
     repo: &'a Path,
     all: Branches,
     route: Route,
+    has_origin: bool,
+    /// When its address is one of Bitbucket.
     origin: Option<Origin>,
     /// Pull requests of this repository told in chats.
     seen: Vec<&'a Seen>,
@@ -350,8 +379,10 @@ fn read_repo(
     seen: &[Seen],
 ) -> RepoPulls {
     let all = Branches::read(repo);
-    let route = Route::read(repo, &all);
-    let origin = line(repo, &["remote", "get-url", "origin"]).and_then(|u| Origin::parse(&u));
+    let (route, into_main) = Route::read(repo, &all);
+    let merges = route.main.iter().cloned().zip([into_main]).collect();
+    let url = line(repo, &["remote", "get-url", "origin"]);
+    let origin = url.as_deref().and_then(Origin::parse);
     let is_here = |s: &&Seen| {
         origin.as_ref().is_some_and(|o| {
             o.slug.eq_ignore_ascii_case(&s.slug) && o.project.eq_ignore_ascii_case(&s.project)
@@ -362,8 +393,9 @@ fn read_repo(
         all,
         seen: seen.iter().filter(is_here).collect(),
         route,
+        has_origin: url.is_some(),
         origin,
-        merges: HashMap::new(),
+        merges,
     };
 
     let mut checked_out: HashMap<String, &TaskRepo> = HashMap::new();
@@ -378,8 +410,7 @@ fn read_repo(
     for l in local_branches(repo) {
         let tree = checked_out.get(&l.name).copied();
         if tree.is_some() || (names_task(&l.name, key) && !reader.route.is_base(&l.name)) {
-            let target = targets.get(&target_key(repo, &l.name));
-            branches.push(reader.branch(&l, tree, target));
+            branches.push(reader.branch(&l, tree, targets));
         }
     }
     branches.sort_by_key(|b| b.worktree.is_none());
@@ -399,58 +430,66 @@ fn read_repo(
     }
 }
 
-/// The name a branch gets on `origin`, and whether the user may change it.
-fn remote_name(local: &Local, route: &Route, all: &Branches) -> (String, bool) {
-    if let Some(up) = local.upstream.as_ref().filter(|u| !route.is_base(u)) {
-        return (up.clone(), false);
-    }
-    let name = &local.name;
-    if name.contains('/') || all.origin.contains(name) {
-        return (name.clone(), !all.origin.contains(name));
-    }
-    (format!("feature/{name}"), true)
-}
-
 impl Reader<'_> {
+    /// The name a branch gets on `origin`, and whether the user may change it.
+    fn remote_name(&self, local: &Local) -> (String, bool) {
+        if let Some(up) = local.upstream.as_ref().filter(|u| !self.route.is_base(u)) {
+            return (up.clone(), false);
+        }
+        let name = &local.name;
+        let known = self.all.origin.contains(name);
+        if known || name.contains('/') {
+            return (name.clone(), !known);
+        }
+        (format!("feature/{name}"), true)
+    }
+
     fn branch(
         &mut self,
         local: &Local,
         tree: Option<&TaskRepo>,
-        target: Option<&String>,
+        targets: &HashMap<String, String>,
     ) -> TaskBranch {
-        let base = self.route.is_base(&local.name);
-        let (remote, renamable) = remote_name(local, &self.route, &self.all);
+        let (remote, renamable) = self.remote_name(local);
         let published = self.all.origin.contains(&remote);
         let tip = local.tip.as_str();
-        let on_origin = origin_ref(&remote);
         let (to_push, behind) = if published {
-            (
-                count(self.repo, &[tip, "--not", &on_origin]),
-                count(self.repo, &[&on_origin, "--not", tip]),
-            )
+            self.apart(tip, &origin_ref(&remote))
         } else {
-            (count(self.repo, &[tip, "--not", "--remotes=origin"]), None)
+            let new = count(self.repo, &[tip, "--not", "--remotes=origin"]);
+            (new.unwrap_or(0), 0)
+        };
+        let push = if self.route.is_base(&local.name) {
+            PushState::Base
+        } else if !self.has_origin {
+            PushState::NoOrigin
+        } else if to_push > 0 {
+            PushState::Ready
+        } else {
+            PushState::Nothing
         };
         let mut out = TaskBranch {
+            id: branch_id(self.repo, &local.name),
             name: local.name.clone(),
             worktree: tree.cloned(),
             tip: local.tip.clone(),
             remote,
             renamable,
             published,
-            to_push: to_push.unwrap_or(0),
-            behind: behind.unwrap_or(0),
+            to_push,
+            behind,
             uncommitted: tree.map_or(0, |t| uncommitted(&t.path)),
-            base,
+            push,
             targets: Vec::new(),
             steps: Vec::new(),
         };
-        if base {
+        if matches!(push, PushState::Base | PushState::NoOrigin) {
             return out;
         }
         let made_from = find_base(self.repo, &local.name, &self.all);
         out.targets = self.targets(made_from.as_deref(), &out.remote);
-        let first = target
+        let first = targets
+            .get(&out.id)
             .filter(|t| out.targets.contains(t))
             .cloned()
             .or_else(|| self.first_target(made_from));
@@ -459,9 +498,21 @@ impl Reader<'_> {
         let promotion = (self.route.staging.as_ref() == Some(&step.to))
             .then(|| self.promotion(&out, &step))
             .flatten();
+        if step.state == StepState::Unpushed {
+            out.push = PushState::Ready;
+        }
         out.steps.push(step);
         out.steps.extend(promotion);
         out
+    }
+
+    /// How many commits only `tip` has, and how many only `other`.
+    fn apart(&self, tip: &str, other: &str) -> (u64, u64) {
+        let range = format!("{tip}...{other}");
+        let args = ["rev-list", "--count", "--left-right", &range];
+        let both = line(self.repo, &args).unwrap_or_default();
+        let mut counts = both.split_whitespace().map(|n| n.parse().unwrap_or(0));
+        (counts.next().unwrap_or(0), counts.next().unwrap_or(0))
     }
 
     /// Where the branch's pull request goes unless the user says otherwise.
@@ -522,16 +573,15 @@ impl Reader<'_> {
         count(self.repo, &args)
     }
 
+    /// Whether `tip` has nothing but what the default branch and `to` have.
+    fn only_main(&self, tip: &str, to: &str) -> bool {
+        let main = self.route.main.as_deref();
+        main.is_some_and(|main| main != to && self.missing(tip, &[main, to]) == Some(0))
+    }
+
     /// The branch's own pull request.
     fn first_step(&mut self, b: &TaskBranch, to: String) -> Step {
         let missing = self.missing(&b.tip, &[&to]);
-        // Just made from `main`, which may have commits that `to` lacks.
-        let fresh = !b.published
-            && self
-                .route
-                .main
-                .as_deref()
-                .is_some_and(|main| self.missing(&b.tip, &[main, &to]) == Some(0));
         let open = self.open(&b.remote, &to);
         let merged = self
             .merges(&to)
@@ -550,19 +600,21 @@ impl Reader<'_> {
                 Some(id) => (StepState::Done, Some(id)),
                 None => (StepState::Nothing, None),
             },
-            _ if fresh && merged.is_none() => (StepState::Nothing, None),
+            // Just made from `main`, which may have commits that `to` lacks.
+            _ if merged.is_none() && !b.published && self.only_main(&b.tip, &to) => {
+                (StepState::Nothing, None)
+            }
             _ if open.is_some() => (StepState::Open, open),
             _ if !b.published || b.to_push > 0 => (StepState::Unpushed, None),
             _ => (StepState::Ready, None),
         };
-        let commits = missing.unwrap_or(0);
         Step {
             from: b.remote.clone(),
             to,
             state,
             pr: pr.map(|id| self.pr(id)),
-            commits,
-            own: commits,
+            promotion: false,
+            brings: None,
         }
     }
 
@@ -576,8 +628,8 @@ impl Reader<'_> {
             to: main.clone(),
             state,
             pr,
-            commits: 0,
-            own: 0,
+            promotion: true,
+            brings: None,
         };
         if first.state != StepState::Done {
             return Some(step(StepState::Waiting, None));
@@ -591,9 +643,12 @@ impl Reader<'_> {
             Some(_) => StepState::Open,
             None => StepState::Ready,
         };
-        Some(Step {
+        let brings = Brings {
             commits: self.missing(&origin_ref(staging), &[&main]).unwrap_or(0),
             own: self.own_commits(&b.remote, staging, &main),
+        };
+        Some(Step {
+            brings: Some(brings),
             ..step(state, open)
         })
     }
@@ -633,10 +688,8 @@ impl Reader<'_> {
 
 /// How many files `git status` lists. The index is not refreshed.
 fn uncommitted(worktree: &Path) -> u64 {
-    git(worktree, &["status", "--porcelain"])
-        .ok()
-        .filter(|o| o.status.success())
-        .map_or(0, |o| o.stdout.split(|b| *b == b'\n').count() as u64 - 1)
+    stdout(worktree, &["status", "--porcelain"])
+        .map_or(0, |o| o.iter().filter(|b| **b == b'\n').count() as u64)
 }
 
 #[cfg(test)]

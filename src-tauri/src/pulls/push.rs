@@ -3,7 +3,8 @@
 
 use super::Route;
 use crate::commands::CmdError;
-use crate::review::{Branches, git, line};
+use crate::git::{git, line};
+use crate::review::Branches;
 use crate::{config, proc};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -69,11 +70,7 @@ fn explain(stderr: &str) -> CmdError {
         .filter(|l| !l.is_empty() && !l.starts_with("hint:") && !l.starts_with("To "))
         .collect();
     let said = lines.join("\n").chars().take(DETAIL_MAX).collect();
-    CmdError::new("push_failed", message).with_detail(said)
-}
-
-fn refused(message: impl Into<String>) -> CmdError {
-    CmdError::from(message.into())
+    CmdError::new("git_failed", message).with_detail(said)
 }
 
 /// Pushes the branch `branch` to `remote` on `origin` and makes that its
@@ -88,12 +85,12 @@ pub fn push(repo: &Path, branch: &str, remote: &str, tip: &str) -> Result<(), Cm
         let valid = git(repo, &["check-ref-format", name])?;
         if !valid.status.success() {
             let name = name.trim_start_matches("refs/heads/");
-            return Err(refused(format!("Not a branch name: {name}")));
+            return Err(format!("Not a branch name: {name}").into());
         }
     }
-    let route = Route::read(repo, &Branches::read(repo));
+    let (route, _) = Route::read(repo, &Branches::read(repo));
     if let Some(base) = [branch, remote].into_iter().find(|b| route.is_base(b)) {
-        return Err(refused(format!("jirmux does not push to {base}")));
+        return Err(format!("jirmux does not push to {base}").into());
     }
     if line(repo, &["rev-parse", "--verify", "--quiet", &from]).as_deref() != Some(tip) {
         return Err(CmdError::new(
@@ -132,8 +129,9 @@ pub fn fetch_all(repos: BTreeSet<PathBuf>) -> HashMap<PathBuf, CmdError> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{Fx, run};
+    use super::super::tests::Fx;
     use super::*;
+    use crate::testing::git as run;
 
     fn at_origin(f: &Fx, branch: &str) -> Option<String> {
         line(&f.origin, &["rev-parse", "--verify", "--quiet", branch])
@@ -169,7 +167,7 @@ mod tests {
         );
         let amended = run(&f.repo, &["rev-parse", "HEAD"]);
         let e = push(&f.repo, "K-1", "feature/K-1", &amended).unwrap_err();
-        assert_eq!(e.code, "push_failed");
+        assert_eq!(e.code, "git_failed");
         assert!(e.message.contains("commits that are not here"), "{e:?}");
         assert!(e.detail.unwrap().contains("[rejected]"));
         assert_eq!(at_origin(&f, "feature/K-1"), Some(first));

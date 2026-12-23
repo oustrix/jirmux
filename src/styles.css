@@ -343,6 +343,7 @@ button {
 }
 .task-head .link,
 .review-tab .link,
+.pulls .link,
 .chat-action .link {
   background: none;
   border: none;
@@ -395,6 +396,12 @@ button {
   border-radius: 6px;
   color: var(--err);
   word-break: break-word;
+}
+.error-banner pre {
+  margin: 3px 0 0;
+  color: var(--muted);
+  font: 12px var(--mono);
+  white-space: pre-wrap;
 }
 .error-banner button {
   background: none;
@@ -2463,26 +2470,9 @@ b.pulls-name {
   right: 0;
   bottom: auto;
 }
-.pulls-error {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
+.pulls .error-banner {
   margin: 6px 0;
-  padding: 7px 10px;
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--err) 12%, transparent);
 }
-.pulls-repo > .pulls-error {
+.pulls-repo > .error-banner {
   margin: 0 12px 8px;
-}
-.pulls-error > div {
-  flex: 1;
-  min-width: 0;
-}
-.pulls-error pre {
-  margin: 3px 0 0;
-  color: var(--muted);
-  font: 12px var(--mono);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }

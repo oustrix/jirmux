@@ -13,8 +13,6 @@ import { showBranchInDiff } from "../diffPlace";
 import { type ApiError, toApiError } from "../errors";
 import { plural } from "../plural";
 import {
-  branchKey,
-  canPush,
   isSpare,
   pullRequestMessage,
   readTargets,
@@ -49,6 +47,21 @@ interface Work {
 }
 const IDLE: Work = { busy: false, error: null };
 
+function useWork(key: string, onEnd: () => void) {
+  const [work, setWork] = useKept<Work>(key, IDLE);
+  const run = async (job: () => Promise<void>) => {
+    setWork({ busy: true, error: null });
+    try {
+      await job();
+      setWork(IDLE);
+    } catch (e) {
+      setWork({ busy: false, error: toApiError(e) });
+    }
+    onEnd();
+  };
+  return { ...work, run, dismiss: () => setWork(IDLE) };
+}
+
 /** How far every branch of the task has got, in every repository. */
 export default function PullsTab(props: Props) {
   const key = props.issue.key;
@@ -58,21 +71,14 @@ export default function PullsTab(props: Props) {
     { active: useVisible() },
   );
   const { data: repos, error, refresh } = poll;
-  const [fetching, setFetching] = useKept<Work>(`pulls-fetch/${key}`, IDLE);
+  const fetching = useWork(`pulls-fetch/${key}`, refresh);
   const [failed, setFailed] = useKept<Record<string, ApiError>>(
     `pulls-failed/${key}`,
     {},
   );
-  const fetchAll = async () => {
-    setFetching({ busy: true, error: null });
+  const fetchAll = () => {
     setFailed({});
-    try {
-      setFailed(await fetchTaskRepos(key));
-      setFetching(IDLE);
-    } catch (e) {
-      setFetching({ busy: false, error: toApiError(e) });
-    }
-    refresh();
+    return fetching.run(async () => setFailed(await fetchTaskRepos(key)));
   };
 
   if (!repos)
@@ -110,13 +116,13 @@ export default function PullsTab(props: Props) {
         </button>
       </div>
       {fetching.error && (
-        <GitError error={fetching.error} onDismiss={() => setFetching(IDLE)} />
+        <ErrorBanner {...fetching.error} onDismiss={fetching.dismiss} />
       )}
       {repos.map((r) => (
         <Repository key={r.path} tab={tab} repo={r}>
           {failed[r.path] && (
-            <GitError
-              error={failed[r.path]}
+            <ErrorBanner
+              {...failed[r.path]}
               onDismiss={() =>
                 setFailed(({ [r.path]: _, ...others }) => others)
               }
@@ -172,32 +178,25 @@ function Branch({
   repo: RepoPulls;
   branch: TaskBranch;
 }) {
-  const id = branchKey(repo.path, b.name);
-  const [{ busy, error }, setPush] = useKept<Work>(`push/${id}`, IDLE);
-  const [typed, setTyped] = useKept<string | null>(`push-name/${id}`, null);
+  const pushing = useWork(`push/${b.id}`, tab.refresh);
+  const { busy } = pushing;
+  const [typed, setTyped] = useKept<string | null>(`push-name/${b.id}`, null);
   const remote = (b.renamable && typed !== null ? typed : b.remote).trim();
-  const pushable = canPush(b);
 
-  const push = async () => {
-    setPush({ busy: true, error: null });
-    try {
+  const push = () =>
+    pushing.run(async () => {
       await pushBranch(tab.issue.key, repo.path, b, remote);
-      setPush(IDLE);
       setTyped(null);
-    } catch (e) {
-      setPush({ busy: false, error: toApiError(e) });
-    }
-    tab.refresh();
-  };
+    });
 
   const { worktree } = b;
   return (
     <div className="pulls-branch">
       <div className="pulls-line">
         <b className="pulls-name">{b.name}</b>
-        {b.base ? (
+        {b.push === "base" ? (
           <span className="muted">a base branch: not pushed from here</span>
-        ) : b.steps.length === 0 ? (
+        ) : b.push === "no_origin" ? (
           <span className="muted">no origin to push to</span>
         ) : (
           <>
@@ -213,7 +212,7 @@ function Branch({
                 onChange={(e) => setTyped(e.target.value)}
               />
             )}
-            <PushState branch={b} pushable={pushable} />
+            <PushState branch={b} />
           </>
         )}
         {b.uncommitted > 0 && (
@@ -233,7 +232,7 @@ function Branch({
             Show diff
           </button>
         )}
-        {(pushable || busy) && (
+        {(b.push === "ready" || busy) && (
           <button
             type="button"
             className="primary"
@@ -244,35 +243,30 @@ function Branch({
           </button>
         )}
       </div>
-      {error && <GitError error={error} onDismiss={() => setPush(IDLE)} />}
-      {b.steps.map((s, i) => (
+      {pushing.error && (
+        <ErrorBanner {...pushing.error} onDismiss={pushing.dismiss} />
+      )}
+      {b.steps.map((s) => (
         <PullStep
           key={`${s.from} ${s.to}`}
           tab={tab}
           repo={repo}
           branch={b}
           step={s}
-          first={i === 0}
         />
       ))}
     </div>
   );
 }
 
-function PushState({
-  branch: b,
-  pushable,
-}: {
-  branch: TaskBranch;
-  pushable: boolean;
-}) {
+function PushState({ branch: b }: { branch: TaskBranch }) {
   return (
     <>
       {b.to_push > 0 ? (
         <span>
           <b>{b.to_push}</b> to push
         </span>
-      ) : pushable ? (
+      ) : b.push === "ready" ? (
         <span>not on origin yet</span>
       ) : (
         b.published && (
@@ -295,19 +289,16 @@ function PullStep({
   repo,
   branch,
   step: s,
-  first,
 }: {
   tab: TabContext;
   repo: RepoPulls;
   branch: TaskBranch;
   step: Step;
-  first: boolean;
 }) {
-  const id = branchKey(repo.path, branch.name);
   const [picking, setPicking] = useState(false);
   const { root, button } = usePopup(picking, () => setPicking(false));
   const to = useSendToChat({
-    stateKey: `pull-ask/${id}\n${s.to}`,
+    stateKey: `pull-ask/${branch.id}\n${s.to}`,
     issue: tab.issue,
     message: () => pullRequestMessage(tab.issue.key, repo, branch, s),
     onOpen: tab.onOpenChat,
@@ -327,13 +318,13 @@ function PullStep({
     <>
       <div className={`pulls-line pulls-step ${s.state}`} ref={root}>
         <span className="pulls-name">
-          {first ? "branch" : s.from} →{" "}
-          {first && !settled && branch.targets.length > 1 ? (
+          {s.promotion ? s.from : "branch"} →{" "}
+          {!s.promotion && !settled && branch.targets.length > 1 ? (
             <select
               aria-label={`Target of ${branch.name}`}
               value={s.to}
               onChange={(e) => {
-                writeTarget(tab.issue.key, id, e.target.value);
+                writeTarget(tab.issue.key, branch.id, e.target.value);
                 tab.refresh();
               }}
             >
@@ -345,9 +336,10 @@ function PullStep({
             s.to
           )}
         </span>
-        {!first && s.commits > 0 && (
+        {s.brings && s.brings.commits > 0 && (
           <span className="muted">
-            {plural(s.commits, "commit")}, {s.own} of them from this branch
+            {plural(s.brings.commits, "commit")}, {s.brings.own} of them from
+            this branch
           </span>
         )}
         <span className="review-space" />
@@ -403,26 +395,5 @@ function PullStep({
       )}
       <SendTrouble to={to} blocked={!canAsk} />
     </>
-  );
-}
-
-/** What went wrong in words, and git's own lines. */
-function GitError({
-  error,
-  onDismiss,
-}: {
-  error: ApiError;
-  onDismiss: () => void;
-}) {
-  return (
-    <div className="pulls-error" role="alert">
-      <div>
-        {error.message}
-        {error.detail && <pre>{error.detail}</pre>}
-      </div>
-      <button type="button" onClick={onDismiss}>
-        Dismiss
-      </button>
-    </div>
   );
 }

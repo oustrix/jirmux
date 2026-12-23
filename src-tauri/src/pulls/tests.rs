@@ -1,24 +1,7 @@
 use super::seen::seen;
 use super::*;
-use std::process::Command;
+use crate::testing::git as run;
 use tempfile::TempDir;
-
-pub(super) fn run(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-        .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
 
 /// A repository `api` with `master` and `test`, its bare `origin`, and a clone
 /// where others work.
@@ -174,12 +157,18 @@ fn a_branch_goes_through_test_to_master() {
 
     f.commit("one");
     let b = f.only(&[]);
-    assert_eq!((b.remote.as_str(), b.to_push), (F, 1));
+    assert_eq!(
+        (b.remote.as_str(), b.to_push, b.push),
+        (F, 1, PushState::Ready)
+    );
     assert_eq!(way(&b)[0].2, Unpushed);
 
     f.push("K-1", F);
     let b = f.only(&[]);
-    assert_eq!((b.renamable, b.published, b.to_push), (false, true, 0));
+    assert_eq!(
+        (b.renamable, b.published, b.push),
+        (false, true, PushState::Nothing)
+    );
     assert_eq!(way(&b)[0].2, Ready);
 
     f.merge(10, F, "test");
@@ -191,7 +180,7 @@ fn a_branch_goes_through_test_to_master() {
         way(&b),
         [(F, "test", Done, Some(10)), ("test", "master", Ready, None)]
     );
-    assert_eq!((b.steps[1].commits, b.steps[1].own), (3, 1));
+    assert_eq!(b.steps[1].brings, Some(Brings { commits: 3, own: 1 }));
 
     f.merge(11, "test", "master");
     f.elsewhere("test", "later");
@@ -251,8 +240,8 @@ fn without_a_staging_branch_the_base_is_the_target() {
     assert_eq!(master.targets, ["master", "test"]);
 
     let mine = HashMap::from([
-        (target_key(&f.repo, "feature/K-1-master"), "test".into()),
-        (target_key(&f.repo, "feature/K-1"), "gone".into()),
+        (branch_id(&f.repo, "feature/K-1-master"), "test".into()),
+        (branch_id(&f.repo, "feature/K-1"), "gone".into()),
     ]);
     let all = f.read_with(&mine, &[]);
     assert_eq!(all.branches[1].steps[0].to, "test");
@@ -340,11 +329,11 @@ fn worktrees_on_a_base_branch_or_on_none_and_uncommitted_files() {
         (
             k.worktree.as_ref().map(|t| t.dir.as_str()),
             k.uncommitted,
-            k.base
+            k.push
         ),
-        (Some("a"), 2, false)
+        (Some("a"), 2, PushState::Nothing)
     );
-    assert_eq!((test.name.as_str(), test.base), ("test", true));
+    assert_eq!((test.name.as_str(), test.push), ("test", PushState::Base));
     assert!(test.steps.is_empty());
 }
 
@@ -355,6 +344,7 @@ fn a_repository_without_origin_has_no_way() {
     run(&f.repo, &["remote", "remove", "origin"]);
     let all = f.read(&[]);
     assert_eq!(all.origin, None);
+    assert_eq!(all.branches[0].push, PushState::NoOrigin);
     assert!(all.branches[0].steps.is_empty());
 }
 

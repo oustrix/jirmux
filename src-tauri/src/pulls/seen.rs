@@ -1,14 +1,14 @@
 //! Pull requests that Bitbucket MCP told a task's chats about.
 
+use crate::chat::feed::{flag, str_of};
 use crate::config::lock;
-use crate::sessions::plain_text;
+use crate::sessions::{Stamp, plain_text, stamp_of};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::SystemTime;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SeenState {
@@ -29,8 +29,6 @@ pub struct Seen {
     at: String,
 }
 
-type Stamp = (SystemTime, u64);
-
 /// What each transcript told when it had this time and size.
 #[derive(Default)]
 pub struct SeenCache(Mutex<HashMap<PathBuf, (Stamp, Vec<Seen>)>>);
@@ -40,7 +38,7 @@ pub fn read(transcripts: &[PathBuf], cache: &SeenCache) -> Vec<Seen> {
     let mut last: HashMap<(String, String, u32), Seen> = HashMap::new();
     for path in transcripts {
         let Ok(md) = path.metadata() else { continue };
-        let stamp = (md.modified().unwrap_or(SystemTime::UNIX_EPOCH), md.len());
+        let stamp = stamp_of(&md);
         let known = lock(&cache.0)
             .get(path)
             .filter(|(s, _)| *s == stamp)
@@ -62,10 +60,6 @@ pub fn read(transcripts: &[PathBuf], cache: &SeenCache) -> Vec<Seen> {
     last.into_values().collect()
 }
 
-fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
-    v.get(key)?.as_str()
-}
-
 fn read_transcript(reader: impl BufRead) -> Vec<Seen> {
     // The arguments of calls that have not been answered yet.
     let mut calls: HashMap<String, Value> = HashMap::new();
@@ -82,18 +76,18 @@ fn read_transcript(reader: impl BufRead) -> Vec<Seen> {
         };
         let blocks = record.pointer("/message/content").and_then(Value::as_array);
         for block in blocks.into_iter().flatten() {
-            match text(block, "type") {
-                Some("tool_use") if text(block, "name").is_some_and(is_about_pulls) => {
-                    if let (Some(id), Some(input)) = (text(block, "id"), block.get("input")) {
+            match str_of(block, "type") {
+                Some("tool_use") if str_of(block, "name").is_some_and(is_about_pulls) => {
+                    if let (Some(id), Some(input)) = (str_of(block, "id"), block.get("input")) {
                         calls.insert(id.to_string(), input.clone());
                     }
                 }
                 Some("tool_result") => {
-                    let call = text(block, "tool_use_id").and_then(|id| calls.remove(id));
-                    let failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
+                    let call = str_of(block, "tool_use_id").and_then(|id| calls.remove(id));
+                    let failed = flag(block, "is_error");
                     if let Some(input) = call.filter(|_| !failed) {
                         let answer = plain_text(block.get("content").unwrap_or(&Value::Null));
-                        let at = text(&record, "timestamp").unwrap_or_default();
+                        let at = str_of(&record, "timestamp").unwrap_or_default();
                         out.extend(told(&input, &answer, at));
                     }
                 }
@@ -130,20 +124,21 @@ fn told(input: &Value, answer: &str, at: &str) -> Vec<Seen> {
         Some(list) => list.iter().collect(),
         None => vec![one()],
     };
-    let (Some(project), Some(slug)) = (text(input, "workspace"), text(input, "repository")) else {
+    let (Some(project), Some(slug)) = (str_of(input, "workspace"), str_of(input, "repository"))
+    else {
         return Vec::new();
     };
     all.into_iter()
         .filter_map(|pr| {
             // The answer to a creation may leave out what was asked for.
-            let branch = |key: &str| text(pr, key).or_else(|| text(input, key));
+            let branch = |key: &str| str_of(pr, key).or_else(|| str_of(input, key));
             Some(Seen {
                 project: project.to_string(),
                 slug: slug.to_string(),
                 id: pr.get("id")?.as_u64()?.try_into().ok()?,
                 from: branch("source_branch")?.to_string(),
                 to: branch("destination_branch")?.to_string(),
-                state: match text(pr, "state") {
+                state: match str_of(pr, "state") {
                     Some("MERGED") => SeenState::Merged,
                     Some("DECLINED" | "SUPERSEDED") => SeenState::Declined,
                     _ => SeenState::Open,

@@ -241,6 +241,11 @@ pub fn encode_project_name(p: &Path) -> String {
 
 /// (mtime, size) of a session file.
 pub type Stamp = (SystemTime, u64);
+
+pub fn stamp_of(md: &std::fs::Metadata) -> Stamp {
+    (md.modified().unwrap_or(SystemTime::UNIX_EPOCH), md.len())
+}
+
 type CacheEntry = (SystemTime, u64, Option<SessionMeta>);
 
 #[derive(Default)]
@@ -283,7 +288,7 @@ pub fn scan(projects_dir: &Path, root: &WorktreeRoot, stamps: &HashMap<PathBuf, 
             if !md.is_file() {
                 continue;
             }
-            let stamp = (md.modified().unwrap_or(SystemTime::UNIX_EPOCH), md.len());
+            let stamp = stamp_of(&md);
             if stamps.get(&p) != Some(&stamp) {
                 let meta = parse_session_file(&p);
                 out.parsed.push((p.clone(), (stamp.0, stamp.1, meta)));
@@ -337,26 +342,24 @@ impl SessionIndex {
 
     /// The transcripts of a task's chats, the deleted ones too.
     pub fn transcripts(&self, key: &str, root: &WorktreeRoot) -> Vec<PathBuf> {
+        self.of_task(key, root).map(|(p, _)| p.clone()).collect()
+    }
+
+    fn of_task(
+        &self,
+        key: &str,
+        root: &WorktreeRoot,
+    ) -> impl Iterator<Item = (&PathBuf, &SessionMeta)> {
         self.cache
             .iter()
-            .filter(|(_, (_, _, m))| {
-                m.as_ref()
-                    .is_some_and(|m| root.task_key(&m.cwd).as_deref() == Some(key))
-            })
-            .map(|(p, _)| p.clone())
-            .collect()
+            .filter_map(|(p, (_, _, m))| Some((p, m.as_ref()?)))
+            .filter(move |(_, m)| root.task_key(&m.cwd).as_deref() == Some(key))
     }
 
     /// Every chat of a task, newest first; one whose folder is gone can still
     /// be read.
     pub fn chats(&self, key: &str, root: &WorktreeRoot) -> Vec<SessionMeta> {
-        let mut out: Vec<SessionMeta> = self
-            .cache
-            .values()
-            .filter_map(|(_, _, m)| m.as_ref())
-            .filter(|m| root.task_key(&m.cwd).as_deref() == Some(key))
-            .cloned()
-            .collect();
+        let mut out: Vec<SessionMeta> = self.of_task(key, root).map(|(_, m)| m.clone()).collect();
         out.sort_by(|a, b| {
             b.last_activity
                 .cmp(&a.last_activity)

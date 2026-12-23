@@ -76,12 +76,12 @@ const sideLines = (all: Line[], side: Side) =>
 
 /** A text in the file, null for a gap. */
 type Text = string | null;
-/** Stands before the first line and after the last one. */
-const EDGE = "\0";
+/** Stand before the first line and after the last one. */
+const [START, END] = ["\0", "\0\0"];
 const textsOf = (seq: Line[]): Text[] => [
-  EDGE,
+  START,
   ...seq.map((l) => (isGap(l) ? null : l.text)),
-  EDGE,
+  END,
 ];
 
 /** Where `part` stands in the file. */
@@ -92,16 +92,28 @@ function matches(file: Text[], part: string[]): number[] {
   return out;
 }
 
-/** The nearest lines before or after a place that stand only there. */
-function context(file: Text[], from: number, step: 1 | -1): string[] | null {
+/**
+ * The nearest lines before or after a place that stand only there. `least`:
+ * how many telling ones: a lone `if err != nil {` may soon be another's.
+ */
+function context(
+  file: Text[],
+  from: number,
+  step: 1 | -1,
+  least: number,
+): string[] | null {
   const part: string[] = [];
+  const isSingle = () => part.some(telling) && matches(file, part).length === 1;
   for (let i = from; part.length < CONTEXT; i += step) {
     const text = file[i];
     if (typeof text !== "string") return null;
+    const atEdge = text === START || text === END;
+    // Lines may be added at the edge of the file: without it, if they do.
+    if (atEdge && isSingle()) return part;
     if (step > 0) part.push(text);
     else part.unshift(text);
-    if (!part.some((t) => t === EDGE || telling(t))) continue;
-    if (matches(file, part).length === 1) return part;
+    if (atEdge || (part.filter(telling).length >= least && isSingle()))
+      return part;
   }
   return null;
 }
@@ -148,8 +160,8 @@ export function anchorAt(
     lines: rows.map((r) => ({ mark: MARK[r.kind], text: r.text })),
     side,
     start: own[0][side] ?? 1,
-    above: context(file, first - 1, -1),
-    below: context(file, first + own.length, 1),
+    above: context(file, first - 1, -1, 3),
+    below: context(file, first + own.length, 1, 1),
     once: found.length === 1,
     nth: found.indexOf(first),
     file: fingerprint(file),

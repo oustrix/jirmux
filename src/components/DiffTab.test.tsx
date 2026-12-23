@@ -784,6 +784,20 @@ describe("DiffTab", () => {
       expect(button("1 comment ▾")).toBeTruthy();
     });
 
+    it("keep the editor when the file grows large", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      tab();
+      await screen.findByText("one");
+      drag("three");
+      const box = editor();
+      api.getChanges.mockResolvedValue(
+        changes([file("a.txt", { stamp: "2", added: 4_000 })]),
+      );
+      await act(() => vi.advanceTimersByTimeAsync(3_500));
+      expect(editor()).toBe(box);
+      expect(api.getFileDiff).toHaveBeenCalledTimes(2);
+    });
+
     it("are looked for in the uncommitted changes too", async () => {
       tab();
       await screen.findByText("one");

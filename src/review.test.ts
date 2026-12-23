@@ -121,6 +121,50 @@ describe("locate", () => {
     }
   });
 
+  it("is not misled by a new check like the only one there was", () => {
+    const check = (call: string) => [
+      `   err := ${call}`,
+      "   if err != nil {",
+      "     return err",
+      "   }",
+    ];
+    const save = (...body: string[]) => [
+      " func Save() error {",
+      ...body,
+      '   log.Print("saved")',
+      " }",
+    ];
+    const remove = [" func Remove() error {", ...check("os.Remove(p)"), " }"];
+    const short = [
+      "   if err := os.WriteFile(p); err != nil {",
+      '     return fmt.Errorf("save: %w", err)',
+      "   }",
+    ];
+    const old = lines(...save(...check("os.WriteFile(p)")));
+    const a = at(old, 3);
+    expect(on(a, old)).toEqual(["same    return err"]);
+    for (const now of [
+      save(...check("os.MkdirAll(d)"), ...short),
+      [...remove, ...save(...short)],
+      [...save(...short).with(4, "   done()"), ...remove],
+    ])
+      expect(on(a, lines(...now))).toBeNull();
+  });
+
+  it("follows the first and the last line of a file", () => {
+    const text = Array.from({ length: 60 }, (_, i) => ` line ${i}`);
+    text[59] = " }";
+    const all = lines(...text, " }");
+    const now = lines(...text.with(50, " other"), " }");
+    for (const [from, to] of [
+      [0, 0],
+      [0, 4],
+      [1, 1],
+      [60, 60],
+    ])
+      expect(locate(at(all, from, to), now)).toEqual({ from, to });
+  });
+
   it("follows a unique last line when much is added after it", () => {
     const more = Array.from({ length: 30 }, (_, i) => `+more${i}()`);
     const a = at(lines(...code), 6);

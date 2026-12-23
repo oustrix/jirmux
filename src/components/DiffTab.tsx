@@ -670,7 +670,8 @@ function OpenFile(p: OpenProps) {
   const [agreed, setAgreed] = useState(false);
   const [data, setData] = useState<FileDiff | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
-  const wait = isLarge(file) && !agreed;
+  // One that grew stays on screen, with the comment that is being written.
+  const wait = isLarge(file) && !agreed && !data;
   const [attempt, setAttempt] = useState(0);
 
   // The list is polled; the file is read again only when one of these changes,

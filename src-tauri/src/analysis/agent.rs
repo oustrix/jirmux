@@ -110,6 +110,53 @@ fn mcp_rules<'a>(server: &'a str, tools: &'a [&str]) -> impl Iterator<Item = Str
     tools.iter().map(move |t| format!("mcp__{server}__{t}"))
 }
 
+/// The same for a repository: a name, or a path to one.
+fn safe_rule_path(path: &str) -> bool {
+    safe_rule_name(&path.replace('/', "."))
+}
+
+/// Rules for `--allowedTools` and `--disallowedTools`.
+pub struct Tools {
+    pub allowed: Vec<String>,
+    pub denied: Vec<String>,
+}
+
+/// All that an agent which only reads may use: files, the code graph (`cbm`),
+/// Jira, and git in `repos` (names, or absolute paths). What is not safe to
+/// name in a rule is left out.
+pub fn read_tools(cbm: bool, jira_server: Option<&str>, repos: &[String]) -> Tools {
+    let mut allowed: Vec<String> = ["Read", "Grep", "Glob"].map(String::from).to_vec();
+    let mut denied: Vec<String> = Vec::new();
+    if cbm {
+        allowed.extend(mcp_rules(CBM_SERVER, &CBM_READ));
+        denied.extend(mcp_rules(CBM_SERVER, &CBM_DENY));
+    }
+    // Verified live on claude 2.1.352: quoted and split spellings
+    // (`'--output=…'`, `--out"put"=…`) are denied too.
+    denied.push("Bash(git * --output*)".into());
+    if let Some(j) = jira_server.filter(|j| safe_rule_name(j)) {
+        allowed.extend(mcp_rules(j, &JIRA_READ));
+        denied.extend(jira_write_rules(j));
+    }
+    for r in repos.iter().filter(|r| safe_rule_path(r)) {
+        for cmd in GIT_READ {
+            allowed.push(format!("Bash(git -C {r} {cmd} *)"));
+        }
+    }
+    Tools { allowed, denied }
+}
+
+/// Every tool of the server that writes to Jira or Confluence; none for a name
+/// that is not safe in a rule.
+pub fn jira_write_rules(server: &str) -> Vec<String> {
+    if !safe_rule_name(server) {
+        return Vec::new();
+    }
+    mcp_rules(server, &JIRA_DENY)
+        .chain(mcp_rules(server, &CONFLUENCE_DENY))
+        .collect()
+}
+
 /// Arguments for `claude` (without the binary name). The prompt goes last,
 /// after `--`, so the variadic tool-list flags cannot swallow it.
 pub fn claude_args(
@@ -119,18 +166,15 @@ pub fn claude_args(
     jira_server: Option<&str>,
     prompt: &str,
 ) -> Vec<String> {
-    let jira_server = jira_server.filter(|j| safe_rule_name(j));
-    let mut allowed: Vec<String> = ["Read", "Grep", "Glob"].map(String::from).to_vec();
-    allowed.extend(mcp_rules(CBM_SERVER, &CBM_READ));
-    let mut denied: Vec<String> = mcp_rules(CBM_SERVER, &CBM_DENY).collect();
-    // Verified live on claude 2.1.352: quoted and split spellings
-    // (`'--output=…'`, `--out"put"=…`) are denied too.
-    denied.push("Bash(git * --output*)".into());
-    if let Some(j) = jira_server {
-        allowed.extend(mcp_rules(j, &JIRA_READ));
-        denied.extend(mcp_rules(j, &JIRA_DENY));
-        denied.extend(mcp_rules(j, &CONFLUENCE_DENY));
-    }
+    let repos: Vec<String> = match step {
+        Step::Select { .. } => Vec::new(),
+        Step::Deep { repos } => repos
+            .iter()
+            .filter(|r| safe_rule_name(r))
+            .cloned()
+            .collect(),
+    };
+    let Tools { allowed, denied } = read_tools(true, jira_server, &repos);
 
     let mut args: Vec<String> = [
         "-p",
@@ -156,14 +200,7 @@ pub fn claude_args(
             args.extend(["--json-schema".into(), schema.clone()]);
             args.extend(["--tools".into(), "Read,Grep,Glob".into()]);
         }
-        Step::Deep { repos } => {
-            args.extend(["--tools".into(), "Read,Grep,Glob,Bash".into()]);
-            for r in repos.iter().filter(|r| safe_rule_name(r)) {
-                for cmd in GIT_READ {
-                    allowed.push(format!("Bash(git -C {r} {cmd} *)"));
-                }
-            }
-        }
+        Step::Deep { .. } => args.extend(["--tools".into(), "Read,Grep,Glob,Bash".into()]),
     }
     args.extend(["--allowedTools".into(), allowed.join(",")]);
     args.extend(["--disallowedTools".into(), denied.join(",")]);
@@ -171,15 +208,23 @@ pub fn claude_args(
     args
 }
 
-/// Builds the MCP config from `~/.claude.json` contents: the code graph server
-/// (update check disabled) and the Jira server, whichever exist.
-/// Returns `(json, has_codebase_memory, has_jira)`.
+/// `mcp_config` with both servers.
 pub fn mcp_config_json(claude_json: &str, jira_server: &str) -> (String, bool, bool) {
+    mcp_config(claude_json, true, Some(jira_server))
+}
+
+/// Builds the MCP config from `~/.claude.json` contents: the code graph server
+/// (update check disabled) and the Jira server, whichever are asked for and
+/// exist. Returns `(json, has_codebase_memory, has_jira)`.
+pub fn mcp_config(claude_json: &str, cbm: bool, jira_server: Option<&str>) -> (String, bool, bool) {
     let parsed: serde_json::Value = serde_json::from_str(claude_json).unwrap_or_default();
     let servers = parsed.get("mcpServers");
     let mut out = serde_json::Map::new();
 
-    let cbm = servers.and_then(|s| s.get(CBM_SERVER)).cloned();
+    let cbm = servers
+        .filter(|_| cbm)
+        .and_then(|s| s.get(CBM_SERVER))
+        .cloned();
     let has_cbm = cbm.is_some();
     if let Some(mut cbm) = cbm {
         if let Some(obj) = cbm.as_object_mut() {
@@ -193,13 +238,12 @@ pub fn mcp_config_json(claude_json: &str, jira_server: &str) -> (String, bool, b
         }
         out.insert(CBM_SERVER.into(), cbm);
     }
-    let jira = servers
-        .filter(|_| safe_rule_name(jira_server))
-        .and_then(|s| s.get(jira_server))
-        .cloned();
+    let jira = jira_server
+        .filter(|j| safe_rule_name(j))
+        .and_then(|j| Some((j, servers?.get(j)?.clone())));
     let has_jira = jira.is_some();
-    if let Some(j) = jira {
-        out.insert(jira_server.into(), j);
+    if let Some((name, server)) = jira {
+        out.insert(name.into(), server);
     }
     let json = serde_json::json!({ "mcpServers": out }).to_string();
     (json, has_cbm, has_jira)
@@ -333,7 +377,7 @@ pub const CLAUDE_NOT_FOUND: &str = "claude not found in PATH";
 /// `GIT_OPTIONAL_LOCKS=0` stops `git status` from taking `index.lock` to
 /// refresh it; `diff.autoRefreshIndex=false` (passed as config through
 /// `GIT_CONFIG_*`) stops `git diff` from refreshing and rewriting it.
-const GIT_ENV: [(&str, &str); 4] = [
+pub(crate) const GIT_ENV: [(&str, &str); 4] = [
     ("GIT_OPTIONAL_LOCKS", "0"),
     ("GIT_CONFIG_COUNT", "1"),
     ("GIT_CONFIG_KEY_0", "diff.autoRefreshIndex"),
@@ -589,6 +633,23 @@ mod tests {
             assert!(!jira, "{bad}");
             assert!(!json.contains("\"command\":\"x\""));
         }
+    }
+
+    #[test]
+    fn read_tools_take_absolute_paths() {
+        let repos = [
+            "/a/b-c", "/a/b c", "/a/$(x)", "/a,b", "/a/b)", "/a/*", "-x", "",
+        ];
+        let t = read_tools(false, None, &repos.map(String::from));
+        let git: Vec<String> = GIT_READ
+            .map(|c| format!("Bash(git -C /a/b-c {c} *)"))
+            .to_vec();
+        assert_eq!(t.allowed[..3], ["Read", "Grep", "Glob"]);
+        assert_eq!(t.allowed[3..], git);
+        assert_eq!(t.denied, ["Bash(git * --output*)"]);
+        // The analysis names repositories: a path among them is not one.
+        let a = claude_args(&deep(&["/a/b-c"]), 5, &p(), None, "P");
+        assert!(!arg_after(&a, "--allowedTools").contains("git"));
     }
 
     #[test]

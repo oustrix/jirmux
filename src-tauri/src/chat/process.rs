@@ -1,9 +1,11 @@
 //! One `claude` process of a chat, speaking `stream-json` both ways. Unlike
 //! the analysis it runs with the user's own settings and may change files.
 
+use super::agent::AgentLaunch;
 use super::context::ChatContext;
 use super::feed::str_of;
 use super::model::ModelChoice;
+use crate::analysis::agent::{GIT_ENV, TempFile};
 use crate::config;
 use crate::launch::script;
 use crate::proc::{self, kill_group};
@@ -36,9 +38,12 @@ pub struct ChatSpec {
     /// What is not chosen is left to the user's settings.
     pub model: ModelChoice,
     pub context: ChatContext,
+    /// What an agent of the pipeline may do; `None` for the user's own chats.
+    pub agent: Option<AgentLaunch>,
 }
 
 pub fn chat_args(s: &ChatSpec) -> Vec<String> {
+    let fixed = s.agent.as_ref().is_some_and(|a| a.fixed_mode);
     let mut args: Vec<String> = [
         "-p",
         "--input-format",
@@ -50,7 +55,7 @@ pub fn chat_args(s: &ChatSpec) -> Vec<String> {
         "--permission-prompt-tool",
         "stdio",
         "--permission-mode",
-        &s.mode,
+        if fixed { "dontAsk" } else { &s.mode },
     ]
     .map(String::from)
     .to_vec();
@@ -59,7 +64,13 @@ pub fn chat_args(s: &ChatSpec) -> Vec<String> {
             args.extend([flag.into(), v.clone()]);
         }
     }
-    args.extend(s.context.args());
+    let mut context = s.context.clone();
+    if fixed {
+        // The agent's `--settings` must be the only ones.
+        context.settings = None;
+    }
+    args.extend(context.args());
+    args.extend(s.agent.iter().flat_map(|a| a.args.clone()));
     args.push(if s.resume { "--resume" } else { "--session-id" }.into());
     args.push(s.id.clone());
     args
@@ -73,11 +84,12 @@ fn of_terminal(name: &str) -> bool {
         .any(|p| name.starts_with(p))
 }
 
-/// `claude` through a login zsh, with the user's variables.
+/// `claude` through a login zsh, with the user's variables and then `fixed`.
 pub(super) fn command(
     bin: &Path,
     args: &[String],
     env: &BTreeMap<String, String>,
+    fixed: &[(&str, &str)],
     cwd: &Path,
 ) -> Command {
     let mut cmd = Command::new("zsh");
@@ -87,7 +99,7 @@ pub(super) fn command(
         }
     }
     cmd.arg("-lc")
-        .arg(script(bin, args, env, &[]))
+        .arg(script(bin, args, env, fixed))
         .current_dir(cwd)
         .env("PATH", config::augmented_path());
     cmd
@@ -100,6 +112,9 @@ pub struct ChatProcess {
     ending: AtomicBool,
     /// The first `end` has done its work.
     ended: Arc<AtomicBool>,
+    /// May hold secrets: removed as soon as the process is gone, though the
+    /// chat may keep this struct for longer.
+    mcp_file: Arc<Mutex<Option<TempFile>>>,
 }
 
 impl ChatProcess {
@@ -107,11 +122,15 @@ impl ChatProcess {
     /// `on_line` gets every JSON line; `on_exit` comes last, with the last
     /// line of stderr.
     pub fn spawn(
-        spec: &ChatSpec,
+        spec: ChatSpec,
         mut on_line: impl FnMut(Value) + Send + 'static,
         on_exit: impl FnOnce(Option<String>) + Send + 'static,
     ) -> Result<ChatProcess, String> {
-        let mut child = command(&spec.bin, &chat_args(spec), &spec.env, &spec.cwd)
+        let fixed: &[_] = match &spec.agent {
+            Some(a) if a.git_env => &GIT_ENV,
+            _ => &[],
+        };
+        let mut child = command(&spec.bin, &chat_args(&spec), &spec.env, fixed, &spec.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -141,8 +160,12 @@ impl ChatProcess {
         });
         let exited = Arc::new(AtomicBool::new(false));
         let done = exited.clone();
+        let mcp_file = Arc::new(Mutex::new(spec.agent.and_then(|a| a.mcp_file)));
+        let file = mcp_file.clone();
         std::thread::spawn(move || {
             let _ = child.wait();
+            // Before `done`: whoever waits for the end may quit the app next.
+            config::lock(&file).take();
             done.store(true, Ordering::SeqCst);
             // What the process left behind may hold the pipes open.
             kill_group(pid as i32);
@@ -155,6 +178,7 @@ impl ChatProcess {
             exited,
             ending: AtomicBool::new(false),
             ended: Arc::default(),
+            mcp_file,
         })
     }
 
@@ -177,6 +201,7 @@ impl ChatProcess {
         let again = self.ending.swap(true, Ordering::SeqCst);
         let (pid, exited) = (self.pid as i32, self.exited.clone());
         let ended = self.ended.clone();
+        let mcp_file = self.mcp_file.clone();
         // Kept open for now: `claude` may exit when it closes, and its commands
         // can be found only while it lives.
         let stdin = self.stdin.clone();
@@ -207,6 +232,8 @@ impl ChatProcess {
             if !exited.load(Ordering::SeqCst) {
                 kill_group(pid);
             }
+            // After a kill the thread that waits may not have got to it yet.
+            config::lock(&mcp_file).take();
             groups.into_iter().for_each(kill_group);
             ended.store(true, Ordering::SeqCst);
         })
@@ -341,7 +368,9 @@ pub fn deny(request_id: &str, message: &str, interrupt: bool) -> Value {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::super::agent::{self, AgentChat};
     use super::*;
+    use crate::pipeline::agents::Access;
     use crate::testing::gone;
     use std::sync::mpsc;
 
@@ -363,13 +392,26 @@ pub(crate) mod tests {
                 note: "note".into(),
                 settings: None,
             },
+            agent: None,
         }
+    }
+
+    fn read_only() -> AgentLaunch {
+        let chat = AgentChat {
+            key: "K-1".into(),
+            step: "design".into(),
+            title: "Architect".into(),
+            access: Access::Read,
+            note: String::new(),
+            mcp: Vec::new(),
+        };
+        agent::launch(&chat, "{}", "atlassian", &[]).unwrap()
     }
 
     type Lines = mpsc::Receiver<Value>;
     type Exit = mpsc::Receiver<Option<String>>;
 
-    fn start(spec: &ChatSpec) -> (ChatProcess, Lines, Exit) {
+    fn start(spec: ChatSpec) -> (ChatProcess, Lines, Exit) {
         let (tx, rx) = mpsc::channel();
         let (etx, erx) = mpsc::channel();
         let p = ChatProcess::spawn(spec, move |v| drop(tx.send(v)), move |e| drop(etx.send(e)))
@@ -429,6 +471,111 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_agents_mode_is_fixed() {
+        let mut s = spec("claude".into(), Path::new("/w"));
+        s.context.settings = Some(r#"{"autoMemoryDirectory":"/m"}"#.into());
+        s.agent = Some(read_only());
+        for (resume, last) in [(false, "--session-id"), (true, "--resume")] {
+            s.resume = resume;
+            let args = chat_args(&s);
+            for (flag, value) in [
+                ("--permission-mode", "dontAsk"),
+                ("--settings", r#"{"disableAllHooks":true}"#),
+                ("--setting-sources", ""),
+            ] {
+                let at: Vec<_> = args.iter().filter(|a| *a == flag).collect();
+                assert_eq!(at.len(), 1, "{flag}");
+                let i = args.iter().position(|a| a == flag).unwrap();
+                assert_eq!(args[i + 1], value);
+            }
+            assert_eq!(args.iter().filter(|a| *a == "--mcp-config").count(), 1);
+            assert_eq!(args[args.len() - 2..], [last, "id-1"]);
+        }
+    }
+
+    #[test]
+    fn an_agent_that_edits_keeps_the_chats_mode_and_settings() {
+        let mut s = spec("claude".into(), Path::new("/w"));
+        s.context.settings = Some("{}".into());
+        s.agent = Some(AgentLaunch {
+            args: vec!["--disallowedTools".into(), "Bash(git push*)".into()],
+            fixed_mode: false,
+            git_env: false,
+            mcp_file: None,
+        });
+        let args = chat_args(&s).join(" ");
+        assert!(args.contains("--permission-mode auto"));
+        assert!(
+            args.ends_with("--settings {} --disallowedTools Bash(git push*) --session-id id-1")
+        );
+    }
+
+    #[test]
+    fn an_agents_claude_gets_its_arguments_and_git_variables() {
+        let d = tempfile::tempdir().unwrap();
+        let bin = fake_claude(
+            d.path(),
+            r#"while [ $# -gt 0 ]; do
+  case "$1" in
+    --setting-sources) sources="[$2]" ;;
+    --mcp-config) config=$(cat "$2" | tr -d '"') ;;
+  esac
+  shift
+done
+printf '{"sources":"%s","config":"%s","locks":"%s"}\n' "$sources" "$config" "$GIT_OPTIONAL_LOCKS""#,
+        );
+        let mut s = spec(bin, d.path());
+        // The user's own does not win.
+        s.env.insert("GIT_OPTIONAL_LOCKS".into(), "1".into());
+        s.agent = Some(read_only());
+        let (_p, lines, _exit) = start(s);
+        assert_eq!(
+            lines.recv_timeout(WAIT).unwrap(),
+            json!({"sources": "[]", "config": "{mcpServers:{}}", "locks": "0"})
+        );
+    }
+
+    #[test]
+    fn the_mcp_file_lives_as_long_as_the_process() {
+        let d = tempfile::tempdir().unwrap();
+        let with_file = |body: &str, cwd: &Path| {
+            let mut s = spec(fake_claude(d.path(), body), cwd);
+            let agent = read_only();
+            let file = agent.mcp_file.as_ref().unwrap().path().to_path_buf();
+            s.agent = Some(agent);
+            (s, file)
+        };
+
+        // It ends by itself, while the chat still holds it.
+        let (s, file) = with_file("echo '{}'; read -r l", d.path());
+        let (p, lines, exit) = start(s);
+        lines.recv_timeout(WAIT).unwrap();
+        assert!(file.exists());
+        p.send(&json!({})).unwrap();
+        exit.recv_timeout(WAIT).unwrap();
+        assert!(!file.exists());
+
+        // It is dropped, and takes its time to end.
+        let (s, file) = with_file(
+            "trap '' TERM; echo '{}'; while :; do sleep 0.05; done",
+            d.path(),
+        );
+        let (p, lines, _exit) = start(s);
+        lines.recv_timeout(WAIT).unwrap();
+        let ending = p.end();
+        drop(p);
+        std::thread::sleep(TERM_GRACE / 4);
+        assert!(file.exists());
+        ending.join().unwrap();
+        assert!(!file.exists());
+
+        // It never started.
+        let (s, file) = with_file("true", &d.path().join("nope"));
+        assert!(ChatProcess::spawn(s, |_| (), |_| ()).is_err());
+        assert!(!file.exists());
+    }
+
+    #[test]
     fn terminal_variables_are_dropped() {
         for v in [
             "REX_BLOCK",
@@ -454,7 +601,7 @@ read -r line; printf '{"got":%s}\n' "$line""#,
         );
         let mut s = spec(bin, d.path());
         s.env.insert("CLAUDE_MINE".into(), "yes".into());
-        let (p, lines, exit) = start(&s);
+        let (p, lines, exit) = start(s);
         let first = lines.recv_timeout(WAIT).unwrap();
         assert_eq!(first["v"], "yes");
         assert_eq!(
@@ -472,7 +619,7 @@ read -r line; printf '{"got":%s}\n' "$line""#,
     fn reports_last_stderr_line_on_exit() {
         let d = tempfile::tempdir().unwrap();
         let bin = fake_claude(d.path(), "echo one >&2; echo 'two words' >&2; exit 3");
-        let (_p, _l, exit) = start(&spec(bin, d.path()));
+        let (_p, _l, exit) = start(spec(bin, d.path()));
         assert_eq!(
             exit.recv_timeout(WAIT).unwrap().as_deref(),
             Some("two words")
@@ -483,7 +630,7 @@ read -r line; printf '{"got":%s}\n' "$line""#,
     fn kill_takes_the_whole_group() {
         let d = tempfile::tempdir().unwrap();
         let bin = fake_claude(d.path(), r#"sleep 60 & printf '{"child":%s}\n' $!; wait"#);
-        let (p, lines, exit) = start(&spec(bin, d.path()));
+        let (p, lines, exit) = start(spec(bin, d.path()));
         let child = lines.recv_timeout(WAIT).unwrap()["child"].as_i64().unwrap() as i32;
         p.end().join().unwrap();
         exit.recv_timeout(WAIT).unwrap();
@@ -511,7 +658,7 @@ read -r line; printf '{"got":%s}\n' "$line""#,
         let d = tempfile::tempdir().unwrap();
         let bin = fake_claude(d.path(), "true");
         let s = spec(bin, &d.path().join("nope"));
-        assert!(ChatProcess::spawn(&s, |_| (), |_| ()).is_err());
+        assert!(ChatProcess::spawn(s, |_| (), |_| ()).is_err());
     }
 
     #[test]
@@ -553,7 +700,7 @@ read -r line; printf '{"got":%s}\n' "$line""#,
             dir.path(),
             r#"trap '' TERM; echo '{"type":"ready"}'; read -r l; sleep 30"#,
         );
-        let (p, lines, _exit) = start(&spec(bin, dir.path()));
+        let (p, lines, _exit) = start(spec(bin, dir.path()));
         // Only now it ignores SIGTERM.
         lines.recv_timeout(Duration::from_secs(5)).unwrap();
         let first = p.end();
@@ -578,7 +725,7 @@ read -r line; printf '{"got":%s}\n' "$line""#,
             r#"set -m; (trap '' TERM HUP; while :; do sleep 0.05; done) & printf '{"child":%s}\n' $!; read -r l; sleep 30"#,
         );
         for _ in 0..5 {
-            let (p, lines, _exit) = start(&spec(bin.clone(), dir.path()));
+            let (p, lines, _exit) = start(spec(bin.clone(), dir.path()));
             let child = lines.recv_timeout(WAIT).unwrap()["child"].as_i64().unwrap() as i32;
             p.end();
             p.end().join().unwrap();

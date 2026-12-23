@@ -1210,6 +1210,7 @@ impl Manager {
             mode: c.mode.clone(),
             model: c.model.choice().clone(),
             context: launch.context,
+            agent: None,
         };
         let cron = spec.resume && uses(&self.transcript_text(c), CRON);
         c.generation += 1;
@@ -1219,7 +1220,7 @@ impl Manager {
             (Arc::downgrade(self), Arc::downgrade(chat)),
         );
         let p = ChatProcess::spawn(
-            &spec,
+            spec,
             move |v| {
                 if let (Some(m), Some(chat)) = (line_to.0.upgrade(), line_to.1.upgrade()) {
                     let mut c = lock(&chat);

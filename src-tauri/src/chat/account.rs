@@ -229,7 +229,7 @@ pub fn fetch(bin: &Path, env: &BTreeMap<String, String>) -> Result<ClaudeInfo, S
         r#"{"disableAllHooks":true}"#,
     ]
     .map(String::from);
-    let cmd = command(bin, &args, env, &config::home_dir());
+    let cmd = command(bin, &args, env, &[], &config::home_dir());
     let input: String = REQUESTS.map(|r| format!("{}\n", ask(r, r))).concat();
     let out = proc::output_of(cmd, "claude", Some(TIMEOUT), input.into_bytes())?;
     parse(&out.stdout).ok_or_else(|| {

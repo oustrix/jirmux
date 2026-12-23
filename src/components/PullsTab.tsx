@@ -35,8 +35,6 @@ interface Props {
 
 interface TabContext extends Props {
   refresh: () => void;
-  /** Asks Bitbucket again, then refreshes. */
-  reload: () => void;
   /** Bitbucket is being asked: what it knows may still change. */
   loading: boolean;
 }
@@ -58,7 +56,9 @@ export default function PullsTab(props: Props) {
   const reload = () =>
     void loading.run(async () => setUnasked(await loadPullRequests(key)));
   // biome-ignore lint/correctness/useExhaustiveDependencies: once, when the tab opens; the task does not change while it is open.
-  useEffect(reload, []);
+  useEffect(() => {
+    if (!loading.busy) reload();
+  }, []);
   const fetching = useWork(`pulls-fetch/${key}`, reload);
   const [failed, setFailed] = useKept<Record<string, ApiError>>(
     `pulls-failed/${key}`,
@@ -84,7 +84,7 @@ export default function PullsTab(props: Props) {
     );
   // The oldest one, or none when some repository was never fetched.
   const oldest = repos.map((r) => r.fetched ?? "").sort()[0];
-  const tab = { ...props, refresh, reload, loading: loading.busy };
+  const tab = { ...props, refresh, loading: loading.busy };
   const connected = !repos.some(
     (r) => r.error === null && r.hosting === "not_connected",
   );
@@ -314,8 +314,7 @@ function PullStep({
     null,
   );
   const drafting = useWork(`pull-drafting/${formKey}`, () => {});
-  // Also after a failure: somebody may have created one, or the answer got lost.
-  const creating = useWork(`pull-creating/${formKey}`, tab.reload);
+  const creating = useWork(`pull-creating/${formKey}`, tab.refresh);
   const open = () =>
     drafting.run(async () => {
       const suggested = await draftPullRequest(tab.issue, repo.path, s);
@@ -343,7 +342,9 @@ function PullStep({
     s.state === "unpushed"
       ? "Push the branch first"
       : s.state === "waiting"
-        ? `No merge of the branch into ${s.from} was found`
+        ? branch.steps[0].state === "done"
+          ? `Refresh first: the merge into ${s.from} is not fetched yet`
+          : `No merge of the branch into ${s.from} was found`
         : undefined;
   const url = s.pr?.url;
   return (
@@ -417,15 +418,11 @@ function PullStep({
           onCreate={() => void create(form)}
         />
       )}
-      {[drafting, creating].map(
-        ({ error, dismiss }, i) =>
-          error && (
-            <ErrorBanner
-              key={i === 0 ? "draft" : "create"}
-              {...error}
-              onDismiss={dismiss}
-            />
-          ),
+      {drafting.error && (
+        <ErrorBanner {...drafting.error} onDismiss={drafting.dismiss} />
+      )}
+      {creating.error && (
+        <ErrorBanner {...creating.error} onDismiss={creating.dismiss} />
       )}
       {linkError && (
         <ErrorBanner message={linkError} onDismiss={() => setLinkError(null)} />

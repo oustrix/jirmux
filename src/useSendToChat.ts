@@ -27,8 +27,8 @@ export function useSendToChat({
 }: {
   stateKey: string;
   issue: Issue;
-  message: () => string | Promise<string>;
-  onSent?: () => void;
+  message: () => Promise<string>;
+  onSent: () => void;
   onOpen: (id: string) => void;
 }) {
   const [state, setState] = useKept<SendState>(stateKey, IDLE);
@@ -48,7 +48,7 @@ export function useSendToChat({
       const text = await message();
       id ??= await newChat(issue.key);
       await sendChatMessage(id, issue, text, anyway);
-      onSent?.();
+      onSent();
       setState(IDLE);
       if (alive.current) onOpen(id);
     } catch (e) {

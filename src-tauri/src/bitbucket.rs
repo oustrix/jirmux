@@ -3,6 +3,7 @@
 
 use crate::config::lock;
 use crate::http::{self, error_chain, is_tls};
+use crate::review::is_object;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -200,11 +201,13 @@ impl Bitbucket {
             .collect())
     }
 
+    /// `only_open` as in `load`.
     pub async fn create(
         &self,
         project: &str,
         slug: &str,
         new: &NewPr<'_>,
+        only_open: bool,
     ) -> Result<(), BitbucketError> {
         let of = |branch: &str| {
             json!({
@@ -221,7 +224,14 @@ impl Bitbucket {
             "reviewers": reviewers.map(|r| json!({ "user": { "name": r } })).collect::<Vec<_>>(),
         });
         let url = format!("{}/pull-requests", self.repo_url(project, slug));
-        let (answer, _) = self.send(self.http.post(url).json(&body)).await?;
+        let answer = match self.send(self.http.post(url).json(&body)).await {
+            Ok((answer, _)) => answer,
+            Err(e) => {
+                // Somebody may have created one, or only the answer got lost.
+                let _ = self.load(project, slug, new.from, only_open).await;
+                return Err(e);
+            }
+        };
         let repo = repo_id(project, slug);
         // Created anyway: when its answer is odd the next Refresh finds it.
         if let Some(pr) = parse(&answer, &repo) {
@@ -288,8 +298,7 @@ fn parse(v: &Value, repo: &str) -> Option<Pr> {
     // They become arguments of git.
     let commit = |at: &str| {
         let id = v.pointer(at)?.as_str()?;
-        let fine = id.len() >= 40 && id.chars().all(|c| c.is_ascii_hexdigit());
-        fine.then(|| id.to_string())
+        is_object(id).then(|| id.to_string())
     };
     Some(Pr {
         repo: repo.to_string(),
@@ -411,7 +420,7 @@ pub(crate) mod tests {
             description: "D",
             reviewers: &["ann".into()],
         };
-        b.create("IAAS", "api", &new).await.unwrap();
+        b.create("IAAS", "api", &new, false).await.unwrap();
         assert_eq!(b.site().prs[0].id, 7);
     }
 

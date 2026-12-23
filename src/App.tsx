@@ -68,8 +68,9 @@ export default function App() {
     setPlanningGen((g) => g + 1);
     refresh();
   }, [refresh]);
-  const [showSettings, setShowSettings] = useState(false);
-  const [settingsStart, setSettingsStart] = useState<SectionId>("jira");
+  /** The section settings open at; `null`: they are closed. */
+  const [settings, setSettings] = useState<SectionId | null>(null);
+  const showSettings = settings !== null;
   const showSettingsRef = useRef(showSettings);
   showSettingsRef.current = showSettings;
   // Lives as long as the app: a Jira check outlives the settings screen.
@@ -101,14 +102,13 @@ export default function App() {
   const openSettings = (start: SectionId = "jira") => {
     dropClosedTask();
     setJiraFailure(null);
-    setSettingsStart(start);
-    setShowSettings(true);
+    setSettings(start);
   };
   const closeSettings = (changed: boolean) => {
     // Here, not in the screen's unmount: StrictMode's mock unmount
     // would drop an outcome the screen has not shown yet.
     jira.endVisit();
-    setShowSettings(false);
+    setSettings(null);
     if (changed) jiraChanged();
   };
   const [quitting, setQuitting] = useState<{
@@ -212,7 +212,7 @@ export default function App() {
       <SettingsScreen
         updater={updater}
         jira={jira}
-        start={settingsStart}
+        start={settings}
         onClose={closeSettings}
       />,
     );

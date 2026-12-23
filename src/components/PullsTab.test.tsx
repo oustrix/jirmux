@@ -302,12 +302,13 @@ describe("creating a pull request", () => {
     show();
     const title = await screen.findByLabelText<HTMLInputElement>("Title");
     expect(title.value).toBe("Mine");
-    const asked = api.loadPullRequests.mock.calls.length;
+    await loaded();
+    const reads = api.getPulls.mock.calls.length;
     fireEvent.click(button("Create"));
     expect(await screen.findByText(/Only one may be open/)).toBeTruthy();
     expect(screen.getByLabelText("Title")).toBeTruthy();
     // It may be there already.
-    expect(api.loadPullRequests).toHaveBeenCalledTimes(asked + 1);
+    await waitFor(() => expect(api.getPulls).toHaveBeenCalledTimes(reads + 1));
     await waitFor(() => expect(button("Cancel").disabled).toBe(false));
     fireEvent.click(button("Cancel"));
     expect(screen.queryByLabelText("Title")).toBeNull();

@@ -52,10 +52,10 @@ export function ChatPicker({
 /** What stands in the way of a message: an error, or a chat open elsewhere. */
 export function SendTrouble({
   to,
-  blocked = false,
+  blocked,
 }: {
   to: SendToChat;
-  blocked?: boolean;
+  blocked: boolean;
 }) {
   const { error, asking } = to;
   return (

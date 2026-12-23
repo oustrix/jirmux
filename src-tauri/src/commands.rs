@@ -11,13 +11,13 @@ use crate::config::{self, Config, lock};
 use crate::jira::{
     Board, Issue, IssueDetails, JiraClient, JiraError, PlanIssue, Sprint, TaskContext,
 };
-use crate::pulls::{self, Hosting, RepoPulls, draft::Draft};
+use crate::pulls::{self, RepoPulls, draft::Draft};
 use crate::review::{self, Changes, FileDiff, FileId, Scope};
 use crate::sessions::{self, SessionIndex, SessionMeta, WorktreeRoot};
 use crate::worktree::{self, Repo, TaskRepo, WorktreePlan};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -51,7 +51,8 @@ pub struct AppState {
     /// Board-poll Jira lookups for the analysis that failed lately.
     failed_lookups: FailedLookups,
     /// The connection to Bitbucket, once asked for; `Some(None)`: none is set
-    /// up. Held for a whole connect.
+    /// up. `connect` is held for a change of it, so that a slow server does not
+    /// hold up those who only read it.
     bitbucket: tokio::sync::Mutex<Option<Option<Arc<Bitbucket>>>>,
 }
 
@@ -516,16 +517,8 @@ where
     F: FnOnce(Arc<JiraClient>) -> Fut,
     Fut: std::future::Future<Output = Result<(), JiraError>>,
 {
-    let url = url.trim().trim_end_matches('/').to_string();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("Jira URL must start with http:// or https://"
-            .to_string()
-            .into());
-    }
-    let new_token = token
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_string);
+    let url = server_url("Jira", url)?;
+    let new_token = token.and_then(typed_token);
     let effective = match new_token.clone() {
         Some(t) => t,
         None => blocking(move || Ok(saved_token()))
@@ -551,6 +544,20 @@ where
     })
     .await?;
     Ok(client)
+}
+
+/// The address of `server` as it is saved.
+fn server_url(server: &str, typed: &str) -> Result<String, CmdError> {
+    let url = typed.trim().trim_end_matches('/');
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return Ok(url.to_string());
+    }
+    Err(format!("{server} URL must start with http:// or https://").into())
+}
+
+/// `None`: the saved one is meant.
+fn typed_token(typed: &str) -> Option<String> {
+    Some(typed.trim().to_string()).filter(|t| !t.is_empty())
 }
 
 /// Applies `f` to a copy of the config and saves it; nothing is written when
@@ -645,7 +652,6 @@ async fn jira_client(state: &AppState) -> Result<Arc<JiraClient>, CmdError> {
     }
     let token = blocking(|| Ok(config::get_token(config::JIRA_TOKEN)))
         .await?
-        .filter(|t| !t.is_empty())
         .ok_or_else(CmdError::not_configured)?;
     let mut guard = state.jira.lock().await;
     Ok(guard
@@ -682,14 +688,9 @@ async fn apply_bitbucket(
     saved_token: impl FnOnce() -> Option<String> + Send + 'static,
     set_token: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
 ) -> Result<(), CmdError> {
-    let mut guard = st.bitbucket.lock().await;
-    let url = url.trim().trim_end_matches('/').to_string();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("Bitbucket URL must start with http:// or https://"
-            .to_string()
-            .into());
-    }
-    let new = Some(token.trim().to_string()).filter(|t| !t.is_empty());
+    let _connect = st.connect.lock().await;
+    let url = server_url("Bitbucket", url)?;
+    let new = typed_token(token);
     let same = lock(&st.config).bitbucket_url == url;
     let token = match new.clone() {
         Some(t) => Some(t),
@@ -699,6 +700,7 @@ async fn apply_bitbucket(
     let token = token.ok_or_else(|| CmdError::from("Enter a token for this server".to_string()))?;
     let client = Bitbucket::new(&url, token, insecure);
     client.check().await?;
+    let mut guard = st.bitbucket.lock().await;
     // Read again if the rest fails halfway.
     *guard = None;
     let state = st.clone();
@@ -744,6 +746,7 @@ pub async fn connect_bitbucket(
 /// Forgets the address and the token.
 #[tauri::command]
 pub async fn disconnect_bitbucket(state: Shared<'_>) -> Result<(), CmdError> {
+    let _connect = state.connect.lock().await;
     let mut guard = state.bitbucket.lock().await;
     *guard = None;
     blocking(|| Ok(config::delete_token(config::BITBUCKET_TOKEN)?)).await?;
@@ -1103,32 +1106,22 @@ pub async fn load_pull_requests(
         return Ok(HashMap::new());
     };
     let site = client.site();
-    let wanted = blocking(move || {
-        let repos = pulls::read(&task_repos(&key)?, &key, &HashMap::new(), Some(&site));
-        Ok(branches_to_ask(&repos))
-    })
-    .await?;
-    let client = &client;
-    let asked = futures_util::stream::iter(wanted).map(|(path, from, promotion)| async move {
-        let origin = pulls::origin_of(&path)?;
-        let (project, slug) = (&origin.project, &origin.slug);
-        let failed = client.load(project, slug, &from, promotion).await.err()?;
-        Some((path, CmdError::from(failed)))
-    });
-    let failed = asked.buffer_unordered(BITBUCKET_REQUESTS);
+    let sources = blocking(move || Ok(pulls::sources(&task_repos(&key)?, &key, &site))).await?;
+    let mut asked = Vec::new();
+    for s in sources {
+        // The staging branch has everyone's.
+        let own = s.branches.into_iter().map(|b| (b, false));
+        for (from, only_open) in own.chain(s.staging.map(|b| (b, true))) {
+            let (client, path) = (client.clone(), s.path.clone());
+            let (project, slug) = (s.origin.project.clone(), s.origin.slug.clone());
+            asked.push(async move {
+                let failed = client.load(&project, &slug, &from, only_open).await.err()?;
+                Some((path, CmdError::from(failed)))
+            });
+        }
+    }
+    let failed = futures_util::stream::iter(asked).buffer_unordered(BITBUCKET_REQUESTS);
     Ok(failed.filter_map(|f| async { f }).collect().await)
-}
-
-/// The branches on `origin` whose pull requests matter, and whether each is a
-/// staging one, with everyone's.
-fn branches_to_ask(repos: &[RepoPulls]) -> BTreeSet<(PathBuf, String, bool)> {
-    let known = repos.iter().filter(|r| r.hosting == Hosting::Ready);
-    known
-        .flat_map(|r| {
-            let steps = r.branches.iter().flat_map(|b| &b.steps);
-            steps.map(|s| (r.path.clone(), s.from.clone(), s.promotion))
-        })
-        .collect()
 }
 
 /// The connection and the repository's place there, for a repository of the
@@ -1172,9 +1165,9 @@ pub async fn draft_pull_request(
     let (client, origin) = task_origin(&state, issue.key.clone(), repo.clone()).await?;
     let (project, slug) = (&origin.project, &origin.slug);
     let reviewers = client.default_reviewers(project, slug, &from, &to).await;
-    let draft = blocking(move || {
+    let (title, description) = blocking(move || {
         let task = (!promotion).then_some((issue.key.as_str(), issue.summary.as_str()));
-        Ok(pulls::draft::draft(&repo, &from, &to, task)?)
+        Ok(pulls::draft::text(&repo, &from, &to, task)?)
     })
     .await?;
     let (reviewers, reviewers_error) = match reviewers {
@@ -1182,9 +1175,10 @@ pub async fn draft_pull_request(
         Err(e) => (Vec::new(), Some(e.to_string())),
     };
     Ok(Draft {
+        title,
+        description,
         reviewers,
         reviewers_error,
-        ..draft
     })
 }
 
@@ -1197,6 +1191,7 @@ pub async fn create_pull_request(
     repo: PathBuf,
     from: String,
     to: String,
+    promotion: bool,
     title: String,
     description: String,
     reviewers: Vec<String>,
@@ -1209,7 +1204,9 @@ pub async fn create_pull_request(
         description: &description,
         reviewers: &reviewers,
     };
-    Ok(client.create(&origin.project, &origin.slug, &new).await?)
+    Ok(client
+        .create(&origin.project, &origin.slug, &new, promotion)
+        .await?)
 }
 
 /// Only behind the user's click. `tip`: the commit the user saw.

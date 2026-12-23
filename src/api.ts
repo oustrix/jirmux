@@ -218,6 +218,7 @@ export const createPullRequest = (
     repo,
     from: step.from,
     to: step.to,
+    promotion: step.promotion,
     title,
     description,
     reviewers,

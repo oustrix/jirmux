@@ -55,7 +55,7 @@ pub struct ContextInput<'a> {
 }
 
 /// `s` on one line, at most `max` characters.
-pub(super) fn one_line(s: &str, max: usize) -> String {
+pub(crate) fn one_line(s: &str, max: usize) -> String {
     s.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")

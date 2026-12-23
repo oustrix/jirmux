@@ -97,7 +97,7 @@ export default function SettingsScreen({
   onClose,
   updater,
   jira,
-  start = "jira",
+  start,
 }: {
   /** `changed`: a save touched something the board depends on. */
   onClose: (changed: boolean) => void;
@@ -108,7 +108,7 @@ export default function SettingsScreen({
    */
   jira: JiraStore;
   /** The section to open first. */
-  start?: SectionId;
+  start: SectionId;
 }) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [loadError, setLoadError] = useState<ApiError | null>(null);

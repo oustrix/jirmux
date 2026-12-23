@@ -2,6 +2,7 @@
 
 use super::{ask, count, origin_ref};
 use crate::bitbucket::Reviewer;
+use crate::chat::context::one_line;
 use serde::Serialize;
 use std::path::Path;
 use ts_rs::TS;
@@ -20,14 +21,14 @@ pub struct Draft {
     pub reviewers_error: Option<String>,
 }
 
-/// Without reviewers. `task`: the key and the summary; `None` for a promotion,
+/// The title and the description. `task`: the key and the summary; `None` for a promotion,
 /// which brings the changes of others too.
-pub fn draft(
+pub fn text(
     repo: &Path,
     from: &str,
     to: &str,
     task: Option<(&str, &str)>,
-) -> Result<Draft, String> {
+) -> Result<(String, String), String> {
     let (from_ref, to_ref) = (origin_ref(from), origin_ref(to));
     let range = ["--no-merges", &from_ref, "--not", &to_ref];
     let max = format!("--max-count={COMMITS_MAX}");
@@ -61,13 +62,7 @@ pub fn draft(
                 .unwrap_or_default()
         }
     };
-    let words: Vec<&str> = title.split_whitespace().collect();
-    Ok(Draft {
-        title: words.join(" ").chars().take(TITLE_MAX).collect(),
-        description: lines.join("\n"),
-        reviewers: Vec::new(),
-        reviewers_error: None,
-    })
+    Ok((one_line(&title, TITLE_MAX), lines.join("\n")))
 }
 
 /// Keys like `ABC-12` in a text, each once, in its order.
@@ -102,18 +97,16 @@ mod tests {
         f.elsewhere("test", "ABC-2 theirs");
         f.elsewhere("test", "fix(ABC-10): it, see UTF-8x and ABC-2");
         crate::testing::git(&f.repo, &["fetch", "-q"]);
-        let d = draft(&f.repo, "test", "master", None).unwrap();
-        assert_eq!(d.title, "Test");
+        let (title, description) = text(&f.repo, "test", "master", None).unwrap();
+        assert_eq!(title, "Test");
         assert_eq!(
-            d.description,
+            description,
             "ABC-10, ABC-2\n\n- fix(ABC-10): it, see UTF-8x and ABC-2\n- ABC-2 theirs"
         );
-        let d = draft(&f.repo, "test", "master", Some(("K-1", "Do\n it"))).unwrap();
-        assert_eq!(d.title, "K-1 Do it");
-        assert!(d.description.starts_with("- fix("));
-        let long = "x".repeat(300);
-        let d = draft(&f.repo, "test", "master", Some(("K-1", &long))).unwrap();
-        assert_eq!(d.title.len(), TITLE_MAX);
-        assert!(draft(&f.repo, "gone", "master", None).is_err());
+        let task = Some(("K-1", "Do\n it"));
+        let (title, description) = text(&f.repo, "test", "master", task).unwrap();
+        assert_eq!(title, "K-1 Do it");
+        assert!(description.starts_with("- fix("));
+        assert!(text(&f.repo, "gone", "master", None).is_err());
     }
 }

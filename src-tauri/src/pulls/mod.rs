@@ -12,7 +12,7 @@ use crate::git::{git, line, stdout};
 use crate::review::{Branches, created_from, find_base};
 use crate::worktree::{self, TaskRepo};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use ts_rs::TS;
 
@@ -159,12 +159,8 @@ pub fn read(
     targets: &HashMap<String, String>,
     site: Option<&Site>,
 ) -> Vec<RepoPulls> {
-    let mut by_repo: BTreeMap<&Path, Vec<&TaskRepo>> = BTreeMap::new();
-    for r in repos {
-        by_repo.entry(&r.repo).or_default().push(r);
-    }
     std::thread::scope(|s| {
-        let all: Vec<_> = by_repo
+        let all: Vec<_> = by_repo(repos)
             .into_iter()
             .map(|(repo, trees)| s.spawn(move || read_repo(repo, &trees, key, targets, site)))
             .collect();
@@ -473,6 +469,7 @@ struct Reader<'a> {
     repo: &'a Path,
     all: Branches,
     route: Route,
+    hosting: Hosting,
     has_origin: bool,
     /// When its address is one of Bitbucket.
     origin: Option<Origin>,
@@ -520,57 +517,126 @@ fn fill(
     site: Option<&Site>,
 ) -> Result<(), String> {
     let path = out.path.clone();
-    let repo = path.as_path();
-    let (local, all) = read_branches(repo)?;
-    let (route, into_main) = Route::read(repo, &all)?;
-    let merges = route.main.iter().cloned().zip([into_main]).collect();
-    let url = line(repo, &["remote", "get-url", "origin"]);
-    let origin = url.as_deref().and_then(Origin::parse);
-    let here = |site: &&Site| origin.as_ref().is_some_and(|o| site.is_at(&o.host));
-    out.hosting = match site {
-        None => Hosting::NotConnected,
-        Some(site) if here(&site) => Hosting::Ready,
-        Some(_) => Hosting::Elsewhere,
-    };
-    let site = site.filter(here);
-    out.fetched = fetched(repo, &route);
-    out.origin = origin
+    let (mut reader, local) = Reader::new(&path, site)?;
+    out.hosting = reader.hosting;
+    out.fetched = fetched(&path, &reader.route);
+    out.origin = reader
+        .origin
         .as_ref()
         .map(|o| format!("{}/{}", o.project.to_uppercase(), o.slug));
-    let id = origin.as_ref().map(|o| repo_id(&o.project, &o.slug));
-    let prs = site.map(|s| s.prs.as_slice()).unwrap_or_default();
-    let mut reader = Reader {
-        repo,
-        all,
-        prs: prs
-            .iter()
-            .filter(|p| Some(&p.repo) == id.as_ref())
-            .collect(),
-        web: site.map(|s| s.base.clone()),
-        route,
-        has_origin: url.is_some(),
-        origin,
-        merges,
-    };
-
-    let mut checked_out: HashMap<String, &TaskRepo> = HashMap::new();
-    for tree in trees {
-        match branch_of(&tree.path)? {
-            Some(branch) => drop(checked_out.insert(branch, tree)),
-            None => out.detached.push(tree.dir.clone()),
-        }
-    }
-    for l in local {
-        let tree = checked_out.get(&l.name).copied();
-        if tree.is_some() || (names_task(&l.name, key) && !reader.route.is_base(&l.name)) {
-            out.branches.push(reader.branch(&l, tree, targets)?);
-        }
+    let (branches, detached) = reader.of_task(local, trees, key)?;
+    out.detached = detached;
+    for (local, tree) in branches {
+        out.branches.push(reader.branch(&local, tree, targets)?);
     }
     out.branches.sort_by_key(|b| b.worktree.is_none());
     Ok(())
 }
 
+fn by_repo(repos: &[TaskRepo]) -> BTreeMap<&Path, Vec<&TaskRepo>> {
+    let mut out: BTreeMap<&Path, Vec<&TaskRepo>> = BTreeMap::new();
+    for r in repos {
+        out.entry(&r.repo).or_default().push(r);
+    }
+    out
+}
+
+/// Whose pull requests matter to a task, in one repository.
+pub struct Sources {
+    pub path: PathBuf,
+    pub origin: Origin,
+    /// The task's branches, as `origin` calls them.
+    pub branches: BTreeSet<String>,
+    pub staging: Option<String>,
+}
+
+/// Of the repositories on `site`. One git fails in is left out: `read` tells.
+pub fn sources(repos: &[TaskRepo], key: &str, site: &Site) -> Vec<Sources> {
+    let of = |repo: &Path, trees: &[&TaskRepo]| {
+        let (reader, local) = Reader::new(repo, Some(site)).ok()?;
+        if reader.hosting != Hosting::Ready {
+            return None;
+        }
+        let (local, _) = reader.of_task(local, trees, key).ok()?;
+        let own = local.iter().filter(|(l, _)| !reader.route.is_base(&l.name));
+        let names = own.map(|(l, _)| Ok(reader.remote_name(l)?.0));
+        Some(Sources {
+            path: repo.to_path_buf(),
+            branches: names.collect::<Result<_, String>>().ok()?,
+            staging: reader.route.staging,
+            origin: reader.origin?,
+        })
+    };
+    let all = by_repo(repos);
+    all.iter()
+        .filter_map(|(repo, trees)| of(repo, trees))
+        .collect()
+}
+
+/// A merged pull request that took all of a branch, though git does not find
+/// the branch's commits in the target: a squash, or a merge not fetched yet.
+struct Landed<'a> {
+    id: u32,
+    /// The commit that stands for the branch in the target, once fetched.
+    made: Option<&'a str>,
+}
+
 impl<'a> Reader<'a> {
+    fn new(repo: &'a Path, site: Option<&'a Site>) -> Result<(Reader<'a>, Vec<Local>), String> {
+        let (local, all) = read_branches(repo)?;
+        let (route, into_main) = Route::read(repo, &all)?;
+        let url = line(repo, &["remote", "get-url", "origin"]);
+        let origin = url.as_deref().and_then(Origin::parse);
+        let here = |site: &&Site| origin.as_ref().is_some_and(|o| site.is_at(&o.host));
+        let hosting = match site {
+            None => Hosting::NotConnected,
+            Some(site) if here(&site) => Hosting::Ready,
+            Some(_) => Hosting::Elsewhere,
+        };
+        let site = site.filter(here);
+        let id = origin.as_ref().map(|o| repo_id(&o.project, &o.slug));
+        let prs = site.map(|s| s.prs.as_slice()).unwrap_or_default();
+        let reader = Reader {
+            repo,
+            all,
+            hosting,
+            prs: prs
+                .iter()
+                .filter(|p| Some(&p.repo) == id.as_ref())
+                .collect(),
+            web: site.map(|s| s.base.clone()),
+            merges: route.main.iter().cloned().zip([into_main]).collect(),
+            route,
+            has_origin: url.is_some(),
+            origin,
+        };
+        Ok((reader, local))
+    }
+
+    /// The branches of the task, and its worktrees on none.
+    #[allow(clippy::type_complexity)]
+    fn of_task<'t>(
+        &self,
+        local: Vec<Local>,
+        trees: &[&'t TaskRepo],
+        key: &str,
+    ) -> Result<(Vec<(Local, Option<&'t TaskRepo>)>, Vec<String>), String> {
+        let mut checked_out: HashMap<String, &TaskRepo> = HashMap::new();
+        let mut detached = Vec::new();
+        for tree in trees {
+            match branch_of(&tree.path)? {
+                Some(branch) => drop(checked_out.insert(branch, tree)),
+                None => detached.push(tree.dir.clone()),
+            }
+        }
+        let branches = local.into_iter().filter_map(|l| {
+            let tree = checked_out.get(&l.name).copied();
+            let named = names_task(&l.name, key) && !self.route.is_base(&l.name);
+            (tree.is_some() || named).then_some((l, tree))
+        });
+        Ok((branches.collect(), detached))
+    }
+
     /// The name a branch gets on `origin`, and whether the user may change it.
     fn remote_name(&self, local: &Local) -> Result<(String, bool), String> {
         let name = &local.name;
@@ -657,17 +723,23 @@ impl<'a> Reader<'a> {
         let Some(first) = first else {
             return Ok(out);
         };
-        let (step, landed) = self.first_step(&out, first)?;
-        let promotion = match self.route.main.clone() {
-            Some(main) if self.route.staging.as_ref() == Some(&step.to) => {
-                Some(self.promotion(&out, &step, landed, main)?)
-            }
-            _ => None,
+        let is_in = self.is_all_in(&out, &first)?;
+        let landed = if is_in {
+            None
+        } else {
+            self.landed(&out, &first)?
         };
         if landed.is_some() && !published {
             // Merged and deleted there: a push would only bring it back.
             (out.push, out.to_push) = (PushState::Nothing, 0);
         }
+        let step = self.first_step(&out, first, is_in, landed.as_ref())?;
+        let promotion = match self.route.main.clone() {
+            Some(main) if self.route.staging.as_ref() == Some(&step.to) => {
+                Some(self.promotion(&out, &step, landed.as_ref(), main)?)
+            }
+            _ => None,
+        };
         if step.state == StepState::Unpushed {
             out.push = PushState::Ready;
         }
@@ -723,37 +795,52 @@ impl<'a> Reader<'a> {
         }
     }
 
+    fn prs_of(
+        &self,
+        from: &str,
+        to: &str,
+        state: PrState,
+    ) -> impl Iterator<Item = &'a Pr> + use<'_, 'a> {
+        let all = self.prs.iter().copied();
+        let (from, to) = (from.to_string(), to.to_string());
+        all.filter(move |p| p.from == from && p.to == to && p.state == state)
+    }
+
     /// The open pull request, unless a later fetch brought its merge.
     fn open(&mut self, from: &str, to: &str) -> Result<Option<u32>, String> {
-        let open = self
-            .prs
-            .iter()
-            .filter(|p| p.from == from && p.to == to && p.state == PrState::Open)
-            .map(|p| p.id)
-            .max();
+        let open = self.prs_of(from, to, PrState::Open).map(|p| p.id).max();
         let Some(id) = open else { return Ok(None) };
         let merged = self.merges(to)?.iter().any(|m| m.id == Some(id));
         Ok((!merged).then_some(id))
     }
 
-    /// The merged pull request that took all of the branch, though git does not
-    /// find its commits in `to`: a squash, or a merge that is not fetched yet.
-    fn landed(&self, b: &TaskBranch, to: &str) -> Result<Option<&'a Pr>, String> {
-        let merged = |p: &&&Pr| p.from == b.remote && p.to == to && p.state == PrState::Merged;
-        let mut tips = vec![b.tip.clone()];
+    fn landed(&self, b: &TaskBranch, to: &str) -> Result<Option<Landed<'a>>, String> {
+        let merged: Vec<&Pr> = self.prs_of(&b.remote, to, PrState::Merged).collect();
+        let theirs = origin_ref(&b.remote);
+        let mut left = vec!["--ignore-missing", &b.tip];
         if b.published && b.behind > 0 {
-            tips.push(origin_ref(&b.remote));
+            left.push(&theirs);
         }
-        for pr in self.prs.iter().filter(merged) {
-            let Some(took) = pr.tip.as_deref().filter(|t| self.has(t)) else {
-                continue;
+        left.push("--not");
+        let took_all = |by: &[&Pr]| {
+            let tips = by.iter().filter_map(|p| p.tip.as_deref());
+            Ok::<_, String>(
+                count(self.repo, &[&left[..], &tips.collect::<Vec<_>>()].concat())? == 0,
+            )
+        };
+        // Work went on after the last one: no need to look at each.
+        if merged.is_empty() || !took_all(&merged)? {
+            return Ok(None);
+        }
+        for pr in merged {
+            let made = pr.merge.as_deref().filter(|m| self.has(m));
+            // A target made anew may have lost it.
+            let there = match made {
+                Some(made) => self.missing(made, &[to], &[])? == 0,
+                None => true,
             };
-            let mut left = 0;
-            for tip in &tips {
-                left += count(self.repo, &[tip, "--not", took])?;
-            }
-            if left == 0 {
-                return Ok(Some(pr));
+            if there && took_all(&[pr])? {
+                return Ok(Some(Landed { id: pr.id, made }));
             }
         }
         Ok(None)
@@ -798,9 +885,14 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The branch's own pull request, and what `landed` found.
-    fn first_step(&mut self, b: &TaskBranch, to: String) -> Result<(Step, Option<&'a Pr>), String> {
-        let is_in = self.is_all_in(b, &to)?;
+    /// The branch's own pull request.
+    fn first_step(
+        &mut self,
+        b: &TaskBranch,
+        to: String,
+        is_in: bool,
+        landed: Option<&Landed>,
+    ) -> Result<Step, String> {
         let open = self.open(&b.remote, &to)?;
         // The merge, and its pull request when that is known.
         let merged = self
@@ -809,20 +901,16 @@ impl<'a> Reader<'a> {
             .find(|m| m.is_of(b))
             .map(|m| m.id)
             .or_else(|| {
-                self.prs
-                    .iter()
-                    .filter(|p| p.from == b.remote && p.to == to && p.state == PrState::Merged)
-                    .map(|p| Some(p.id))
-                    .max()
+                let merged = self.prs_of(&b.remote, &to, PrState::Merged);
+                merged.map(|p| Some(p.id)).max()
             });
-        let landed = if is_in { None } else { self.landed(b, &to)? };
         let (state, pr) = if is_in {
             match merged.or(open.map(Some)) {
                 Some(id) => (StepState::Done, id),
                 None => (StepState::Nothing, None),
             }
-        } else if let Some(pr) = landed {
-            (StepState::Done, Some(pr.id))
+        } else if let Some(landed) = landed {
+            (StepState::Done, Some(landed.id))
         } else if merged.is_none() && !b.published && self.is_fresh(&b.tip, &to)? {
             // Just made from the default branch, which may be ahead of `to`.
             (StepState::Nothing, None)
@@ -836,15 +924,14 @@ impl<'a> Reader<'a> {
         } else {
             (StepState::Ready, None)
         };
-        let step = Step {
+        Ok(Step {
             from: b.remote.clone(),
             to,
             state,
             pr: pr.map(|id| self.pr(id)),
             promotion: false,
             brings: None,
-        };
-        Ok((step, landed))
+        })
     }
 
     /// The pull request from the staging branch to the default one, which
@@ -853,7 +940,7 @@ impl<'a> Reader<'a> {
         &mut self,
         b: &TaskBranch,
         first: &Step,
-        landed: Option<&Pr>,
+        landed: Option<&Landed>,
         main: String,
     ) -> Result<Step, String> {
         let staging = &first.to;
@@ -868,24 +955,24 @@ impl<'a> Reader<'a> {
         if first.state != StepState::Done {
             return Ok(step(StepState::Waiting, None, None));
         }
-        // The commit a squash made stands for the branch.
-        let squash = landed
-            .and_then(|p| p.merge.as_deref())
-            .filter(|m| self.has(m));
-        let is_in = match squash {
+        let made = match landed {
+            // Until it is fetched nobody can tell how far it got.
+            Some(Landed { made: None, .. }) => return Ok(step(StepState::Waiting, None, None)),
+            Some(landed) => landed.made,
+            None => None,
+        };
+        let is_in = match made {
             Some(made) => self.missing(made, &[&main], &[])? == 0,
             None => self.is_all_in(b, &main)?,
         };
         if is_in {
-            let pr = self
-                .brought_by(squash.unwrap_or(&b.tip), &main)?
-                .map(|id| self.pr(id));
-            return Ok(step(StepState::Done, pr, None));
+            let pr = self.brought_by(made.unwrap_or(&b.tip), &main)?;
+            return Ok(step(StepState::Done, pr.map(|id| self.pr(id)), None));
         }
         let brings = Brings {
             commits: self.missing(&origin_ref(staging), &[&main], &["--no-merges"])?,
-            own: match landed {
-                Some(_) => u64::from(squash.is_some()),
+            own: match made {
+                Some(_) => 1,
                 None => self.own_commits(b, staging, &main)?,
             },
         };

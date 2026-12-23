@@ -141,7 +141,7 @@ fn inside(path: &str) -> String {
     pattern + "/**"
 }
 
-fn is_object(id: &str) -> bool {
+pub(crate) fn is_object(id: &str) -> bool {
     (40..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

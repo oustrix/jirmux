@@ -88,7 +88,14 @@ beforeEach(() => {
 afterEach(cleanup);
 
 const open = async () => {
-  render(<SettingsScreen onClose={onClose} updater={updater} jira={jira} />);
+  render(
+    <SettingsScreen
+      onClose={onClose}
+      updater={updater}
+      jira={jira}
+      start="jira"
+    />,
+  );
   await screen.findByText(/jira stub/);
 };
 const search = () => screen.getByLabelText("Search settings");

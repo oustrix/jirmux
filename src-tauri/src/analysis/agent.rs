@@ -39,7 +39,7 @@ const JIRA_READ: [&str; 6] = [
     "jira_get_link_types",
     "jira_get_project_epic_hierarchy",
 ];
-const JIRA_DENY: [&str; 24] = [
+pub(crate) const JIRA_DENY: [&str; 24] = [
     "jira_add_comment",
     "jira_add_issues_to_sprint",
     "jira_add_watcher",
@@ -65,7 +65,7 @@ const JIRA_DENY: [&str; 24] = [
     "jira_update_sprint",
     "jira_update_version",
 ];
-const CONFLUENCE_DENY: [&str; 15] = [
+pub(crate) const CONFLUENCE_DENY: [&str; 15] = [
     "confluence_add_comment",
     "confluence_add_inline_comment",
     "confluence_add_label",
@@ -136,7 +136,8 @@ pub fn read_tools(cbm: bool, jira_server: Option<&str>, repos: &[String]) -> Too
     denied.push("Bash(git * --output*)".into());
     if let Some(j) = jira_server.filter(|j| safe_rule_name(j)) {
         allowed.extend(mcp_rules(j, &JIRA_READ));
-        denied.extend(jira_write_rules(j));
+        denied.extend(mcp_rules(j, &JIRA_DENY));
+        denied.extend(mcp_rules(j, &CONFLUENCE_DENY));
     }
     for r in repos.iter().filter(|r| safe_rule_path(r)) {
         for cmd in GIT_READ {
@@ -144,17 +145,6 @@ pub fn read_tools(cbm: bool, jira_server: Option<&str>, repos: &[String]) -> Too
         }
     }
     Tools { allowed, denied }
-}
-
-/// Every tool of the server that writes to Jira or Confluence; none for a name
-/// that is not safe in a rule.
-pub fn jira_write_rules(server: &str) -> Vec<String> {
-    if !safe_rule_name(server) {
-        return Vec::new();
-    }
-    mcp_rules(server, &JIRA_DENY)
-        .chain(mcp_rules(server, &CONFLUENCE_DENY))
-        .collect()
 }
 
 /// Arguments for `claude` (without the binary name). The prompt goes last,

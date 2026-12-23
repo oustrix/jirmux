@@ -1,5 +1,7 @@
 //! A chat of a pipeline's agent: what is kept about it, and what its `claude`
-//! may do. The boundary of `Read` is that of the analysis.
+//! may do. The boundary of `Read` is that of the analysis. `Edit` is the user's own
+//! chat with a list of bans: it guards against mistakes, not against an agent
+//! that tries to get around it.
 
 use std::path::PathBuf;
 
@@ -7,12 +9,24 @@ use serde::{Deserialize, Serialize};
 
 use super::store::JsonMap;
 use crate::analysis::agent::{
-    TempFile, Tools, jira_write_rules, mcp_config, read_tools, write_temp_mcp_config,
+    CONFLUENCE_DENY, JIRA_DENY, TempFile, Tools, mcp_config, read_tools, write_temp_mcp_config,
 };
 use crate::pipeline::agents::{Access, McpServer};
 
 /// Git commands no agent runs: jirmux does these itself, on the user's click.
 const GIT_DENY: [&str; 4] = ["push", "fetch", "pull", "worktree"];
+/// How such a command may start. `*` also takes in what follows, so a commit
+/// message with one of these words after `git -C <repo>` is refused too.
+const GIT_BEFORE: [&str; 4] = ["", "-C * ", "-c * ", "--no-pager "];
+/// The other ways to the same: Claude Code's own worktrees, and pull requests
+/// through an MCP server.
+const EDIT_DENY: [&str; 5] = [
+    "Bash(git remote update*)",
+    "EnterWorktree",
+    "Agent(isolation:worktree)",
+    "mcp__*__create_pull_request",
+    "mcp__*__merge_pull_request",
+];
 
 /// Which agent a chat belongs to, kept so that a resumed chat is started with
 /// the same access.
@@ -53,7 +67,7 @@ pub fn launch(
 ) -> Result<AgentLaunch, String> {
     match chat.access {
         Access::Read => read(&chat.mcp, claude_json, jira_server, repos),
-        Access::Edit => Ok(edit(jira_server)),
+        Access::Edit => Ok(edit()),
     }
 }
 
@@ -98,13 +112,21 @@ fn read(
     })
 }
 
-/// A chat as the user's own, without what only the user does.
-fn edit(jira_server: &str) -> AgentLaunch {
-    let mut denied: Vec<String> = GIT_DENY
+/// A chat as the user's own, without what only the user does. The user's MCP
+/// servers all load, under any name, so their tools are denied by name on every
+/// server.
+fn edit() -> AgentLaunch {
+    let git = GIT_DENY
         .iter()
-        .flat_map(|c| [format!("Bash(git {c}*)"), format!("Bash(git -C * {c}*)")])
+        .flat_map(|c| GIT_BEFORE.map(|before| format!("Bash(git {before}{c}*)")));
+    let writes = JIRA_DENY
+        .iter()
+        .chain(&CONFLUENCE_DENY)
+        .map(|t| format!("mcp__*__{t}"));
+    let denied: Vec<String> = git
+        .chain(EDIT_DENY.map(String::from))
+        .chain(writes)
         .collect();
-    denied.extend(jira_write_rules(jira_server));
     AgentLaunch {
         args: vec!["--disallowedTools".into(), denied.join(",")],
         fixed_mode: false,
@@ -207,23 +229,32 @@ mod tests {
 
     #[test]
     fn edit_cannot_push_or_write_to_jira() {
-        let l = launched(Access::Edit, &[], "atlassian");
-        assert!(!l.fixed_mode && !l.git_env && l.mcp_file.is_none());
-        assert_eq!(l.args.len(), 2);
-        let denied: Vec<_> = value(&l, "--disallowedTools").split(',').collect();
-        for rule in [
-            "Bash(git push*)",
-            "Bash(git -C * push*)",
-            "Bash(git fetch*)",
-            "Bash(git -C * pull*)",
-            "Bash(git -C * worktree*)",
-            "mcp__atlassian__jira_transition_issue",
-            "mcp__atlassian__confluence_update_page",
-        ] {
-            assert!(denied.contains(&rule), "{rule}");
+        // The bans do not depend on what the user calls the server.
+        for jira in ["atlassian", "my jira", "a,b", ""] {
+            let l = launched(Access::Edit, &[], jira);
+            assert!(!l.fixed_mode && !l.git_env && l.mcp_file.is_none());
+            assert_eq!(l.args.len(), 2);
+            let denied: Vec<_> = value(&l, "--disallowedTools").split(',').collect();
+            for c in ["push", "fetch", "pull", "worktree"] {
+                for before in ["", "-C * ", "-c * ", "--no-pager "] {
+                    let rule = format!("Bash(git {before}{c}*)");
+                    assert!(denied.contains(&rule.as_str()), "{rule}");
+                }
+            }
+            for tool in JIRA_DENY.iter().chain(&CONFLUENCE_DENY) {
+                let rule = format!("mcp__*__{tool}");
+                assert!(denied.contains(&rule.as_str()), "{rule}");
+            }
+            for rule in [
+                "Bash(git remote update*)",
+                "EnterWorktree",
+                "Agent(isolation:worktree)",
+                "mcp__*__create_pull_request",
+                "mcp__*__merge_pull_request",
+            ] {
+                assert!(denied.contains(&rule), "{rule}");
+            }
         }
-        let l = launched(Access::Edit, &[], "a,b");
-        assert!(!value(&l, "--disallowedTools").contains("mcp__"));
     }
 
     #[test]

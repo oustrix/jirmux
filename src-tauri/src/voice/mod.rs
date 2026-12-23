@@ -5,12 +5,14 @@ pub mod commands;
 mod mic;
 pub mod model;
 
+use crate::analysis::store::private_dir;
 use crate::config::{self, lock};
 use crate::worktree::TaskRepo;
 use crate::{proc, worktree};
 use mic::Recording;
 use model::Model;
 use serde::Serialize;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -159,11 +161,46 @@ pub struct VoiceTake {
     pub limit_s: u32,
 }
 
+/// The folder of one running jirmux in `voice`; there may be another one, such
+/// as `tauri dev`. Locked, if that worked, for as long as the process lives.
+struct Folder {
+    path: PathBuf,
+    _lock: Option<File>,
+}
+
+impl Folder {
+    /// Makes one, and deletes those whose jirmux did not get to do it.
+    fn new(voice: &Path) -> Self {
+        let path = voice.join(uuid::Uuid::new_v4().to_string());
+        let make = || {
+            private_dir(voice)?;
+            // One jirmux at a time: a new folder is not locked at first.
+            let all = File::open(voice)?;
+            all.lock()?;
+            for entry in std::fs::read_dir(voice)?.flatten() {
+                let old = entry.path();
+                if !old.is_dir() {
+                    let _ = std::fs::remove_file(&old);
+                } else if File::open(&old).is_ok_and(|f| f.try_lock().is_ok()) {
+                    let _ = std::fs::remove_dir_all(&old);
+                }
+            }
+            private_dir(&path)?;
+            let own = File::open(&path)?;
+            own.lock()?;
+            Ok::<_, std::io::Error>(own)
+        };
+        // Without a lock recordings work, but another jirmux may delete them.
+        let _lock = make().ok();
+        Folder { path, _lock }
+    }
+}
+
 /// Voice typing of the whole app, managed by Tauri.
 pub struct Voice {
     pub model: Model,
     /// Recordings are kept here until they are recognised.
-    dir: PathBuf,
+    dir: Folder,
     /// The number of the last recording asked for, and it while it runs.
     current: Mutex<(u32, Option<Recording>)>,
 }
@@ -174,19 +211,15 @@ impl Voice {
     }
 
     fn in_home(home: &Path) -> Self {
-        let dir = home.join("voice");
-        // Left by a jirmux that did not get to delete them.
-        let _ = std::fs::remove_dir_all(&dir);
         Voice {
             model: Model::new(&home.join("models"), model::URL, model::SIZE, model::SHA256),
-            dir,
+            dir: Folder::new(&home.join("voice")),
             current: Mutex::default(),
         }
     }
 
     /// Starts a recording, in place of one under way or still being started.
     fn start(&self) -> Result<VoiceTake, VoiceError> {
-        use std::os::unix::fs::DirBuilderExt;
         if self.model.file().is_none() {
             return Err(VoiceError::NoModel);
         }
@@ -195,12 +228,9 @@ impl Voice {
                 "This build has no speech recognition: run scripts/whisper.sh".into(),
             ));
         }
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.dir)
+        private_dir(&self.dir.path)
             .map_err(|e| VoiceError::Failed(format!("Could not record: {e}")))?;
-        let path = self.dir.join(format!("{}.wav", uuid::Uuid::new_v4()));
+        let path = self.dir.path.join(format!("{}.wav", uuid::Uuid::new_v4()));
         let number = self.end();
         // Long, while macOS asks the user: another may be asked for meanwhile.
         self.keep(number, Recording::start(&path, LIMIT)?)?;
@@ -232,7 +262,7 @@ impl Voice {
     /// Nothing that was said outlives jirmux: a process that exits drops nothing.
     pub fn shutdown(&self) {
         self.end();
-        let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_dir_all(&self.dir.path);
     }
 
     /// The recording, if it is still the one under way.
@@ -291,8 +321,7 @@ mod tests {
     fn only_the_last_recording_asked_for_is_kept() {
         let home = tempfile::tempdir().unwrap();
         let voice = Voice::in_home(home.path());
-        std::fs::create_dir(&voice.dir).unwrap();
-        let [late, live] = ["late.wav", "live.wav"].map(|n| voice.dir.join(n));
+        let [late, live] = ["late.wav", "live.wav"].map(|n| voice.dir.path.join(n));
         let (first, second) = (voice.end(), voice.end());
         voice.keep(second, Recording::silent(&live)).unwrap();
         // The first one was cancelled while macOS still asked the user.
@@ -309,15 +338,34 @@ mod tests {
     fn nothing_said_outlives_jirmux() {
         let home = tempfile::tempdir().unwrap();
         let voice = Voice::in_home(home.path());
-        std::fs::create_dir(&voice.dir).unwrap();
         // One is recognised, one is under way.
-        let recognised = Recording::silent(&voice.dir.join("a.wav"));
+        let recognised = Recording::silent(&voice.dir.path.join("a.wav"));
         let number = voice.end();
-        let running = Recording::silent(&voice.dir.join("b.wav"));
+        let running = Recording::silent(&voice.dir.path.join("b.wav"));
         voice.keep(number, running).unwrap();
         voice.shutdown();
-        assert!(!voice.dir.exists());
+        assert!(!voice.dir.path.exists());
         drop(recognised);
+    }
+
+    #[test]
+    fn another_jirmux_keeps_its_recordings() {
+        let home = tempfile::tempdir().unwrap();
+        let first = Voice::in_home(home.path());
+        let said = first.dir.path.join("a.wav");
+        std::fs::write(&said, "").unwrap();
+        // Of a version that kept them right there.
+        let old = home.path().join("voice/old.wav");
+        std::fs::write(&old, "").unwrap();
+        let second = Voice::in_home(home.path());
+        assert_eq!((said.exists(), old.exists()), (true, false));
+        second.shutdown();
+        assert!(said.exists());
+        // It died: nobody holds its folder. Not by closing it: a program
+        // another test starts right now has it too.
+        first.dir._lock.as_ref().unwrap().unlock().unwrap();
+        Voice::in_home(home.path());
+        assert!(!said.exists());
     }
 
     #[test]

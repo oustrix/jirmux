@@ -36,7 +36,9 @@ fn text(chat: &ActiveChat) -> (String, String) {
         (ChatState::Failed, _) => "Failed",
         _ => "Finished",
     };
-    let title = chat.title.clone().unwrap_or_else(|| "New chat".into());
+    let title = chat.title.as_deref().unwrap_or("New chat");
+    // macOS strips printf-style escapes from the body; `%%` is a percent sign.
+    let title = title.replace('%', "%%");
     (format!("{} · {what}", chat.issue.key), title)
 }
 
@@ -166,6 +168,10 @@ mod tests {
         assert_eq!(
             of(chat(ChatState::Failed, None, Some("Fix"))),
             "K-1 · Failed | Fix"
+        );
+        assert_eq!(
+            of(chat(ChatState::Finished, None, Some("Cover 100% of %d"))),
+            "K-1 · Finished | Cover 100%% of %%d"
         );
     }
 }

@@ -95,17 +95,16 @@ The stage ships in two parts, each with its own design doc, review and merge.
       Claude Code keeps the transcript
 - [x] A click on an edit shows its diff
 - [x] "Allow in this chat" in permission requests: the rules Claude Code
-      suggests, shown under the buttons. Known gap: they last until the chat's
-      process ends; a continued chat asks again
+      suggests, shown under the buttons. They stay with the chat, also after a
+      restart of jirmux
 - [x] Messages sent while the agent works: Claude reads them after its current
       step; until then they can be edited or removed. After Stop, Deny or a dead
       process they stay as "Not sent"
 - [x] Slash commands and skills with completion after `/`. Known gap: the
       prompts of MCP servers are not offered
 - [x] Voice typing: hold Space in the composer, or click the microphone; the
-      text can be corrected and is never sent by itself. Known gaps: macOS asks
-      for the microphone again after every update of jirmux; names from the code
-      (`useKept`) are recognised as words
+      text can be corrected and is never sent by itself. Known gap: names
+      from the code (`useKept`) are recognised as words
 
 Small fixes left from the review of part 1a:
 
@@ -153,7 +152,8 @@ Left from the review of "Allow in this chat":
 - "Allow in this chat" (Claude Code's "for this session") applies only the
   suggested `addRules` that allow, always with the destination `session`: no
   settings file is written, and a suggestion to switch the mode is dropped.
-  The rules live in the `claude` process and end with it. Without suggested
+  jirmux keeps them for the chat and gives them to its next process in
+  `--settings`. Without suggested
   rules (an edit suggests only a mode) the button is not shown.
 - Messages sent during a turn go to Claude Code's own queue, with its default
   priority: Claude reads them in the same turn, so it can be corrected on the
@@ -207,8 +207,8 @@ It is always clear which task needs attention.
       the next message
 - [x] The end of a turn is told also after an agent's request was denied in it,
       and the waiting messages stay in the queue
-- [ ] `%` in a chat's title is shown in the notification: Apple documents `%%` for
-      it, check on a real one
+- [x] `%` in a chat's title is shown in the notification: sent as `%%`, as Apple
+      documents
 - [x] A click on a notification after jirmux has quit opens the chat, not only
       jirmux
 
@@ -218,8 +218,8 @@ hand.
 ### Decisions
 
 - An idle process is one of a finished turn with nothing waiting, nothing running
-  in the background, no rules allowed for the chat and no schedule: all of these
-  would end with it. The chat on screen keeps its process too.
+  in the background and no schedule: all of these would end with it. The chat on
+  screen keeps its process too.
 
 ## Stage 3: Diff
 
@@ -247,8 +247,7 @@ The stage ships in two parts.
       a single commit; the base is found automatically and can be changed
 - [x] File list, syntax highlighting, unified and side-by-side views
 - [x] New, deleted, renamed, binary and very large files are handled
-- [x] The diff refreshes as the agent edits. Known gap: a tracked binary file
-      whose time alone changed is listed as modified
+- [x] The diff refreshes as the agent edits
 
 ### Part 3b: review (done)
 
@@ -287,7 +286,7 @@ The last steps happen in jirmux, and Rex is no longer a requirement.
 
 The stage ships in two parts.
 
-### Part 4a: push and pull requests (done, a real push is to be tried)
+### Part 4a: push and pull requests (done)
 
 - [x] A Pull requests tab: every branch of the task in every repository, with
       commits to push, uncommitted files and its way to the default branch
@@ -442,11 +441,6 @@ worktrees. Tried with throwaway repositories:
   the corporate host. If the agent loses the key, push fails until it is added
   again; jirmux must say so instead of hanging on a prompt (`BatchMode=yes`,
   `GIT_TERMINAL_PROMPT=0`).
-
-## Open questions
-
-- Stage 4: a real push from an environment like Finder's was not tried, only the
-  key and the agent were checked
 
 ## Not planned
 

@@ -74,6 +74,11 @@ jobs:
         with:
           releaseId: ${{ steps.draft.outputs.id }}
           args: --config '{"bundle":{"createUpdaterArtifacts":true}}'
+      # A draft stays a draft: without it every update asks for the microphone again
+      - name: Check the designated requirement
+        run: |
+          codesign -d -r- src-tauri/target/release/bundle/macos/jirmux.app 2>&1 |
+            grep -Fx 'designated => identifier "dev.oustrix.jirmux"'
       - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -71,6 +71,9 @@ impl<V: Serialize + DeserializeOwned + Clone + PartialEq> JsonMap<V> {
     }
 }
 
+/// The rules allowed in each chat, as Claude Code's settings write them.
+pub type RuleStore = JsonMap<Vec<String>>;
+
 #[cfg(test)]
 mod tests {
     use super::*;

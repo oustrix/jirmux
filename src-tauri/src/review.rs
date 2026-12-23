@@ -5,8 +5,9 @@ use crate::chat::diff::{Diff, Hunk};
 use crate::git::{git, line, stdout};
 use crate::worktree;
 use serde::{Deserialize, Serialize};
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path};
@@ -279,14 +280,20 @@ fn commits_since(repo: &Path, from: &str) -> Vec<CommitInfo> {
 }
 
 /// Output of `diff --raw --numstat -z`: every raw record, then the counts.
-fn parse_files(out: &[u8], unmerged: &HashSet<String>) -> Vec<ChangedFile> {
+/// Also the objects that binary files on disk have to be compared with: git
+/// tells a file whose time alone changed like one that did change.
+fn parse_files(
+    out: &[u8],
+    unmerged: &HashSet<String>,
+) -> (Vec<ChangedFile>, HashMap<String, String>) {
     let mut files: Vec<ChangedFile> = Vec::new();
+    let mut unsure = HashMap::new();
     let mut fields = out
         .split(|b| *b == 0)
         .map(|f| String::from_utf8_lossy(f).into_owned());
     while let Some(field) = fields.next() {
-        if field.starts_with(':') {
-            let letter = field.rsplit(' ').next().and_then(|s| s.chars().next());
+        if let Some(record) = field.strip_prefix(':') {
+            let letter = record.rsplit(' ').next().and_then(|s| s.chars().next());
             let Some(mut path) = fields.next() else { break };
             let mut old_path = None;
             let status = match letter {
@@ -301,6 +308,15 @@ fn parse_files(out: &[u8], unmerged: &HashSet<String>) -> Vec<ChangedFile> {
             };
             if files.iter().any(|f| f.path == path) {
                 continue;
+            }
+            // `:<mode> <mode> <id> <id> M`; without the second id git is not
+            // sure of the file on disk.
+            let parts: Vec<&str> = record.split(' ').collect();
+            if let [old_mode, mode, id, new_id, "M"] = parts[..]
+                && old_mode == mode
+                && new_id.bytes().all(|b| b == b'0')
+            {
+                unsure.insert(path.clone(), id.to_string());
             }
             files.push(ChangedFile {
                 path,
@@ -332,8 +348,9 @@ fn parse_files(out: &[u8], unmerged: &HashSet<String>) -> Vec<ChangedFile> {
         }
     }
     // Without counts only the file's time differs: the index, which is not
-    // refreshed here, does not know that the content is the same. A conflict
-    // may have none either: changed here and deleted there.
+    // refreshed here, does not know that the content is the same. Binary files
+    // never have any: see `is_blob`. A conflict may have none either:
+    // changed here and deleted there.
     files.retain(|f| {
         f.status != FileStatus::Modified
             || f.binary
@@ -345,7 +362,56 @@ fn parse_files(out: &[u8], unmerged: &HashSet<String>) -> Vec<ChangedFile> {
         f.added = f.added.or(Some(0));
         f.removed = f.removed.or(Some(0));
     }
-    files
+    let binary = |f: &&ChangedFile| f.binary && f.status == FileStatus::Modified;
+    let binary: HashSet<&String> = files.iter().filter(binary).map(|f| &f.path).collect();
+    unsure.retain(|p, _| binary.contains(p));
+    (files, unsure)
+}
+
+fn hash_file(mut file: fs::File, hash: &mut impl Digest) -> std::io::Result<()> {
+    let mut part = vec![0; 64 * 1024];
+    loop {
+        match file.read(&mut part)? {
+            0 => return Ok(()),
+            n => hash.update(&part[..n]),
+        }
+    }
+}
+
+/// Binary files that git keeps as they are on disk: no attribute has it convert
+/// them, such as the filter of Git LFS. With `text=auto` it leaves binary files
+/// alone. Text files may be among them. None when git cannot tell.
+fn unfiltered(repo: &Path) -> HashSet<String> {
+    let args = [
+        "ls-files",
+        "-z",
+        "--",
+        ":(top,attr:!filter !working-tree-encoding)",
+        ":(top,exclude,attr:text)",
+        ":(top,exclude,attr:eol=lf)",
+        ":(top,exclude,attr:eol=crlf)",
+        ":(top,exclude,attr:ident)",
+    ];
+    let files = stdout(repo, &args);
+    let files = files.unwrap_or_default();
+    let name = |f| String::from_utf8_lossy(f).into_owned();
+    files.split(|b| *b == 0).map(name).collect()
+}
+
+/// The file on disk is the object `id` byte for byte.
+fn is_blob(path: &Path, id: &str) -> bool {
+    fn hashed<D: Digest>(path: &Path) -> std::io::Result<String> {
+        let file = fs::File::open(path)?;
+        let mut hash = D::new();
+        hash.update(format!("blob {}\0", file.metadata()?.len()));
+        hash_file(file, &mut hash)?;
+        Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    }
+    let hash = match id.len() {
+        40 => hashed::<Sha1>(path),
+        _ => hashed::<Sha256>(path),
+    };
+    hash.is_ok_and(|h| h == id)
 }
 
 /// Files left with a conflict: compared with a commit they look modified.
@@ -484,14 +550,8 @@ pub fn file_id(repo: &Path, path: &str) -> Result<FileId, String> {
             hash.update(target.as_os_str().as_encoded_bytes());
         }
         Ok(m) if m.is_file() => {
-            let mut file = fs::File::open(&full).map_err(|e| e.to_string())?;
-            let mut part = vec![0; 64 * 1024];
-            loop {
-                match file.read(&mut part).map_err(|e| e.to_string())? {
-                    0 => break,
-                    n => hash.update(&part[..n]),
-                }
-            }
+            let file = fs::File::open(&full).map_err(|e| e.to_string())?;
+            hash_file(file, &mut hash).map_err(|e| e.to_string())?;
         }
         Ok(m) if m.is_dir() => hash.update(&before),
         // A pipe is not read.
@@ -551,7 +611,7 @@ pub fn changes(repo: &Path, scope: &Scope, base: Option<&str>) -> Result<Changes
     };
 
     let mut args = DIFF.to_vec();
-    args.extend(["--raw", "--numstat", "-z", from.as_str()]);
+    args.extend(["--raw", "--no-abbrev", "--numstat", "-z", from.as_str()]);
     args.extend(to.as_deref());
     // Left out by git itself: a file moved there is then told as deleted.
     let hidden = format!(":(top,exclude,literal){HIDDEN}");
@@ -567,8 +627,14 @@ pub fn changes(repo: &Path, scope: &Scope, base: Option<&str>) -> Result<Changes
         )
     });
     let mut new = new?.unwrap_or_default();
-    let mut files = parse_files(&diff?, &unmerged?.unwrap_or_default());
+    let (mut files, unsure) = parse_files(&diff?, &unmerged?.unwrap_or_default());
     if on_disk {
+        let mut touched = unsure;
+        touched.retain(|p, id| is_blob(&repo.join(p), id));
+        if !touched.is_empty() {
+            let unfiltered = unfiltered(repo);
+            files.retain(|f| !(touched.contains_key(&f.path) && unfiltered.contains(&f.path)));
+        }
         // Taken out of the index but still on disk: it is there, not deleted.
         let there: HashSet<&String> = new.iter().collect();
         files.retain(|f| !there.contains(&f.path));
@@ -720,6 +786,7 @@ pub fn file_diff(
 mod tests {
     use super::*;
     use crate::testing::git as run;
+    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
     use std::time::Duration;
     use tempfile::TempDir;
@@ -1167,6 +1234,81 @@ mod tests {
         file_diff(d, &c.from, None, "a.go", None).unwrap();
         assert!(before == index());
         assert!(!ran.exists());
+    }
+
+    #[test]
+    fn a_binary_file_that_was_only_touched_is_not_listed() {
+        let t = fixture();
+        let d = t.path();
+        // The last one is `й` of two characters: git may look for it as one.
+        let names = ["same.png", "*.png", "a\"b.png", "\u{438}\u{306}.png"];
+        for name in names {
+            write(d, name, "a\0b");
+        }
+        // As files that came from another system are kept.
+        run(d, &["config", "core.precomposeunicode", "false"]);
+        commit(d, "images");
+        run(d, &["config", "core.precomposeunicode", "true"]);
+        run(d, &["config", "diff.noprefix", "true"]);
+        let touch = |name: &str| {
+            let f = fs::File::options().write(true).open(d.join(name)).unwrap();
+            f.set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+                .unwrap();
+        };
+        let modified = || {
+            let c = changes(d, &Scope::Uncommitted, None).unwrap();
+            let modified = |f: &&ChangedFile| f.status == FileStatus::Modified;
+            c.files.iter().filter(modified).count()
+        };
+        names.iter().for_each(|n| touch(n));
+        assert_eq!(modified(), 0);
+        for (n, name) in names.iter().enumerate() {
+            write(d, name, "a\0c");
+            assert_eq!(modified(), n + 1, "{name}");
+        }
+        commit(d, "changed");
+        let mode = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(d.join("same.png"), mode).unwrap();
+        assert_eq!(modified(), 1);
+    }
+
+    #[test]
+    fn a_binary_file_git_converts_is_listed() {
+        let t = fixture();
+        let d = t.path();
+        write(d, "a.png", "a\r\n\0b");
+        commit(d, "image");
+        run(d, &["config", "filter.f.clean", "printf 'p\\0q'"]);
+        let listed = |attributes: &str| {
+            write(d, ".gitattributes", &format!("*.png {attributes}\n"));
+            let f = fs::File::options().write(true).open(d.join("a.png"));
+            let later = std::time::SystemTime::now() + Duration::from_secs(60);
+            f.unwrap().set_modified(later).unwrap();
+            paths(&changes(d, &Scope::Uncommitted, None).unwrap()).contains(&"a.png")
+        };
+        // The same bytes on disk, but git would keep others.
+        for converts in ["filter=f", "text", "text eol=lf", "eol=crlf", "ident"] {
+            assert!(listed(converts), "{converts}");
+        }
+        assert!(listed("working-tree-encoding=UTF-16LE"));
+        for leaves in ["diff", "binary", "text=auto"] {
+            assert!(!listed(leaves), "{leaves}");
+        }
+    }
+
+    #[test]
+    fn a_file_is_compared_with_an_object_of_either_kind() {
+        for format in ["sha1", "sha256"] {
+            let t = TempDir::new().unwrap();
+            let d = t.path();
+            run(d, &["init", "-q", "--object-format", format]);
+            write(d, "a.png", "a\0b");
+            let id = run(d, &["hash-object", "a.png"]);
+            assert!(is_blob(&d.join("a.png"), &id), "{format}");
+            write(d, "a.png", "a\0c");
+            assert!(!is_blob(&d.join("a.png"), &id));
+            assert!(!is_blob(&d.join("gone.png"), &id));
+        }
     }
 
     #[test]

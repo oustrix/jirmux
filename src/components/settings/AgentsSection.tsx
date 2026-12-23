@@ -24,7 +24,7 @@ import {
 import { confirmDeleteAgent, confirmResetAgent } from "../../dialog";
 import { toApiError } from "../../errors";
 import { useClaudeInfo } from "../../useClaudeInfo";
-import { useKept } from "../../useKept";
+import { keep, useKept } from "../../useKept";
 import { usePoll } from "../../usePoll";
 import { useSerialSave } from "../../useSerialSave";
 import { findModel } from "../ModelMenu";
@@ -46,6 +46,9 @@ const SERVERS: [McpServer, string][] = [
 const ID = /^[a-z0-9-]+$/;
 
 const FIELDS = ["name", "prompt", "model", "access", "skills", "mcp"] as const;
+/** Then the user is told, instead of trying on and on. */
+const MOST_REFUSALS = 3;
+
 type AgentField = (typeof FIELDS)[number];
 const FIELD_NAMES: Record<AgentField, string> = {
   name: "Name",
@@ -77,6 +80,7 @@ type Skills = { list: string; names: string[] | null };
 type Op = { save: Agent } | "reset" | "delete";
 type Failure = { message: string; op: "save" | "reset" | "delete" };
 
+const leftKey = (id: string) => `agent:${id}`;
 /** What a form that is closed leaves to the next one of its agent: text that is
  * not in the file. */
 type Left = {
@@ -177,6 +181,8 @@ function NewAgent({ onCreated }: { onCreated: (id: string) => void }) {
     setError(null);
     try {
       const { id } = await agentWrite(createAgent(name.trim()));
+      // Left by one of this id whose file is gone.
+      keep(leftKey(id), null);
       close();
       onCreated(id);
     } catch (e) {
@@ -235,7 +241,7 @@ function AgentForm({
   onWritten: () => void;
 }) {
   const { id } = entry.agent;
-  const [left, setLeft] = useKept<Left | null>(`agent:${id}`, null);
+  const [left, setLeft] = useKept<Left | null>(leftKey(id), null);
   const [draft, setDraft] = useState(left?.typed ?? entry.agent);
   // As `draft`, also between two renders.
   const typed = useRef(draft);
@@ -243,10 +249,10 @@ function AgentForm({
   // the saves on their way.
   const saved = useRef(left?.saved ?? entry.agent);
   const target = useRef(saved.current);
-  // Sent, without a word that it was saved: it may be in the file all the same.
-  const unsure = useRef<Agent[]>([]);
   // Something was to be saved and is not yet.
   const wanted = useRef(left?.wanted ?? false);
+  // In a row, with nothing done by the user in between.
+  const refusals = useRef(0);
   // An access was chosen since the file was read, maybe the one it had then.
   const choseAccess = useRef(false);
   // The fields changed both here and in the file. Nothing is saved meanwhile.
@@ -275,7 +281,7 @@ function AgentForm({
       clashing.current.filter((f) => !equal(next[f], saved.current[f])),
     );
   };
-  const keep = (failure: Failure | null) => {
+  const leaveText = (failure: Failure | null) => {
     const lost = !blocking.current && !same(typed.current, saved.current);
     setLeft(
       lost
@@ -297,12 +303,11 @@ function AgentForm({
       if (op === "reset") await agentWrite(resetAgent(id));
       else if (op === "delete") await agentWrite(deleteAgent(id));
       else {
-        unsure.current.push(op.save);
         await agentWrite(saveAgent(op.save, saved.current));
         saved.current = op.save;
+        refusals.current = 0;
         if (isLatest()) wanted.current = false;
       }
-      unsure.current = [];
       if (op === "reset") {
         wanted.current = false;
         // What was typed goes too; the list brings the original.
@@ -313,11 +318,11 @@ function AgentForm({
     } catch (e) {
       const { code, message } = toApiError(e);
       const refused = code === "agent_changed";
-      if (refused) unsure.current.pop();
+      if (refused) refusals.current++;
       if (isLatest()) {
         target.current = saved.current;
         // Once the file is read again; else the next blur sends it.
-        wanted.current = refused;
+        wanted.current = refused && refusals.current < MOST_REFUSALS;
         failure = { message, op: kind };
         setFailure(failure);
         block(false);
@@ -325,7 +330,7 @@ function AgentForm({
       if (refused) onWritten();
       throw e;
     } finally {
-      if (!mounted.current) keep(failure);
+      if (!mounted.current) leaveText(failure);
     }
   });
   const send = (op: Op) => {
@@ -333,7 +338,7 @@ function AgentForm({
     submit(op);
   };
 
-  const commit = () => {
+  const save = () => {
     const next = typed.current;
     if (blocking.current || entry.error) return;
     if (nameError(next) || promptError(next)) return;
@@ -345,6 +350,11 @@ function AgentForm({
     target.current = next;
     wanted.current = true;
     send({ save: next });
+  };
+  /** The user is done with a field. */
+  const commit = () => {
+    refusals.current = 0;
+    save();
   };
 
   /** The file was read: its changes and those made here are put together. */
@@ -358,8 +368,7 @@ function AgentForm({
     for (const f of FIELDS) {
       const now = typed.current[f];
       if (equal(now, theirs[f])) continue;
-      const ours = unsure.current.some((a) => equal(a[f], theirs[f]));
-      const was = ours ? theirs[f] : saved.current[f];
+      const was = saved.current[f];
       const chosen =
         !equal(now, was) || (f === "access" && choseAccess.current);
       const asked = clashing.current.includes(f);
@@ -376,7 +385,7 @@ function AgentForm({
     if (mine.length === 0 || wanted.current)
       setFailure((f) => (f?.op === "save" ? null : f));
     if (mine.length === 0) wanted.current = false;
-    if (wanted.current) commit();
+    if (wanted.current) save();
   };
   const adoptRef = useRef(adopt);
   adoptRef.current = adopt;
@@ -415,7 +424,7 @@ function AgentForm({
   }, [shown]);
 
   const close = useRef(() => {});
-  close.current = () => keep(failure);
+  close.current = () => leaveText(failure);
   useEffect(() => {
     mounted.current = true;
     return () => {

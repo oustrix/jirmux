@@ -102,7 +102,8 @@ beforeEach(() => {
     entry(IMPLEMENTER, { builtin: true }),
     entry(agent("tester", { skills: ["go-tests", "lost"] })),
   ];
-  api.listAgents.mockImplementation(async () => files);
+  // New objects every time, as over the wire.
+  api.listAgents.mockImplementation(async () => structuredClone(files));
   api.saveAgent.mockImplementation(save);
   api.createAgent.mockImplementation(async (name: string) => {
     const made = agent(name.toLowerCase().replaceAll(" ", "-"), { name });
@@ -459,6 +460,64 @@ describe("a file changed by hand", () => {
     expect(files[0].agent.access).toBe("edit");
   });
 
+  const reread = async () => {
+    fireEvent.focus(window);
+    await settle();
+  };
+
+  it("a failed save does not make the file's access the user's", async () => {
+    await open();
+    api.saveAgent.mockRejectedValueOnce({ code: "error", message: "no disk" });
+    type("Name", "Ann");
+    fireEvent.blur(field("Name"));
+    await screen.findByText("no disk");
+    byHand({ access: "edit" });
+    await reread();
+    expect(button("Edit code").getAttribute("aria-pressed")).toBe("true");
+    byHand({ access: "read" });
+    await reread();
+    expect(button("Read").getAttribute("aria-pressed")).toBe("true");
+    choose(/^Implementer/);
+    await settle();
+    expect(files[0].agent).toEqual({ ...ARCHITECT, name: "Ann" });
+  });
+
+  it("an access that was not saved does not hide a narrowing by hand", async () => {
+    files[0] = entry({ ...ARCHITECT, access: "edit" });
+    await open();
+    api.saveAgent.mockRejectedValueOnce({ code: "error", message: "no disk" });
+    fireEvent.click(button("Read"));
+    await screen.findByText("no disk");
+    fireEvent.click(button("Edit code"));
+    byHand({ access: "read" });
+    await reread();
+    choose(/^Implementer/);
+    await settle();
+    expect(files[0].agent.access).toBe("read");
+    choose(/^Architect/);
+    // Chosen since the file was read: the user is asked.
+    expect(screen.getByText(CLASH)).toBeTruthy();
+  });
+
+  it("stops after three refusals in a row, until the next blur", async () => {
+    await open();
+    api.saveAgent.mockRejectedValue({
+      code: "agent_changed",
+      message: "changed meanwhile",
+    });
+    type("Name", "Ann");
+    fireEvent.blur(field("Name"));
+    for (let i = 0; i < 10; i++) await reread();
+    expect(sent()).toHaveLength(3);
+    expect(screen.getByText("changed meanwhile")).toBeTruthy();
+    expect(value("Name")).toBe("Ann");
+    api.saveAgent.mockImplementation(save);
+    fireEvent.blur(field("Name"));
+    await settle();
+    expect(files[0].agent.name).toBe("Ann");
+    expect(screen.queryByText("changed meanwhile")).toBeNull();
+  });
+
   it("a refused save of closed settings is merged when they open", async () => {
     const view = await open();
     byHand({ access: "edit" });
@@ -507,10 +566,10 @@ describe("answers that do not come", () => {
     type("Prompt", "One. Two.");
     await act(async () => answer.resolve());
     await act(() => vi.advanceTimersByTimeAsync(5_000));
-    // It was written after all: ours, so there is nothing to ask.
+    // It was written after all. Whose it is cannot be told: the user is asked.
     expect(value("Prompt")).toBe("One. Two.");
-    expect(screen.queryByText(/changed too/)).toBeNull();
-    fireEvent.blur(field("Prompt"));
+    expect(screen.getByText(/changed too/)).toBeTruthy();
+    fireEvent.click(button("Keep mine"));
     await settle();
     expect(files[0].agent.prompt).toBe("One. Two.");
     expect(screen.queryByText(/^No answer/)).toBeNull();
@@ -703,6 +762,25 @@ describe("the list", () => {
     expect(api.createAgent.mock.calls).toEqual([["Unit QA"]]);
     expect(inList(/^Unit QA/).getAttribute("aria-current")).toBe("true");
     expect(button("+ New agent")).toBeTruthy();
+  });
+
+  it("a new agent gets nothing typed for a deleted one of its id", async () => {
+    const view = await open(/^Tester/);
+    api.saveAgent.mockRejectedValueOnce({ code: "error", message: "no disk" });
+    fireEvent.click(button("Edit code"));
+    // Deleted by hand, with the text of the form not saved.
+    files = files.slice(0, 2);
+    view.unmount();
+    await settle();
+    await open();
+    fireEvent.click(button("+ New agent"));
+    type("Name of the new agent", "Tester");
+    fireEvent.click(button("Create"));
+    await waitFor(() => expect(value("Name")).toBe("Tester"));
+    expect(button("Read").getAttribute("aria-pressed")).toBe("true");
+    choose(/^Architect/);
+    await settle();
+    expect(files[2].agent.access).toBe("read");
   });
 
   it("a name that is refused is kept with the reason", async () => {

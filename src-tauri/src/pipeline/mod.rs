@@ -2,4 +2,6 @@
 //! branch.
 
 pub mod agents;
+pub mod prompts;
+pub mod result;
 pub mod scheme;

@@ -470,9 +470,19 @@ fn stamp(path: &Path) -> String {
     format!("{}-{}", changed.as_nanos(), m.len())
 }
 
-/// What a submodule is changed to; empty when it cannot be told.
+/// The commit a submodule is at. One without files, as in a new worktree, has
+/// only what the index says; git run inside it would tell about the worktree.
 fn submodule_head(path: &Path) -> String {
-    line(path, &["rev-parse", "HEAD"]).unwrap_or_default()
+    let head = if path.join(".git").exists() {
+        line(path, &["rev-parse", "HEAD"])
+    } else {
+        let (dir, name) = (path.parent(), path.file_name());
+        dir.zip(name).and_then(|(dir, name)| {
+            let entry = format!(":./{}", name.to_string_lossy());
+            line(dir, &["rev-parse", "--verify", "--quiet", &entry])
+        })
+    };
+    head.unwrap_or_default()
 }
 
 /// Tells whether a file has other content than before. `path` is from the UI:
@@ -1222,6 +1232,22 @@ mod tests {
         let second = file_id(d, "sub").unwrap();
         assert_ne!(first.stamp, second.stamp);
         assert_ne!(first.hash, second.hash);
+    }
+
+    #[test]
+    fn a_submodule_without_files_is_known_by_the_index() {
+        let t = fixture();
+        let d = t.path();
+        fs::create_dir(d.join("sub")).unwrap();
+        let point = |to: &str| {
+            let entry = format!("160000,{},sub", to.repeat(40));
+            run(d, &["update-index", "--add", "--cacheinfo", &entry]);
+            file_id(d, "sub").unwrap()
+        };
+        let first = point("a");
+        run(d, &["commit", "-qm", "other"]);
+        assert_eq!(first, file_id(d, "sub").unwrap());
+        assert_ne!(first, point("b"));
     }
 
     #[test]

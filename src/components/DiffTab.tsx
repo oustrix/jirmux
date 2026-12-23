@@ -63,6 +63,7 @@ const LARGE_CHANGE = 3_000;
 /** A file with more lines opens with the unchanged ones folded. */
 const LONG_FILE = 5_000;
 
+const NO_KEYS = {};
 const BRANCH: Scope = { kind: "branch" };
 const STATUS: Record<FileStatus, [letter: string, title: string]> = {
   added: ["A", "Added"],
@@ -219,8 +220,34 @@ function RepoDiff(p: RepoProps) {
     openedKey(repo.path),
     null,
   );
+  const { comments, draft } = review;
+  const commit = scope.kind === "commit" ? scope.sha : null;
+  // The agent committed or reverted the file while a comment is written: the
+  // editor stays, else the next keys would do something in another file.
+  const writing =
+    draft &&
+    inScope(draft, repo.dir, commit) &&
+    last?.asked === asked &&
+    last.path === draft.path
+      ? draft
+      : null;
+  const orphan =
+    !!writing &&
+    !!changes &&
+    !changes.files.some((f) => f.path === writing.path);
   const missing =
-    wanted !== null && !wantedFolder && (changes || poll.error) ? wanted : null;
+    wanted !== null && !wantedFolder && (changes || poll.error)
+      ? wanted
+      : orphan
+        ? writing.path
+        : null;
+  // It is drawn in another place then, without the focus.
+  const wasOrphan = useRef(orphan);
+  useEffect(() => {
+    if (wasOrphan.current === orphan) return;
+    wasOrphan.current = orphan;
+    if (writing) setGoTo(writing.id);
+  }, [orphan, writing, setGoTo]);
   const file =
     missing !== null
       ? undefined
@@ -275,8 +302,6 @@ function RepoDiff(p: RepoProps) {
     onReview,
   });
 
-  const commit = scope.kind === "commit" ? scope.sha : null;
-  const { comments, draft } = review;
   const own = useMemo(
     () => comments.filter((c) => inScope(c, repo.dir, commit)),
     [comments, repo.dir, commit],
@@ -320,13 +345,16 @@ function RepoDiff(p: RepoProps) {
     const next = shown[file ? shown.indexOf(file) + by : 0];
     if (next) open(next.path);
   };
-  useKeys({
+  // What is typed until the editor has the focus again is not a key.
+  const refocusing = draft !== null && goTo === draft.id;
+  const keys = {
     KeyJ: () => step(1),
     KeyK: () => step(-1),
     KeyS: toggleSplit,
     KeyC: toggleFolded,
     KeyV: () => file && toggleViewed(file),
-  });
+  };
+  useKeys(refocusing ? NO_KEYS : keys);
 
   const place = `${repo.path} ${asked} ${file?.path}`;
 

@@ -20,14 +20,15 @@ export interface Anchor {
   side: Side;
   /** The number of the first line, on the side of the comment. */
   start: number;
-  /** What is around them, the nearest line first. */
-  above: string[];
-  below: string[];
-  /** What told this place from all others with the same lines. */
-  proofs: Proof[];
-  /** Which of the places with these lines it was, and how many there were. */
+  /** What stands right before and after them and nowhere else in the file;
+   * null when nothing near does. */
+  above: string[] | null;
+  below: string[] | null;
+  /** No other place of the file had the same lines. */
+  once: boolean;
+  /** Which of the places with the same lines it was, in what file. */
   nth: number;
-  twins: number;
+  file: string;
 }
 
 /** What is kept of a task's review. */
@@ -56,9 +57,9 @@ export interface Place {
 
 type Side = Place["side"];
 
-/** How many lines around a comment are remembered. */
-const CONTEXT = 4;
-/** How far from the comment such a line may be by now. */
+/** Lines around a comment that are remembered at most. */
+const CONTEXT = 40;
+/** So many new lines may come between a comment and what stood beside it. */
 const NEAR = 8;
 /** A comment quotes no more lines than this. */
 const QUOTE_MAX = 20;
@@ -71,69 +72,51 @@ const telling = (text: string) => /[\p{L}\p{N}_]{3}/u.test(text);
 const wanted = (a: Anchor) =>
   a.lines.filter((l) => a.side === "old" || l.mark !== "-").map((l) => l.text);
 
+const indent = (text: string) =>
+  text.trim() ? text.search(/\S/) : Number.POSITIVE_INFINITY;
+
 /** One side of the diff; gaps stay, as lines are missing there. */
 const sideLines = (all: Line[], side: Side) =>
   all.filter((l) => isGap(l) || l[side] !== null);
-const textOf = (l: Line | undefined) => (l && !isGap(l) ? l.text : null);
 
-/** Where `texts` stand one after another. */
-function matches(side: Line[], texts: string[]): number[] {
+/** A text in the file, null for a gap. */
+type Text = string | null;
+/** Stands before the first line and after the last one. */
+const EDGE = "\0";
+const textsOf = (seq: Line[]): Text[] => [
+  EDGE,
+  ...seq.map((l) => (isGap(l) ? null : l.text)),
+  EDGE,
+];
+
+/** Where `part` stands in the file. */
+function matches(file: Text[], part: string[]): number[] {
   const out: number[] = [];
-  for (let at = 0; at + texts.length <= side.length; at++)
-    if (texts.every((t, i) => textOf(side[at + i]) === t)) out.push(at);
+  for (let at = 0; at + part.length <= file.length; at++)
+    if (part.every((t, i) => file[at + i] === t)) out.push(at);
   return out;
 }
 
-/** Lines beside a place, the nearest first, up to a gap. */
-function beside(side: Line[], from: number, step: 1 | -1, most: number) {
-  const out: string[] = [];
-  for (let i = from; out.length < most; i += step) {
-    const text = textOf(side[i]);
-    if (text === null) break;
-    out.push(text);
+/** The nearest lines before or after a place that stand only there. */
+function context(file: Text[], from: number, step: 1 | -1): string[] | null {
+  const part: string[] = [];
+  for (let i = from; part.length < CONTEXT; i += step) {
+    const text = file[i];
+    if (typeof text !== "string") return null;
+    if (step > 0) part.push(text);
+    else part.unshift(text);
+    if (!part.some((t) => t === EDGE || telling(t))) continue;
+    if (matches(file, part).length === 1) return part;
   }
-  return out;
+  return null;
 }
 
-/** The same lines, also where the file begins or ends. */
-const same = (a: string[], b: string[]) =>
-  a.length === b.length && a.every((t, i) => t === b[i]);
-
-/** All telling lines are there in the same order, maybe with new ones. */
-function inOrder(known: string[], now: string[]): boolean {
-  const left = known.filter(telling);
-  for (const text of now) if (text === left[0]) left.shift();
-  return left.length === 0;
-}
-
-type Around = Pick<Anchor, "above" | "below">;
-/** What a place with the commented lines may have in common with the one the
- * comment was made on. */
-const PROOFS = {
-  text: (_: Around, _seq: Line[], _at: number, texts: string[]) =>
-    texts.some(telling),
-  above: ({ above }: Around, seq: Line[], at: number) =>
-    above.some(telling) && same(above, beside(seq, at - 1, -1, CONTEXT)),
-  below: ({ below }: Around, seq: Line[], at: number, texts: string[]) =>
-    below.some(telling) &&
-    same(below, beside(seq, at + texts.length, 1, CONTEXT)),
-  around: (a: Around, seq: Line[], at: number, texts: string[]) =>
-    [...a.above, ...a.below].some(telling) &&
-    inOrder(a.above, beside(seq, at - 1, -1, NEAR)) &&
-    inOrder(a.below, beside(seq, at + texts.length, 1, NEAR)),
-};
-type Proof = keyof typeof PROOFS;
-
-/** The only place the proof holds for; undefined when it tells none. */
-function single(
-  proof: Proof,
-  a: Around,
-  seq: Line[],
-  texts: string[],
-  found: number[],
-): number | undefined {
-  const places = found.filter((at) => PROOFS[proof](a, seq, at, texts));
-  return places.length === 1 ? places[0] : undefined;
+/** Tells whether a file is the same as before. */
+function fingerprint(file: Text[]): string {
+  let hash = 0;
+  for (const c of JSON.stringify(file))
+    hash = (Math.imul(hash, 31) + (c.codePointAt(0) ?? 0)) | 0;
+  return `${file.length}:${hash}`;
 }
 
 /**
@@ -145,8 +128,12 @@ export function anchorAt(
   range: Range,
   only?: Side,
 ): Anchor | null {
-  const rows = all
-    .slice(range.from, range.to + 1)
+  const picked = all.slice(range.from, range.to + 1);
+  // Lines with a gap between them do not stand together.
+  const begin = picked.findIndex((l) => !isGap(l));
+  const gap = picked.findIndex((l, i) => i > begin && isGap(l));
+  const rows = picked
+    .slice(Math.max(begin, 0), gap < 0 ? undefined : gap)
     .filter(
       (l): l is Row & { kind: keyof typeof MARK } =>
         !isGap(l) && l.kind !== "note" && (!only || l[only] !== null),
@@ -156,55 +143,81 @@ export function anchorAt(
   const side = only ?? (rows.some((r) => r.now !== null) ? "now" : "old");
   const own = rows.filter((r) => r[side] !== null);
   const seq = sideLines(all, side);
-  const first = seq.indexOf(own[0]);
-  const texts = own.map((r) => r.text);
-  const around = {
-    above: beside(seq, first - 1, -1, CONTEXT),
-    below: beside(seq, first + own.length, 1, CONTEXT),
-  };
-  const found = matches(seq, texts);
+  const file = textsOf(seq);
+  const first = seq.indexOf(own[0]) + 1;
+  const found = matches(
+    file,
+    own.map((r) => r.text),
+  );
   return {
-    ...around,
     lines: rows.map((r) => ({ mark: MARK[r.kind], text: r.text })),
     side,
     start: own[0][side] ?? 1,
-    proofs: (Object.keys(PROOFS) as Proof[]).filter(
-      (p) => single(p, around, seq, texts, found) === first,
-    ),
+    above: context(file, first - 1, -1),
+    below: context(file, first + own.length, 1),
+    once: found.length === 1,
     nth: found.indexOf(first),
-    twins: found.length,
+    file: fingerprint(file),
   };
+}
+
+/** Where the commented lines begin in a file that changed since. */
+function placeIn(file: Text[], a: Anchor): number | null {
+  const texts = wanted(a);
+  const found = matches(file, texts);
+  const stands = (part: string[] | null) => (part ? matches(file, part) : []);
+  const [above, below] = [stands(a.above), stands(a.below)];
+  const known = new Set([
+    ...[...(a.above ?? []), ...(a.below ?? [])].filter(telling),
+    ...texts.filter((t) => t.trim()),
+  ]);
+  const depth = Math.min(...texts.map(indent));
+  // Lines that came between. Not a copy of what is there already: then it is
+  // a similar place that came, or the commented one that went.
+  const between = (from: number, to: number) =>
+    from <= to && !file.slice(from, to).some((t) => t === null || known.has(t))
+      ? to - from
+      : Number.POSITIVE_INFINITY;
+  // A line that closes the block above leads out of it, to another one.
+  const leaves = (from: number, to: number) =>
+    file.slice(from, to).some((t) => t !== null && indent(t) < depth);
+  const once = a.once && found.length === 1;
+
+  const places = found.filter((at) => {
+    const begin = above.length === 1 && above[0] + (a.above?.length ?? 0);
+    if (begin !== false && leaves(begin, at)) return false;
+    const before = begin === false ? null : between(begin, at);
+    const after =
+      below.length === 1 ? between(at + texts.length, below[0]) : null;
+    if (before !== null && after !== null)
+      return (
+        (before <= NEAR && after <= NEAR) ||
+        (once && Number.isFinite(before + after) && (!before || !after))
+      );
+    // One side was edited: enough for lines like no other in the file.
+    return (
+      once &&
+      ((before === 0 && below.length === 0) ||
+        (after === 0 && above.length === 0))
+    );
+  });
+  return places.length === 1 ? places[0] : null;
 }
 
 /**
  * Where the commented lines are now; null when they are gone. Never a guess:
- * a comment beside other code is worse than one that says so. A similar place
- * had the same lines before too, so only what no such place had counts.
+ * a comment beside other code is worse than one that says so.
  */
 export function locate(a: Anchor, all: Line[]): Range | null {
   const seq = sideLines(all, a.side);
+  const file = textsOf(seq);
   const texts = wanted(a);
-  const found = matches(seq, texts);
-  // Where a place is missing, its neighbour may stand beside what was beside
-  // it: one side proves nothing then.
-  const proofs = a.proofs.filter(
-    (p) => found.length >= a.twins || p === "text" || p === "around",
-  );
-  const places = new Set(
-    proofs.flatMap((p) => single(p, a, seq, texts, found) ?? []),
-  );
-  if (places.size > 1) return null;
-  let [at] = places;
-  // Nothing told it from its twins: it is there as long as all of them are.
-  if (a.proofs.length === 0 && found.length === a.twins) {
-    const twin = found[a.nth];
-    if (
-      same(a.above, beside(seq, twin - 1, -1, CONTEXT)) &&
-      same(a.below, beside(seq, twin + texts.length, 1, CONTEXT))
-    )
-      at = twin;
-  }
-  if (at === undefined) return null;
+  const place =
+    fingerprint(file) === a.file
+      ? matches(file, texts)[a.nth]
+      : placeIn(file, a);
+  if (place === null) return null;
+  const at = place - 1;
 
   let from = (seq[at] as Row).index;
   let to = (seq[at + texts.length - 1] as Row).index;

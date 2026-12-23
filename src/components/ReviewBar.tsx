@@ -77,6 +77,9 @@ export default function ReviewBar({
   const unfinished = unsaved(review);
   if (comments.length === 0 && !unfinished) return null;
 
+  const blocked =
+    sending || unfinished || comments.length === 0 || !repos.length;
+
   const show = (c: Comment) => {
     setOpen(null);
     const repo = repos.find((r) => r.dir === c.dir);
@@ -135,7 +138,11 @@ export default function ReviewBar({
           <button type="button" onClick={() => setState(IDLE)}>
             Cancel
           </button>
-          <button type="button" onClick={() => void send(asking.id, true)}>
+          <button
+            type="button"
+            disabled={blocked}
+            onClick={() => void send(asking.id, true)}
+          >
             Send anyway
           </button>
         </div>
@@ -173,9 +180,7 @@ export default function ReviewBar({
           className="primary"
           ref={open === "chats" ? button : null}
           aria-expanded={open === "chats"}
-          disabled={
-            sending || unfinished || comments.length === 0 || !repos.length
-          }
+          disabled={blocked}
           title={unfinished ? "Save or cancel the open comment first" : ""}
           onClick={toggleChats}
         >

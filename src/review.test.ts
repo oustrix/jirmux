@@ -76,11 +76,53 @@ describe("locate", () => {
     expect(locate(at(all, 5), later)).toEqual({ from: 6, to: 6 });
   });
 
-  it("finds a unique line whose surroundings are all new", () => {
+  it("finds a unique line when one side of it was edited", () => {
     const a = at(lines(...code), 1);
-    expect(on(a, lines("+package y", "+  check(one)", "+var z"))).toEqual([
-      "add  check(one)",
-    ]);
+    const kept = [...code.slice(0, 2), " print(x)", ...code.slice(6)];
+    expect(on(a, lines(...kept))).toEqual(["add  check(one)"]);
+    // All new around it: it may be another one.
+    expect(on(a, lines("+package y", "+  check(one)", "+var z"))).toBeNull();
+  });
+
+  it("does not take a new copy for a unique line that was edited", () => {
+    const save = [" func save() {", "   return err", " }"];
+    const a = at(lines(...save), 1);
+    const load = [" func load() {", "   return err", " }"];
+    const wrapped = save.with(1, "   return wrap(err)");
+    expect(on(a, lines(...wrapped, ...load))).toBeNull();
+    expect(on(a, lines(...load, ...wrapped))).toBeNull();
+    const next = [" func next() {", " }"];
+    expect(
+      on(at(lines(...save, ...next), 1), lines(...wrapped, ...load, ...next)),
+    ).toBeNull();
+    expect(on(a, lines(...load, ...save))).toEqual(["same  return err"]);
+    const check = [" a, err := f()", " if err != nil {", "   return err", " }"];
+    const more = [" b, err := g()", ...check.slice(1)];
+    expect(
+      on(
+        at(lines(...check), 2),
+        lines(...check.with(2, "   return w(err)"), ...more),
+      ),
+    ).toBeNull();
+  });
+
+  it("follows a unique last line when much is added after it", () => {
+    const more = Array.from({ length: 30 }, (_, i) => `+more${i}()`);
+    const a = at(lines(...code), 6);
+    expect(on(a, lines(...code, ...more))).toEqual(["add  check(three)"]);
+  });
+
+  it("ends a range at lines that are not shown", () => {
+    const all = diffLines({
+      hunks: [
+        { old_start: 1, new_start: 1, lines: ["+a", " b"] },
+        { old_start: 50, new_start: 51, lines: [" y", "+z"] },
+      ],
+      cut: false,
+    });
+    const a = at(all, 1, 4);
+    expect(a.lines.map((l) => l.text)).toEqual(["b"]);
+    expect(locate(a, all)).toEqual({ from: 1, to: 1 });
   });
 
   it("finds an added line where it is unchanged, and the reverse", () => {
@@ -132,7 +174,7 @@ describe("locate", () => {
     const block = (name: string) => [
       ` ${name}, err := load${name}()`,
       " if err != nil {",
-      " return err",
+      "   return err",
       " }",
     ];
     const all = lines(...file(block));
@@ -144,7 +186,7 @@ describe("locate", () => {
         const name = names[i];
         const more = lines(
           ...file((n) =>
-            n === name ? block(n).toSpliced(2, 0, " log(err)") : block(n),
+            n === name ? block(n).toSpliced(2, 0, "   log(err)") : block(n),
           ),
         );
         expect(locate(at(all, line), more)?.from).toBe(line + 1);
@@ -155,11 +197,70 @@ describe("locate", () => {
       for (const [i, line] of returns.entries()) {
         const change = (to: string[]) =>
           lines(...file((n) => (n === names[i] ? to : block(n))));
-        const edited = block(names[i]).with(2, " return wrap(err)");
+        const edited = block(names[i]).with(2, "   return wrap(err)");
         expect(locate(at(all, line), change(edited))).toBeNull();
         expect(locate(at(all, line - 1, line + 1), change(edited))).toBeNull();
         expect(locate(at(all, line), change([]))).toBeNull();
       }
+    });
+
+    it("does not go to one that was added", () => {
+      const right = (a: Anchor, now: Line[], line: number | null) => {
+        const found = locate(a, now)?.from ?? null;
+        // Gone is allowed, another place never is.
+        if (found !== null) expect(found).toBe(line);
+      };
+      const added = block("eps");
+      for (const [i, line] of returns.entries())
+        for (const [from, to] of [
+          [line, line],
+          [line - 1, line + 1],
+        ])
+          for (let where = 0; where <= names.length; where++)
+            for (const own of [
+              block(names[i]),
+              block(names[i]).with(2, "   return wrap(err)"),
+              [],
+            ]) {
+              const blocks = names.map((n) =>
+                n === names[i] ? own : block(n),
+              );
+              blocks.splice(where, 0, added);
+              const now = lines(
+                " func all() error {",
+                ...blocks.flat(),
+                " return nil",
+                " }",
+              );
+              const text = own[2] === "   return err";
+              const moved = where <= i ? added.length : 0;
+              right(at(all, from, to), now, text ? from + moved : null);
+            }
+    });
+
+    it("does not go to a new entry of a table", () => {
+      const entry = (name: string) => [
+        "  {",
+        `   name: "${name}",`,
+        ...Array.from({ length: 6 }, (_, i) => `   arg${i}: ${i},`),
+        "   want: true,",
+        "  },",
+      ];
+      const table = (...all: string[]) =>
+        lines(
+          " tests := []test{",
+          ...all.flatMap(entry),
+          " }",
+          " for _, tt := range tests {",
+        );
+      expect(locate(at(table("a", "b"), 19), table("a", "b", "c"))).toBeNull();
+      expect(locate(at(table("a"), 9), table("a", "b"))).toBeNull();
+      expect(locate(at(table("a", "b"), 9), table("a", "b", "c"))?.from).toBe(
+        9,
+      );
+      expect(locate(at(table("a", "b"), 9), table("z", "a", "b"))?.from).toBe(
+        19,
+      );
     });
   });
 

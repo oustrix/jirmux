@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChangedFile, Changes, FileDiff, TaskRepo } from "../api";
@@ -760,6 +761,55 @@ describe("DiffTab", () => {
       );
     });
 
+    it("keep the editor when the agent commits its file", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      tab();
+      await screen.findByText("one");
+      drag("three");
+      type("Half a th");
+      const poll = async (files: ChangedFile[]) => {
+        api.getChanges.mockResolvedValue(changes(files));
+        await act(() => vi.advanceTimersByTimeAsync(3_500));
+      };
+      await poll([file("other.txt")]);
+      expect(screen.getByText(/a.txt has no changes/)).toBeTruthy();
+      expect(document.activeElement).toBe(editor());
+      expect(editor().value).toBe("Half a th");
+      await poll([file("a.txt"), file("other.txt")]);
+      expect(opened()).toBe("a.txt");
+      expect(document.activeElement).toBe(editor());
+      await poll([file("other.txt")]);
+      save();
+      await waitFor(() => expect(opened()).toBe("other.txt"));
+      expect(button("1 comment ▾")).toBeTruthy();
+    });
+
+    it("are looked for in the uncommitted changes too", async () => {
+      tab();
+      await screen.findByText("one");
+      pick("What to show", "uncommitted");
+      await write("TWO", "Why back?");
+      api.getChanges.mockImplementation(async (_k, _d, scope) =>
+        changes(scope.kind === "branch" ? [] : [file("a.txt")]),
+      );
+      await send(/Fix it/);
+      await waitFor(() => expect(api.sendChatMessage).toHaveBeenCalled());
+      expect(api.sendChatMessage.mock.calls[0][2]).toContain("api/a.txt:2\n");
+    });
+
+    it("are not called changed when the file is cut off", async () => {
+      tab();
+      await write("three", "Why?");
+      const cut = diff("+zero");
+      cut.diff.cut = true;
+      api.getFileDiff.mockResolvedValue(cut);
+      await send(/Fix it/);
+      await waitFor(() => expect(api.sendChatMessage).toHaveBeenCalled());
+      expect(api.sendChatMessage.mock.calls[0][2]).toContain(
+        "a.txt:3 (line numbers from when this was written)",
+      );
+    });
+
     it("can be reached when their file is binary by now", async () => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
       tab();
@@ -806,6 +856,12 @@ describe("DiffTab", () => {
       await send(/Fix it/);
       await screen.findByText(/open in Rex/);
       expect(notes()).toHaveLength(1);
+      // As the main button: not while a comment is written.
+      fireEvent.click(button("Edit"));
+      type("Why not?");
+      expect(button("Send anyway").disabled).toBe(true);
+      const note = screen.getByRole("article");
+      fireEvent.click(within(note).getByRole("button", { name: "Cancel" }));
       fireEvent.click(button("Send anyway"));
       await waitFor(() => expect(onOpenChat).toHaveBeenCalledWith("c1"));
       expect(api.sendChatMessage.mock.calls[1][3]).toBe(true);

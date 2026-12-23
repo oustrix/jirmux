@@ -6,17 +6,18 @@ import {
   type TaskRepo,
 } from "./api";
 import { readBase } from "./diffPlace";
-import { diffLines, type Line } from "./diffRows";
+import { diffLines, isGap, type Line } from "./diffRows";
 import { type Comment, locate, type Note, placeOf } from "./review";
 
 const BRANCH: Scope = { kind: "branch" };
+const UNCOMMITTED: Scope = { kind: "uncommitted" };
 
 /** The changes the comment was made on. */
 export const scopeOf = (c: Comment): Scope =>
   c.commit
     ? { kind: "commit", sha: c.commit }
     : c.uncommitted
-      ? { kind: "uncommitted" }
+      ? UNCOMMITTED
       : BRANCH;
 
 const asWritten = (comment: Comment, state: Note["state"]): Note => ({
@@ -46,36 +47,43 @@ export function currentNotes(
     repo: TaskRepo,
     scope: Scope,
     path: string,
-  ): Promise<Line[] | null> => {
+  ): Promise<{ lines: Line[]; partial: boolean } | null> => {
     const changes: Changes = await once([repo.dir, scope], () =>
       getChanges(taskKey, repo.dir, scope, readBase(repo.path)),
     );
     const file = changes.files.find((f) => f.path === path);
     if (!file && changes.cut) throw new Error("not in the list");
     if (!file) return null;
-    return once([repo.dir, scope, path], async () =>
-      diffLines((await getFileDiff(taskKey, repo.dir, changes, file)).diff),
-    );
+    return once([repo.dir, scope, path], async () => {
+      const { diff } = await getFileDiff(taskKey, repo.dir, changes, file);
+      const lines = diffLines(diff);
+      // Of a very large file not all lines come.
+      return { lines, partial: diff.cut || lines.some(isGap) };
+    });
   };
   const find = async (comment: Comment): Promise<Note> => {
     const repo = repos.find((r) => r.dir === comment.dir);
     if (!repo) return asWritten(comment, "unchecked");
-    // What was uncommitted then may be committed by now.
-    const scopes = comment.uncommitted
-      ? [scopeOf(comment), BRANCH]
-      : [scopeOf(comment)];
+    // Both show the files on disk, but not always the same ones.
+    const other = comment.uncommitted ? BRANCH : UNCOMMITTED;
+    const scopes = comment.commit
+      ? [scopeOf(comment)]
+      : [scopeOf(comment), other];
+    let partial = false;
     try {
       for (const scope of scopes) {
         const all = await linesOf(repo, scope, comment.path);
-        const range = all && locate(comment, all);
+        if (!all) continue;
+        const range = locate(comment, all.lines);
         if (range)
           return {
             comment,
-            place: placeOf(comment, range, all),
+            place: placeOf(comment, range, all.lines),
             state: "found",
           };
+        partial ||= all.partial;
       }
-      return asWritten(comment, "gone");
+      return asWritten(comment, partial ? "unchecked" : "gone");
     } catch {
       return asWritten(comment, "unchecked");
     }

@@ -933,6 +933,7 @@ pub(crate) mod tests {
             error: None,
             stopped: false,
             tokens: 1,
+            background: false,
         };
         st.pipelines.chat_event(chat, Event::TurnEnded(end));
     }

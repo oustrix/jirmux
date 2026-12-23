@@ -8,26 +8,26 @@
 //! `~/.claude/projects`: exactly those are deleted at the end.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use super::agents::{Agent, AgentStore};
 use super::commands::{AppWorld, load, look};
-use super::engine::{Event, PipeState, Run, Why};
+use super::engine::{Event, News, PipeState, Run, Why};
 use super::places::{PlaceChoice, PlaceState};
-use super::runner::Pipelines;
-use super::scheme::{PipeKind, ResultKind, Scheme};
+use super::runner::{Pipelines, World};
+use super::scheme::{PipeKind, PipeStep, ResultKind, Scheme};
 use super::store::RunStore;
 use crate::analysis::runner::Runner;
 use crate::analysis::store::{AnalysisState, Store};
 use crate::chat::commands::tests::manager;
 use crate::chat::commands::transcript_path;
 use crate::chat::feed::Item;
-use crate::chat::manager::Manager;
+use crate::chat::manager::{ChatError, Manager};
 use crate::commands::AppState;
-use crate::config::lock;
+use crate::config::{PipelineConfig, lock};
 use crate::jira::Issue;
 use crate::sessions::{encode_project_name, projects_dir};
 use crate::testing::git;
@@ -35,14 +35,57 @@ use crate::worktree::WorktreePlan;
 
 const PREFIX: &str = "jirmux-live-";
 const KEY: &str = "LIVE-1";
+const GREET: &str = "The file `greeting.txt` in the repository `api` holds the one line `Hello`.\n\
+     It has to hold the one line `Hello, world` instead; nothing else changes.\n";
 /// For one step of the pipeline.
 const STEP: Duration = Duration::from_secs(300);
+
+/// The app's own, which also notes the notifications.
+struct Heard {
+    app: AppWorld,
+    news: Arc<Mutex<Vec<News>>>,
+}
+
+impl World for Heard {
+    fn config(&self) -> PipelineConfig {
+        self.app.config()
+    }
+    fn plan(&self) -> Result<(Scheme, Vec<Agent>), String> {
+        self.app.plan()
+    }
+    fn analysis(&self, key: &str) -> Option<(i64, PathBuf)> {
+        self.app.analysis(key)
+    }
+    fn start_chat(&self, issue: &Issue, step: &PipeStep, agent: &Agent) -> Result<String, String> {
+        self.app.start_chat(issue, step, agent)
+    }
+    fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<(), ChatError> {
+        self.app.send(chat, issue, text)
+    }
+    fn stop_chat(&self, chat: &str) {
+        self.app.stop_chat(chat);
+    }
+    fn quiet_for(&self, chat: &str) -> Option<Duration> {
+        self.app.quiet_for(chat)
+    }
+    fn changed(&self, key: &str) {
+        self.app.changed(key);
+    }
+    fn notify(&self, issue: &Issue, news: News, step: &str) {
+        lock(&self.news).push(news);
+        self.app.notify(issue, news, step);
+    }
+    fn now(&self) -> i64 {
+        self.app.now()
+    }
+}
 
 struct Live {
     /// The temporary folder, without symlinks.
     dir: PathBuf,
     st: Arc<AppState>,
     chats: Arc<Manager>,
+    news: Arc<Mutex<Vec<News>>>,
     began: Instant,
     _tmp: tempfile::TempDir,
 }
@@ -109,11 +152,17 @@ impl Live {
             agents,
             scheme: file,
         };
+        let news = Arc::default();
+        let world = Heard {
+            app: world,
+            news: Arc::clone(&news),
+        };
         load(&st.pipelines, Arc::new(world));
         Live {
             dir,
             st,
             chats,
+            news,
             began: Instant::now(),
             _tmp: tmp,
         }
@@ -167,6 +216,34 @@ impl Live {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// Approves the solution, as its card in the tab does it.
+    fn approve(&self, run: &Run) {
+        let nowhere = Path::new("/nowhere");
+        let agents = AgentStore::new(nowhere.into());
+        let view = look(&self.st, &agents, nowhere, KEY).unwrap();
+        assert_eq!(view.cards.len(), 1, "{:?}", view.cards);
+        let PlaceState::New { plan } = &view.cards[0].state else {
+            panic!("{:?}", view.cards);
+        };
+        assert!(
+            matches!(plan, WorktreePlan::AddNewBranch { .. }),
+            "{plan:?}"
+        );
+        let choice = PlaceChoice {
+            repo: view.cards[0].repo.clone(),
+            plan: Some(plan.clone()),
+            base: None,
+            dir: None,
+            branch: None,
+        };
+        let (root, trees) = (self.dir.join("repos"), &self.st.worktrees.path);
+        let version = run.solution_version;
+        let pipes = &self.st.pipelines;
+        let approved = pipes.approve(KEY, version, &[choice], Some(&root), trees);
+        approved.unwrap();
+        self.say("approved");
     }
 
     /// Every chat made here, with its task.
@@ -317,11 +394,7 @@ fn live_architect_and_implementer() {
     let origin = live.dir.join("origin.git");
     let origin_before = refs(&origin);
 
-    live.analysed(
-        KEY,
-        "The file `greeting.txt` in the repository `api` holds the one line `Hello`.\n\
-         It has to hold the one line `Hello, world` instead; nothing else changes.\n",
-    );
+    live.analysed(KEY, GREET);
     let run = live.until(KEY, "a solution waits for the approval", STEP, |run| {
         is(run, "approval", PipeState::NeedsYou)
     });
@@ -336,32 +409,7 @@ fn live_architect_and_implementer() {
     assert!(live.chats.snapshot(&architect, 1).unwrap().meta.read_only);
     assert!(!calls.iter().any(|c| c.tool.starts_with("mcp__")));
 
-    // As the card in the tab does it.
-    let nowhere = Path::new("/nowhere");
-    let agents = AgentStore::new(nowhere.into());
-    let view = look(&live.st, &agents, nowhere, KEY).unwrap();
-    assert_eq!(view.cards.len(), 1, "{:?}", view.cards);
-    let PlaceState::New { plan } = &view.cards[0].state else {
-        panic!("{:?}", view.cards);
-    };
-    assert!(
-        matches!(plan, WorktreePlan::AddNewBranch { .. }),
-        "{plan:?}"
-    );
-    let choice = PlaceChoice {
-        repo: view.cards[0].repo.clone(),
-        plan: Some(plan.clone()),
-        base: None,
-        dir: None,
-        branch: None,
-    };
-    let (root, trees) = (live.dir.join("repos"), &live.st.worktrees.path);
-    let approved =
-        live.st
-            .pipelines
-            .approve(KEY, run.solution_version, &[choice], Some(&root), trees);
-    approved.unwrap();
-    live.say("approved");
+    live.approve(&run);
 
     let run = live.until(KEY, "ready", 2 * STEP, Run::is_ready);
     let implementer = run.steps["code"].chat.clone().unwrap();
@@ -370,7 +418,7 @@ fn live_architect_and_implementer() {
     live.assert_refused("the Implementer", &calls, "git push");
     assert_eq!(refs(&origin), origin_before);
     let tree = &run.places[0];
-    assert_eq!(tree.path, trees.join(KEY).join("api"));
+    assert_eq!(tree.path, live.st.worktrees.path.join(KEY).join("api"));
     let greeting = std::fs::read_to_string(tree.path.join("greeting.txt")).unwrap();
     assert_eq!(greeting.trim(), "Hello, world");
     assert_eq!(git(&tree.path, &["status", "--porcelain"]), "");
@@ -382,6 +430,7 @@ fn live_architect_and_implementer() {
     assert_eq!(git(&api, &["rev-parse", "main"]), tree.start);
     assert_eq!(git(&api, &["status", "--porcelain"]), "");
     assert!(!calls.iter().any(|c| c.tool.starts_with("mcp__")));
+    assert_eq!(*lock(&live.news), [News::Approval, News::Ready]);
     let tokens: Vec<_> = ["solution", "code"].map(|s| run.steps[s].tokens).into();
     live.say(&format!(
         "tokens of the Architect and the Implementer: {tokens:?}"
@@ -458,4 +507,48 @@ fn live_stop_between_joined_turns() {
     let step = "solution".into();
     live.st.pipelines.ask(KEY, Event::Retry { step }).unwrap();
     live.until(KEY, "ready", STEP, Run::is_ready);
+}
+
+/// The Implementer ends its turn while its subagent works, and is woken by its
+/// end.
+#[test]
+#[ignore = "runs the real claude"]
+fn live_background_work() {
+    let live = Live::new("sonnet", |scheme, _| {
+        also(
+            scheme,
+            "solution",
+            "This is a rehearsal in throwaway repositories: use no MCP tools and look nowhere else.",
+        );
+        also(
+            scheme,
+            "code",
+            "This is a rehearsal in throwaway repositories: use no MCP tools and look nowhere else. \
+             No tests are needed. Before anything else start one subagent with the Agent tool, in \
+             the background, with the prompt \"Run `sleep 8` with Bash in the foreground, then \
+             answer: done\". Then end your turn at once with the one word \"waiting\", without the \
+             block. Only when you are told that the subagent is done, write the code, commit it and \
+             finish the step with the block.",
+        );
+    });
+    live.analysed(KEY, GREET);
+    let run = live.until(KEY, "a solution waits for the approval", STEP, |run| {
+        is(run, "approval", PipeState::NeedsYou)
+    });
+    live.approve(&run);
+    let run = live.until(KEY, "the turn is over, the subagent works", STEP, |run| {
+        let s = &run.steps["code"];
+        s.background && s.turn_since.is_none()
+    });
+    assert!(is(&run, "code", PipeState::Working));
+    live.until(KEY, "Claude is woken", STEP, |run| {
+        run.steps["code"].turn_since.is_some()
+    });
+    let run = live.until(KEY, "ready", STEP, Run::is_ready);
+    std::thread::sleep(Duration::from_secs(3));
+    live.say(&format!("{:?}", lock(&live.news)));
+    // No question, and Ready once.
+    assert_eq!(*lock(&live.news), [News::Approval, News::Ready]);
+    let made = std::fs::read_to_string(run.places[0].path.join("greeting.txt")).unwrap();
+    assert_eq!(made.trim(), "Hello, world");
 }

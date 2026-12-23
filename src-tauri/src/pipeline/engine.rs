@@ -115,6 +115,12 @@ pub struct StepRun {
     #[serde(default)]
     #[ts(skip)]
     pub sent: bool,
+    /// The last turn ended while commands or agents of the chat went on. The
+    /// step waits for them when it is `Working`, and a stop has to reach them in
+    /// any state.
+    #[serde(default)]
+    #[ts(skip)]
+    pub background: bool,
     /// jirmux stopped the turn that runs or is about to: its end says nothing,
     /// and until it has come a message would be given back unread.
     #[serde(default)]
@@ -330,7 +336,7 @@ impl StepRun {
     fn stop(&mut self, actions: &mut Vec<Action>) {
         if let Some(chat) = &self.chat {
             actions.push(Action::StopChat { chat: chat.clone() });
-            self.cut |= self.sent || self.turn_since.is_some();
+            self.cut |= self.sent || self.turn_since.is_some() || self.background;
         }
     }
 
@@ -612,8 +618,12 @@ impl Run {
             Event::Stop => {
                 self.paused = true;
                 // A discussion of a step that is done is stopped as well.
-                let runs =
-                    |s: &StepRun| s.state == PipeState::Working || s.sent || s.turn_since.is_some();
+                let runs = |s: &StepRun| {
+                    s.state == PipeState::Working
+                        || s.sent
+                        || s.turn_since.is_some()
+                        || s.background
+                };
                 for id in self.ids(runs) {
                     let s = self.step_mut(&id)?;
                     s.stop(actions);
@@ -637,7 +647,14 @@ impl Run {
             Event::Heard { step } => self.step_mut(&step)?.silent = false,
             Event::Silent { step } => {
                 let s = self.step_mut(&step)?;
-                if s.state == PipeState::Working && s.turn_since.is_some() && !s.silent {
+                if s.state != PipeState::Working {
+                    return Ok(());
+                }
+                if s.turn_since.is_none() && s.background {
+                    // Perhaps a server that never ends: what the agent said last
+                    // is for the user to read.
+                    s.need(Why::Question, actions);
+                } else if s.turn_since.is_some() && !s.silent {
                     s.silent = true;
                     actions.push(Action::Notify(News::Silent));
                 }
@@ -768,7 +785,9 @@ impl Run {
         s.turn_since.get_or_insert(now);
         // What was found before this turn no longer holds.
         s.checking = false;
-        let by_user = !std::mem::take(&mut s.sent);
+        // Claude wakes by itself when its background work is over.
+        let woken = std::mem::take(&mut s.background);
+        let by_user = !std::mem::take(&mut s.sent) && !woken;
         if s.cut {
             return;
         }
@@ -806,6 +825,7 @@ impl Run {
             return;
         };
         s.close_turn(now);
+        s.background = end.background && !end.stopped;
         s.tokens += end.tokens;
         let worked = end.tokens > 0;
         // An end from before the message that was cut may come first and be
@@ -890,6 +910,8 @@ impl Run {
             }
         }
         match block {
+            // The turn that follows it says how it went.
+            Block::None if s.background => return,
             Block::None if s.reopened => {}
             Block::None => return s.need(Why::Question, actions),
             Block::Bad(e) if s.bad_blocks < SEND_BACK => {
@@ -978,6 +1000,7 @@ impl Run {
         };
         s.close_turn(now);
         s.cut = false;
+        s.background = false;
         if s.state != PipeState::Done {
             s.set(PipeState::NeedsYou, Some(Why::ChatDeleted));
         }
@@ -1118,6 +1141,7 @@ impl Run {
             s.sent = false;
             s.cut = false;
             s.silent = false;
+            s.background = false;
             s.untold(false);
         }
         for id in self.ids(|s| s.state == PipeState::Working) {
@@ -1254,6 +1278,7 @@ mod tests {
             error: None,
             stopped: false,
             tokens: 10,
+            background: false,
         })
     }
 
@@ -1264,6 +1289,7 @@ mod tests {
             error: None,
             stopped: true,
             tokens: 0,
+            background: false,
         })
     }
 
@@ -1277,6 +1303,7 @@ mod tests {
             }),
             stopped: false,
             tokens: 0,
+            background: false,
         })
     }
 
@@ -2700,6 +2727,7 @@ mod tests {
                 error,
                 stopped,
                 tokens: 7,
+                background: false,
             })
         };
         let mut run = in_first_code();
@@ -2814,5 +2842,146 @@ mod tests {
         is(&run, "solution", NeedsYou, Some(Why::Stopped));
         let actions = ok(&mut run, retry("solution"));
         says(&actions, "solution", &["Smaller, please"]);
+    }
+
+    /// The turn is over, but not the work it has started.
+    fn waits(chat: &str, text: &str) -> Event {
+        let Event::TurnEnded(end) = end(chat, text) else {
+            unreachable!()
+        };
+        Event::TurnEnded(TurnEnd {
+            background: true,
+            ..end
+        })
+    }
+
+    /// The Implementer has ended its turn, and its subagent works.
+    fn in_background() -> Run {
+        let mut run = in_code();
+        assert_eq!(ok(&mut run, waits("code", "I wait for the subagent")), []);
+        run
+    }
+
+    #[test]
+    fn a_step_works_on_while_its_background_work_runs() {
+        let mut run = in_background();
+        is(&run, "code", Working, None);
+        assert_eq!(run.steps["code"].turn_since, None);
+        // Claude wakes by itself, more than once.
+        assert_eq!(turn_with(&mut run, waits("code", "One is left")), []);
+        is(&run, "code", Working, None);
+        // Paused, it is waited for as any work.
+        ok(&mut run, Event::Pause);
+        ok(&mut run, started("code"));
+        assert!(!run.steps["code"].background);
+        ok(&mut run, end("code", CODE));
+        assert_eq!(clean(&mut run, "code"), [Notify(News::Ready)]);
+
+        // Without anything left it is a question.
+        let mut run = in_background();
+        assert_eq!(turn(&mut run, "code", QUESTION), [Notify(News::NeedsYou)]);
+        is(&run, "code", NeedsYou, Some(Why::Question));
+    }
+
+    fn turn_with(run: &mut Run, end: Event) -> Vec<Action> {
+        assert_eq!(ok(run, started("code")), []);
+        ok(run, end)
+    }
+
+    #[test]
+    fn background_work_does_not_hold_up_a_result() {
+        let mut run = in_code();
+        ok(&mut run, waits("code", CODE));
+        assert_eq!(clean(&mut run, "code"), [Notify(News::Ready)]);
+        let mut run = in_code();
+        says(&ok(&mut run, waits("code", BAD)), "code", &["again"]);
+        let mut run = in_code();
+        ok(&mut run, waits("code", NEEDS));
+        assert!(run.asked_for_repos("code").is_ok());
+    }
+
+    #[test]
+    fn a_turn_claude_starts_is_not_the_users() {
+        let mut run = in_code();
+        for _ in 0..SEND_BACK {
+            says(&ok(&mut run, end("code", BAD)), "code", &["again"]);
+            ok(&mut run, started("code"));
+        }
+        ok(&mut run, waits("code", "I wait"));
+        assert_eq!(turn(&mut run, "code", BAD), [Notify(News::NeedsYou)]);
+        is(&run, "code", NeedsYou, Some(Why::NoBlock));
+    }
+
+    #[test]
+    fn silent_background_work_is_a_question() {
+        let silent = || Event::Silent {
+            step: "code".into(),
+        };
+        let mut run = in_background();
+        assert_eq!(ok(&mut run, silent()), [Notify(News::NeedsYou)]);
+        is(&run, "code", NeedsYou, Some(Why::Question));
+        ignored(&mut run, silent());
+        // It has come to an end after all.
+        ok(&mut run, started("code"));
+        is(&run, "code", Working, None);
+        ok(&mut run, end("code", CODE));
+        assert_eq!(clean(&mut run, "code"), [Notify(News::Ready)]);
+    }
+
+    #[test]
+    fn background_work_is_stopped() {
+        let stop = [StopChat {
+            chat: "code".into(),
+        }];
+        let mut run = in_background();
+        assert_eq!(ok(&mut run, Event::Stop), stop);
+        is(&run, "code", Interrupted, Some(Why::Stopped));
+        // Nothing is sent to a chat that is about to be stopped.
+        let mut early = run.clone();
+        assert_eq!(ok(&mut early, Event::Continue), []);
+        assert_eq!(ok(&mut early, stopped("code")), [go_on("code")]);
+        assert_eq!(ok(&mut run, stopped("code")), []);
+        is(&run, "code", Interrupted, Some(Why::Stopped));
+        assert_eq!(ok(&mut run, Event::Continue), [go_on("code")]);
+
+        // In its chat.
+        let mut run = in_background();
+        assert_eq!(ok(&mut run, stopped("code")), []);
+        is(&run, "code", NeedsYou, Some(Why::Stopped));
+        assert_eq!(ok(&mut run, retry("code")), [go_on("code")]);
+
+        // Also of a step that waits for the user, or is done.
+        let mut run = in_background();
+        ok(
+            &mut run,
+            Event::Silent {
+                step: "code".into(),
+            },
+        );
+        assert_eq!(ok(&mut run, Event::Stop), stop);
+        let mut run = in_code();
+        ok(&mut run, waits("code", CODE));
+        clean(&mut run, "code");
+        assert_eq!(ok(&mut run, Event::Stop), stop);
+        assert_eq!(ok(&mut run, stopped("code")), []);
+        assert!(run.is_ready());
+        assert_eq!(ok(&mut run, Event::Stop), []);
+    }
+
+    #[test]
+    fn background_work_ends_with_its_process() {
+        let mut run = in_background();
+        assert_eq!(ok(&mut run, fail("code", "died", None)), [go_on("code")]);
+
+        let mut run = in_background();
+        assert_eq!(ok(&mut run, Event::Restarted), []);
+        is(&run, "code", Interrupted, Some(Why::Restarted));
+        assert!(!run.steps["code"].background);
+
+        let mut run = in_background();
+        let chat = "code".to_string();
+        ok(&mut run, Event::ChatGone { chat });
+        is(&run, "code", NeedsYou, Some(Why::ChatDeleted));
+        assert!(!run.steps["code"].background);
     }
 }

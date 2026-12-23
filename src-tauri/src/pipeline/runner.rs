@@ -59,7 +59,8 @@ pub trait World: Send + Sync + 'static {
     /// background is work too). With `gone` there is no such chat.
     fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<(), ChatError>;
     fn stop_chat(&self, chat: &str);
-    /// For how long nothing has come from a turn that waits for nobody.
+    /// For how long nothing has come from a turn that waits for nobody, or from
+    /// the background work a turn has left.
     fn quiet_for(&self, chat: &str) -> Option<Duration>;
     /// The task's run or error is another one now.
     fn changed(&self, key: &str);
@@ -599,6 +600,7 @@ impl Worker {
                 error: Some(error),
                 stopped: false,
                 tokens: 0,
+                background: false,
             })),
         }
     }
@@ -1012,6 +1014,7 @@ mod tests {
                 error,
                 stopped,
                 tokens: 10,
+                background: false,
             };
             self.tell(chat, Event::TurnEnded(end));
         }
@@ -1737,6 +1740,34 @@ mod tests {
         f.end(&chat, QUESTION);
         assert!(!f.step("K-1", "solution").silent);
         assert!(!quiet(13));
+    }
+
+    #[test]
+    fn background_work_counts_and_does_not_hang() {
+        let f = Fixture::started();
+        let chat = f.start("K-1");
+        lock(&f.world.turns).remove(&chat);
+        let end = TurnEnd {
+            chat: chat.clone(),
+            text: "I wait".into(),
+            error: None,
+            stopped: false,
+            tokens: 10,
+            background: true,
+        };
+        f.world.tell(&chat, Event::TurnEnded(end));
+        f.settle();
+        f.is("K-1", "solution", Working, None);
+        // It has its place in the limits.
+        lock(&f.world.config).architects = 1;
+        f.analysed("K-2");
+        f.pipes.start(&issue("K-2", None), false).unwrap();
+        f.settle();
+        f.is("K-2", "solution", Waiting, None);
+        lock(&f.world.quiet).insert(chat, Duration::from_secs(660));
+        f.tick();
+        f.is("K-1", "solution", NeedsYou, Some(Why::Question));
+        assert_eq!(f.news(), [told("K-1", News::NeedsYou, "solution")]);
     }
 
     #[test]

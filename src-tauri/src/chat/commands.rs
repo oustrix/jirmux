@@ -793,6 +793,7 @@ pub(crate) mod tests {
             error: None,
             stopped: false,
             tokens: 7,
+            background: false,
         });
         until(&st, "a question", |run| {
             run.steps["solution"].why == Some(Why::Question)

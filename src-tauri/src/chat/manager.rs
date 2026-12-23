@@ -223,6 +223,10 @@ pub struct TurnEnd {
     /// The user stopped it, or jirmux quits.
     pub stopped: bool,
     pub tokens: u64,
+    /// Commands or agents of the chat go on: Claude starts a turn of its own
+    /// when they are over. A `turn_started` or another `turn_ended` follows, the
+    /// latter when they are stopped or the process dies.
+    pub background: bool,
 }
 
 /// The rest of the app, as the chats see it.
@@ -315,6 +319,8 @@ struct Chat {
     told_start: bool,
     /// How that turn ended, until the host is told.
     ended: Option<TurnEnd>,
+    /// The host was told of an end with `background`, and of nothing since.
+    awaited: bool,
     /// Known once a message is sent from here.
     issue: Option<Issue>,
     feed: Feed,
@@ -393,6 +399,7 @@ impl Chat {
             agent: None,
             told_start: false,
             ended: None,
+            awaited: false,
             issue: None,
             feed: Feed::new(task_dir),
             read: None,
@@ -729,6 +736,7 @@ impl Chat {
                 // `Idle`: cut off by a stop or a quit.
                 stopped: self.stopping || phase == Phase::Idle,
                 tokens: before + tokens,
+                background: self.background,
             });
         } else if let Some(held) = &mut self.ended {
             held.stopped |= self.stopping;
@@ -881,6 +889,7 @@ impl Manager {
         if c.phase == Phase::Turn {
             if !c.told_start {
                 c.told_start = true;
+                c.awaited = false;
                 self.host.turn_started(&c.id);
             }
             return;
@@ -893,7 +902,25 @@ impl Manager {
         {
             // Stopped before the waiting message could start.
             end.stopped |= c.stopping;
+            // Its process may have died since.
+            end.background &= c.background;
+            c.awaited = end.background && !end.stopped;
             self.host.turn_ended(end);
+        }
+    }
+
+    /// No turn will follow the background work the host was told of: it was
+    /// stopped, or its process died (`error`).
+    fn tell_no_turn(&self, c: &mut Chat, error: Option<ChatError>) {
+        if std::mem::take(&mut c.awaited) {
+            self.host.turn_ended(TurnEnd {
+                chat: c.id.clone(),
+                text: String::new(),
+                stopped: error.is_none(),
+                error,
+                tokens: 0,
+                background: false,
+            });
         }
     }
 
@@ -1184,11 +1211,16 @@ impl Manager {
     }
 
     /// For how long nothing has come from a turn that waits for nobody: no
-    /// open request, no commands or agents in the background.
+    /// open request, no commands or agents in the background. Between turns, for
+    /// how long nothing has come of the background work the host was told of.
     pub fn quiet_for(&self, id: &str) -> Option<Duration> {
         let chat = lock(&self.chats).get(id).cloned()?;
         let c = lock(&chat);
-        let silent = c.phase == Phase::Turn && c.pending.is_empty() && !c.background;
+        let works = match c.phase {
+            Phase::Turn => !c.background,
+            _ => c.awaited,
+        };
+        let silent = works && c.pending.is_empty();
         silent.then(|| c.active.elapsed())
     }
 
@@ -1457,7 +1489,7 @@ impl Manager {
         let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
         let before = c.meta();
         let mut items = Vec::new();
-        if c.phase == Phase::Turn {
+        if c.phase == Phase::Turn || c.awaited {
             // For `quiet_for`: also what changes nothing on screen.
             c.active = Instant::now();
         }
@@ -1515,7 +1547,13 @@ impl Manager {
             }
             "result" => {
                 let picked = c.model.is_pending();
+                let stopped = c.stopping;
                 items.extend(self.on_result(c, v));
+                if stopped && c.agent.is_some() && c.background {
+                    // The interrupt has ended the turn alone.
+                    items.extend(self.end_process(c));
+                    c.end_turn(Phase::Idle);
+                }
                 if picked {
                     // The turn's answers are older than the choice.
                     let len = self.transcript_len(c);
@@ -1645,9 +1683,9 @@ impl Manager {
         // The next turn was to bring the news; now it will not come.
         let untold = c.how_ended().filter(|_| c.goes_on() && c.agent.is_none());
         let items = self.end_process(c);
+        let died = ChatError::new("died", stderr.unwrap_or_else(|| "claude exited".into()));
         if c.phase == Phase::Turn && !c.stopping {
-            let why = stderr.unwrap_or_else(|| "claude exited".into());
-            c.error = Some(ChatError::new("died", why));
+            c.error = Some(died.clone());
             c.end_turn(Phase::Failed);
         } else if c.phase != Phase::Failed {
             c.end_turn(Phase::Idle);
@@ -1659,6 +1697,7 @@ impl Manager {
         // From here on others may record modes and models.
         self.settle(c);
         self.push(c, items);
+        self.tell_no_turn(c, Some(died));
     }
 
     pub fn answer(&self, id: &str, item_id: &str, answer: Answer) -> Result<(), ChatError> {
@@ -1792,10 +1831,23 @@ impl Manager {
         Ok(())
     }
 
-    /// Interrupts the turn; a process that does not react is killed.
+    /// Interrupts the turn; a process that does not react is killed. What an
+    /// agent of the pipeline runs in the background is stopped too: an interrupt
+    /// does not reach it, so its process ends.
     pub fn stop(&self, id: &str) -> Result<(), ChatError> {
         let chat = self.get(id)?;
         let mut c = lock(&chat);
+        if c.agent.is_some() && c.phase != Phase::Turn && (c.background || c.awaited) {
+            c.stopping = true;
+            let closed = self.end_process(&mut c);
+            if c.phase == Phase::Finished {
+                c.end_turn(Phase::Idle);
+            }
+            self.push(&mut c, closed);
+            c.stopping = false;
+            self.tell_no_turn(&mut c, None);
+            return Ok(());
+        }
         // Between two turns that a waiting message joins it is that message
         // that has to be taken back.
         if !c.at_work() && c.ended.is_none() {
@@ -4163,6 +4215,7 @@ echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'; echo x
                 }
                 Some(e) => match &e.error {
                     Some(error) => error.code.clone(),
+                    None if e.background => format!("on {}", e.text),
                     None => format!("ok {} {}", e.text, e.tokens),
                 },
             };
@@ -4678,5 +4731,112 @@ echo '{"type":"nothing_to_show"}'; ask r1 Bash t1 '{"command":"x"}'; read -r l; 
         f.send(&id, "one").unwrap();
         f.until(ChatState::Finished);
         assert!(f.m.has_transcript(&id));
+    }
+
+    /// `tasks` tells what runs in the background: a list of JSON objects.
+    const TASKS: &str = r#"tasks() { echo '{"type":"system","subtype":"background_tasks_changed","tasks":['$1']}'; }
+wake() { echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"w1"}}}'; }
+"#;
+
+    /// Its first turn has ended, and a command of its own group goes on, whose
+    /// pid is in the file `pid`.
+    fn in_background(after: &str, timeout: Duration) -> (Fx, String) {
+        let f = fx_with(
+            &format!(
+                r#"{TASKS}read -r l; rec "$l"; started "$l"; set -m; sleep 60 & echo $! > "$OUT/pid"; set +m
+tasks '{{"task_id":"b"}}'; ok
+{after}"#
+            ),
+            timeout,
+        );
+        let id = f.agent(Access::Edit);
+        f.send(&id, "go").unwrap();
+        assert_eq!(f.until_turns(2)[..2], ["start", "on "]);
+        (f, id)
+    }
+
+    #[test]
+    fn an_agents_turn_ends_with_its_background_work_told() {
+        let (f, id) = in_background(
+            r#"until [ -f "$OUT/go" ]; do sleep 0.02; done; tasks ''; wake; ok; read -r l"#,
+            STOP_TIMEOUT,
+        );
+        f.stop_idle(&id);
+        assert!(f.m.is_running(&id));
+        std::fs::write(f.host.dir.join("go"), "").unwrap();
+        assert_eq!(f.until_turns(4), ["start", "on ", "start", "ok  0"]);
+        assert!(told(&f).is_empty());
+        f.m.shutdown(Duration::ZERO);
+        assert_eq!(f.turns().len(), 4);
+    }
+
+    #[test]
+    fn quiet_for_counts_the_wait_for_background_work() {
+        let (f, id) = in_background(
+            r#"until [ -f "$OUT/go" ]; do sleep 0.02; done
+echo '{"type":"assistant","parent_tool_use_id":"t1","message":{"id":"s1","content":[]}}'
+until [ -f "$OUT/end" ]; do sleep 0.02; done; tasks ''; read -r l"#,
+            STOP_TIMEOUT,
+        );
+        let quiet = || f.m.quiet_for(&id).unwrap();
+        f.eventually("silent", || quiet() > Duration::from_millis(300));
+        std::fs::write(f.host.dir.join("go"), "").unwrap();
+        // The subagent says something.
+        f.eventually("heard", || quiet() < Duration::from_millis(200));
+        // It is over, and no turn begins.
+        std::fs::write(f.host.dir.join("end"), "").unwrap();
+        let chat = f.m.get(&id).unwrap();
+        f.eventually("over", || !lock(&chat).background);
+        f.eventually("silent", || quiet() > Duration::from_millis(300));
+        assert_eq!(f.turns().len(), 2);
+    }
+
+    #[test]
+    fn a_stop_reaches_an_agents_background_work() {
+        let pid = |f: &Fx| f.file("pid").trim().parse::<i32>().unwrap();
+        // Between turns.
+        let (f, id) = in_background("read -r l", STOP_TIMEOUT);
+        f.m.stop(&id).unwrap();
+        assert_eq!(f.turns(), ["start", "on ", "stopped"]);
+        assert!(gone(pid(&f)));
+        assert_eq!(f.snap(&id).meta.state, ChatState::NotRunning);
+        f.m.stop(&id).unwrap();
+        assert_eq!(f.turns().len(), 3);
+
+        // In the turn that Claude has started; it reacts, or it does not.
+        for (after, timeout) in [
+            ("wake; read -r l; stopped; read -r l", 5000),
+            ("wake; sleep 30", 100),
+        ] {
+            let (f, id) = in_background(after, Duration::from_millis(timeout));
+            f.until_turns(3);
+            f.m.stop(&id).unwrap();
+            assert_eq!(f.until_turns(4), ["start", "on ", "start", "stopped"]);
+            assert!(gone(pid(&f)), "{after}");
+            f.eventually("over", || !f.m.is_running(&id));
+        }
+    }
+
+    #[test]
+    fn a_stop_leaves_the_background_work_of_the_users_chat() {
+        let f = fx(&format!(
+            r#"{TASKS}read -r l; rec "$l"; started "$l"; tasks '{{"task_id":"b"}}'; ok
+printf '%s\n' "$(command cat)" > "$OUT/in""#
+        ));
+        let id = f.chat();
+        f.send(&id, "go").unwrap();
+        f.until(ChatState::Finished);
+        f.m.stop(&id).unwrap();
+        assert!(f.m.is_running(&id));
+        assert_eq!(f.snap(&id).meta.state, ChatState::Finished);
+    }
+
+    #[test]
+    fn a_process_that_dies_ends_the_background_work_once() {
+        let (f, id) = in_background("exit 3", STOP_TIMEOUT);
+        assert_eq!(f.until_turns(3), ["start", "on ", "died"]);
+        f.m.stop(&id).unwrap();
+        f.m.shutdown(Duration::ZERO);
+        assert_eq!(f.turns().len(), 3);
     }
 }

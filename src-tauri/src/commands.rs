@@ -1938,6 +1938,7 @@ mod tests {
             status_order: vec!["review".into()],
             agent_env: BTreeMap::from([("A".into(), "1".into())]),
             analysis: Default::default(),
+            pipeline: Default::default(),
             days_off: vec![],
         }
     }

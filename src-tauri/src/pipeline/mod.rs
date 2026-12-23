@@ -2,3 +2,4 @@
 //! branch.
 
 pub mod agents;
+pub mod scheme;

@@ -1,0 +1,765 @@
+//! The scheme: which steps a pipeline has and what follows what, from
+//! `pipeline.toml` or built in, and whether it can be run.
+
+use std::collections::{BTreeSet, HashSet};
+use std::io::ErrorKind;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use super::agents::{Access, Agent};
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct Scheme {
+    pub steps: Vec<PipeStep>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct PipeStep {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub after: Vec<String>,
+    /// Where it stands in the diagram.
+    #[serde(default)]
+    pub pos: [i32; 2],
+    #[serde(flatten)]
+    pub kind: PipeKind,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export)]
+pub enum PipeKind {
+    Analysis,
+    Agent {
+        agent: String,
+        /// What the agent has to do in this step.
+        task: String,
+        /// Only to lower the agent's.
+        access: Option<Access>,
+        result: ResultKind,
+    },
+    Approval,
+    Ready,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ResultKind {
+    Solution,
+    Code,
+    Text,
+}
+
+/// Why a scheme cannot be run, and at which step.
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct SchemeError {
+    pub step: Option<String>,
+    pub message: String,
+}
+
+/// One step of the file. An unknown key is told rather than skipped: a
+/// misspelt one would silently change what the step does.
+fn parse_step(number: usize, value: toml::Value) -> Result<PipeStep, String> {
+    let toml::Value::Table(table) = value else {
+        return Err(format!("step {number} is not a table"));
+    };
+    let text = |key: &str| table.get(key).and_then(|v| v.as_str());
+    let step = text("id").map_or_else(|| format!("step {number}"), |id| format!("step `{id}`"));
+    let kind = text("kind").ok_or_else(|| format!("{step}: it has no `kind`"))?;
+    let of_kind: &[&str] = match kind {
+        "agent" => &["agent", "task", "access", "result"],
+        "analysis" | "approval" | "ready" => &[],
+        "revmux" | "command" | "loop" => {
+            return Err(format!("{step}: kind `{kind}` is not supported yet"));
+        }
+        _ => return Err(format!("{step}: unknown kind `{kind}`")),
+    };
+    for key in table.keys().map(String::as_str) {
+        if key == "receives" {
+            return Err(format!("{step}: `receives` is not supported yet"));
+        }
+        if !["id", "name", "kind", "after", "pos"].contains(&key) && !of_kind.contains(&key) {
+            return Err(format!("{step}: unknown key `{key}`"));
+        }
+    }
+    // Levels and results to come, told better than as unknown words.
+    for (key, value) in [
+        ("access", "commands"),
+        ("result", "test_plan"),
+        ("result", "test_check"),
+    ] {
+        if text(key) == Some(value) {
+            return Err(format!("{step}: {key} `{value}` is not supported yet"));
+        }
+    }
+    toml::Value::Table(table)
+        .try_into()
+        .map_err(|e: toml::de::Error| format!("{step}: {}", e.message()))
+}
+
+impl Scheme {
+    /// What runs until the user writes a file of their own.
+    pub fn default_scheme() -> Scheme {
+        let step = |x, id: &str, name: &str, after: &[&str], kind| PipeStep {
+            id: id.into(),
+            name: name.into(),
+            after: after.iter().map(|a| a.to_string()).collect(),
+            pos: [x, 0],
+            kind,
+        };
+        let agent = |agent: &str, task: &str, result| PipeKind::Agent {
+            agent: agent.into(),
+            task: task.into(),
+            access: None,
+            result,
+        };
+        Scheme {
+            steps: vec![
+                step(0, "analysis", "Analysis", &[], PipeKind::Analysis),
+                step(
+                    128,
+                    "solution",
+                    "Solution",
+                    &["analysis"],
+                    agent("architect", "Propose a solution.", ResultKind::Solution),
+                ),
+                step(
+                    256,
+                    "approval",
+                    "Approval",
+                    &["solution"],
+                    PipeKind::Approval,
+                ),
+                step(
+                    384,
+                    "code",
+                    "Code",
+                    &["approval"],
+                    agent(
+                        "implementer",
+                        "Implement the approved solution.",
+                        ResultKind::Code,
+                    ),
+                ),
+                step(512, "ready", "Ready", &["code"], PipeKind::Ready),
+            ],
+        }
+    }
+
+    /// Reads a file's text; whether the scheme can be run is for `check`.
+    pub fn parse(text: &str) -> Result<Scheme, String> {
+        let mut table: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+        let steps = match table.remove("steps") {
+            Some(toml::Value::Array(steps)) => steps,
+            Some(_) => return Err("`steps` must be `[[steps]]` tables".into()),
+            None => Vec::new(),
+        };
+        if let Some(key) = table.keys().next() {
+            return Err(format!("unknown key `{key}`"));
+        }
+        let steps = steps
+            .into_iter()
+            .enumerate()
+            .map(|(i, step)| parse_step(i + 1, step))
+            .collect::<Result<_, _>>()?;
+        Ok(Scheme { steps })
+    }
+
+    /// The scheme of `path`; the default when there is no file.
+    pub fn load(path: &Path) -> Result<Scheme, String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Scheme::parse(&text),
+            Err(e) if e.kind() == ErrorKind::NotFound && path.symlink_metadata().is_err() => {
+                return Ok(Scheme::default_scheme());
+            }
+            Err(e) => Err(e.to_string()),
+        }
+        .map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Whether the scheme can be run with these agents; the first fault found.
+    pub fn check(&self, agents: &[Agent]) -> Result<(), SchemeError> {
+        let at = |step: &PipeStep, message: String| SchemeError {
+            step: Some(step.id.clone()),
+            message,
+        };
+
+        let mut ids = HashSet::new();
+        for step in &self.steps {
+            if !ids.insert(step.id.as_str()) {
+                return Err(at(step, format!("the id `{}` is used twice", step.id)));
+            }
+        }
+        for (kind, name) in [(PipeKind::Analysis, "Analysis"), (PipeKind::Ready, "Ready")] {
+            let mut found = self.steps.iter().filter(|s| s.kind == kind);
+            if found.next().is_none() {
+                return Err(SchemeError {
+                    step: None,
+                    message: format!("the scheme has no {name} step"),
+                });
+            }
+            if let Some(second) = found.next() {
+                return Err(at(second, format!("there can be only one {name} step")));
+            }
+        }
+        for step in &self.steps {
+            if let Some(id) = step.after.iter().find(|id| !ids.contains(id.as_str())) {
+                return Err(at(
+                    step,
+                    format!("`after` names `{id}`, there is no such step"),
+                ));
+            }
+        }
+        for step in &self.steps {
+            if self.ancestors(&step.id).contains(&step.id) {
+                return Err(at(step, "its `after` lead back to it in a cycle".into()));
+            }
+        }
+
+        // With no cycle, a step leads back to Analysis unless its way ends at
+        // another root, and on to Ready unless it ends at another step that
+        // nothing follows.
+        for step in &self.steps {
+            match step.kind {
+                PipeKind::Analysis if !step.after.is_empty() => {
+                    return Err(at(step, "nothing may come before Analysis".into()));
+                }
+                PipeKind::Analysis => {}
+                _ if step.after.is_empty() => {
+                    return Err(at(step, "nothing leads to it from Analysis".into()));
+                }
+                _ => {}
+            }
+            let ready = |id: &String| self.step(id).is_some_and(|s| s.kind == PipeKind::Ready);
+            if step.after.iter().any(ready) {
+                return Err(at(step, "nothing may come after Ready".into()));
+            }
+        }
+        let followed: HashSet<&str> = self
+            .steps
+            .iter()
+            .flat_map(|s| s.after.iter().map(String::as_str))
+            .collect();
+        for step in &self.steps {
+            if step.kind != PipeKind::Ready && !followed.contains(step.id.as_str()) {
+                return Err(at(step, "it does not lead to Ready".into()));
+            }
+        }
+
+        for step in &self.steps {
+            let PipeKind::Agent {
+                agent,
+                access,
+                result,
+                ..
+            } = &step.kind
+            else {
+                continue;
+            };
+            let Some(found) = agents.iter().find(|a| &a.id == agent) else {
+                return Err(at(step, format!("there is no agent `{agent}`")));
+            };
+            if access.is_some_and(|access| access > found.access) {
+                return Err(at(
+                    step,
+                    format!("its access is more than its agent `{agent}` has"),
+                ));
+            }
+            if *result == ResultKind::Code && access.unwrap_or(found.access) != Access::Edit {
+                return Err(at(step, "writing code needs `edit` access".into()));
+            }
+        }
+
+        // A run keeps a single approved solution.
+        let solution = |s: &PipeStep| {
+            matches!(
+                s.kind,
+                PipeKind::Agent {
+                    result: ResultKind::Solution,
+                    ..
+                }
+            )
+        };
+        let approval = |s: &PipeStep| s.kind == PipeKind::Approval;
+        if let Some(second) = self.steps.iter().filter(|s| solution(s)).nth(1) {
+            return Err(at(second, "only one solution step is supported yet".into()));
+        }
+        if let Some(second) = self.steps.iter().filter(|s| approval(s)).nth(1) {
+            return Err(at(second, "only one approval step is supported yet".into()));
+        }
+        for step in self.steps.iter().filter(|s| approval(s)) {
+            if !step
+                .after
+                .iter()
+                .any(|id| self.step(id).is_some_and(solution))
+            {
+                return Err(at(
+                    step,
+                    "an approval must come right after a solution step".into(),
+                ));
+            }
+        }
+
+        let edits: Vec<(&PipeStep, BTreeSet<String>)> = self
+            .steps
+            .iter()
+            .filter(|s| self.access_of(&s.id, agents) == Some(Access::Edit))
+            .map(|s| (s, self.ancestors(&s.id)))
+            .collect();
+        for (step, _) in &edits {
+            if !self.past_approval(&step.id) {
+                return Err(at(
+                    step,
+                    "it may change files, so an approval must come before it".into(),
+                ));
+            }
+        }
+        for (i, (second, before_second)) in edits.iter().enumerate() {
+            for (first, before_first) in &edits[..i] {
+                if !before_second.contains(&first.id) && !before_first.contains(&second.id) {
+                    return Err(at(
+                        second,
+                        format!(
+                            "it and `{}` could change files at the same time: put one after the other",
+                            first.id
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn step(&self, id: &str) -> Option<&PipeStep> {
+        self.steps.iter().find(|s| s.id == id)
+    }
+
+    /// Every step that must be done before this one. A hand-edited scheme may
+    /// have a cycle: each step is visited once, and one on a cycle is among
+    /// its own ancestors.
+    pub fn ancestors(&self, id: &str) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        let mut left: Vec<&PipeStep> = self.step(id).into_iter().collect();
+        while let Some(step) = left.pop() {
+            for before in step.after.iter().filter_map(|id| self.step(id)) {
+                if found.insert(before.id.clone()) {
+                    left.push(before);
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether an approval is among the ancestors.
+    pub fn past_approval(&self, id: &str) -> bool {
+        self.ancestors(id)
+            .iter()
+            .any(|id| self.step(id).is_some_and(|s| s.kind == PipeKind::Approval))
+    }
+
+    /// What an agent step may do; `None` for other steps and unknown agents.
+    pub fn access_of(&self, id: &str, agents: &[Agent]) -> Option<Access> {
+        let PipeKind::Agent { agent, access, .. } = &self.step(id)?.kind else {
+            return None;
+        };
+        let most = agents.iter().find(|a| &a.id == agent)?.access;
+        Some(access.map_or(most, |access| access.min(most)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::agents::AgentStore;
+
+    fn agents() -> Vec<Agent> {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = AgentStore::new(tmp.path().to_path_buf());
+        store.list().into_iter().map(|e| e.agent).collect()
+    }
+
+    fn step<'a>(s: &'a mut Scheme, id: &str) -> &'a mut PipeStep {
+        s.steps.iter_mut().find(|step| step.id == id).unwrap()
+    }
+
+    fn after(s: &mut Scheme, id: &str, ids: &[&str]) {
+        step(s, id).after = ids.iter().map(|i| i.to_string()).collect();
+    }
+
+    fn agent_step(id: &str, after: &[&str], agent: &str, result: ResultKind) -> PipeStep {
+        PipeStep {
+            id: id.into(),
+            name: id.into(),
+            after: after.iter().map(|i| i.to_string()).collect(),
+            pos: [0, 128],
+            kind: PipeKind::Agent {
+                agent: agent.into(),
+                task: "Do.".into(),
+                access: None,
+                result,
+            },
+        }
+    }
+
+    /// The default with a second step beside `code`, leading to `ready`.
+    fn with_beside(extra: PipeStep) -> Scheme {
+        let mut s = Scheme::default_scheme();
+        let id = extra.id.clone();
+        step(&mut s, "ready").after.push(id);
+        s.steps.push(extra);
+        s
+    }
+
+    fn set_agent(s: &mut Scheme, id: &str, to: &str) {
+        let PipeKind::Agent { agent, .. } = &mut step(s, id).kind else {
+            panic!("not an agent step");
+        };
+        *agent = to.into();
+    }
+
+    fn set_result(s: &mut Scheme, id: &str, to: ResultKind) {
+        let PipeKind::Agent { result, .. } = &mut step(s, id).kind else {
+            panic!("not an agent step");
+        };
+        *result = to;
+    }
+
+    fn set_access(s: &mut Scheme, id: &str, to: Access) {
+        let PipeKind::Agent { access, .. } = &mut step(s, id).kind else {
+            panic!("not an agent step");
+        };
+        *access = Some(to);
+    }
+
+    #[test]
+    fn default_is_valid_and_round_trips_through_toml() {
+        let mut scheme = Scheme::default_scheme();
+        assert_eq!(scheme.check(&agents()), Ok(()));
+        let ids: Vec<_> = scheme.steps.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["analysis", "solution", "approval", "code", "ready"]);
+        let pos: Vec<_> = scheme.steps.iter().map(|s| s.pos).collect();
+        assert_eq!(pos, [[0, 0], [128, 0], [256, 0], [384, 0], [512, 0]]);
+        set_access(&mut scheme, "code", Access::Read);
+        let text = toml::to_string(&scheme).unwrap();
+        // A step is one flat table.
+        assert!(text.contains("kind = \"agent\""), "{text}");
+        assert!(!text.contains("[steps."), "{text}");
+        assert_eq!(Scheme::parse(&text), Ok(scheme.clone()));
+        // And inside a task's `run.json`.
+        for scheme in [scheme, Scheme::default_scheme()] {
+            let json = serde_json::to_string(&scheme).unwrap();
+            assert_eq!(serde_json::from_str::<Scheme>(&json).unwrap(), scheme);
+        }
+    }
+
+    #[test]
+    fn a_hand_written_step_may_leave_out_after_and_pos() {
+        let scheme =
+            Scheme::parse("[[steps]]\nid = \"analysis\"\nname = \"A\"\nkind = \"analysis\"\n")
+                .unwrap();
+        assert_eq!(scheme.steps[0].after, Vec::<String>::new());
+        assert_eq!(scheme.steps[0].pos, [0, 0]);
+        // Editors of other systems write these.
+        let windows =
+            "\u{feff}[[steps]]\r\nid = \"analysis\"\r\nname = \"A\"\r\nkind = \"analysis\"\r\n";
+        assert_eq!(Scheme::parse(windows), Ok(scheme));
+    }
+
+    #[test]
+    fn unknown_keys_and_kinds_are_told() {
+        let with = |lines: &str| {
+            let text = format!("[[steps]]\nid = \"code\"\nname = \"Code\"\n{lines}\n");
+            Scheme::parse(&text).unwrap_err()
+        };
+        let agent = "kind = \"agent\"\nagent = \"implementer\"\ntask = \"Do.\"\n";
+        let error = with(&format!("{agent}result = \"code\"\nagnet = \"x\""));
+        assert!(
+            error.contains("agnet") && error.contains("`code`"),
+            "{error}"
+        );
+        // A key of another kind is as unknown.
+        let error = with("kind = \"ready\"\ntask = \"Do.\"");
+        assert!(error.contains("`task`"), "{error}");
+        for lines in [
+            "kind = \"revmux\"".to_string(),
+            "kind = \"command\"\ncommand = \"make\"".to_string(),
+            "kind = \"loop\"".to_string(),
+            format!("{agent}result = \"code\"\nreceives = [\"a\"]"),
+            format!("{agent}result = \"test_plan\""),
+            format!("{agent}result = \"test_check\""),
+            format!("{agent}result = \"code\"\naccess = \"commands\""),
+        ] {
+            let error = with(&lines);
+            assert!(
+                error.contains("not supported yet") && error.contains("`code`"),
+                "{error}"
+            );
+        }
+        let error = with("kind = \"magic\"");
+        assert!(
+            error.contains("magic") && error.contains("`code`"),
+            "{error}"
+        );
+        let error = with(agent);
+        assert!(
+            error.contains("result") && error.contains("`code`"),
+            "{error}"
+        );
+        assert!(with("").contains("kind"));
+        let error = Scheme::parse("[[steps]]\nkind = \"ready\"\n").unwrap_err();
+        assert!(error.contains("step 1"), "{error}");
+        assert!(Scheme::parse("stpes = []").unwrap_err().contains("stpes"));
+        assert!(Scheme::parse("steps = 1").is_err());
+        assert!(Scheme::parse("steps = [1]").is_err());
+        assert!(Scheme::parse("not toml").is_err());
+    }
+
+    #[test]
+    fn no_file_is_the_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("pipeline.toml");
+        assert_eq!(Scheme::load(&path), Ok(Scheme::default_scheme()));
+        std::fs::write(&path, "nonsense").unwrap();
+        assert!(Scheme::load(&path).unwrap_err().contains("pipeline.toml"));
+        std::fs::remove_file(&path).unwrap();
+        // A link that leads nowhere is the user's file, not the lack of one.
+        std::os::unix::fs::symlink("/nowhere", &path).unwrap();
+        assert!(Scheme::load(&path).is_err());
+    }
+
+    #[test]
+    fn check_names_the_step() {
+        type Change = fn(&mut Scheme);
+        let table: [(&str, Change, &[&str], &str); 19] = [
+            (
+                "two steps `code`",
+                |s| s.steps.push(s.step("code").unwrap().clone()),
+                &["code"],
+                "used twice",
+            ),
+            (
+                "after an unknown step",
+                |s| after(s, "code", &["nope"]),
+                &["code"],
+                "nope",
+            ),
+            (
+                "unknown agent",
+                |s| set_agent(s, "code", "ghost"),
+                &["code"],
+                "ghost",
+            ),
+            (
+                "a cycle",
+                |s| after(s, "solution", &["analysis", "code"]),
+                &["solution", "code"],
+                "cycle",
+            ),
+            (
+                "a step nothing leads to",
+                |s| *s = with_beside(agent_step("lonely", &[], "architect", ResultKind::Text)),
+                &["lonely"],
+                "Analysis",
+            ),
+            (
+                "a step that does not lead to ready",
+                |s| {
+                    s.steps
+                        .push(agent_step("end", &["code"], "architect", ResultKind::Text))
+                },
+                &["end"],
+                "Ready",
+            ),
+            (
+                "no approval",
+                |s| {
+                    s.steps.retain(|step| step.id != "approval");
+                    after(s, "code", &["solution"]);
+                },
+                &["code"],
+                "approval",
+            ),
+            (
+                "approval after a text step",
+                |s| set_result(s, "solution", ResultKind::Text),
+                &["approval"],
+                "solution",
+            ),
+            (
+                "two edit steps at once",
+                |s| {
+                    *s = with_beside(agent_step(
+                        "more",
+                        &["approval"],
+                        "implementer",
+                        ResultKind::Code,
+                    ))
+                },
+                &["more"],
+                "at the same time",
+            ),
+            (
+                "more access than the agent",
+                |s| set_access(s, "solution", Access::Edit),
+                &["solution"],
+                "more than its agent",
+            ),
+            (
+                "code with a read agent",
+                |s| set_agent(s, "code", "architect"),
+                &["code"],
+                "edit",
+            ),
+            (
+                "no ready",
+                |s| s.steps.retain(|step| step.id != "ready"),
+                &[],
+                "Ready",
+            ),
+            (
+                "no analysis",
+                |s| {
+                    s.steps.retain(|step| step.id != "analysis");
+                    after(s, "solution", &[]);
+                },
+                &[],
+                "Analysis",
+            ),
+            (
+                "two ready steps",
+                |s| {
+                    let mut second = s.step("ready").unwrap().clone();
+                    second.id = "done".into();
+                    s.steps.push(second);
+                },
+                &["done"],
+                "only one",
+            ),
+            (
+                "something before analysis",
+                |s| after(s, "analysis", &["ready"]),
+                &["analysis", "solution"],
+                "cycle",
+            ),
+            (
+                "a root before analysis",
+                |s| {
+                    s.steps
+                        .push(agent_step("first", &[], "architect", ResultKind::Text));
+                    after(s, "analysis", &["first"]);
+                },
+                &["analysis"],
+                "before Analysis",
+            ),
+            (
+                "something after ready",
+                |s| {
+                    s.steps.push(agent_step(
+                        "late",
+                        &["ready"],
+                        "architect",
+                        ResultKind::Text,
+                    ))
+                },
+                &["late"],
+                "after Ready",
+            ),
+            (
+                "a second solution",
+                |s| {
+                    *s = with_beside(agent_step(
+                        "other",
+                        &["analysis"],
+                        "architect",
+                        ResultKind::Solution,
+                    ))
+                },
+                &["other"],
+                "only one solution step is supported yet",
+            ),
+            (
+                "a second approval",
+                |s| {
+                    let mut second = s.step("approval").unwrap().clone();
+                    second.id = "again".into();
+                    step(s, "ready").after.push("again".into());
+                    s.steps.push(second);
+                },
+                &["again"],
+                "only one approval step is supported yet",
+            ),
+        ];
+        let agents = agents();
+        for (case, change, steps, message) in table {
+            let mut scheme = Scheme::default_scheme();
+            change(&mut scheme);
+            let error = scheme.check(&agents).expect_err(case);
+            match &error.step {
+                Some(id) => assert!(steps.contains(&id.as_str()), "{case}: {error:?}"),
+                None => assert!(steps.is_empty(), "{case}: {error:?}"),
+            }
+            assert!(error.message.contains(message), "{case}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn edit_steps_one_after_another_are_fine() {
+        let mut scheme = Scheme::default_scheme();
+        scheme.steps.push(agent_step(
+            "more",
+            &["code"],
+            "implementer",
+            ResultKind::Code,
+        ));
+        after(&mut scheme, "ready", &["more"]);
+        assert_eq!(scheme.check(&agents()), Ok(()));
+        // Lowered to `read`, a step may run beside one that writes.
+        let mut scheme = with_beside(agent_step(
+            "notes",
+            &["approval"],
+            "implementer",
+            ResultKind::Text,
+        ));
+        set_access(&mut scheme, "notes", Access::Read);
+        assert_eq!(scheme.check(&agents()), Ok(()));
+    }
+
+    #[test]
+    fn tells_what_is_before_a_step_and_what_it_may_do() {
+        let agents = agents();
+        let mut scheme = Scheme::default_scheme();
+        assert_eq!(scheme.step("code").unwrap().name, "Code");
+        assert_eq!(scheme.step("nope"), None);
+        let before: Vec<_> = scheme.ancestors("code").into_iter().collect();
+        assert_eq!(before, ["analysis", "approval", "solution"]);
+        assert!(scheme.ancestors("nope").is_empty());
+        assert!(scheme.past_approval("code") && scheme.past_approval("ready"));
+        assert!(!scheme.past_approval("approval") && !scheme.past_approval("solution"));
+        assert_eq!(scheme.access_of("solution", &agents), Some(Access::Read));
+        assert_eq!(scheme.access_of("code", &agents), Some(Access::Edit));
+        assert_eq!(scheme.access_of("approval", &agents), None);
+        assert_eq!(scheme.access_of("code", &[]), None);
+        set_access(&mut scheme, "code", Access::Read);
+        assert_eq!(scheme.access_of("code", &agents), Some(Access::Read));
+        // A step cannot raise it.
+        set_access(&mut scheme, "solution", Access::Edit);
+        assert_eq!(scheme.access_of("solution", &agents), Some(Access::Read));
+    }
+
+    #[test]
+    fn a_cycle_ends() {
+        let mut scheme = Scheme::default_scheme();
+        after(&mut scheme, "analysis", &["analysis", "ready"]);
+        assert_eq!(scheme.ancestors("code").len(), 5);
+        assert!(scheme.past_approval("analysis"));
+        assert_eq!(scheme.access_of("code", &agents()), Some(Access::Edit));
+        assert!(scheme.check(&agents()).is_err());
+    }
+}

@@ -33,6 +33,9 @@ pub struct Config {
     /// defaults for the keys it omits.
     #[serde(default)]
     pub analysis: AnalysisConfig,
+    /// The agent pipeline (`[pipeline]`), with defaults for omitted keys.
+    #[serde(default)]
+    pub pipeline: PipelineConfig,
     /// Holidays and vacations (`[[days_off]]`), on top of Saturdays and
     /// Sundays; dates are `YYYY-MM-DD`, `to` inclusive, sorted by `from`.
     #[serde(default, deserialize_with = "lenient_days_off")]
@@ -140,6 +143,34 @@ impl Default for AnalysisConfig {
     }
 }
 
+/// Switches and limits of the agent pipeline.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PipelineConfig {
+    /// A successful analysis starts the pipeline by itself.
+    #[serde(default = "d_true")]
+    pub auto: bool,
+    /// Tasks at once past the approval.
+    #[serde(default = "d_pipeline_limit")]
+    pub tasks: u32,
+    /// Architects at once, before it.
+    #[serde(default = "d_pipeline_limit")]
+    pub architects: u32,
+}
+
+fn d_pipeline_limit() -> u32 {
+    2
+}
+
+impl Default for PipelineConfig {
+    fn default() -> Self {
+        PipelineConfig {
+            auto: d_true(),
+            tasks: d_pipeline_limit(),
+            architects: d_pipeline_limit(),
+        }
+    }
+}
+
 /// In Progress before Review before Test, whatever the issues' rank.
 pub fn default_status_order() -> Vec<String> {
     [
@@ -222,6 +253,7 @@ impl Default for Config {
             agent_env: BTreeMap::new(),
             status_order: default_status_order(),
             analysis: AnalysisConfig::default(),
+            pipeline: PipelineConfig::default(),
             days_off: Vec::new(),
         }
     }
@@ -476,6 +508,16 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_defaults_fill_a_partial_table() {
+        let cfg = load_text("jira_url = \"x\"\n");
+        assert_eq!(cfg.pipeline, PipelineConfig::default());
+        let cfg = load_text("jira_url = \"x\"\n[pipeline]\ntasks = 5\n");
+        assert!(cfg.pipeline.auto);
+        assert_eq!(cfg.pipeline.tasks, 5);
+        assert_eq!(cfg.pipeline.architects, 2);
+    }
+
+    #[test]
     fn legacy_repo_roots_takes_first() {
         let cfg = load_text("jira_url = \"x\"\nrepo_roots = [\"/a\", \"/b\"]\n");
         assert_eq!(cfg.repo_root, Some(PathBuf::from("/a")));
@@ -589,6 +631,7 @@ to = "10000-01-01"
             status_order: vec!["progress".into(), "review".into()],
             agent_env: BTreeMap::new(),
             analysis: AnalysisConfig::default(),
+            pipeline: PipelineConfig::default(),
             days_off: vec![
                 DayOff {
                     from: "2026-12-24".into(),
@@ -738,6 +781,7 @@ to = "10000-01-01"
             status_order: vec![],
             agent_env: BTreeMap::new(),
             analysis: AnalysisConfig::default(),
+            pipeline: PipelineConfig::default(),
             days_off: vec![],
         };
         save_config(&path, &cfg).unwrap();

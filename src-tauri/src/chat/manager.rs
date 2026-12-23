@@ -244,7 +244,7 @@ pub trait Host: Send + Sync + 'static {
     fn turn_started(&self, chat: &str);
     fn turn_ended(&self, end: TurnEnd);
     fn saved_mode(&self, id: &str) -> Option<SavedMode>;
-    fn save_mode(&self, id: &str, mode: &SavedMode);
+    fn save_mode(&self, id: &str, mode: &SavedMode) -> Result<(), ChatError>;
     fn saved_model(&self, id: &str) -> Option<SavedModel>;
     fn save_model(&self, id: &str, model: &SavedModel);
     /// A turn told how much of the account's limits is used.
@@ -727,6 +727,8 @@ impl Chat {
                 stopped: self.stopping || phase == Phase::Idle,
                 tokens: before + tokens,
             });
+        } else if let Some(held) = &mut self.ended {
+            held.stopped |= self.stopping;
         }
         self.phase = phase;
         let how = self.how_ended();
@@ -804,9 +806,14 @@ impl Manager {
             .ok_or_else(|| ChatError::new("gone", "Chat not found"))?;
         let dir = self.host.task_dir(&known.key);
         let mut chat = Chat::new(id, &known.key, known.cwd, &dir);
-        let agent = self.host.agent(id)?;
         let saved_mode = self.host.saved_mode(id);
-        if agent.is_none() && saved_mode.as_ref().is_some_and(|s| s.agent) {
+        let marked = saved_mode.as_ref().and_then(|s| s.agent);
+        let agent = match self.host.agent(id) {
+            // Known to be the user's own, whatever happened to the records.
+            Err(_) if marked == Some(false) => None,
+            agent => agent?,
+        };
+        if agent.is_none() && marked == Some(true) {
             return Err(ChatError::new(
                 "error",
                 "This is an agent's chat, but the record of what the agent may do is lost: \
@@ -873,9 +880,11 @@ impl Manager {
         // After a success a waiting message goes on with the same work.
         let goes_on = c.goes_on();
         let over = |e: &mut TurnEnd| e.error.is_some() || e.stopped || !goes_on;
-        if let Some(end) = c.ended.take_if(over)
+        if let Some(mut end) = c.ended.take_if(over)
             && std::mem::take(&mut c.told_start)
         {
+            // Stopped before the waiting message could start.
+            end.stopped |= c.stopping;
             self.host.turn_ended(end);
         }
     }
@@ -940,9 +949,7 @@ impl Manager {
         self.save_mode(c);
     }
 
-    /// Keeps the mode on disk when it changed: Claude Code records a mode
-    /// only with the next message.
-    fn save_mode(&self, c: &mut Chat) {
+    fn mode_to_save(&self, c: &Chat) -> SavedMode {
         let mode = c.pending_mode.clone().unwrap_or_else(|| c.mode.clone());
         // A pending Plan is made from the mode now.
         let before_plan = if mode == PLAN && c.mode != PLAN {
@@ -950,14 +957,21 @@ impl Manager {
         } else {
             c.before_plan.clone()
         };
-        let saved = SavedMode {
+        SavedMode {
             mode,
             before_plan,
             since: c.mode_since,
-            agent: c.agent.is_some(),
-        };
+            agent: Some(c.agent.is_some()),
+        }
+    }
+
+    /// Keeps the mode on disk when it changed: Claude Code records a mode
+    /// only with the next message.
+    fn save_mode(&self, c: &mut Chat) {
+        let saved = self.mode_to_save(c);
         if c.saved.as_ref() != Some(&saved) {
-            self.host.save_mode(&c.id, &saved);
+            // Best effort: a mode not saved is the transcript's after a restart.
+            let _ = self.host.save_mode(&c.id, &saved);
             c.saved = Some(saved);
         }
     }
@@ -1144,15 +1158,17 @@ impl Manager {
             return Err(ChatError::new("error", "Unknown model or effort"));
         }
         let id = uuid::Uuid::new_v4().to_string();
-        self.host.save_agent(&id, &chat)?;
         let dir = self.host.task_dir(&chat.key);
         let mut c = Chat::new(&id, &chat.key, dir.clone(), &dir);
-        c.assign(chat);
+        c.assign(chat.clone());
+        let mark = self.mode_to_save(&c);
+        self.host.save_mode(&id, &mark)?;
+        c.saved = Some(mark);
+        self.host.save_agent(&id, &chat)?;
         c.model = ModelState::load(SavedModel {
             choice: model,
             ..Default::default()
         });
-        self.save_mode(&mut c);
         self.save_model(&mut c);
         lock(&self.chats).insert(id.clone(), Arc::new(Mutex::new(c)));
         Ok(id)
@@ -1767,7 +1783,9 @@ impl Manager {
     pub fn stop(&self, id: &str) -> Result<(), ChatError> {
         let chat = self.get(id)?;
         let mut c = lock(&chat);
-        if !c.at_work() {
+        // Between two turns that a waiting message joins it is that message
+        // that has to be taken back.
+        if !c.at_work() && c.ended.is_none() {
             return Ok(());
         }
         c.stopping = true;
@@ -1784,7 +1802,7 @@ impl Manager {
             std::thread::sleep(timeout);
             if let Some(chat) = weak.upgrade() {
                 let c = lock(&chat);
-                if c.at_work()
+                if (c.at_work() || c.ended.is_some())
                     && c.turns == turn
                     && let Some(p) = &c.process
                 {
@@ -1913,7 +1931,8 @@ impl Manager {
     pub fn shutdown(&self, grace: Duration) {
         for chat in self.all() {
             let mut c = lock(&chat);
-            c.stopping = true;
+            // An end that is held is of a turn that was not cut off.
+            c.stopping |= c.at_work();
             if c.at_work()
                 && let Some(p) = &c.process
             {
@@ -1967,6 +1986,8 @@ mod tests {
         unreadable: std::sync::atomic::AtomicBool,
         /// `None`: a turn started.
         turns: Mutex<Vec<(String, Option<TurnEnd>)>>,
+        /// `save_mode` fails.
+        no_modes: std::sync::atomic::AtomicBool,
         /// `hide` fails.
         stuck: std::sync::atomic::AtomicBool,
     }
@@ -2015,8 +2036,12 @@ mod tests {
         fn saved_mode(&self, id: &str) -> Option<SavedMode> {
             lock(&self.modes).get(id).cloned()
         }
-        fn save_mode(&self, id: &str, mode: &SavedMode) {
+        fn save_mode(&self, id: &str, mode: &SavedMode) -> Result<(), ChatError> {
+            if self.no_modes.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ChatError::new("error", "disk full"));
+            }
             lock(&self.modes).insert(id.into(), mode.clone());
+            Ok(())
         }
         fn saved_model(&self, id: &str) -> Option<SavedModel> {
             lock(&self.models).get(id).cloned()
@@ -2096,6 +2121,7 @@ ask() { printf '{"type":"control_request","request_id":"%s","request":{"subtype"
             agents: Mutex::default(),
             unreadable: Default::default(),
             turns: Mutex::default(),
+            no_modes: Default::default(),
             stuck: Default::default(),
         });
         let m = Arc::new(Manager::with_stop_timeout(host.clone(), stop_timeout));
@@ -4381,7 +4407,7 @@ say m1 hi; ok;; esac; done"#,
                 mode: "auto".into(),
                 before_plan: "auto".into(),
                 since: 0,
-                agent: false,
+                agent: Some(false),
             },
         );
         let again = restart(&f, &id);
@@ -4464,6 +4490,81 @@ read -r a; printf '%s\n' "$a" >> "$OUT/answers"; ok; read -r l"#);
             let e = again.send(&id, &issue("K-1"), "x").unwrap_err();
             assert!(e.message.contains("agent"), "{e:?}");
             assert_eq!(f.file("starts").lines().count(), 2);
+        }
+    }
+
+    #[test]
+    fn the_users_chats_open_when_the_records_of_agents_are_broken() {
+        let f = fx(LOOP_OK);
+        let id = f.chat();
+        f.send(&id, "go").unwrap();
+        f.until(ChatState::Finished);
+        f.m.shutdown(Duration::ZERO);
+        assert_eq!(f.host.saved_mode(&id).unwrap().agent, Some(false));
+        f.set_unreadable(true);
+        let again = restart(&f, &id);
+        // The fake writes down only what the user sent.
+        assert_eq!(again.snapshot(&id, 10).unwrap().items.len(), 1);
+        again.send(&id, &issue("K-1"), "more").unwrap();
+        f.lines_of("starts", 2);
+        again.shutdown(Duration::ZERO);
+
+        // Not known to be the user's: saved before there were agents, or never.
+        lock(&f.host.modes).get_mut(&id).unwrap().agent = None;
+        let e = restart(&f, &id).snapshot(&id, 10).unwrap_err();
+        assert_eq!(e.message, "unreadable");
+        lock(&f.host.modes).clear();
+        let e = restart(&f, &id).snapshot(&id, 10).unwrap_err();
+        assert_eq!(e.message, "unreadable");
+        // Once they can be read again it opens, and gets its mark.
+        f.set_unreadable(false);
+        restart(&f, &id).set_mode(&id, "plan").unwrap();
+        assert_eq!(f.host.saved_mode(&id).unwrap().agent, Some(false));
+    }
+
+    #[test]
+    fn an_agent_whose_mark_cannot_be_saved_gets_no_chat() {
+        let f = fx(LOOP_OK);
+        let fails = &f.host.no_modes;
+        fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        let made =
+            f.m.create_agent(agent_chat(Access::Edit), ModelChoice::default());
+        assert_eq!(made.unwrap_err().message, "disk full");
+        assert!(f.m.list("K-1", vec![]).is_empty());
+        assert_eq!(f.file("starts"), "");
+    }
+
+    #[test]
+    fn a_stop_between_turns_takes_the_waiting_message_back() {
+        for (after, timeout) in [
+            // Claude Code gives the message back.
+            ("read -r l; life $w cancelled; stopped; read -r l", 5000),
+            // It has just started it.
+            ("read -r l; life $w started; stopped; read -r l", 5000),
+            // It does not react, and is killed.
+            ("sleep 30", 100),
+        ] {
+            let body = format!(
+                r#"{}
+read -r l; rec "$l"; uuid_of "$l" uuid; life $u started; read -r l; uuid_of "$l" uuid; w=$u
+ok; {after}"#,
+                queue_lib()
+            );
+            let f = fx_with(&body, Duration::from_millis(timeout));
+            let id = f.agent(Access::Edit);
+            f.send(&id, "one").unwrap();
+            f.send(&id, "two").unwrap();
+            f.until(ChatState::Finished);
+            assert_eq!(f.turns(), ["start"]);
+            f.m.stop(&id).unwrap();
+            assert_eq!(f.until_turns(2), ["start", "stopped"], "{after}");
+            if !after.contains("started") {
+                assert_eq!(f.queue(&id), [held("two")], "{after}");
+            }
+            f.eventually("rest", || f.snap(&id).meta.state != ChatState::Working);
+            assert_eq!(f.snap(&id).meta.error, None, "{after}");
+            f.m.shutdown(Duration::ZERO);
+            assert_eq!(f.turns().len(), 2, "{after}");
         }
     }
 

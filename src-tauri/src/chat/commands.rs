@@ -194,9 +194,11 @@ impl Host for AppHost {
         self.modes.get(id)
     }
 
-    fn save_mode(&self, id: &str, mode: &SavedMode) {
-        // Best effort: a mode not saved is the transcript's after a restart.
-        let _ = self.modes.put(id, mode);
+    fn save_mode(&self, id: &str, mode: &SavedMode) -> Result<(), ChatError> {
+        self.modes.put(id, mode).map_err(|e| {
+            let what = "Could not save the chat's mode";
+            ChatError::new("error", format!("{what}: ~/.jirmux/chat-modes.json: {e}"))
+        })
     }
 
     fn saved_model(&self, id: &str) -> Option<SavedModel> {

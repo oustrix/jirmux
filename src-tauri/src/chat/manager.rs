@@ -2194,6 +2194,7 @@ read -r l; uuid_of "$l" uuid; life $u queued; read -r l; life $u cancelled; stop
         f.m.stop(&id).unwrap();
         f.until(ChatState::Finished);
         f.stop_idle(&id);
+        assert!(!f.m.is_running(&id));
         assert_eq!(f.queue(&id), [held("two")]);
         assert_eq!(f.sent(&id), ["one"]);
     }
@@ -2379,13 +2380,14 @@ read -r l; uuid_of "$l" uuid; life $u started; ok; read -r l"#,
 
     #[test]
     fn a_message_read_while_the_process_ends_does_not_wait() {
-        let f = fx(&format!(
+        let body = format!(
             r#"{}
 read -r l; rec "$l"; read -r l; uuid_of "$l" uuid; read -r l
 trap 'rec "{{\"type\":\"attachment\",\"attachment\":{{\"source_uuid\":\"$u\"}}}}"; exit' TERM
 echo x > "$OUT/ready"; while :; do sleep 0.05; done"#,
             queue_lib()
-        ));
+        );
+        let f = fx_with(&body, Duration::from_millis(50));
         let id = f.chat();
         for text in ["one", "two", "three"] {
             f.send(&id, text).unwrap();
@@ -2394,6 +2396,23 @@ echo x > "$OUT/ready"; while :; do sleep 0.05; done"#,
         f.m.stop(&id).unwrap();
         f.eventually("the process ends", || !f.m.is_running(&id));
         assert_eq!(f.queue(&id), [held("three")]);
+    }
+
+    #[test]
+    fn what_a_resting_process_writes_while_it_ends_counts() {
+        let f = fx(&format!(
+            r#"{}
+trap 'sleep 0.3; rec "$l"; exit' TERM
+read -r l; ok; read -r x"#,
+            queue_lib()
+        ));
+        let id = f.chat();
+        f.send(&id, "one").unwrap();
+        f.until(ChatState::Finished);
+        f.stop_idle(&id);
+        assert!(!f.m.is_running(&id));
+        assert_eq!(f.queue(&id), []);
+        assert_eq!(f.sent(&id), ["one"]);
     }
 
     const ASK_BASH: &str = r#"read -r l; rec "$l"

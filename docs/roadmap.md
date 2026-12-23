@@ -332,20 +332,39 @@ The design and the mockups were approved on 2026-12-23. They are not in git:
 `.superpowers/brainstorm/`, all in the worktree `agent-factory`. Copy them out before
 that worktree is removed.
 
-### Part 5a: architect, approval, implementer (next)
+### Part 5a: architect, approval, implementer (done, a real task is to be tried)
 
-- [ ] After a successful analysis the Architect starts by itself and proposes a
+- [x] After a successful analysis the Architect starts by itself and proposes a
       short solution; nothing goes on until the user approves it
-- [ ] Approve, send back with a comment, or discuss in the Architect's chat; the
+- [x] Approve, send back with a comment, or discuss in the Architect's chat; the
       approval also confirms the worktrees the solution needs
-- [ ] The Implementer writes the code in an ordinary chat of the task
-- [ ] A Pipeline tab in the task with the live diagram; the state on the board's
+- [x] The Implementer writes the code in an ordinary chat of the task
+- [x] A Pipeline tab in the task with the live diagram; the state on the board's
       cards, in `Chats ▾` and in notifications
-- [ ] Settings → Agents: prompt, model, access, skills and MCP servers of each;
+- [x] Settings → Agents: prompt, model, access, skills and MCP servers of each;
       Settings → Pipeline: start by itself, limits
-- [ ] A restart of jirmux loses no finished step
+- [x] A restart of jirmux loses no finished step
 
-### Part 5b: checks
+Known gaps:
+
+- `git -C <repo> commit` is refused when its message has a word such as "push",
+  "fetch", "pull" or "worktree": the deny rules cannot tell it from the command. The
+  agent is told to change into the repository and commit there
+- The bans of Edit access guard against mistakes, not against an agent that looks for
+  a way round
+- An agent that ends its turn while its own command or subagent goes on in the
+  background passes for one with a question: the user is notified, and the step goes
+  back to work by itself with the agent's next turn
+- An agent's chat whose `claude` never got to write a transcript shows "The chat was
+  deleted" after a restart; Try again starts a new one
+- An MCP server an agent names and the user does not have is left out in silence
+- A scheme written by hand: one solution and one approval at most; an agent that only
+  reads after the approval is not told of a solution approved later; steps without
+  `pos` are drawn on top of each other
+- Text in an agent's form that has not lost the focus is lost with Cmd+Q
+- The agents' files and the scheme stay on this machine: nothing syncs them
+
+### Part 5b: checks (next)
 
 - [ ] Unit QA writes what the unit tests must check, hands it to the Implementer
       while it works, and afterwards checks every point by running the tests
@@ -397,7 +416,7 @@ approved the solution and looked at the result.
   `diff`, `log`, `reflog`, `merge-base`, `ls-files`)
 - Stage 4: `git push`, only on the user's click (done, `git fetch` too)
 - Stage 5: a third way to run `claude`, agents with an access level each; an approved
-  solution confirms the worktrees it lists; revmux is run by jirmux
+  solution confirms the worktrees it lists (both done); revmux is run by jirmux
 
 ## Findings
 
@@ -503,6 +522,15 @@ local remote.
   only a few were tried.
 - `--json-schema` works in a chat, but makes every turn end with an object, a mere
   answer to a question too.
+- The whole way was tried with Sonnet by a test, `cargo test live_ -- --ignored`: the
+  Architect's `touch` was refused by `dontAsk`, the Implementer committed and its `git
+  push` was refused by the rule in Auto mode; it takes about 30 seconds.
+- `Agent(isolation:worktree)` among the denied tools refuses an agent with a worktree of
+  its own; without the rule one was made.
+- A stop between a turn and the one a waiting message starts ends that next turn: the
+  message is in the feed, the step says it was stopped, and Try again goes on.
+- Transcripts have records (`api-request-blob`) that repeat what was sent to the API:
+  only `user` and `assistant` ones, and attachments, are the conversation.
 - `usage` in a `result` is of that turn; `total_cost_usd` is of the whole process.
 
 ### Hooks (stage 1)

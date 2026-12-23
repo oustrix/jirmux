@@ -92,7 +92,7 @@ export default function Composer({
     put(next.text, next.caret, next.caret);
   });
   const speaking = voice.state !== "idle";
-  const space = useHoldSpace(box, speaking, {
+  const space = useHoldSpace(box, speaking, disabled, {
     restore: put,
     start: () => void voice.start(),
     stop: () => void voice.stop(),

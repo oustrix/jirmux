@@ -19,7 +19,7 @@ pub const SHA256: &str = "d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f
 /// Progress is told once per so many bytes.
 const TELL_EVERY: u64 = 4 << 20;
 
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, TS)]
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum VoiceModel {
@@ -27,6 +27,8 @@ pub enum VoiceModel {
         /// In bytes, as below.
         #[ts(type = "number")]
         total: u64,
+        /// Why the last download failed.
+        error: Option<String>,
     },
     Downloading {
         #[ts(type = "number")]
@@ -43,6 +45,8 @@ struct Current {
     number: u64,
     /// Bytes that are here, while one runs.
     done: Option<u64>,
+    /// Of the last one.
+    error: Option<String>,
 }
 
 pub struct Model {
@@ -65,6 +69,12 @@ impl Drop for Part {
 impl Model {
     /// The file is called as in `url`.
     pub fn new(dir: &Path, url: &str, size: u64, sha256: &str) -> Self {
+        // Left by a jirmux that quit during a download.
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.path().extension().is_some_and(|e| e == "part") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
         Model {
             file: dir.join(url.rsplit('/').next().unwrap_or(url)),
             url: url.into(),
@@ -81,10 +91,14 @@ impl Model {
 
     pub fn status(&self) -> VoiceModel {
         let total = self.size;
-        match lock(&self.current).done {
+        let current = lock(&self.current);
+        match current.done {
             Some(done) => VoiceModel::Downloading { done, total },
             None if self.file().is_some() => VoiceModel::Ready,
-            None => VoiceModel::Missing { total },
+            None => VoiceModel::Missing {
+                total,
+                error: current.error.clone(),
+            },
         }
     }
 
@@ -95,16 +109,16 @@ impl Model {
     }
 
     /// Downloads the model unless it is here or on its way. `changed` is
-    /// called whenever `status` tells something new. A cancelled download is
-    /// not an error.
-    pub async fn download(&self, changed: impl Fn()) -> Result<(), String> {
+    /// called whenever `status` tells something new, a failure too.
+    pub async fn download(&self, changed: impl Fn()) {
         let number = {
             let mut current = lock(&self.current);
             if current.done.is_some() || self.file().is_some() {
-                return Ok(());
+                return;
             }
             current.number += 1;
             current.done = Some(0);
+            current.error = None;
             current.number
         };
         changed();
@@ -112,12 +126,12 @@ impl Model {
         {
             let mut current = lock(&self.current);
             if current.number != number {
-                return Ok(());
+                return;
             }
             current.done = None;
+            current.error = result.err();
         }
         changed();
-        result
     }
 
     /// False once the download was cancelled.
@@ -187,7 +201,10 @@ mod tests {
     /// SHA-256 of "model".
     const GOOD: &str = "9372c470eeadd5ecd9c3c74c2b3cb633f8e2f2fad799250a0f70d652b6b825e4";
 
-    const MISSING: VoiceModel = VoiceModel::Missing { total: 5 };
+    const MISSING: VoiceModel = VoiceModel::Missing {
+        total: 5,
+        error: None,
+    };
 
     async fn server(answer: ResponseTemplate) -> MockServer {
         let server = MockServer::start().await;
@@ -209,10 +226,7 @@ mod tests {
         let model = Model::new(dir.path(), &format!("{}/m.bin", server.uri()), 5, GOOD);
         assert_eq!(model.status(), MISSING);
         let seen = Mutex::new(Vec::new());
-        model
-            .download(|| lock(&seen).push(model.status()))
-            .await
-            .unwrap();
+        model.download(|| lock(&seen).push(model.status())).await;
         assert_eq!(
             *lock(&seen),
             [
@@ -221,7 +235,7 @@ mod tests {
             ]
         );
         assert_eq!(std::fs::read(model.file().unwrap()).unwrap(), b"model");
-        model.download(|| ()).await.unwrap();
+        model.download(|| ()).await;
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
         assert_eq!(files(dir.path()), 1);
     }
@@ -236,8 +250,11 @@ mod tests {
             let server = server(answer).await;
             let model = Model::new(dir.path(), &format!("{}/m.bin", server.uri()), 5, GOOD);
             for _ in 0..2 {
-                assert!(model.download(|| ()).await.is_err());
-                assert_eq!(model.status(), MISSING);
+                model.download(|| ()).await;
+                let VoiceModel::Missing { error, .. } = model.status() else {
+                    panic!("{:?}", model.status())
+                };
+                assert!(error.is_some());
                 assert_eq!(files(dir.path()), 0);
             }
         }
@@ -265,8 +282,19 @@ mod tests {
         }
         model.cancel();
         assert_eq!(model.status(), MISSING);
-        running.await.unwrap().unwrap();
+        running.await.unwrap();
         assert_eq!(model.status(), MISSING);
         assert_eq!(files(dir.path()), 0);
+    }
+
+    #[test]
+    fn what_a_quit_left_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["m.3.part", "m.bin"] {
+            std::fs::write(dir.path().join(name), "x").unwrap();
+        }
+        let model = Model::new(dir.path(), "http://x/m.bin", 1, GOOD);
+        assert_eq!(files(dir.path()), 1);
+        assert_eq!(model.status(), VoiceModel::Ready);
     }
 }

@@ -24,6 +24,8 @@ pub fn run() {
     let state = std::sync::Arc::new(commands::AppState::load());
     let runner = state.analysis.clone();
     let chats = std::sync::Arc::new(chat::commands::Chats::new(state.clone()));
+    let voice = std::sync::Arc::new(voice::Voice::new());
+    let voice_page = voice.clone();
     let (chats_setup, chats_window) = (chats.clone(), chats.clone());
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -34,7 +36,7 @@ pub fn run() {
         .on_menu_event(menu::on_event)
         .manage(state.clone())
         .manage(chats.clone())
-        .manage(std::sync::Arc::new(voice::Voice::new()))
+        .manage(voice.clone())
         .setup(move |app| {
             menu::add_settings_icon();
             let handle = app.handle().clone();
@@ -48,6 +50,12 @@ pub fn run() {
                 commands::start_watcher(handle, st);
             });
             Ok(())
+        })
+        .on_page_load(move |_, page| {
+            // Nobody on a new page knows of a recording of the old one.
+            if let tauri::webview::PageLoadEvent::Started = page.event() {
+                voice_page.end();
+            }
         })
         .on_window_event(move |window, event| {
             // The only window: closing it quits.
@@ -137,6 +145,8 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(move |_, event| {
             if let tauri::RunEvent::Exit = event {
+                // First: the others may take seconds.
+                voice.shutdown();
                 std::thread::scope(|s| {
                     s.spawn(|| runner.shutdown());
                     s.spawn(|| chats.shutdown());

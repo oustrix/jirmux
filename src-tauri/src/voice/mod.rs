@@ -164,7 +164,7 @@ pub struct Voice {
     pub model: Model,
     /// Recordings are kept here until they are recognised.
     dir: PathBuf,
-    /// The number of the last recording, and that recording while it runs.
+    /// The number of the last recording asked for, and it while it runs.
     current: Mutex<(u32, Option<Recording>)>,
 }
 
@@ -181,7 +181,7 @@ impl Voice {
         }
     }
 
-    /// Starts a recording, in place of one under way.
+    /// Starts a recording, in place of one under way or still being started.
     fn start(&self) -> Result<VoiceTake, VoiceError> {
         use std::os::unix::fs::DirBuilderExt;
         if self.model.file().is_none() {
@@ -198,14 +198,33 @@ impl Voice {
             .create(&self.dir)
             .map_err(|e| VoiceError::Failed(format!("Could not record: {e}")))?;
         let path = self.dir.join(format!("{}.wav", uuid::Uuid::new_v4()));
+        let number = self.end();
+        // Long, while macOS asks the user: another may be asked for meanwhile.
         let recording = Recording::start(&path, LIMIT)?;
         let mut current = lock(&self.current);
-        current.0 += 1;
+        if current.0 != number {
+            return Err(VoiceError::Failed("The recording was cancelled".into()));
+        }
         current.1 = Some(recording);
         Ok(VoiceTake {
-            number: current.0,
+            number,
             limit_s: LIMIT.as_secs() as u32,
         })
+    }
+
+    /// Ends a recording under way, or one that is being started, unheard; tells
+    /// the number of the next one.
+    pub fn end(&self) -> u32 {
+        let mut current = lock(&self.current);
+        current.0 += 1;
+        current.1 = None;
+        current.0
+    }
+
+    /// Nothing that was said outlives jirmux: a process that exits drops nothing.
+    pub fn shutdown(&self) {
+        self.end();
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 
     /// The recording, if it is still the one under way.

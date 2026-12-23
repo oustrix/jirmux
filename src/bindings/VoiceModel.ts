@@ -4,4 +4,8 @@ export type VoiceModel = { "state": "missing",
 /**
  * In bytes, as below.
  */
-total: number, } | { "state": "downloading", done: number, total: number, } | { "state": "ready" };
+total: number, 
+/**
+ * Why the last download failed.
+ */
+error: string | null, } | { "state": "downloading", done: number, total: number, } | { "state": "ready" };

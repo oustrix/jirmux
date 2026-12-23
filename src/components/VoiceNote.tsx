@@ -41,15 +41,16 @@ function ModelNote({ onDismiss }: { onDismiss: () => void }) {
   const [model, setModel] = useState<VoiceModel | null>(null);
   const [error, setError] = useState<string | null>(null);
   useTauriEvent(onVoiceModel, setModel);
+  const failed = (e: unknown) => setError(toApiError(e).message);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: asked once
   useEffect(() => {
     // It may be on its way since before this was shown.
-    getVoiceModel().then(
-      (m) => setModel((newer) => newer ?? m),
-      (e) => setError(toApiError(e).message),
-    );
+    getVoiceModel().then((m) => setModel((newer) => newer ?? m), failed);
   }, []);
 
-  if (model?.state === "ready")
+  if (error) return <ErrorBanner message={error} onDismiss={onDismiss} />;
+  if (!model) return null;
+  if (model.state === "ready")
     return (
       <div className="chat-note" role="status">
         <span>Voice typing is ready: hold Space and speak.</span>
@@ -58,34 +59,33 @@ function ModelNote({ onDismiss }: { onDismiss: () => void }) {
         </button>
       </div>
     );
-  if (model?.state === "downloading") {
-    const pct = Math.floor((model.done / model.total) * 100);
+  if (model.state === "downloading")
     return (
       <div className="chat-note" role="status">
-        <span>Downloading the speech model… {pct}%</span>
+        <span>
+          Downloading the speech model…{" "}
+          {Math.floor((model.done / model.total) * 100)}%
+        </span>
         <button
           type="button"
-          onClick={() => void cancelVoiceDownload().catch(() => {})}
+          onClick={() => void cancelVoiceDownload().catch(failed)}
         >
           Cancel
         </button>
       </div>
     );
-  }
-  if (!model && !error) return null;
-  const size = model && ` of ${(model.total / 1e9).toFixed(1)} GB`;
-  const download = () => {
-    setError(null);
-    downloadVoiceModel().catch((e) => setError(toApiError(e).message));
-  };
   return (
     <div className="chat-note">
       <span>
-        {error && <b className="err-text">{error} </b>}
-        Voice typing needs a speech model{size}. Speech is recognised on this
-        Mac.
+        {model.error && <b className="err-text">{model.error} </b>}
+        Voice typing needs a speech model of {(model.total / 1e9).toFixed(1)}{" "}
+        GB. Speech is recognised on this Mac.
       </span>
-      <button type="button" className="primary" onClick={download}>
+      <button
+        type="button"
+        className="primary"
+        onClick={() => void downloadVoiceModel().catch(failed)}
+      >
         Download
       </button>
       <button type="button" onClick={onDismiss}>

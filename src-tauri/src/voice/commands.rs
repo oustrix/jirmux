@@ -2,11 +2,10 @@
 
 use super::model::VoiceModel;
 use super::{Voice, VoiceError, VoiceTake};
-use crate::commands::{CmdError, blocking, safe_component};
+use crate::commands::{CmdError, blocking, open_external, safe_component};
 use crate::config;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
-use tauri_plugin_opener::OpenerExt;
 
 type SharedVoice<'a> = State<'a, Arc<Voice>>;
 
@@ -64,15 +63,16 @@ pub fn get_voice_model(voice: SharedVoice<'_>) -> VoiceModel {
     voice.model.status()
 }
 
-/// Resolves when the model is here or its download was cancelled. Emits
-/// `voice-model` on the way.
+/// Resolves when the download has ended, at once when one runs already. How it
+/// goes, and why it failed, is told by `voice-model`.
 #[tauri::command]
 pub async fn download_voice_model(app: AppHandle, voice: SharedVoice<'_>) -> Result<(), CmdError> {
     let voice = voice.inner().clone();
     let tell = || {
         let _ = app.emit("voice-model", voice.model.status());
     };
-    Ok(voice.model.download(tell).await?)
+    voice.model.download(tell).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -82,8 +82,6 @@ pub fn cancel_voice_download(app: AppHandle, voice: SharedVoice<'_>) {
 }
 
 #[tauri::command]
-pub fn open_microphone_settings(app: AppHandle) -> Result<(), CmdError> {
-    app.opener()
-        .open_url(MICROPHONE_SETTINGS, None::<&str>)
-        .map_err(|e| e.to_string().into())
+pub async fn open_microphone_settings(app: AppHandle) -> Result<(), CmdError> {
+    open_external(&app, MICROPHONE_SETTINGS.into())
 }

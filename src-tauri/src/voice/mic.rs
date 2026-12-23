@@ -141,4 +141,18 @@ mod tests {
             assert_eq!(number(AVLinearPCMBitDepthKey), 16.0);
         }
     }
+
+    /// Every way a recording ends goes through this.
+    #[test]
+    fn a_dropped_recording_deletes_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        let recording = Recording {
+            recorder: recorder(&path).unwrap(),
+            path: path.clone(),
+        };
+        std::fs::write(&path, "said").unwrap();
+        drop(recording);
+        assert!(!path.exists());
+    }
 }

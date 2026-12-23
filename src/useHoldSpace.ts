@@ -19,6 +19,7 @@ export function useHoldSpace(
   field: RefObject<HTMLTextAreaElement | null>,
   /** Something else goes on: Space is only a space. */
   off: boolean,
+  disabled: boolean,
   actions: Actions,
 ) {
   const latest = useRef(actions);
@@ -34,6 +35,11 @@ export function useHoldSpace(
     holding.current = false;
     then();
   };
+  // A field that is disabled may tell neither `keyup` nor `blur`.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only when it changes
+  useEffect(() => {
+    if (disabled) release(latest.current.stop);
+  }, [disabled]);
   useEffect(() => () => clearTimeout(timer.current), []);
 
   return {
@@ -55,7 +61,11 @@ export function useHoldSpace(
       forget();
       timer.current = window.setTimeout(() => {
         holding.current = true;
-        latest.current.restore(value, selectionStart, selectionEnd);
+        const typed = `${value.slice(0, selectionStart)} ${value.slice(selectionEnd)}`;
+        // Else something else was put in meanwhile, as a message that was not
+        // sent: it stays.
+        if (el.value === typed)
+          latest.current.restore(value, selectionStart, selectionEnd);
         latest.current.start();
       }, HOLD_MS);
       return true;

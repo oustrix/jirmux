@@ -425,7 +425,7 @@ export const cancelVoice = (number: number) =>
 
 export const getVoiceModel = () => call<VoiceModel>("get_voice_model");
 
-/** Resolves when the model is here, or its download was cancelled. */
+/** How it goes, and why it failed, is told by `onVoiceModel`. */
 export const downloadVoiceModel = () => call<void>("download_voice_model");
 
 export const cancelVoiceDownload = () => call<void>("cancel_voice_download");

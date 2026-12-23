@@ -38,7 +38,8 @@ export default function VoiceControl({
         aria-label={recording ? "Stop recording" : "Voice typing"}
         aria-pressed={recording}
         title="Hold Space to speak, or click to start and stop"
-        disabled={disabled || (active && !recording)}
+        // A recording can always be finished.
+        disabled={!recording && (disabled || active)}
         // The caret stays in the message.
         onMouseDown={(e) => e.preventDefault()}
         onClick={() => void (recording ? voice.stop() : voice.start())}

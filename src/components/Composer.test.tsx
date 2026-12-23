@@ -38,6 +38,7 @@ beforeEach(() => {
   api.getVoiceModel.mockResolvedValue({
     state: "missing",
     total: 1_081_140_203,
+    error: null,
   });
   api.onVoiceModel.mockImplementation(async (cb) => {
     modelChanged = cb;
@@ -49,25 +50,25 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-const show = () =>
-  render(
-    <Composer
-      chatId="c1"
-      issueKey="ABC-1"
-      meta={snapshot().meta}
-      disabled={false}
-      autoFocus
-      onSend={onSend}
-      onTakeBack={vi.fn()}
-      onSendHeld={vi.fn()}
-      onStop={vi.fn()}
-      onMode={vi.fn()}
-      info={null}
-      infoError={null}
-      onSlash={vi.fn()}
-      onModel={vi.fn()}
-    />,
-  );
+const composer = (disabled = false) => (
+  <Composer
+    chatId="c1"
+    issueKey="ABC-1"
+    meta={snapshot().meta}
+    disabled={disabled}
+    autoFocus
+    onSend={onSend}
+    onTakeBack={vi.fn()}
+    onSendHeld={vi.fn()}
+    onStop={vi.fn()}
+    onMode={vi.fn()}
+    info={null}
+    infoError={null}
+    onSlash={vi.fn()}
+    onModel={vi.fn()}
+  />
+);
+const show = () => render(composer());
 
 const box = () => screen.getByLabelText<HTMLTextAreaElement>("Message");
 const button = (name: string) =>
@@ -168,6 +169,41 @@ describe("holding Space", () => {
     expect(api.stopVoice).not.toHaveBeenCalled();
   });
 
+  it("keeps a message that comes back refused meanwhile", async () => {
+    let refused: (taken: boolean) => void = () => {};
+    onSend.mockReturnValue(
+      new Promise((r) => {
+        refused = r;
+      }),
+    );
+    show();
+    type("Fix it");
+    fireEvent.keyDown(box(), { key: "Enter", code: "Enter" });
+    expect(box().value).toBe("");
+    press();
+    await act(async () => refused(false));
+    await wait(400);
+    expect(box().value).toBe("Fix it");
+    expect(api.startVoice).toHaveBeenCalledOnce();
+  });
+
+  it("ends with its text when the field is disabled under the key", async () => {
+    const { rerender } = show();
+    await hold();
+    rerender(composer(true));
+    await wait(0);
+    expect(api.stopVoice).toHaveBeenCalledOnce();
+    expect(box().value).toBe("said this");
+  });
+
+  it("a field disabled before the 400 ms does not record", async () => {
+    const { rerender } = show();
+    press();
+    rerender(composer(true));
+    await wait(1000);
+    expect(api.startVoice).not.toHaveBeenCalled();
+  });
+
   it("losing the focus cancels, as no keyup comes", async () => {
     show();
     await hold();
@@ -193,6 +229,17 @@ describe("the microphone button", () => {
     await wait(0);
     expect(box().value).toBe("Fix said this");
     expect(button("Send").disabled).toBe(false);
+  });
+
+  it("can be stopped in a chat that became read only", async () => {
+    const { rerender } = show();
+    fireEvent.click(button("Voice typing"));
+    await wait(0);
+    rerender(composer(true));
+    fireEvent.click(button("Stop recording"));
+    await wait(0);
+    expect(box().value).toBe("said this");
+    expect(button("Voice typing").disabled).toBe(true);
   });
 
   it("stops by itself after five minutes", async () => {
@@ -278,12 +325,6 @@ describe("when nothing was typed", () => {
 
   it("offers the model, and tells how its download goes", async () => {
     await fail("no_model");
-    let failed: (e: unknown) => void = () => {};
-    api.downloadVoiceModel.mockReturnValue(
-      new Promise((_, r) => {
-        failed = r;
-      }),
-    );
     expect(screen.getByText(/speech model of 1\.1 GB/)).toBeTruthy();
     expect(api.downloadVoiceModel).not.toHaveBeenCalled();
     fireEvent.click(button("Download"));
@@ -293,12 +334,8 @@ describe("when nothing was typed", () => {
     expect(api.cancelVoiceDownload).toHaveBeenCalledOnce();
 
     act(() =>
-      modelChanged({
-        state: "missing",
-        total: 1_081_140_203,
-      }),
+      modelChanged({ state: "missing", total: 120, error: "Offline." }),
     );
-    await act(async () => failed({ code: "error", message: "Offline." }));
     expect(screen.getByText("Offline.")).toBeTruthy();
     fireEvent.click(button("Download"));
     act(() => modelChanged({ state: "ready" }));

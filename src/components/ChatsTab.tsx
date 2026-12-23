@@ -276,7 +276,9 @@ export default function ChatsTab({ issue, onOpenDiff }: Props) {
                 .join(" · ")}
               {elsewhere?.[c.id] && (
                 <span className="chat-elsewhere">
-                  {elsewhere[c.id] === "rex" ? "open in Rex" : "open elsewhere"}
+                  {elsewhere[c.id] === "terminal"
+                    ? "open in a terminal"
+                    : "open elsewhere"}
                 </span>
               )}
             </div>

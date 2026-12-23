@@ -14,8 +14,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum Elsewhere {
-    /// In a terminal, which for jirmux's chats means Rex.
-    Rex,
+    Terminal,
     Other,
 }
 
@@ -36,7 +35,7 @@ fn parse(json: &[u8], own: &[u32]) -> HashMap<String, Elsewhere> {
         .filter(|a| !own.contains(&a.pid))
         .map(|a| {
             let place = match a.kind.as_str() {
-                "interactive" => Elsewhere::Rex,
+                "interactive" => Elsewhere::Terminal,
                 _ => Elsewhere::Other,
             };
             (a.session_id, place)
@@ -70,7 +69,7 @@ mod tests {
             {"new":"shape"}]"#;
         let m = parse(json, &[4]);
         assert_eq!(m.len(), 3);
-        assert_eq!(m["a"], Elsewhere::Rex);
+        assert_eq!(m["a"], Elsewhere::Terminal);
         assert_eq!(m["b"], Elsewhere::Other);
         assert_eq!(m["c"], Elsewhere::Other);
         assert!(parse(b"oops", &[]).is_empty());

@@ -7,7 +7,6 @@ A macOS desktop app (Tauri 2): a kanban board of your tasks in the active Jira s
 - Rust (via [rustup](https://rustup.rs))
 - Node.js and npm
 - Claude Code CLI (`claude`), logged in
-- Rex, only for the "Open in Rex" button of a chat: the `rex` CLI (the app looks for it in the standard locations)
 
 ## Development and build
 

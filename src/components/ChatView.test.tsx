@@ -33,7 +33,6 @@ const api = vi.hoisted(() => ({
   stopChat: vi.fn(),
   dismissChatError: vi.fn(),
   chatActionOutput: vi.fn(),
-  openChatInRex: vi.fn(),
   onChatUpdate: vi.fn(),
   onSessionsChanged: vi.fn(),
   openUrl: vi.fn(),
@@ -661,8 +660,8 @@ describe("composer", () => {
 
 describe("open elsewhere", () => {
   it("asks first, and asks again after it was closed there", async () => {
-    const { rerender } = show("rex");
-    await screen.findByText("This chat is open in Rex.");
+    const { rerender } = show("terminal");
+    await screen.findByText("This chat is open in a terminal.");
     expect(box().disabled).toBe(true);
     fireEvent.click(button("Continue here anyway"));
     expect(box().disabled).toBe(false);
@@ -679,19 +678,21 @@ describe("open elsewhere", () => {
   });
 
   it("consent does not outlive leaving the chat", async () => {
-    const { unmount } = show("rex");
-    await screen.findByText("This chat is open in Rex.");
+    const { unmount } = show("terminal");
+    await screen.findByText("This chat is open in a terminal.");
     fireEvent.click(button("Continue here anyway"));
     unmount();
-    show("rex");
-    expect(await screen.findByText("This chat is open in Rex.")).toBeTruthy();
+    show("terminal");
+    expect(
+      await screen.findByText("This chat is open in a terminal."),
+    ).toBeTruthy();
     expect(box().disabled).toBe(true);
   });
 
   it("the backend's own finding is shown like an error", async () => {
     api.sendChatMessage.mockRejectedValue({
       code: "open_elsewhere",
-      message: "This chat is open in Rex",
+      message: "This chat is open in a terminal",
     });
     await open([]);
     type("hi");
@@ -701,45 +702,6 @@ describe("open elsewhere", () => {
     await waitFor(() =>
       expect(api.sendChatMessage.mock.calls.at(-1)?.[3]).toBe(true),
     );
-  });
-});
-
-describe("Open in Rex", () => {
-  it("is off for an empty chat", async () => {
-    await open([]);
-    expect(button("Open in Rex").disabled).toBe(true);
-  });
-
-  it("asks before stopping a running chat", async () => {
-    await open([user("u", "x")]);
-    fireEvent.click(button("Open in Rex"));
-    expect(api.openChatInRex).not.toHaveBeenCalled();
-    fireEvent.click(button("Stop here and open in Rex"));
-    expect(api.openChatInRex).toHaveBeenCalledWith("c1", issue, true);
-  });
-
-  it("a second click does not open a second terminal", async () => {
-    let opened: () => void = () => {};
-    api.openChatInRex.mockReturnValue(
-      new Promise<void>((done) => {
-        opened = done;
-      }),
-    );
-    await open([user("u", "x")], { meta: meta({ state: "not_running" }) });
-    fireEvent.click(button("Open in Rex"));
-    expect(button("Open in Rex").disabled).toBe(true);
-    // Open, but not seen by the poll yet.
-    await act(async () => opened());
-    expect(screen.getByText("This chat is open in Rex.")).toBeTruthy();
-    fireEvent.click(button("Open in Rex"));
-    expect(screen.getByText("This chat is already open in Rex.")).toBeTruthy();
-    expect(api.openChatInRex).toHaveBeenCalledTimes(1);
-  });
-
-  it("opens a resting chat at once", async () => {
-    await open([user("u", "x")], { meta: meta({ state: "not_running" }) });
-    fireEvent.click(button("Open in Rex"));
-    expect(api.openChatInRex).toHaveBeenCalledWith("c1", issue, false);
   });
 });
 

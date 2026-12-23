@@ -251,10 +251,6 @@ export const dismissChatError = (id: string) =>
 export const chatActionOutput = (id: string, actionId: string) =>
   call<ActionOutput>("chat_action_output", { id, actionId });
 
-/** `anyway`: the user agreed to stop it here or to have it open twice. */
-export const openChatInRex = (id: string, issue: Issue, anyway: boolean) =>
-  call<void>("open_chat_in_rex", { id, issue, anyway });
-
 export const onChatUpdate = (
   cb: (u: ChatUpdate) => void,
 ): Promise<UnlistenFn> =>

@@ -863,12 +863,12 @@ describe("DiffTab", () => {
     it("ask before they go to a chat open elsewhere", async () => {
       api.sendChatMessage.mockRejectedValueOnce({
         code: "open_elsewhere",
-        message: "This chat is open in Rex",
+        message: "This chat is open in a terminal",
       });
       tab();
       await write("three", "Why?");
       await send(/Fix it/);
-      await screen.findByText(/open in Rex/);
+      await screen.findByText(/open in a terminal/);
       expect(notes()).toHaveLength(1);
       // As the main button: not while a comment is written.
       fireEvent.click(button("Edit"));

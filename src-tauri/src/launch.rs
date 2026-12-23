@@ -1,19 +1,9 @@
 use crate::config;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-/// Shell prefix: fail visibly (and wait for Enter) instead of closing the block.
-fn guard(cwd: &Path) -> String {
-    let dir = shell_quote(&cwd.to_string_lossy());
-    format!(
-        "command -v claude >/dev/null || {{ echo 'claude not found in PATH'; read; exit 1; }}; \
-         cd {dir} || {{ echo 'Cannot cd into '{dir}; read; exit 1; }}; "
-    )
 }
 
 /// `export NAME='value'; ` for each env var. Invalid or zsh-reserved names
@@ -23,25 +13,6 @@ pub(crate) fn exports(env: &BTreeMap<String, String>) -> String {
         .filter(|(k, _)| config::valid_env_name(k))
         .map(|(k, v)| format!("export {k}={}; ", shell_quote(v)))
         .collect()
-}
-
-/// `extra` are further arguments of `claude`.
-pub fn resume_command(
-    cwd: &Path,
-    session_id: &str,
-    env: &BTreeMap<String, String>,
-    extra: &[String],
-) -> String {
-    let extra: String = extra
-        .iter()
-        .map(|a| format!(" {}", shell_quote(a)))
-        .collect();
-    format!(
-        "{}{}exec claude --resume {}{extra}",
-        exports(env),
-        guard(cwd),
-        shell_quote(session_id)
-    )
 }
 
 /// The quoted absolute path of `claude` followed by the quoted arguments.
@@ -82,19 +53,6 @@ pub fn first_existing(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|p| p.is_file()).cloned()
 }
 
-/// Candidate locations for the `rex` binary: every directory of PATH first
-/// (the app may be started from Finder with a minimal PATH), then well-known
-/// install locations.
-fn default_rex_candidates() -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = std::env::split_paths(&config::augmented_path())
-        .map(|d| d.join("rex"))
-        .collect();
-    out.push(config::home_dir().join(
-        "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
-    ));
-    out
-}
-
 /// `v18.2.0` → `[18, 2, 0]`; `None` for anything else.
 fn node_version(dir_name: &str) -> Option<Vec<u64>> {
     dir_name
@@ -124,8 +82,8 @@ fn claude_candidates(path_var: &std::ffi::OsStr, home: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Absolute path of the `claude` binary, searched like `rex`: the app may
-/// be started from Finder with a minimal PATH.
+/// Absolute path of the `claude` binary: the app may be started from Finder
+/// with a minimal PATH.
 pub fn find_claude() -> Option<PathBuf> {
     first_existing(&claude_candidates(
         &config::augmented_path(),
@@ -141,71 +99,6 @@ pub fn path_with(bin: &Path) -> std::ffi::OsString {
     std::env::join_paths(dirs.chain(std::env::split_paths(&path))).unwrap_or(path)
 }
 
-#[derive(serde::Deserialize)]
-struct RexSessions {
-    sessions: Vec<RexSession>,
-}
-
-#[derive(serde::Deserialize)]
-struct RexSession {
-    session_id: String,
-    label: Option<String>,
-}
-
-/// Id of the first session labeled `label` in `rex ls --json` output.
-fn session_id_by_label(json: &str, label: &str) -> Result<Option<String>, String> {
-    let list: RexSessions =
-        serde_json::from_str(json).map_err(|e| format!("Unexpected `rex ls` output: {e}"))?;
-    Ok(list
-        .sessions
-        .into_iter()
-        .find(|s| s.label.as_deref() == Some(label))
-        .map(|s| s.session_id))
-}
-
-/// A new window in the task's Rex session, or a new session labeled with the
-/// task key. The target is always explicit: started from Finder there is no
-/// REX_SESSION, and with several sessions Rex refuses to guess.
-fn rex_args(task_key: &str, session_id: Option<&str>, shell_cmd: &str) -> Vec<String> {
-    let mut args: Vec<&str> = match session_id {
-        Some(id) => vec!["run", "-s", id],
-        None => vec!["new", task_key],
-    };
-    args.extend(["--interactive", "--", "zsh", "-lc", shell_cmd]);
-    args.into_iter().map(String::from).collect()
-}
-
-fn run_rex(rex: &Path, args: &[String]) -> Result<String, String> {
-    let output = Command::new(rex)
-        .env("PATH", config::augmented_path())
-        .env_remove("REX_SESSION")
-        .env_remove("REX_BLOCK")
-        .args(args)
-        .output()
-        .map_err(|e| format!("Failed to start rex ({}): {e}", rex.display()))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        Err(if stderr.is_empty() {
-            format!("rex exited with an error: {}", output.status)
-        } else {
-            stderr
-        })
-    }
-}
-
-/// Runs `shell_cmd` in a login zsh, in a new window of the Rex session
-/// labeled `task_key` (created when missing). Does not wait for the command
-/// to finish: rex returns once the block is created.
-pub fn launch(task_key: &str, shell_cmd: &str) -> Result<(), String> {
-    let rex = first_existing(&default_rex_candidates())
-        .ok_or_else(|| "rex not found: install Rex or add it to PATH".to_string())?;
-    let list = run_rex(&rex, &["ls".into(), "--json".into()])?;
-    let session = session_id_by_label(&list, task_key)?;
-    run_rex(&rex, &rex_args(task_key, session.as_deref(), shell_cmd)).map(|_| ())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,14 +106,6 @@ mod tests {
     #[test]
     fn quotes_paths_with_spaces_and_quotes() {
         assert_eq!(shell_quote("a b'c"), "'a b'\\''c'");
-    }
-
-    #[test]
-    fn resume_command_shape() {
-        assert_eq!(
-            resume_command(Path::new("/x y"), "abc", &BTreeMap::new(), &[]),
-            "command -v claude >/dev/null || { echo 'claude not found in PATH'; read; exit 1; }; cd '/x y' || { echo 'Cannot cd into ''/x y'; read; exit 1; }; exec claude --resume 'abc'"
-        );
     }
 
     fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -231,46 +116,23 @@ mod tests {
     }
 
     #[test]
-    fn env_values_are_quoted() {
-        let cmd = resume_command(Path::new("/w"), "u", &env(&[("V", "it's $HOME\n")]), &[]);
-        assert!(cmd.contains("export V='it'\\''s $HOME\n'; "), "{cmd}");
-    }
-
-    #[test]
-    fn invalid_env_names_are_skipped() {
-        let cmd = resume_command(
-            Path::new("/w"),
-            "u",
-            &env(&[("A B", "1"), ("OK", "2"), ("X;rm", "3"), ("status", "4")]),
-            &[],
-        );
-        assert!(cmd.starts_with("export OK='2'; command -v claude"), "{cmd}");
-    }
-
-    #[test]
-    fn resume_command_exports_env() {
-        let cmd = resume_command(Path::new("/w"), "abc", &env(&[("A", "1")]), &[]);
-        assert!(cmd.starts_with("export A='1'; command -v claude"));
-        assert!(cmd.ends_with("exec claude --resume 'abc'"));
-    }
-
-    #[test]
-    fn resume_command_quotes_extra_args() {
-        let extra = [
-            "--append-system-prompt".to_string(),
-            "K's\nnote".to_string(),
+    fn env_values_are_quoted_and_invalid_names_skipped() {
+        let all = [
+            ("A B", "1"),
+            ("OK", "it's $HOME\n"),
+            ("X;rm", "3"),
+            ("status", "4"),
         ];
-        let cmd = resume_command(Path::new("/w"), "abc", &BTreeMap::new(), &extra);
-        assert!(
-            cmd.ends_with("--resume 'abc' '--append-system-prompt' 'K'\\''s\nnote'"),
-            "{cmd}"
-        );
+        assert_eq!(exports(&env(&all)), "export OK='it'\\''s $HOME\n'; ");
+        assert_eq!(exports(&env(&[])), "");
     }
 
     #[test]
-    fn missing_rex_is_reported() {
-        let tmp = tempfile::tempdir().unwrap();
-        assert_eq!(first_existing(&[tmp.path().join("nope")]), None);
+    fn arguments_are_quoted() {
+        assert_eq!(
+            shell_cmd(Path::new("/a b/claude"), &["-p".into(), "K's\nnote".into()]),
+            "'/a b/claude' '-p' 'K'\\''s\nnote'"
+        );
     }
 
     fn touch(p: &Path) {
@@ -316,49 +178,5 @@ mod tests {
         let c = claude_candidates(bin.as_os_str(), t.path());
         assert_eq!(c.len(), 3);
         assert_eq!(first_existing(&c), None);
-    }
-
-    #[test]
-    fn finds_session_id_by_label() {
-        let json = r#"{"sessions":[
-            {"session_id":"session:a","label":"other"},
-            {"session_id":"session:b","label":"ALFAIAAS-1"},
-            {"session_id":"session:c"}
-        ]}"#;
-        assert_eq!(
-            session_id_by_label(json, "ALFAIAAS-1").unwrap(),
-            Some("session:b".to_string())
-        );
-        assert_eq!(session_id_by_label(json, "ALFAIAAS-2").unwrap(), None);
-        assert_eq!(
-            session_id_by_label(r#"{"sessions":[]}"#, "X").unwrap(),
-            None
-        );
-        assert!(session_id_by_label("not json", "X").is_err());
-    }
-
-    #[test]
-    fn rex_args_target_existing_session() {
-        assert_eq!(
-            rex_args("K-1", Some("session:b"), "cmd"),
-            [
-                "run",
-                "-s",
-                "session:b",
-                "--interactive",
-                "--",
-                "zsh",
-                "-lc",
-                "cmd"
-            ]
-        );
-    }
-
-    #[test]
-    fn rex_args_create_task_session() {
-        assert_eq!(
-            rex_args("K-1", None, "cmd"),
-            ["new", "K-1", "--interactive", "--", "zsh", "-lc", "cmd"]
-        );
     }
 }

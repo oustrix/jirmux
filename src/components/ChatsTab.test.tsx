@@ -85,7 +85,7 @@ beforeEach(() => {
   api.listTaskRepos.mockResolvedValue([
     { dir: "etcd-test", path: "/wt/A-1/etcd-test", repo: "/src/etcd" },
   ]);
-  api.chatsElsewhere.mockResolvedValue({ c2: "rex" });
+  api.chatsElsewhere.mockResolvedValue({ c2: "terminal" });
   api.newChat.mockResolvedValue("c9");
   api.listRepos.mockResolvedValue([
     { name: "etcd", path: "/src/etcd" },
@@ -127,7 +127,7 @@ describe("list", () => {
     await waitFor(() =>
       expect(rows()).toEqual([
         "Title c1just now · 2 msg",
-        "Title c2just now · 2 msgopen in Rex",
+        "Title c2just now · 2 msgopen in a terminal",
       ]),
     );
     expect(screen.getByText("Pick a chat or start a new one")).toBeTruthy();
@@ -142,7 +142,7 @@ describe("list", () => {
       <ChatsTab issue={issue} onOpenDiff={onOpenDiff} />,
     );
     await click(/Title c2/);
-    expect(screen.getByText(/chat c2 rex/)).toBeTruthy();
+    expect(screen.getByText(/chat c2 terminal/)).toBeTruthy();
     unmount();
     render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
     expect(await screen.findByText(/chat c2/)).toBeTruthy();

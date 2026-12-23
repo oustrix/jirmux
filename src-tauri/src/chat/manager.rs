@@ -1640,26 +1640,6 @@ impl Manager {
         }
     }
 
-    /// Ends the chat's process, for the chat to go on in another place;
-    /// returns its folder.
-    pub fn release(&self, id: &str) -> Result<PathBuf, ChatError> {
-        let chat = self.get(id)?;
-        let mut c = lock(&chat);
-        if self.host.transcript(&c.id, &c.cwd).is_none() {
-            return Err(ChatError::new("empty", "Send a message first"));
-        }
-        let closed = self.end_process(&mut c);
-        // Whatever happened here, the transcript is the truth from now on.
-        c.error = None;
-        c.read = None;
-        c.unseen = None;
-        c.end_turn(Phase::Idle);
-        // Also what was chosen during the turn.
-        self.settle(&mut c);
-        self.push(&mut c, closed);
-        Ok(c.cwd.clone())
-    }
-
     /// Hides the chat for good and ends its process; refused while Claude
     /// works or waits for the user.
     pub fn delete(&self, id: &str) -> Result<(), ChatError> {
@@ -2200,7 +2180,7 @@ read -r l; uuid_of "$l" uuid; life $u queued; read -r l; life $u cancelled; stop
     }
 
     #[test]
-    fn a_message_that_never_got_there_outlives_the_move_to_rex() {
+    fn a_message_that_never_got_there_outlives_the_process() {
         let f = fx(&format!(
             r#"{}
 read -r l; rec "$l"; uuid_of "$l" uuid; life $u started; ok
@@ -2213,7 +2193,7 @@ read -r l; uuid_of "$l" uuid; life $u queued; read -r l; life $u cancelled; stop
         f.send(&id, "two").unwrap();
         f.m.stop(&id).unwrap();
         f.until(ChatState::Finished);
-        f.m.release(&id).unwrap();
+        f.stop_idle(&id);
         assert_eq!(f.queue(&id), [held("two")]);
         assert_eq!(f.sent(&id), ["one"]);
     }
@@ -2411,7 +2391,8 @@ echo x > "$OUT/ready"; while :; do sleep 0.05; done"#,
             f.send(&id, text).unwrap();
         }
         f.lines_of("ready", 1);
-        f.m.release(&id).unwrap();
+        f.m.stop(&id).unwrap();
+        f.eventually("the process ends", || !f.m.is_running(&id));
         assert_eq!(f.queue(&id), [held("three")]);
     }
 
@@ -3101,20 +3082,6 @@ sleep 0.2; ok; read -r l"#);
         assert_eq!(f.m.snapshot("old", 10).unwrap_err().code, "gone");
     }
 
-    #[test]
-    fn release_stops_the_process() {
-        let f = fx(LOOP_OK);
-        let id = f.chat();
-        assert_eq!(f.m.release(&id).unwrap_err().code, "empty");
-        f.send(&id, "x").unwrap();
-        f.until(ChatState::Finished);
-        assert!(f.m.is_running(&id));
-        let cwd = f.m.release(&id).unwrap();
-        assert_eq!(cwd, f.host.dir.join("wt/K-1"));
-        assert_eq!(f.snap(&id).meta.state, ChatState::NotRunning);
-        assert!(f.m.pids().is_empty() && !f.m.is_running(&id));
-    }
-
     fn append(f: &Fx, id: &str, line: &str) {
         use std::io::Write;
         let path = f.host.dir.join(format!("{id}.jsonl"));
@@ -3137,7 +3104,7 @@ sleep 0.2; ok; read -r l"#);
         f.m.set_mode(&id, "acceptEdits").unwrap();
         f.send(&id, "x").unwrap();
         f.until(ChatState::Finished);
-        f.m.release(&id).unwrap();
+        f.stop_idle(&id);
         assert_eq!(f.snap(&id).meta.mode, "acceptEdits");
         append(&f, &id, &mode_line("default"));
         assert_eq!(f.snap(&id).meta.mode, "manual");
@@ -3178,23 +3145,6 @@ sleep 0.2; ok; read -r l"#);
         f.m.answer("old", "p1", Answer::Approve).unwrap();
         f.until(ChatState::Finished);
         assert!(f.file("answer").contains(r#""mode":"manual""#));
-    }
-
-    #[test]
-    fn a_dead_chat_follows_what_was_done_in_rex() {
-        let f = fx(r#"read -r l; rec "$l"; exit 1"#);
-        let id = f.chat();
-        f.send(&id, "do it").unwrap();
-        f.until(ChatState::Failed);
-        f.m.release(&id).unwrap();
-        let meta = f.snap(&id).meta;
-        assert_eq!((meta.state, meta.error), (ChatState::NotRunning, None));
-        append(
-            &f,
-            &id,
-            r#"{"type":"user","uuid":"z","message":{"content":"in rex"}}"#,
-        );
-        assert_eq!(f.snap(&id).items.len(), 2);
     }
 
     #[test]
@@ -3257,7 +3207,7 @@ read -r a; printf '%s\n' "$a" >> "$OUT/answer"; read -r a; printf '%s\n' "$a" >>
         f.send(&id, "x").unwrap();
         f.until(ChatState::Finished);
         let child: i32 = f.file("child").trim().parse().unwrap();
-        f.m.release(&id).unwrap();
+        f.m.delete(&id).unwrap();
         assert!(gone(child));
     }
 
@@ -3435,17 +3385,16 @@ printf '%s\n' '{"type":"stream_event","event":{"type":"message_start"}}'; sleep 
     }
 
     #[test]
-    fn open_in_rex_after_a_lost_message_follows_rex() {
+    fn a_terminal_is_followed_after_a_lost_message() {
         let f = fx("read -r l; exit 1");
         let id = f.chat();
         append(&f, &id, &mode_line("auto"));
         f.send(&id, "lost").unwrap();
         f.until(ChatState::Failed);
-        f.m.release(&id).unwrap();
         append(
             &f,
             &id,
-            r#"{"type":"user","uuid":"z","permissionMode":"default","message":{"content":"in rex"}}"#,
+            r#"{"type":"user","uuid":"z","permissionMode":"default","message":{"content":"in a terminal"}}"#,
         );
         let s = f.snap(&id);
         assert_eq!(s.meta.mode, "manual");

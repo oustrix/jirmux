@@ -352,9 +352,10 @@ Known gaps:
   agent is told to change into the repository and commit there
 - The bans of Edit access guard against mistakes, not against an agent that looks for
   a way round
-- An agent that ends its turn while its own command or subagent goes on in the
-  background passes for one with a question: the user is notified, and the step goes
-  back to work by itself with the agent's next turn
+- A step waits for the commands and subagents its agent has left in the background,
+  but a result given while they still run is accepted: "Ready" may come early. A
+  question asked beside a command that never ends, such as a server, is told after 10
+  minutes of silence
 - An agent's chat whose `claude` never got to write a transcript shows "The chat was
   deleted" after a restart; Try again starts a new one
 - An MCP server an agent names and the user does not have is left out in silence
@@ -467,7 +468,8 @@ updates.
   that agent only: the turn goes on, whether the agent ran in the background or
   the turn waited for it (2.1.357).
 - `background_tasks_changed` lists the commands and agents that go on in the
-  background each time one starts or ends (2.1.357). MCP servers run in the
+  background each time one starts or ends (2.1.357). The turn that started them ends
+  with a `result` of its own, and Claude begins another when they are over. MCP servers run in the
   process group of `claude`; background commands lead groups of their own.
 - "Allow for this session" is `updatedPermissions`. The suggested rules default
   to `localSettings`, which is a file in the worktree: send them with the

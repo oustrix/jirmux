@@ -4,8 +4,9 @@
 //!
 //! The runs, the chats and their hosts are those of the app. Only the window and
 //! the notifications are missing, and the board and the analysis are made up.
-//! All is in a temporary folder but the transcripts, which Claude Code writes to
-//! `~/.claude/projects`: exactly those are deleted at the end.
+//! All is in a temporary folder but what Claude Code keeps of each chat in
+//! `~/.claude`: its transcript in `projects`, and a folder named by its id in
+//! `file-history` and in `session-env`. Exactly those are deleted at the end.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -25,7 +26,7 @@ use crate::analysis::store::{AnalysisState, Store};
 use crate::chat::commands::tests::manager;
 use crate::chat::commands::transcript_path;
 use crate::chat::feed::Item;
-use crate::chat::manager::{ChatError, Manager};
+use crate::chat::manager::{ChatError, ChatState, Manager};
 use crate::commands::AppState;
 use crate::config::{PipelineConfig, lock};
 use crate::jira::Issue;
@@ -138,6 +139,8 @@ impl Live {
             let mut agent: Agent = agents.get(id).unwrap();
             agent.model.model = Some(model.into());
             agent.model.effort = Some("low".into());
+            // The user's Jira server is not to be started.
+            agent.mcp = vec![];
             agents.save(&agent).unwrap();
         }
         let mut scheme = Scheme::default_scheme();
@@ -326,6 +329,18 @@ impl Live {
             }
             // What the chat's agents and long outputs left.
             let _ = std::fs::remove_dir_all(path.with_extension(""));
+            // Never the folder that holds those of all sessions.
+            if id.len() != 36 || !id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+                println!("not the id of a chat: {id:?}");
+                continue;
+            }
+            for kept in ["file-history", "session-env"] {
+                let path = projects.with_file_name(kept).join(&id);
+                if path.is_dir() {
+                    println!("deleting {}", path.display());
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            }
         }
         // Only folders that are empty by now go.
         for folder in std::fs::read_dir(&projects).into_iter().flatten().flatten() {
@@ -481,8 +496,10 @@ fn live_stop_between_joined_turns() {
     }
     live.chats.stop(&chat).unwrap();
     let meta = live.chats.snapshot(&chat, 1).unwrap().meta;
-    // `Finished` with a message that is not held: it was the gap.
     live.say(&format!("Stop: {:?}, {:?}", meta.state, meta.queue));
+    // It was the gap: the turn is over, and the message has not started the next.
+    assert_eq!(meta.state, ChatState::Finished);
+    assert!(meta.queue.iter().any(|q| !q.held && q.text == message));
     let step = || live.st.pipelines.run(KEY).unwrap().steps["solution"].clone();
     while step().state == PipeState::Working {
         assert!(Instant::now() < end, "the step hangs");

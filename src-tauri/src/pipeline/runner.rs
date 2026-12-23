@@ -49,6 +49,11 @@ pub trait World: Send + Sync + 'static {
     fn analysis(&self, key: &str) -> Option<(i64, PathBuf)>;
     /// Makes a chat, without a message. `agent` has the access of the step.
     fn start_chat(&self, issue: &Issue, step: &PipeStep, agent: &Agent) -> Result<String, String>;
+    /// Once it is `Ok`, a turn that has the message begins or goes on, and its
+    /// end comes as an event, also when the process cannot be started. An error
+    /// means that the message was not taken: with `died` it was for a turn whose
+    /// process has just died, and the end of that turn is still to come; with
+    /// `gone` there is no such chat; with any other code no event follows.
     fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<(), ChatError>;
     fn stop_chat(&self, chat: &str);
     /// For how long nothing has come from a turn that waits for nobody.
@@ -113,6 +118,7 @@ pub struct Pipelines {
     troubles: Mutex<HashMap<String, Trouble>>,
     gate: Mutex<Gate>,
     idle: Condvar,
+    tick: Duration,
 }
 
 /// While it lives, `shutdown` waits.
@@ -127,6 +133,10 @@ impl Drop for Busy<'_> {
 
 impl Pipelines {
     pub fn new(store: RunStore) -> Arc<Self> {
+        Self::with_tick(store, TICK)
+    }
+
+    fn with_tick(store: RunStore, tick: Duration) -> Arc<Self> {
         let (outbox, inbox) = mpsc::channel();
         Arc::new(Pipelines {
             store,
@@ -136,6 +146,7 @@ impl Pipelines {
             troubles: Mutex::default(),
             gate: Mutex::default(),
             idle: Condvar::new(),
+            tick,
         })
     }
 
@@ -301,7 +312,7 @@ impl Worker {
         for run in self.pipes.all() {
             self.handle(&run.issue.key, Event::Restarted, None);
         }
-        let mut tick = Instant::now() + TICK;
+        let mut tick = Instant::now() + self.pipes.tick;
         // One step is started at a time, so that a Pause is not kept waiting.
         let mut more = true;
         while !self.pipes.stopped() {
@@ -316,7 +327,7 @@ impl Worker {
                 Err(RecvTimeoutError::Disconnected) => return,
             };
             if matches!(message, Some(Message::Tick)) {
-                tick = Instant::now() + TICK;
+                tick = Instant::now() + self.pipes.tick;
             }
             // What may fail for one task is caught where it is done; this is
             // for the rest.
@@ -477,16 +488,19 @@ impl Worker {
         let error = sent
             .unwrap_or_else(|e| Err(ChatError::new("error", e)))
             .err()?;
-        Some(match error.code.as_str() {
-            "gone" => Event::ChatGone { chat },
-            _ => Event::TurnEnded(TurnEnd {
+        match error.code.as_str() {
+            // The end of its turn follows: a second one would count as another
+            // failure. What is owed is told again after it.
+            "died" => None,
+            "gone" => Some(Event::ChatGone { chat }),
+            _ => Some(Event::TurnEnded(TurnEnd {
                 chat,
                 text: String::new(),
                 error: Some(error),
                 stopped: false,
                 tokens: 0,
-            }),
-        })
+            })),
+        }
     }
 
     /// Starts the most urgent step that may start now. Whether another may be
@@ -598,21 +612,22 @@ impl Worker {
                 return Err("The solution is already approved".into());
             }
         }
-        {
+        let run = {
             let _busy = self.pipes.enter().ok_or(QUITTING)?;
-            let run = caught(|| {
+            caught(|| {
                 let analysis = self.world.analysis(&key);
                 let (at, _) = analysis.ok_or("The task has to be analysed first")?;
                 let (scheme, agents) = self.world.plan()?;
                 Ok::<_, String>(Run::new(issue, scheme, agents, at, self.world.now()))
-            })??;
-            let broken = matches!(
-                lock(&self.pipes.troubles).get(&key),
-                Some(Trouble::Broken(_))
-            );
-            if broken {
+            })??
+        };
+        {
+            // Asked again: `shutdown` does not wait for a slow plan for ever.
+            let _busy = self.pipes.enter().ok_or(QUITTING)?;
+            if old.is_none() {
+                // One that is broken, or could not be seen at the start.
                 let aside = self.pipes.store.set_aside(&key);
-                aside.map_err(|e| format!("Cannot set the broken run.json aside: {e}"))?;
+                aside.map_err(|e| format!("Cannot set the old run.json aside: {e}"))?;
             }
             self.keep(run, true);
         }
@@ -633,8 +648,8 @@ impl Worker {
             }
             return;
         }
-        // What to do with a broken run is for the user to say.
-        if self.pipes.error(key).is_some() || !self.world.config().auto {
+        // What to do with a run that could not be loaded is for the user to say.
+        if self.pipes.store.has(key) || !self.world.config().auto {
             return;
         }
         let board = self.board.iter().flatten();
@@ -740,10 +755,11 @@ fn agent_of(run: &Run, step: &PipeStep) -> Result<Agent, String> {
 /// The repositories with uncommitted changes. One that cannot be read is an
 /// error, never clean.
 fn uncommitted(places: &[Place]) -> Result<Vec<String>, String> {
+    // The user may have set git not to list new files.
+    let args = ["status", "--porcelain", "--untracked-files=normal"];
     let mut dirty = Vec::new();
     for place in places {
-        let files = git::stdout(&place.path, &["status", "--porcelain"])
-            .map_err(|e| format!("{}: {e}", place.repo))?;
+        let files = git::stdout(&place.path, &args).map_err(|e| format!("{}: {e}", place.repo))?;
         if !files.is_empty() {
             dirty.push(place.repo.clone());
         }
@@ -776,6 +792,8 @@ fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::sync::Weak;
     use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::SeqCst};
@@ -793,6 +811,9 @@ mod tests {
         "```jirmux-result\n{\"repos\": [{\"repo\": \"api\", \"done\": \"All\"}]}\n```";
     const NEEDS: &str =
         "```jirmux-result\n{\"needs_repos\": [{\"name\": \"web\", \"why\": \"the form\"}]}\n```";
+
+    /// What tells that a call began, and what lets it go on.
+    type Hold = (Sender<()>, Receiver<()>);
 
     /// Chats are called `<KEY>-<step>-<number>`. Like the real one, it tells of
     /// a turn from within `send` and `stop_chat`.
@@ -818,7 +839,8 @@ mod tests {
         eager: AtomicBool,
         crash: AtomicBool,
         /// `send` says that it began, and waits.
-        hold: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+        hold: Mutex<Option<Hold>>,
+        hold_plan: Mutex<Option<Hold>>,
         let_go: AtomicBool,
     }
 
@@ -836,11 +858,24 @@ mod tests {
         }
 
         fn end_turn(&self, chat: &str, text: &str, stopped: bool) {
+            self.over(chat, text, None, stopped);
+        }
+
+        fn wait(&self, hold: &Mutex<Option<Hold>>) {
+            let hold = lock(hold).take();
+            if let Some((began, go)) = hold {
+                began.send(()).unwrap();
+                go.recv().unwrap();
+                self.let_go.store(true, SeqCst);
+            }
+        }
+
+        fn over(&self, chat: &str, text: &str, error: Option<ChatError>, stopped: bool) {
             assert!(lock(&self.turns).remove(chat), "{chat} is in no turn");
             let end = TurnEnd {
                 chat: chat.into(),
                 text: text.into(),
-                error: None,
+                error,
                 stopped,
                 tokens: 10,
             };
@@ -854,6 +889,7 @@ mod tests {
         }
 
         fn plan(&self) -> Result<(Scheme, Vec<Agent>), String> {
+            self.wait(&self.hold_plan);
             if let Some(e) = lock(&self.plan).clone() {
                 return Err(e);
             }
@@ -889,13 +925,15 @@ mod tests {
 
         fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<(), ChatError> {
             lock(&self.sends).push((chat.into(), text.into()));
-            if let Some((began, go)) = lock(&self.hold).take() {
-                began.send(()).unwrap();
-                go.recv().unwrap();
-                self.let_go.store(true, SeqCst);
-            }
+            self.wait(&self.hold);
             match lock(&self.fails).get(&issue.key) {
                 Some(&"panic") => panic!("send"),
+                // Only in a turn, whose end the chat tells by itself.
+                Some(&"died") => {
+                    let died = ChatError::new("died", "it died");
+                    self.over(chat, "", Some(died.clone()), false);
+                    return Err(died);
+                }
                 Some(code) => return Err(ChatError::new(code, format!("it {code}"))),
                 None => {}
             }
@@ -947,8 +985,13 @@ mod tests {
     impl Fixture {
         /// Not started up yet.
         fn new() -> Fixture {
+            Fixture::with_tick(TICK)
+        }
+
+        fn with_tick(tick: Duration) -> Fixture {
             let tmp = tempfile::tempdir().unwrap();
-            let pipes = Pipelines::new(RunStore::new(tmp.path().join("pipeline")));
+            let store = RunStore::new(tmp.path().join("pipeline"));
+            let pipes = Pipelines::with_tick(store, tick);
             let world = Arc::new(Fake::default());
             *lock(&world.pipes) = Arc::downgrade(&pipes);
             world.clock.store(1000, SeqCst);
@@ -1061,14 +1104,14 @@ mod tests {
             let mut runs = store.load_all().into_iter();
             runs.find(|(k, _)| k == key).unwrap().1.unwrap()
         }
+    }
 
-        /// The next `send` waits: what tells that it began, and lets it go on.
-        fn hold_send(&self) -> (Receiver<()>, Sender<()>) {
-            let (began, has_begun) = mpsc::channel();
-            let (go, may_go) = mpsc::channel();
-            *lock(&self.world.hold) = Some((began, may_go));
-            (has_begun, go)
-        }
+    /// The next call waits: what tells that it began, and lets it go on.
+    fn hold(slot: &Mutex<Option<Hold>>) -> (Receiver<()>, Sender<()>) {
+        let (began, has_begun) = mpsc::channel();
+        let (go, may_go) = mpsc::channel();
+        *lock(slot) = Some((began, may_go));
+        (has_begun, go)
     }
 
     impl Drop for Fixture {
@@ -1292,6 +1335,34 @@ mod tests {
     }
 
     #[test]
+    fn new_files_count_whatever_the_user_set() {
+        let f = Fixture::started();
+        let api = f.tmp.path().join("api");
+        repo(&api);
+        git(&api, &["config", "status.showUntrackedFiles", "no"]);
+        let code = f.code("K-1", &api);
+        std::fs::write(api.join("new.txt"), "x").unwrap();
+        f.end(&code, CODE);
+        f.is("K-1", "code", Working, None);
+    }
+
+    #[test]
+    fn the_worker_ticks_by_itself() {
+        let f = Fixture::with_tick(Duration::from_millis(1));
+        f.pipes.startup(f.world.clone());
+        lock(&f.world.fails).insert("K-1".into(), "limit");
+        f.start("K-1");
+        lock(&f.world.fails).clear();
+        let (began, go) = hold(&f.world.hold);
+        f.world.clock.store(1000 + 1800, SeqCst);
+        // Nothing is posted: only a tick can have it sent again.
+        began.recv_timeout(Duration::from_secs(10)).unwrap();
+        go.send(()).unwrap();
+        f.settle();
+        f.is("K-1", "solution", Working, None);
+    }
+
+    #[test]
     fn a_restart_resumes() {
         let mut f = Fixture::started();
         f.code("K-1", &f.tmp.path().join("api"));
@@ -1342,7 +1413,7 @@ mod tests {
 
     #[test]
     fn a_message_that_cannot_be_sent_does_not_hang_the_step() {
-        for code in ["died", "panic"] {
+        for code in ["error", "panic"] {
             let f = Fixture::started();
             lock(&f.world.fails).insert("K-1".into(), code);
             f.start("K-1");
@@ -1351,12 +1422,41 @@ mod tests {
             assert_eq!(f.started_chats(), ["K-1-solution-0", "K-2-solution-1"]);
             let why = match code {
                 "panic" => "Internal error: send",
-                _ => "it died",
+                _ => "it error",
             };
             f.is("K-1", "solution", NeedsYou, failed(why));
             f.is("K-2", "solution", Working, None);
             assert_eq!(f.news(), [told("K-1", News::NeedsYou, "solution")]);
         }
+    }
+
+    #[test]
+    fn a_process_that_dies_in_a_turn_ends_it_once() {
+        let f = Fixture::started();
+        let chat = f.start("K-1");
+        f.end(&chat, QUESTION);
+        f.world.begin_turn(&chat);
+        f.settle();
+        f.sent();
+        f.news();
+        // The new analysis is told in the turn.
+        lock(&f.world.fails).insert("K-1".into(), "died");
+        lock(&f.world.analyses).insert("K-1".into(), 6);
+        let (began, go) = hold(&f.world.hold);
+        f.pipes.analysis_done("K-1");
+        began.recv().unwrap();
+        // The send that follows the end is held too: it goes well.
+        let (again, go_again) = hold(&f.world.hold);
+        go.send(()).unwrap();
+        again.recv().unwrap();
+        lock(&f.world.fails).clear();
+        go_again.send(()).unwrap();
+        f.settle();
+        f.is("K-1", "solution", Working, None);
+        let sent = f.sent();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].1.contains(&prompts::analysis_redone()));
+        assert_eq!(f.news(), []);
     }
 
     #[test]
@@ -1414,6 +1514,32 @@ mod tests {
         let bad = std::fs::read_to_string(dir.join("run.bad")).unwrap();
         assert_eq!(bad, "{");
         assert_eq!(f.saved("K-1"), f.pipes.run("K-1").unwrap());
+    }
+
+    #[test]
+    fn a_run_that_was_not_seen_is_not_overwritten() {
+        let mut f = Fixture::started();
+        f.start("K-1");
+        let root = f.tmp.path().join("pipeline");
+        let mode = |mode| std::fs::set_permissions(&root, Permissions::from_mode(mode)).unwrap();
+        f.pipes.shutdown();
+        let old = std::fs::read_to_string(root.join("K-1/run.json")).unwrap();
+        mode(0o000);
+        f.restart();
+        f.pipes.observe(&[issue("K-1", None)]);
+        f.pipes.analysis_done("K-1");
+        f.settle();
+        let start = || f.pipes.start(&issue("K-1", None), false);
+        let error = start().unwrap_err();
+        mode(0o700);
+        assert!(error.contains("aside"), "{error}");
+        // Not by itself, as with a broken one.
+        f.pipes.analysis_done("K-1");
+        f.settle();
+        assert_eq!(f.pipes.run("K-1"), None);
+        start().unwrap();
+        let bad = std::fs::read_to_string(root.join("K-1/run.bad")).unwrap();
+        assert_eq!(bad, old);
     }
 
     #[test]
@@ -1486,9 +1612,9 @@ mod tests {
     #[test]
     fn a_quit_waits_for_what_is_being_done() {
         let f = Fixture::started();
-        let (began, go) = f.hold_send();
+        let (began, go) = hold(&f.world.hold);
         // It fails, and would be tried again.
-        lock(&f.world.fails).insert("K-1".into(), "died");
+        lock(&f.world.fails).insert("K-1".into(), "error");
         f.analysed("K-1");
         f.analysed("K-2");
         f.pipes.start(&issue("K-1", None), false).unwrap();
@@ -1517,6 +1643,29 @@ mod tests {
         assert_eq!(f.pipes.run("K-2"), None);
         assert_eq!(f.saved("K-1"), before);
         assert_eq!(before.steps["solution"].state, Working);
+    }
+
+    #[test]
+    fn a_quit_while_a_run_is_made_saves_nothing() {
+        let f = Fixture::started();
+        let (began, go) = hold(&f.world.hold_plan);
+        f.analysed("K-1");
+        let pipes = f.pipes.clone();
+        let asks = std::thread::spawn(move || pipes.start(&issue("K-1", None), false));
+        began.recv().unwrap();
+        let pipes = f.pipes.clone();
+        let quits = std::thread::spawn(move || pipes.shutdown());
+        while !f.pipes.stopped() {
+            std::thread::yield_now();
+        }
+        go.send(()).unwrap();
+        quits.join().unwrap();
+        assert_eq!(asks.join().unwrap(), Err(QUITTING.into()));
+        while Arc::strong_count(&f.pipes) > 1 {
+            std::thread::yield_now();
+        }
+        assert_eq!(f.pipes.run("K-1"), None);
+        assert!(!f.tmp.path().join("pipeline").exists());
     }
 
     #[test]

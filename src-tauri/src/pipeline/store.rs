@@ -26,20 +26,34 @@ impl RunStore {
 
     /// Every task that has a run, by key; an error for one that cannot be used.
     pub fn load_all(&self) -> Vec<(String, Result<Run, String>)> {
-        let dirs = std::fs::read_dir(&self.root).into_iter().flatten();
+        let dirs = std::fs::read_dir(&self.root).inspect_err(|e| {
+            if e.kind() != ErrorKind::NotFound {
+                // `start` sets aside what was not seen here.
+                eprintln!("Cannot read {}: {e}", self.root.display());
+            }
+        });
         let mut found: Vec<_> = dirs
+            .into_iter()
+            .flatten()
             .flatten()
             .filter_map(|e| {
                 let key = e.file_name().to_string_lossy().into_owned();
                 let path = e.path().join("run.json");
                 // One that is there but cannot be read is told, not skipped.
-                path.symlink_metadata().ok()?;
+                if !there(&path) {
+                    return None;
+                }
                 let run = read(&path, &key).map_err(|e| format!("{}: {e}", path.display()));
                 Some((key, run))
             })
             .collect();
         found.sort_by(|a, b| a.0.cmp(&b.0));
         found
+    }
+
+    /// Whether the task has a file, usable or not.
+    pub fn has(&self, key: &str) -> bool {
+        self.dir(key).is_ok_and(|dir| there(&dir.join("run.json")))
     }
 
     pub fn save(&self, run: &Run) -> io::Result<()> {
@@ -58,11 +72,19 @@ impl RunStore {
     pub fn set_aside(&self, key: &str) -> io::Result<()> {
         let dir = self.dir(key)?;
         match std::fs::rename(dir.join("run.json"), dir.join("run.bad")) {
-            // The user has removed it.
+            // There was none, or the user has removed it.
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             done => done,
         }
     }
+}
+
+/// One that cannot be looked at counts as there.
+fn there(path: &Path) -> bool {
+    !matches!(
+        path.symlink_metadata(),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+    )
 }
 
 fn read(path: &Path, key: &str) -> Result<Run, String> {
@@ -73,6 +95,10 @@ fn read(path: &Path, key: &str) -> Result<Run, String> {
     }
     // An edit by hand must not let an agent change files before the approval.
     run.scheme.check(&run.agents).map_err(|e| e.message)?;
+    let mut steps = run.scheme.steps.iter();
+    if let Some(step) = steps.find(|s| !run.steps.contains_key(&s.id)) {
+        return Err(format!("it has nothing about the step `{}`", step.id));
+    }
     Ok(run)
 }
 
@@ -129,9 +155,17 @@ mod tests {
         std::fs::write(file("K-2"), serde_json::to_vec(&run("K-9")).unwrap()).unwrap();
         std::fs::create_dir(file("K-4")).unwrap();
         // K-5 has no run, only an empty folder.
+        std::fs::write(tmp.path().join(".DS_Store"), "x").unwrap();
+        let mut no_steps = run("K-6");
+        no_steps.steps.clear();
+        store.save(&no_steps).unwrap();
+        store.save(&run("K-7")).unwrap();
+        let closed = tmp.path().join("K-7");
+        std::fs::set_permissions(&closed, Permissions::from_mode(0o000)).unwrap();
         let found = store.load_all();
+        std::fs::set_permissions(&closed, Permissions::from_mode(0o700)).unwrap();
         let keys: Vec<_> = found.iter().map(|(key, _)| key.as_str()).collect();
-        assert_eq!(keys, ["K-1", "K-2", "K-3", "K-4"]);
+        assert_eq!(keys, ["K-1", "K-2", "K-3", "K-4", "K-6", "K-7"]);
         for (key, run) in &found {
             let error = run.as_ref().unwrap_err();
             assert!(error.contains(&format!("{key}/run.json: ")), "{error}");

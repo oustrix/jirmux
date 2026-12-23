@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatSummary, ChatUpdate, WorktreePlan } from "../api";
 import { issue, update } from "../chat.fixture";
 import { DiffLink } from "../diffLink";
-import { forgetKept } from "../useKept";
+import { forgetKept, keep } from "../useKept";
 
 const api = vi.hoisted(() => ({
   listChats: vi.fn(),
@@ -191,6 +191,18 @@ describe("deleting", () => {
     expect(
       await screen.findByText("Pick a chat or start a new one"),
     ).toBeTruthy();
+  });
+
+  it("says that a chat opened from elsewhere is not there", async () => {
+    keep("open/A-1", "deleted");
+    render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
+    expect(await screen.findByText(/This chat was deleted/)).toBeTruthy();
+    fireEvent.click(screen.getByText("Title c1"));
+    expect(screen.queryByText(/This chat was deleted/)).toBeNull();
+    // One deleted right here needs no telling.
+    fireEvent.contextMenu(screen.getAllByText("Title c1")[0]);
+    await waitFor(() => expect(api.deleteChat).toHaveBeenCalledWith("c1"));
+    expect(await screen.findByText(/^Pick a chat/)).toBeTruthy();
   });
 
   it("closes the deleted chat also when the tab was left meanwhile", async () => {

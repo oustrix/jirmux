@@ -1,5 +1,6 @@
 import type {
   PipeStep,
+  Place,
   PlaceCard,
   PlaceChoice,
   PlaceTree,
@@ -181,14 +182,20 @@ export function startsNext(run: Run): string[] {
 
 // ---- the worktrees of an approval ----
 
-/** Those of the cards that are about `wanted`, with the reasons given there. */
+/** Those of the cards that are about `wanted`, with the reasons given there. A
+ * repository has none when the run has its worktree; any other one without a
+ * card must not be approved unseen. */
 export const cardsFor = (
   cards: PlaceCard[],
   wanted: WantedRepo[],
+  places: Place[],
 ): PlaceCard[] =>
-  wanted.flatMap(({ name, why }) => {
+  wanted.flatMap(({ name, why }): PlaceCard[] => {
     const card = cards.find((c) => c.repo === name);
-    return card ? [{ ...card, why }] : [];
+    if (card) return [{ ...card, why }];
+    if (places.some((p) => p.repo === name)) return [];
+    const message = `${name}: its worktree is not known`;
+    return [{ repo: name, why, state: { kind: "problem", message } }];
   });
 
 /** What the user chose: a branch by `base/<repo>`, a worktree by

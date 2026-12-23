@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { StepRun } from "./api";
 import {
   bounds,
+  cardsFor,
   choose,
   controls,
   defaultStep,
@@ -189,6 +190,21 @@ describe("choose", () => {
       ),
     ).toEqual({ problem: "x: there is no such repository" });
   });
+});
+
+it("takes the cards of what is wanted, and tells of one that lacks", () => {
+  const web = newPlace("web");
+  const wanted = ["web", "api", "ui"].map((name) => ({ name, why: "new why" }));
+  const places = [{ repo: "api", path: "/wt/K-1/api", start: "abc" }];
+  const cards = cardsFor([newPlace("other"), web], wanted, places);
+  expect(cards).toEqual([
+    { ...web, why: "new why" },
+    {
+      repo: "ui",
+      why: "new why",
+      state: { kind: "problem", message: "ui: its worktree is not known" },
+    },
+  ]);
 });
 
 it("joins names", () => {

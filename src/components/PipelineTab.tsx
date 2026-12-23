@@ -37,7 +37,7 @@ import {
 } from "../pipeline";
 import { usePipeline } from "../usePipelines";
 import { useWork } from "../useWork";
-import ApprovalCard, { Questions } from "./ApprovalCard";
+import ApprovalCard, { forgetDraft, Questions } from "./ApprovalCard";
 import ErrorBanner from "./ErrorBanner";
 import JiraHtml from "./JiraHtml";
 import PipelineGraph from "./PipelineGraph";
@@ -57,6 +57,9 @@ export default function PipelineTab(props: Props) {
   return <Pipeline key={props.issue.key} {...props} />;
 }
 
+/** The card of the solution to approve. */
+const solutionCard = (key: string) => `pipeline-solution/${key}`;
+
 type Loaded = ReturnType<typeof usePipeline>;
 const nothing = () => {};
 
@@ -66,15 +69,18 @@ function useAsk(key: string, { readAt, error, reload }: Loaded) {
   const work = useWork(key, nothing);
   const { busy } = work;
   const [old, setOld] = useState<Date | null>(null);
+  // During the render: the buttons are not on for a moment in between.
+  const [had, setHad] = useState(busy);
+  if (had !== busy) {
+    setHad(busy);
+    if (!busy) setOld(readAt);
+  }
   const was = useRef(busy);
   // Not when the job ends: the tab may have been left and opened again.
   useLayoutEffect(() => {
-    if (was.current && !busy) {
-      setOld(readAt);
-      reload();
-    }
+    if (was.current && !busy) reload();
     was.current = busy;
-  }, [busy, readAt, reload]);
+  }, [busy, reload]);
   const awaited = old !== null && old === readAt && error === null;
   return { ...work, busy: busy || awaited };
 }
@@ -101,6 +107,12 @@ function Pipeline(props: Props) {
   /** The answers to a step. */
   const answer = useAsk(`pipeline-answer/${key}`, loaded);
   const [chosen, setChosen] = useState<string | null>(null);
+  /** The version of the solution seen first on a card, by the card's id. */
+  const [opened, setOpened] = useState<Record<string, number>>({});
+  const answered = (card: string) => {
+    forgetDraft(card);
+    setOpened(({ [card]: _, ...others }) => others);
+  };
 
   if (!view)
     return error ? (
@@ -123,6 +135,7 @@ function Pipeline(props: Props) {
       onClick={() =>
         void control.run(async () => {
           await startPipeline(issue, again);
+          answered(solutionCard(key));
           setChosen(null);
         })
       }
@@ -194,8 +207,15 @@ function Pipeline(props: Props) {
           step={step}
           control={control}
           answer={answer}
-          // Answered: the tab moves on to what comes next.
-          onAnswered={() => setChosen((c) => (c === step.id ? null : c))}
+          opened={opened}
+          onOpened={(card, version) =>
+            setOpened((all) => ({ ...all, [card]: version }))
+          }
+          // The tab moves on to what comes next.
+          onAnswered={(card) => {
+            if (card !== undefined) answered(card);
+            setChosen((c) => (c === step.id ? null : c));
+          }}
         />
       )}
     </>
@@ -249,7 +269,10 @@ interface StepProps extends Props {
   step: PipeStep;
   control: Ask;
   answer: Ask;
-  onAnswered: () => void;
+  opened: Record<string, number>;
+  onOpened: (card: string, version: number) => void;
+  /** The backend took the answer, given on this card if on any. */
+  onAnswered: (card?: string) => void;
 }
 
 /** What a step asks, does or has brought. */
@@ -266,15 +289,30 @@ function StepPanel(p: StepProps) {
     <OpenChat id={proposal.chat} name="Discuss in chat" {...p} />
   );
 
+  /** Sends an answer given on a card, which is then over. */
+  const send = (card: string, ask: () => Promise<void>) =>
+    void answer.run(async () => {
+      await ask();
+      p.onAnswered(card);
+    });
+  const seen = (card: string) => ({
+    version: run.solution_version,
+    opened: p.opened[card],
+    onOpened: (version: number) => p.onOpened(card, version),
+  });
+
   if (step.kind === "approval" && s.state === "needs_you" && proposal) {
+    const card = solutionCard(key);
     const { result } = proposal;
     const proposed = result?.kind === "solution" ? result : null;
     return (
       <ApprovalCard
-        id={`pipeline-solution/${key}`}
+        key={card}
+        id={card}
+        {...seen(card)}
         title={`${agentName(run, architect)} proposes a solution`}
         meta={effort(proposal)}
-        cards={cardsFor(view.cards, proposed?.repos ?? [])}
+        cards={cardsFor(view.cards, proposed?.repos ?? [], run.places)}
         html={view.solution_html}
         questions={proposed?.questions}
         // Paused, nothing starts by an approval.
@@ -284,21 +322,13 @@ function StepPanel(p: StepProps) {
         busy={answer.busy || p.control.busy}
         approve={run.paused ? "Approve" : "Approve and start"}
         onApprove={(choices) =>
-          void answer.run(async () => {
-            await approveSolution(key, run.solution_version, choices);
-            p.onAnswered();
-          })
+          send(card, () => approveSolution(key, run.solution_version, choices))
         }
         reply={{
           label: "Send back",
           hint: "What should be different?",
           needed: true,
-          onSend: (text, sent) =>
-            void answer.run(async () => {
-              await sendBackSolution(key, text);
-              sent();
-              p.onAnswered();
-            }),
+          onSend: (text) => send(card, () => sendBackSolution(key, text)),
         }}
       >
         {discuss}
@@ -308,31 +338,27 @@ function StepPanel(p: StepProps) {
 
   if (s.why?.kind === "repos") {
     const { repos } = s.why;
+    const names = repos.map((r) => r.name).join(",");
+    const card = `pipeline-repos/${key}/${step.id}/${names}`;
     return (
       <ApprovalCard
-        id={`pipeline-repos/${key}/${step.id}`}
+        key={card}
+        id={card}
         title={`${agentName(run, step)} needs ${repos.length > 1 ? "more repositories" : "one more repository"}`}
         meta={effort(s)}
-        cards={cardsFor(view.cards, repos)}
+        cards={cardsFor(view.cards, repos, run.places)}
         then={`${agentName(run, step)} goes on`}
         busy={answer.busy || p.control.busy}
         approve="Add"
         onApprove={(choices) =>
-          void answer.run(async () => {
-            await addPipelineRepos(key, step.id, choices);
-            p.onAnswered();
-          })
+          send(card, () => addPipelineRepos(key, step.id, choices))
         }
         reply={{
           label: "Refuse",
           hint: "Why, or what to do instead (may be empty)",
           needed: false,
-          onSend: (text, sent) =>
-            void answer.run(async () => {
-              await refusePipelineRepos(key, step.id, text);
-              sent();
-              p.onAnswered();
-            }),
+          onSend: (text) =>
+            send(card, () => refusePipelineRepos(key, step.id, text)),
         }}
       >
         {s.chat && <OpenChat id={s.chat} {...p} />}
@@ -340,34 +366,31 @@ function StepPanel(p: StepProps) {
     );
   }
 
+  const offer = `pipeline-offer/${key}`;
   return (
     <>
       {offered && step.id === architect?.id && (
         <ApprovalCard
-          id={`pipeline-offer/${key}`}
+          key={offer}
+          id={offer}
+          {...seen(offer)}
           title={`${agentName(run, architect)} offers a new solution`}
-          cards={cardsFor(view.cards, offered.repos)}
+          cards={cardsFor(view.cards, offered.repos, run.places)}
           html={view.offered_html}
           questions={offered.questions}
           then={`${next} gets it in place of the approved one`}
           busy={answer.busy || p.control.busy}
           approve="Approve the new solution"
           onApprove={(choices) =>
-            void answer.run(async () => {
-              await approveSolution(key, run.solution_version, choices);
-              p.onAnswered();
-            })
+            send(offer, () =>
+              approveSolution(key, run.solution_version, choices),
+            )
           }
         >
           <button
             type="button"
             disabled={answer.busy || p.control.busy}
-            onClick={() =>
-              void answer.run(async () => {
-                await dropOffer(key);
-                p.onAnswered();
-              })
-            }
+            onClick={() => send(offer, () => dropOffer(key))}
           >
             Keep the old one
           </button>
@@ -647,8 +670,9 @@ function Done({ repos }: { repos: RepoDone[] }) {
           <h4>Different from the solution</h4>
           <ul>
             {apart.flatMap((r) =>
-              r.deviations.map((d) => (
-                <li key={`${r.repo} ${d}`}>
+              r.deviations.map((d, i) => (
+                // biome-ignore lint/suspicious/noArrayIndexKey: an agent may say the same twice
+                <li key={`${r.repo} ${i}`}>
                   <b>{r.repo}</b>: {d}
                 </li>
               )),

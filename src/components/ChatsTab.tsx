@@ -52,6 +52,9 @@ export default function ChatsTab({ issue, onOpenDiff }: Props) {
   const openNow = useRef(open);
   openNow.current = open;
   const [error, setError] = useState<string | null>(null);
+  /** The chat to show was not there: a step of the pipeline keeps the id of a
+   * deleted one. */
+  const [lost, setLost] = useState(false);
   const [busy, setBusy] = useState(false);
   const [picking, setPicking] = useState(false);
   const [pending, setPending] = useState<{
@@ -93,7 +96,10 @@ export default function ChatsTab({ issue, onOpenDiff }: Props) {
         setChats(c);
         // Deleted, here or while the tab was left.
         const open = openNow.current;
-        if (open !== null && !c.some((x) => x.id === open)) setOpen(null);
+        if (open !== null && !c.some((x) => x.id === open)) {
+          setOpen(null);
+          setLost(true);
+        }
       })
       .catch((e) => current() && setError(toApiError(e).message));
     listTaskRepos(key)
@@ -175,6 +181,7 @@ export default function ChatsTab({ issue, onOpenDiff }: Props) {
       await deleteChat(c.id);
       if (!alive.current) return;
       if (openNow.current === c.id) setOpen(null);
+      setLost(false);
       setChats((all) => all?.filter((x) => x.id !== c.id) ?? null);
     });
   const menu = (c: ChatSummary) =>
@@ -335,7 +342,10 @@ export default function ChatsTab({ issue, onOpenDiff }: Props) {
             />
           </DiffLink>
         ) : (
-          <div className="placeholder">Pick a chat or start a new one</div>
+          <div className="placeholder">
+            {lost && <div>This chat was deleted or is gone</div>}
+            <div>Pick a chat or start a new one</div>
+          </div>
         )}
       </div>
     </div>

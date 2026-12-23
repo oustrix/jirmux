@@ -7,7 +7,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PipelineView, PlaceCard, StepRun } from "../api";
+import type { PipelineView, PlaceCard, Run, StepRun } from "../api";
 import {
   codeRun,
   ISSUE,
@@ -139,7 +139,17 @@ it("shows a run that could not be saved, with the error", async () => {
 });
 
 describe("the approval", () => {
-  const waits = (cards = PLACES) => pipeView(pipeRun(), { cards });
+  const waits = (cards = PLACES, version = 3) => {
+    const result = {
+      kind: "solution" as const,
+      ...solution(...cards.map((c) => c.repo)),
+    };
+    const run = pipeRun(
+      { solution: { result } },
+      { solution_version: version },
+    );
+    return pipeView(run, { cards });
+  };
 
   it("sends what was shown", async () => {
     show(waits());
@@ -327,12 +337,137 @@ describe("the approval", () => {
         result: {
           kind: "solution",
           ...solution("api"),
-          questions: ["Which zone?"],
+          questions: ["Which zone?", "Which zone?"],
         },
       },
     });
     show(pipeView(run, { cards: [newPlace("api")] }));
-    expect(await screen.findByText("Which zone?")).toBeTruthy();
+    expect(await screen.findAllByText("Which zone?")).toHaveLength(2);
+  });
+});
+
+describe("what is kept of a card", () => {
+  const waits = (over: Partial<Run> = {}) =>
+    pipeView(pipeRun({}, over), { cards: PLACES });
+  const asks = (...names: string[]) =>
+    pipeView(
+      codeRun({
+        state: "needs_you",
+        why: { kind: "repos", repos: names.map((name) => ({ name, why: "" })) },
+      }),
+      { cards: names.map((name) => newPlace(name)) },
+    );
+  const offers = (version: number) =>
+    pipeView(
+      codeRun(
+        {},
+        { offered: solution("api", "ui"), solution_version: version },
+      ),
+      { cards: [newPlace("ui")] },
+    );
+  const field = () => screen.getByRole<HTMLTextAreaElement>("textbox");
+  const base = (repo: string) =>
+    screen.getByRole<HTMLSelectElement>("combobox", { name: new RegExp(repo) });
+  const type = (value: string) =>
+    fireEvent.change(field(), { target: { value } });
+  const pick = (repo: string, value: string) =>
+    fireEvent.change(base(repo), { target: { value } });
+  const NOTICE = "The solution has changed since you opened it";
+
+  it("is gone once the step got what it asked for", async () => {
+    show(asks("web"));
+    fireEvent.click(await found("Refuse…"));
+    type("web is frozen");
+    api.getPipeline.mockResolvedValue(asks("billing"));
+    click("Add");
+    await screen.findByText("billing");
+    expect(screen.queryByRole("textbox")).toBeNull();
+    await changes(asks("web"));
+    expect(screen.queryByRole("textbox")).toBeNull();
+    click("Refuse…");
+    expect(field().value).toBe("");
+  });
+
+  it("is of the repositories asked for", async () => {
+    show(asks("web"));
+    fireEvent.click(await found("Refuse…"));
+    type("web is frozen");
+    await changes(asks("billing"));
+    expect(screen.queryByRole("textbox")).toBeNull();
+  });
+
+  it("is gone after Start over", async () => {
+    show(waits());
+    fireEvent.click(await found("Send back…"));
+    type("Shorter");
+    pick("web", "release");
+    click("Start over");
+    await waitFor(() => expect(button("Start over").disabled).toBe(false));
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(base("web").value).toBe("master");
+  });
+
+  it("is gone once an offer was answered, also when the tab was left", async () => {
+    const { unmount } = show(offers(4));
+    await found("Keep the old one");
+    pick("ui", "release");
+    let end = () => {};
+    api.dropOffer.mockReturnValue(
+      new Promise<void>((r) => {
+        end = r;
+      }),
+    );
+    click("Keep the old one");
+    expect(base("ui").value).toBe("release");
+    unmount();
+    await act(async () => end());
+    show(offers(5));
+    await found("Keep the old one");
+    expect(base("ui").value).toBe("master");
+  });
+
+  it("stays after a failed answer and with a newer solution", async () => {
+    show(waits());
+    fireEvent.click(await found("Send back…"));
+    type("Shorter");
+    pick("web", "release");
+    api.approveSolution.mockRejectedValue({ code: "error", message: "disk" });
+    click("Approve and start");
+    await screen.findByText("disk");
+    await waitFor(() =>
+      expect(button("Approve and start").disabled).toBe(false),
+    );
+    expect(screen.queryByText(NOTICE)).toBeNull();
+    await changes(waits({ solution_version: 4 }));
+    expect(field().value).toBe("Shorter");
+    expect(base("web").value).toBe("release");
+    expect(screen.getByText(NOTICE)).toBeTruthy();
+  });
+
+  it("says that the solution has changed, until the tab is left", async () => {
+    const { unmount } = show(waits());
+    await found("Approve and start");
+    click(/^Solution/);
+    await changes(waits({ solution_version: 4 }));
+    click(/^Approval/);
+    expect(screen.getByText(NOTICE)).toBeTruthy();
+    unmount();
+    show();
+    await found("Approve and start");
+    expect(screen.queryByText(NOTICE)).toBeNull();
+  });
+
+  it("says it of an offer, but not of the one after an answer", async () => {
+    show(offers(4));
+    await found("Keep the old one");
+    await changes(offers(5));
+    expect(screen.getByText(NOTICE)).toBeTruthy();
+    api.getPipeline.mockResolvedValue(offers(6));
+    click("Keep the old one");
+    await waitFor(() =>
+      expect(button("Keep the old one").disabled).toBe(false),
+    );
+    expect(screen.queryByText(NOTICE)).toBeNull();
   });
 });
 

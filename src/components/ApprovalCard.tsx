@@ -1,4 +1,4 @@
-import { type ReactNode, useId } from "react";
+import { type ReactNode, useEffect, useId, useRef } from "react";
 import type { PlaceCard, PlaceChoice, PlaceTree } from "../api";
 import {
   choose,
@@ -8,11 +8,23 @@ import {
   placesLine,
 } from "../pipeline";
 import { plural } from "../plural";
-import { useKept } from "../useKept";
+import { keep, useKept } from "../useKept";
 import JiraHtml from "./JiraHtml";
 
+/** What the user has chosen and written, but not sent. */
+interface Draft {
+  picks: Picks;
+  writing: boolean;
+  text: string;
+}
+const EMPTY: Draft = { picks: {}, writing: false, text: "" };
+
+/** The card was answered: the next request must not find the old draft. */
+export const forgetDraft = (id: string) => keep(id, EMPTY);
+
 interface Props {
-  /** Where the choices and the comment are kept while the user is elsewhere. */
+  /** Of the request, and the card's `key`: the draft is kept by it while the
+   * user is elsewhere, until `forgetDraft`. */
   id: string;
   title: string;
   meta?: string;
@@ -29,9 +41,12 @@ interface Props {
     label: string;
     hint: string;
     needed: boolean;
-    /** `sent` is called once it has arrived: the text is not needed more. */
-    onSend: (text: string, sent: () => void) => void;
+    onSend: (text: string) => void;
   };
+  /** Of the solution, and the one the user saw first on this card. */
+  version?: number;
+  opened?: number;
+  onOpened?: (version: number) => void;
   /** More buttons. */
   children?: ReactNode;
 }
@@ -41,9 +56,19 @@ interface Props {
 export default function ApprovalCard(p: Props) {
   const { cards, busy, reply } = p;
   const line = useId();
-  const [picks, setPicks] = useKept<Picks>(`${p.id}/places`, {});
-  const [writing, setWriting] = useKept(`${p.id}/writing`, false);
-  const [text, setText] = useKept(`${p.id}/reply`, "");
+  const [draft, setDraft] = useKept<Draft>(p.id, EMPTY);
+  // While an answer is on its way, what was sent stays on the screen.
+  const shown = useRef(draft);
+  if (!busy) shown.current = draft;
+  const { picks, writing, text } = shown.current;
+  const change = (what: Partial<Draft>) =>
+    setDraft((old) => ({ ...old, ...what }));
+  const { version, opened, onOpened } = p;
+  useEffect(() => {
+    // Not while the solution that was just answered is still here.
+    if (!busy && version !== undefined && opened === undefined)
+      onOpened?.(version);
+  }, [busy, version, opened, onOpened]);
 
   const answers = cards.map((c) => choose(c, picks));
   const choices = answers.flatMap((a) => ("choice" in a ? [a.choice] : []));
@@ -51,7 +76,7 @@ export default function ApprovalCard(p: Props) {
     "problem" in a ? [a.problem] : [],
   )[0];
   const pick = (what: string, value: string) =>
-    setPicks((old) => ({ ...old, [what]: value }));
+    setDraft((old) => ({ ...old, picks: { ...old.picks, [what]: value } }));
 
   return (
     <section className="pl-panel needs_you" aria-label={p.title}>
@@ -73,7 +98,7 @@ export default function ApprovalCard(p: Props) {
           <button
             type="button"
             disabled={busy}
-            onClick={() => setWriting(true)}
+            onClick={() => change({ writing: true })}
           >
             {reply.label}…
           </button>
@@ -83,15 +108,17 @@ export default function ApprovalCard(p: Props) {
           {problem ?? `${placesLine(cards)}, ${p.then}`}
         </span>
       </div>
+      {opened !== undefined && opened !== version && (
+        <p className="pl-warn" role="status">
+          The solution has changed since you opened it
+        </p>
+      )}
       {reply && writing && (
         <form
           className="pl-reply"
           onSubmit={(e) => {
             e.preventDefault();
-            reply.onSend(text.trim(), () => {
-              setText("");
-              setWriting(false);
-            });
+            reply.onSend(text.trim());
           }}
         >
           <textarea
@@ -100,12 +127,12 @@ export default function ApprovalCard(p: Props) {
             autoFocus
             value={text}
             disabled={busy}
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => change({ text: e.target.value })}
             onKeyDown={(e) => {
               if (e.key !== "Escape" || e.nativeEvent.isComposing) return;
               // Never leaves the task, nor drops what is written.
               e.preventDefault();
-              setWriting(false);
+              change({ writing: false });
             }}
           />
           <div className="pl-acts">
@@ -118,7 +145,7 @@ export default function ApprovalCard(p: Props) {
             <button
               type="button"
               disabled={busy}
-              onClick={() => setWriting(false)}
+              onClick={() => change({ writing: false })}
             >
               Cancel
             </button>
@@ -154,8 +181,9 @@ export function Questions({ all }: { all: string[] }) {
     <>
       <h4>Questions to answer first</h4>
       <ul>
-        {all.map((q) => (
-          <li key={q}>{q}</li>
+        {all.map((q, i) => (
+          // biome-ignore lint/suspicious/noArrayIndexKey: an agent may ask the same twice
+          <li key={i}>{q}</li>
         ))}
       </ul>
     </>

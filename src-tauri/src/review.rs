@@ -114,7 +114,7 @@ pub struct FileId {
     pub hash: String,
 }
 
-fn git(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+pub(crate) fn git(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
     let mut cmd = Command::new("git");
     cmd.env("PATH", config::augmented_path())
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -129,7 +129,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
     proc::output(cmd, "git", Some(GIT_TIMEOUT))
 }
 
-fn stdout(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+pub(crate) fn stdout(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let o = git(repo, args)?;
     if o.status.success() {
         return Ok(o.stdout);
@@ -143,7 +143,7 @@ fn stdout(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 }
 
 /// The trimmed answer; `None` when git fails or says nothing.
-fn line(repo: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn line(repo: &Path, args: &[&str]) -> Option<String> {
     let text = String::from_utf8_lossy(&stdout(repo, args).ok()?)
         .trim()
         .to_string();
@@ -183,13 +183,13 @@ fn is_object(id: &str) -> bool {
 }
 
 /// Local branches and those of `origin`, as short names.
-struct Branches {
-    local: HashSet<String>,
-    origin: HashSet<String>,
+pub(crate) struct Branches {
+    pub local: HashSet<String>,
+    pub origin: HashSet<String>,
 }
 
 impl Branches {
-    fn read(repo: &Path) -> Branches {
+    pub fn read(repo: &Path) -> Branches {
         let refs = line(repo, &["show-ref"]).unwrap_or_default();
         let named = |prefix: &str| {
             refs.lines()
@@ -218,7 +218,7 @@ fn short_name(name: &str) -> &str {
 
 /// The branch `branch` was made from: what its reflog says, else the default
 /// one. Never `branch` itself, as after a checkout of `origin/<branch>`.
-fn find_base(repo: &Path, branch: &str, all: &Branches) -> Option<String> {
+pub(crate) fn find_base(repo: &Path, branch: &str, all: &Branches) -> Option<String> {
     let fits = |name: &str| name != branch && all.has(name);
     let reflog = line(
         repo,

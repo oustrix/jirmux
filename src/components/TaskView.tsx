@@ -21,6 +21,7 @@ import ErrorBanner from "./ErrorBanner";
 import ErrorDot from "./ErrorDot";
 import KindLabel from "./KindLabel";
 import PropsStrip from "./PropsStrip";
+import PullsTab from "./PullsTab";
 
 interface Props {
   issue: Issue;
@@ -37,6 +38,7 @@ const TABS = [
   { id: "analysis", label: "Analysis" },
   { id: "chats", label: "Chats" },
   { id: "diff", label: "Diff" },
+  { id: "pulls", label: "Pull requests" },
 ] as const;
 type TabId = (typeof TABS)[number]["id"];
 
@@ -70,6 +72,14 @@ export default function TaskView({
     (repo: TaskRepo, path: string) => {
       showInDiff(key, repo, { kind: "branch" }, path);
       setTab("diff");
+    },
+    [key],
+  );
+
+  const openChat = useCallback(
+    (id: string) => {
+      keep(openChatKey(key), id);
+      setTab("chats");
     },
     [key],
   );
@@ -144,13 +154,12 @@ export default function TaskView({
           {tab === "chats" && (
             <ChatsTab key={jump} issue={issue} onOpenDiff={openDiff} />
           )}
-          {tab === "diff" && (
-            <DiffTab
+          {tab === "diff" && <DiffTab issue={issue} onOpenChat={openChat} />}
+          {tab === "pulls" && (
+            <PullsTab
               issue={issue}
-              onOpenChat={(id) => {
-                keep(openChatKey(key), id);
-                setTab("chats");
-              }}
+              onOpenChat={openChat}
+              onOpenDiff={() => setTab("diff")}
             />
           )}
         </div>

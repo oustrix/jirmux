@@ -19,6 +19,12 @@ export const readBase = (repoPath: string) => readText(baseKey(repoPath));
 export const writeBase = (repoPath: string, name: string) =>
   writeText(baseKey(repoPath), name);
 
+/** Makes the Diff tab show the whole branch of a worktree. */
+export function showBranchInDiff(taskKey: string, repo: TaskRepo): void {
+  keep(repoKey(taskKey), repo.dir);
+  keep(scopeKey(repo.path), { kind: "branch" } satisfies Scope);
+}
+
 /** Makes the Diff tab show a file, also when it is opened later. */
 export function showInDiff(
   taskKey: string,

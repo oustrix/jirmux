@@ -8,7 +8,8 @@
 
 ## What a real failure is here
 - Anything that writes to Jira (only `GET /rest/api/2/search` and `/rest/api/2/field` are allowed).
-- Git doing anything beyond `worktree list --porcelain`, `worktree add`, `rev-parse`, `show-ref`, `symbolic-ref`, and the read-only `diff`, `log`, `reflog show`, `merge-base`, `ls-files` of the Diff tab in production code; the Diff tab writing anything in a checkout, `.git/index` included; touching the user's main checkout (checkout/reset/fetch/push).
+- Git doing anything beyond `worktree list --porcelain`, `worktree add`, `rev-parse`, `show-ref`, `symbolic-ref`, the read-only `diff`, `log`, `reflog show`, `merge-base`, `ls-files` of the Diff tab, and `for-each-ref`, `rev-list`, `log`, `status`, `remote get-url`, `config --get`, `check-ref-format`, `push`, `fetch` of the Pull requests tab in production code; the Diff tab writing anything in a checkout, `.git/index` included; touching the user's main checkout (checkout/reset).
+- A push or a fetch without the user's click, a forced push, a push to a base branch or to another name than shown, commits pushed that the user has not seen counted; a branch shown as merged when it is not; a git process that waits for a prompt nobody sees.
 - A worktree created without the user's confirmation, or different from the plan the user confirmed.
 - The Jira token stored anywhere but the macOS Keychain, logged, or echoed.
 - A chat linked to the wrong task (linking is by cwd: `~/.jirmux/worktrees/<KEY>` or inside it), or resumed in the wrong directory.
@@ -34,6 +35,7 @@
 - Sessions outside `~/.jirmux/worktrees` are intentionally not shown.
 - New chats start in the Auto permission mode; the `claude` process of a finished chat is stopped after 15 idle minutes, unless something would be lost with it (`Chat::rests`).
 - New branch is based on the local default branch without fetch.
-- Branch name is exactly the Jira key; no `feature/` prefix.
+- Branch name is exactly the Jira key; no `feature/` prefix. On `origin` it gets `feature/<KEY>` unless the user changes it.
+- "Merged" is as of the last fetch, and the tab says when that was. A squash merge is not recognized; an open pull request no chat of the task has seen is not shown.
 - macOS only; UI copy is English.
 - No manual refresh button: the board syncs only automatically (10 s poll, plus after saving settings). Settings open with Cmd+, (no gear button).

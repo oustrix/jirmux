@@ -71,7 +71,8 @@ pub fn context_note(c: &ContextInput) -> String {
         "You are working on Jira task {}: {}\n\
          The task's folder is {task}. It holds the git worktrees of the task's repositories; \
          more may be added while you talk, so list it again when you need one. \
-         Do not create worktrees for the task yourself.\n",
+         Do not create worktrees for the task yourself. \
+         Do not push: the user does it in the Pull requests tab of jirmux.\n",
         c.key,
         one_line(c.summary, WHY_MAX_CHARS),
     );

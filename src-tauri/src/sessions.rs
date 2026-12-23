@@ -335,6 +335,18 @@ impl SessionIndex {
             .map(|(p, _)| p.clone())
     }
 
+    /// The transcripts of a task's chats, the deleted ones too.
+    pub fn transcripts(&self, key: &str, root: &WorktreeRoot) -> Vec<PathBuf> {
+        self.cache
+            .iter()
+            .filter(|(_, (_, _, m))| {
+                m.as_ref()
+                    .is_some_and(|m| root.task_key(&m.cwd).as_deref() == Some(key))
+            })
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+
     /// Every chat of a task, newest first; one whose folder is gone can still
     /// be read.
     pub fn chats(&self, key: &str, root: &WorktreeRoot) -> Vec<SessionMeta> {

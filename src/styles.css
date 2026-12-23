@@ -2386,3 +2386,103 @@ div.review-dir {
   color: var(--code-comment);
   font-style: italic;
 }
+
+/* The Pull requests tab. */
+.pulls {
+  display: grid;
+  gap: 12px;
+  align-content: start;
+  padding: 12px 16px;
+}
+.pulls-line {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-height: 28px;
+}
+.pulls-repo {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+}
+.pulls-repo > header {
+  padding: 8px 12px;
+  font-weight: 600;
+}
+.pulls-repo > details > summary {
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  cursor: pointer;
+}
+.pulls-branch {
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--border);
+}
+.pulls-name {
+  font: 12px var(--mono);
+  overflow-wrap: anywhere;
+}
+b.pulls-name {
+  font-weight: 600;
+}
+.pulls input,
+.pulls select {
+  padding: 3px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: inherit;
+  font: 12px var(--mono);
+}
+.pulls input {
+  width: 230px;
+}
+.pulls-step {
+  margin-left: 6px;
+  padding-left: 14px;
+  border-left: 2px solid var(--border);
+}
+.pulls-step.done {
+  border-left-color: var(--ok);
+}
+.pulls-step.open {
+  border-left-color: var(--accent);
+}
+.pulls-ok {
+  color: var(--ok);
+}
+.pulls-warn {
+  color: var(--warn);
+}
+.pulls .review-pop.chats-pop {
+  top: calc(100% + 2px);
+  right: 0;
+  bottom: auto;
+}
+.pulls-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 6px 0;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--err) 12%, transparent);
+}
+.pulls-repo > .pulls-error {
+  margin: 0 12px 8px;
+}
+.pulls-error > div {
+  flex: 1;
+  min-width: 0;
+}
+.pulls-error pre {
+  margin: 3px 0 0;
+  color: var(--muted);
+  font: 12px var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

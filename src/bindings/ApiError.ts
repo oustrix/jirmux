@@ -3,7 +3,8 @@
 /**
  * Error returned by every command. `code` is stable and branched on by the
  * frontend: `not_configured`, `plan_changed`, `auth`, `tls`, `reserved_var`,
- * `open_elsewhere`, `running`, the codes of `ChatError`, or `error`. `message` is for display; `detail` carries machine-readable
- * data for codes that need it (`reserved_var`: the variable name).
+ * `open_elsewhere`, `running`, `branch_moved`, `push_failed`, the codes of `ChatError`, or `error`. `message` is for display; `detail` carries machine-readable
+ * data for codes that need it (`reserved_var`: the variable name,
+ * `push_failed`: what git said).
  */
 export type ApiError = { code: string, message: string, detail?: string, };

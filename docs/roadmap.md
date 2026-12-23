@@ -278,19 +278,40 @@ Done when: a branch can be reviewed and its comments fixed without revdiff.
 The last steps happen in jirmux, and Rex is no longer a requirement.
 
 ```
-┌ api-gateway · ALFAIAAS-123 ──────────────────────────────┐
-│ 4 commits to push · working tree clean                   │
-│ [Push]   [Ask the agent to open a pull request]          │
+┌ network-api ─────────────────────────────────────────────┐
+│ ALFAIAAS-123 → origin/feature/ALFAIAAS-123  ✓ pushed     │
+│ │ branch → test                         #41 ↗  ✓ in test │
+│ │ test → master   7 commits, 3 of them from this branch  │
+│ │                              [Ask for a pull request ▾]│
 └──────────────────────────────────────────────────────────┘
 ```
 
-- [ ] Branch state per repository: commits to push, uncommitted changes
-- [ ] Push only by the user's click, never by the agent; never a force push
-- [ ] Push errors are readable: SSH key not loaded, VPN, rejected by the remote
-- [ ] The agent opens the pull request through the Bitbucket MCP server; its link
-      is shown in the task
+The stage ships in two parts.
+
+### Part 4a: push and pull requests (done, a real push is to be tried)
+
+- [x] A Pull requests tab: every branch of the task in every repository, with
+      commits to push, uncommitted files and its way to the default branch
+- [x] The way is found from the history: branch → `test` → `master`, a branch for
+      each of them, or straight to `master`; the first target can be changed
+- [x] Push only by the user's click, never by the agent; never a force push
+- [x] Push errors are readable: SSH key not loaded, VPN, rejected by the remote
+- [x] The agent opens the pull request through the Bitbucket MCP server; its link
+      is shown in the task. Known gaps: an open pull request that no chat of the
+      task has seen is not shown; a squash merge is not recognized
+- [x] Refresh fetches `origin`, only by a click
+
+### Part 4b: no Rex (next)
+
 - [ ] Remove the Rex launch code, "Open in Rex" and the Rex requirement from the
       README
+
+### Decisions
+
+- An own tab, not a strip in the Diff tab: a task has several repositories,
+  several branches in one of them, and several pull requests for a branch.
+- Whether a branch is merged is asked of git, not of Bitbucket: no other token
+  or client is needed. The price is a fetch, which stays the user's click.
 
 Done when: a task gets from the board to a pull request with Rex not installed.
 
@@ -303,7 +324,7 @@ Done when: a task gets from the board to a pull request with Rex not installed.
 - Stage 3: "the branch is named exactly `<KEY>`" is not true in practice, see
   [Findings](#findings); more read-only git commands in production code (done:
   `diff`, `log`, `reflog`, `merge-base`, `ls-files`)
-- Stage 4: `git push`, only on the user's click
+- Stage 4: `git push`, only on the user's click (done, `git fetch` too)
 
 ## Findings
 

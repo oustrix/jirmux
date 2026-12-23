@@ -8,6 +8,7 @@ use crate::chat::store::JsonMap;
 use crate::code_index::{self, CodeIndexStatus, IndexedProject};
 use crate::config::{self, Config, lock};
 use crate::jira::{Board, IssueDetails, JiraClient, JiraError, PlanIssue, Sprint, TaskContext};
+use crate::pulls::{self, RepoPulls, seen::SeenCache};
 use crate::review::{self, Changes, FileDiff, FileId, Scope};
 use crate::sessions::{self, SessionIndex, SessionMeta, WorktreeRoot};
 use crate::worktree::{self, Repo, TaskRepo, WorktreePlan};
@@ -42,6 +43,7 @@ pub struct AppState {
     pub hidden_chats: JsonMap<()>,
     /// Board-poll Jira lookups for the analysis that failed lately.
     failed_lookups: FailedLookups,
+    seen_pulls: SeenCache,
 }
 
 impl AppState {
@@ -61,6 +63,7 @@ impl AppState {
             )),
             hidden_chats: JsonMap::new(config::home_dir().join(".jirmux/hidden-chats.json")),
             failed_lookups: FailedLookups::default(),
+            seen_pulls: SeenCache::default(),
         }
     }
 
@@ -87,6 +90,7 @@ impl AppState {
                     .join(format!("jirmux-test-hidden-{}.json", uuid::Uuid::new_v4())),
             ),
             failed_lookups: FailedLookups::default(),
+            seen_pulls: SeenCache::default(),
         }
     }
 
@@ -110,8 +114,9 @@ pub(crate) type Shared<'a> = State<'a, Arc<AppState>>;
 
 /// Error returned by every command. `code` is stable and branched on by the
 /// frontend: `not_configured`, `plan_changed`, `auth`, `tls`, `reserved_var`,
-/// `open_elsewhere`, `running`, the codes of `ChatError`, or `error`. `message` is for display; `detail` carries machine-readable
-/// data for codes that need it (`reserved_var`: the variable name).
+/// `open_elsewhere`, `running`, `branch_moved`, `push_failed`, the codes of `ChatError`, or `error`. `message` is for display; `detail` carries machine-readable
+/// data for codes that need it (`reserved_var`: the variable name,
+/// `push_failed`: what git said).
 #[derive(Serialize, Debug, Clone, PartialEq, TS)]
 #[ts(export, rename = "ApiError")]
 pub struct CmdError {
@@ -128,6 +133,12 @@ impl CmdError {
             code: code.into(),
             message: message.into(),
             detail: None,
+        }
+    }
+    pub(crate) fn with_detail(self, detail: String) -> Self {
+        CmdError {
+            detail: Some(detail),
+            ..self
         }
     }
     fn reserved_var(name: &str) -> Self {
@@ -936,6 +947,56 @@ pub async fn get_file_diff(
 #[tauri::command]
 pub async fn get_file_id(key: String, dir: String, path: String) -> Result<FileId, CmdError> {
     blocking(move || Ok(review::file_id(&task_worktree(&key, &dir)?, &path)?)).await
+}
+
+/// `targets`: where the user wants a branch's pull request to go, by
+/// `pulls::target_key`.
+#[tauri::command]
+pub async fn get_pulls(
+    state: Shared<'_>,
+    key: String,
+    targets: HashMap<String, String>,
+) -> Result<Vec<RepoPulls>, CmdError> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let repos = task_repos(&key)?;
+        let transcripts = lock(&st.index).transcripts(&key, &st.worktrees);
+        let seen = pulls::seen::read(&transcripts, &st.seen_pulls);
+        Ok(pulls::read(&repos, &key, &targets, &seen))
+    })
+    .await
+}
+
+/// Only behind the user's click. `tip`: the commit the user saw.
+#[tauri::command]
+pub async fn push_branch(
+    key: String,
+    repo: PathBuf,
+    branch: String,
+    remote: String,
+    tip: String,
+) -> Result<(), CmdError> {
+    blocking(move || {
+        if !task_repos(&key)?.iter().any(|r| r.repo == repo) {
+            return Err(CmdError::from(
+                "The repository is no longer in the task".to_string(),
+            ));
+        }
+        pulls::push::push(&repo, &branch, &remote, &tip)
+    })
+    .await
+}
+
+/// Only behind the user's click: fetches `origin` of the task's repositories,
+/// and tells what failed, by the repository's path.
+#[tauri::command]
+pub async fn fetch_task_repos(key: String) -> Result<HashMap<PathBuf, CmdError>, CmdError> {
+    blocking(move || {
+        let repos: std::collections::BTreeSet<PathBuf> =
+            task_repos(&key)?.into_iter().map(|r| r.repo).collect();
+        Ok(pulls::push::fetch_all(repos))
+    })
+    .await
 }
 
 #[tauri::command]

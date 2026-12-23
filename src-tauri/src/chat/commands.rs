@@ -11,6 +11,7 @@ use super::manager::{
 use super::model::{ModelChoice, ModelStore, SavedModel};
 use super::modes::{ModeStore, SavedMode};
 use super::notify::{self, OpenChat};
+use super::store::RuleStore;
 use crate::analysis;
 use crate::commands::{
     AppState, CmdError, Shared, blocking, checked_plan, repo_from_path, safe_component,
@@ -50,6 +51,7 @@ struct AppHost {
     state: Arc<AppState>,
     modes: ModeStore,
     models: ModelStore,
+    rules: RuleStore,
     account: Arc<Account>,
     app: Arc<OnceLock<AppHandle>>,
 }
@@ -140,6 +142,15 @@ impl Host for AppHost {
         let _ = self.models.put(id, model);
     }
 
+    fn saved_rules(&self, id: &str) -> Vec<String> {
+        self.rules.get(id).unwrap_or_default()
+    }
+
+    fn save_rules(&self, id: &str, rules: &[String]) {
+        // Best effort: without them Claude asks again after a restart.
+        let _ = self.rules.put(id, &rules.to_vec());
+    }
+
     fn limits(&self, limits: Limits) {
         self.account.set_limits(limits);
         if let Some(app) = self.app.get() {
@@ -182,6 +193,7 @@ impl Chats {
             state,
             modes: ModeStore::new(config::home_dir().join(".jirmux/chat-modes.json")),
             models: ModelStore::new(config::home_dir().join(".jirmux/chat-models.json")),
+            rules: RuleStore::new(config::home_dir().join(".jirmux/chat-rules.json")),
             account: account.clone(),
             app: app.clone(),
         };
@@ -568,6 +580,7 @@ mod tests {
             state: Arc::new(AppState::for_tests(dir.path().join("wt"))),
             modes: ModeStore::new(dir.path().join("modes.json")),
             models: ModelStore::new(dir.path().join("models.json")),
+            rules: RuleStore::new(dir.path().join("rules.json")),
             account: Arc::default(),
             app: Arc::default(),
         };

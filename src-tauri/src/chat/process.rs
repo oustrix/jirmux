@@ -35,6 +35,8 @@ pub struct ChatSpec {
     pub mode: String,
     /// What is not chosen is left to the user's settings.
     pub model: ModelChoice,
+    /// Allowed in this chat before, as `saved_rules` writes them.
+    pub rules: Vec<String>,
     pub context: ChatContext,
 }
 
@@ -59,7 +61,7 @@ pub fn chat_args(s: &ChatSpec) -> Vec<String> {
             args.extend([flag.into(), v.clone()]);
         }
     }
-    args.extend(s.context.args());
+    args.extend(s.context.args(&s.rules));
     args.push(if s.resume { "--resume" } else { "--session-id" }.into());
     args.push(s.id.clone());
     args
@@ -285,8 +287,9 @@ pub fn allow(request_id: &str, input: &Value, permissions: Option<Value>) -> Val
     answer(request_id, response)
 }
 
-/// The rules a permission request suggests for the rest of the chat, kept to
-/// the running process: a suggestion's own destination may be a settings file
+/// The rules a permission request suggests for the rest of the chat, given to
+/// the running process only (the next one gets `saved_rules`): a suggestion's
+/// own destination may be a settings file
 /// in the worktree, and the same list may suggest switching the whole chat's
 /// mode, which is not applied. Only what `rule_texts` can show is kept.
 pub fn chat_rules(suggestions: Option<&Value>) -> Vec<Value> {
@@ -327,6 +330,26 @@ pub fn rule_texts(rules: &[Value]) -> Vec<String> {
         .collect()
 }
 
+/// The same rules as Claude Code's settings have them: brackets of a command
+/// are told from those of the rule.
+pub fn saved_rules(rules: &[Value]) -> Vec<String> {
+    rules
+        .iter()
+        .flat_map(|s| s["rules"].as_array().into_iter().flatten())
+        .filter_map(|r| {
+            let mut r = r.clone();
+            if let Some(content) = str_of(&r, "ruleContent") {
+                let content = content
+                    .replace('\\', r"\\")
+                    .replace('(', r"\(")
+                    .replace(')', r"\)");
+                r["ruleContent"] = json!(content);
+            }
+            rule_text(&r)
+        })
+        .collect()
+}
+
 /// The answer to a request of a kind jirmux does not know.
 pub fn refuse(request_id: &str) -> Value {
     json!({"type": "control_response", "response": {
@@ -359,6 +382,7 @@ pub(crate) mod tests {
             resume: false,
             mode: "auto".into(),
             model: ModelChoice::default(),
+            rules: Vec::new(),
             context: ChatContext {
                 note: "note".into(),
                 settings: None,
@@ -489,6 +513,36 @@ read -r line; printf '{"got":%s}\n' "$line""#,
         exit.recv_timeout(WAIT).unwrap();
         assert!(gone(child));
         assert!(p.send(&json!({})).is_err());
+    }
+
+    #[test]
+    fn rules_are_written_for_the_settings() {
+        let rules = json!([{"type": "addRules", "rules": [
+            {"toolName": "Read"},
+            {"toolName": "Bash", "ruleContent": r"echo 'a\b (c)'"},
+        ]}]);
+        assert_eq!(
+            saved_rules(rules.as_array().unwrap()),
+            ["Read", r"Bash(echo 'a\\b \(c\)')"]
+        );
+        let args = |settings: Option<&str>, rules: &[&str]| {
+            let mut s = spec("claude".into(), Path::new("/"));
+            s.context.settings = settings.map(String::from);
+            s.rules = rules.iter().map(|r| r.to_string()).collect();
+            let args = chat_args(&s);
+            assert!(args.iter().filter(|a| *a == "--settings").count() <= 1);
+            let at = args.iter().position(|a| a == "--settings")?;
+            serde_json::from_str::<Value>(&args[at + 1]).ok()
+        };
+        assert_eq!(args(None, &[]), None);
+        assert_eq!(
+            args(Some(r#"{"autoMemoryDirectory":"/m"}"#), &["Read"]),
+            Some(json!({"autoMemoryDirectory": "/m", "permissions": {"allow": ["Read"]}}))
+        );
+        assert_eq!(
+            args(None, &["Read"]),
+            Some(json!({"permissions": {"allow": ["Read"]}}))
+        );
     }
 
     #[test]

@@ -211,6 +211,8 @@ pub trait Host: Send + Sync + 'static {
     fn save_mode(&self, id: &str, mode: &SavedMode);
     fn saved_model(&self, id: &str) -> Option<SavedModel>;
     fn save_model(&self, id: &str, model: &SavedModel);
+    fn saved_rules(&self, id: &str) -> Vec<String>;
+    fn save_rules(&self, id: &str, rules: &[String]);
     /// A turn told how much of the account's limits is used.
     fn limits(&self, limits: Limits);
     /// From now on the chat is not `known`.
@@ -315,9 +317,10 @@ struct Chat {
     earlier: Vec<Sent>,
     /// Commands or agents go on after the turn.
     background: bool,
-    /// Something of the chat lives only in its process: rules allowed for the
-    /// chat, a schedule.
+    /// Something of the chat lives only in its process: a schedule.
     tied: bool,
+    /// Allowed in this chat, for its next process.
+    rules: Vec<String>,
     /// The process does not know that the user has logged in since.
     stale: bool,
     /// When something last happened.
@@ -371,6 +374,7 @@ impl Chat {
             earlier: Vec::new(),
             background: false,
             tied: false,
+            rules: Vec::new(),
             stale: false,
             active: Instant::now(),
             unseen: None,
@@ -732,6 +736,7 @@ impl Manager {
             chat.model = ModelState::load(saved.clone());
             chat.saved_model = saved;
         }
+        chat.rules = self.host.saved_rules(id);
         Ok(lock(&self.chats)
             .entry(id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(chat)))
@@ -1209,6 +1214,7 @@ impl Manager {
             resume: self.host.transcript(&c.id, &c.cwd).is_some(),
             mode: c.mode.clone(),
             model: c.model.choice().clone(),
+            rules: c.rules.clone(),
             context: launch.context,
         };
         let cron = spec.resume && uses(&self.transcript_text(c), CRON);
@@ -1473,7 +1479,7 @@ impl Manager {
         // Denying ends the turn: its failure is expected. The turn goes on
         // when it was an agent that asked.
         let denied = matches!(answer, Answer::Deny) && !by_agent;
-        let tied = matches!(answer, Answer::AllowInChat);
+        let in_chat = matches!(answer, Answer::AllowInChat);
         let mut mode = None;
         let (reply, text) = match (request, answer) {
             (Request::Permission { .. }, Answer::Allow) => {
@@ -1527,7 +1533,14 @@ impl Manager {
         p.send(&reply).map_err(|e| ChatError::new("died", e))?;
         c.pending.remove(at);
         c.stopping |= denied;
-        c.tied |= tied;
+        if in_chat {
+            for rule in process::saved_rules(&rules) {
+                if !c.rules.contains(&rule) {
+                    c.rules.push(rule);
+                }
+            }
+            self.host.save_rules(id, &c.rules);
+        }
         if let Some(m) = mode {
             c.mode = m;
             self.chose_mode(&mut c);
@@ -1766,6 +1779,7 @@ mod tests {
         known: Mutex<HashMap<String, Known>>,
         modes: Mutex<HashMap<String, SavedMode>>,
         models: Mutex<HashMap<String, SavedModel>>,
+        rules: Mutex<HashMap<String, Vec<String>>>,
         limits: Mutex<Vec<Limits>>,
         told: Mutex<Vec<ActiveChat>>,
         /// `hide` fails.
@@ -1803,6 +1817,12 @@ mod tests {
         }
         fn save_model(&self, id: &str, model: &SavedModel) {
             lock(&self.models).insert(id.into(), model.clone());
+        }
+        fn saved_rules(&self, id: &str) -> Vec<String> {
+            lock(&self.rules).get(id).cloned().unwrap_or_default()
+        }
+        fn save_rules(&self, id: &str, rules: &[String]) {
+            lock(&self.rules).insert(id.into(), rules.to_vec());
         }
         fn limits(&self, limits: Limits) {
             lock(&self.limits).push(limits);
@@ -1862,6 +1882,7 @@ ask() { printf '{"type":"control_request","request_id":"%s","request":{"subtype"
             known: Mutex::default(),
             modes: Mutex::default(),
             models: Mutex::default(),
+            rules: Mutex::default(),
             limits: Mutex::default(),
             told: Mutex::default(),
             stuck: Default::default(),
@@ -3724,7 +3745,7 @@ ok; read -r l"#
     }
 
     #[test]
-    fn rules_allowed_in_the_chat_keep_its_process() {
+    fn rules_allowed_in_the_chat_outlive_its_process() {
         let f = fx(r#"read -r l; rec "$l"
 ask r1 Bash t1 '{}' '[{"type":"addRules","rules":[{"toolName":"Bash"}],"behavior":"allow"}]'
 read -r a; ok; read -r l"#);
@@ -3734,7 +3755,33 @@ read -r a; ok; read -r l"#);
         f.m.answer(&id, "perm:t1", Answer::AllowInChat).unwrap();
         f.until(ChatState::Finished);
         f.stop_idle(&id);
-        assert!(f.m.is_running(&id));
+        assert!(!f.m.is_running(&id));
+        assert_eq!(f.host.saved_rules(&id), ["Bash"]);
+        assert!(!f.file("args").contains("permissions"));
+        f.send(&id, "b").unwrap();
+        f.until(ChatState::NeedsYou);
+        assert!(
+            f.file("args")
+                .contains(r#"{"permissions":{"allow":["Bash"]}}"#)
+        );
+        // Allowed again, it is kept once.
+        f.m.answer(&id, "perm:t1", Answer::AllowInChat).unwrap();
+        f.until(ChatState::Finished);
+        assert_eq!(f.host.saved_rules(&id), ["Bash"]);
+    }
+
+    #[test]
+    fn rules_allowed_in_the_chat_are_known_after_a_restart() {
+        let f = fx(r#"read -r l; rec "$l"; ok; read -r l"#);
+        let known = Known {
+            key: "K-1".into(),
+            cwd: f.host.dir.clone(),
+        };
+        lock(&f.host.known).insert("old".into(), known);
+        f.host.save_rules("old", &["Bash(npm test)".into()]);
+        f.send("old", "a").unwrap();
+        f.until(ChatState::Finished);
+        assert!(f.file("args").contains(r#""allow":["Bash(npm test)"]"#));
     }
 
     #[test]

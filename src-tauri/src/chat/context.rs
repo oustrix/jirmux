@@ -4,6 +4,7 @@
 use crate::analysis::store::RepoMeta;
 use crate::sessions::encode_project_name;
 use crate::worktree::TaskRepo;
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 const WHY_MAX_CHARS: usize = 200;
@@ -18,17 +19,30 @@ pub struct ChatContext {
 }
 
 impl ChatContext {
-    /// Arguments of `claude`.
-    pub fn args(&self) -> Vec<String> {
+    /// Arguments of `claude`, which may do what `rules` say without asking.
+    pub fn args(&self, rules: &[String]) -> Vec<String> {
         // Without the snapshot flag a resumed chat keeps the note it was
         // started with.
         let mut args = vec!["--system-prompt-snapshot", "off"];
         args.extend(["--append-system-prompt", &self.note]);
-        if let Some(settings) = &self.settings {
+        let settings = with_rules(self.settings.as_deref(), rules);
+        if let Some(settings) = &settings {
             args.extend(["--settings", settings]);
         }
         args.into_iter().map(String::from).collect()
     }
+}
+
+/// Of two `--settings` only one would count.
+fn with_rules(settings: Option<&str>, rules: &[String]) -> Option<String> {
+    if rules.is_empty() {
+        return settings.map(String::from);
+    }
+    let mut all: Value = settings
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_else(|| json!({}));
+    all["permissions"] = json!({ "allow": rules });
+    Some(all.to_string())
 }
 
 /// Claude Code's auto memory folder of a project.

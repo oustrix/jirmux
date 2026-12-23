@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 
 type Subscribe<T> = (cb: (payload: T) => void) => Promise<() => void>;
 
@@ -11,7 +11,9 @@ export function useTauriEvent<T>(
   cb: (payload: T) => void,
 ): void {
   const cbRef = useRef(cb);
-  useEffect(() => {
+  // Before the render is seen: an event right after it must not get the
+  // callback of the one before.
+  useLayoutEffect(() => {
     cbRef.current = cb;
   });
 

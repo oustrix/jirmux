@@ -976,12 +976,14 @@ pub async fn push_branch(
     tip: String,
 ) -> Result<(), CmdError> {
     blocking(move || {
-        if !task_repos(&key)?.iter().any(|r| r.repo == repo) {
+        let trees = task_repos(&key)?;
+        if !trees.iter().any(|r| r.repo == repo) {
             return Err(CmdError::from(
                 "The repository is no longer in the task".to_string(),
             ));
         }
-        pulls::push::push(&repo, &branch, &remote, &tip)
+        let place = pulls::worktree_of(&trees, &repo, &branch).unwrap_or(&repo);
+        pulls::push::push(place, &branch, &remote, &tip)
     })
     .await
 }

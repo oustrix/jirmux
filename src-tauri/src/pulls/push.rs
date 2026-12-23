@@ -1,10 +1,9 @@
 //! The two commands that talk to `origin`, each only behind the user's click:
 //! a push that is never forced, and a fetch.
 
-use super::Route;
+use super::{Route, read_branches};
 use crate::commands::CmdError;
 use crate::git::{git, line};
-use crate::review::Branches;
 use crate::{config, proc};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -43,20 +42,33 @@ fn remote_git(repo: &Path, args: &[&str]) -> Result<(), CmdError> {
 /// What went wrong in words, with git's own lines as the detail.
 fn explain(stderr: &str) -> CmdError {
     let has = |all: &[&str]| all.iter().any(|s| stderr.contains(s));
+    // Only what ssh and git say: a hook's tests may fail with the same words.
+    let unreachable = stderr
+        .lines()
+        .filter(|l| {
+            ["ssh: ", "fatal: ", "Connection "]
+                .iter()
+                .any(|p| l.starts_with(p))
+        })
+        .any(|l| {
+            [
+                "Could not resolve host",
+                "timed out",
+                "Connection refused",
+                "No route to host",
+                "Network is unreachable",
+                "Network is down",
+            ]
+            .iter()
+            .any(|s| l.contains(s))
+        });
     let message = if has(&["(fetch first)", "(non-fast-forward)", "(stale info)"]) {
         "origin has commits that are not here. Pull them in a terminal, then push again."
     } else if has(&["Permission denied (", "Too many authentication failures"]) {
         "The server did not accept your SSH key. Add it with ssh-add, then try again."
     } else if has(&["Host key verification failed"]) {
         "The server's SSH key is not known. Connect to it once in a terminal, then try again."
-    } else if has(&[
-        "Could not resolve host",
-        "timed out",
-        "Connection refused",
-        "No route to host",
-        "Network is unreachable",
-        "Network is down",
-    ]) {
+    } else if unreachable {
         "The server cannot be reached. Check the network and the VPN."
     } else if has(&["[remote rejected]", "pre-receive hook declined"]) {
         "The server refused the push."
@@ -69,12 +81,16 @@ fn explain(stderr: &str) -> CmdError {
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with("hint:") && !l.starts_with("To "))
         .collect();
-    let said = lines.join("\n").chars().take(DETAIL_MAX).collect();
+    // The reason comes last, after what a hook printed.
+    let said = lines.join("\n");
+    let skip = said.chars().count().saturating_sub(DETAIL_MAX);
+    let said = said.chars().skip(skip).collect();
     CmdError::new("git_failed", message).with_detail(said)
 }
 
-/// Pushes the branch `branch` to `remote` on `origin` and makes that its
-/// upstream. Refused when `remote` is a base branch, or when the branch is no
+/// Pushes `tip` of the branch `branch` to `remote` on `origin` and makes that
+/// the branch's upstream. `repo` is the worktree it is checked out in, if any:
+/// hooks look at the files there. Refused when `remote` is a base branch, or when the branch is no
 /// longer at `tip`, the commit the user saw.
 pub fn push(repo: &Path, branch: &str, remote: &str, tip: &str) -> Result<(), CmdError> {
     let (from, to) = (
@@ -88,7 +104,8 @@ pub fn push(repo: &Path, branch: &str, remote: &str, tip: &str) -> Result<(), Cm
             return Err(format!("Not a branch name: {name}").into());
         }
     }
-    let (route, _) = Route::read(repo, &Branches::read(repo));
+    let (_, all) = read_branches(repo)?;
+    let (route, _) = Route::read(repo, &all)?;
     if let Some(base) = [branch, remote].into_iter().find(|b| route.is_base(b)) {
         return Err(format!("jirmux does not push to {base}").into());
     }
@@ -100,13 +117,17 @@ pub fn push(repo: &Path, branch: &str, remote: &str, tip: &str) -> Result<(), Cm
     }
     let args = [
         "push",
-        "--set-upstream",
         "--no-follow-tags",
         "--recurse-submodules=no",
         "origin",
-        &format!("{from}:{to}"),
+        // The commit, not the branch: an agent may commit at this very moment.
+        &format!("{tip}:{to}"),
     ];
-    remote_git(repo, &args)
+    remote_git(repo, &args)?;
+    // Pushed anyway: without an upstream the tab only suggests the name again.
+    let upstream = format!("--set-upstream-to=origin/{remote}");
+    let _ = git(repo, &["branch", "--quiet", &upstream, branch]);
+    Ok(())
 }
 
 /// Fetches all of `repos` at once; what failed, by path.
@@ -117,7 +138,7 @@ pub fn fetch_all(repos: BTreeSet<PathBuf>) -> HashMap<PathBuf, CmdError> {
             .map(|r| {
                 (
                     r,
-                    s.spawn(|| remote_git(r, &["fetch", "--quiet", "origin"])),
+                    s.spawn(|| remote_git(r, &["fetch", "--quiet", "--prune", "origin"])),
                 )
             })
             .collect();
@@ -217,6 +238,14 @@ mod tests {
         assert!(say(dns).contains("VPN"));
         let slow = "ssh: connect to host h port 22: Operation timed out";
         assert!(say(slow).contains("VPN"));
+        let tests = "FAIL: dial tcp: Connection refused, timed out\n".repeat(40);
+        let e = explain(&format!("{tests}error: failed to push some refs to 'x'"));
+        assert_eq!(e.message, "Git failed.");
+        assert!(
+            e.detail
+                .unwrap()
+                .ends_with("error: failed to push some refs to 'x'")
+        );
         assert!(say("Host key verification failed.").contains("not known"));
         let hook = " ! [remote rejected] K-1 -> K-1 (pre-receive hook declined)";
         assert!(say(hook).contains("refused"));

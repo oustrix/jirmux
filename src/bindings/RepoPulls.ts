@@ -10,9 +10,13 @@ export type RepoPulls = { name: string, path: string,
  */
 origin: string | null, 
 /**
- * When `origin` was last fetched.
+ * When `origin` was last fetched, if that can be told.
  */
-fetched: string | null, branches: Array<TaskBranch>, 
+fetched: string | null, 
+/**
+ * Git failed: nothing below is known.
+ */
+error: string | null, branches: Array<TaskBranch>, 
 /**
  * Worktree folders that are not on a branch.
  */

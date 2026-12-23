@@ -186,7 +186,8 @@ fn a_branch_goes_through_test_to_master() {
     f.elsewhere("test", "later");
     f.merge(12, "test", "master");
     // Bitbucket deleted the merged branch.
-    run(&f.repo, &["push", "-q", "origin", ":feature/K-1"]);
+    run(&f.others, &["push", "-q", "origin", ":feature/K-1"]);
+    assert!(push::fetch_all([f.repo.clone()].into()).is_empty());
     let b = f.only(&[]);
     assert_eq!(
         way(&b),
@@ -375,4 +376,129 @@ fn origins() {
         own.pull_request(2),
         "https://h/users/me/repos/x/pull-requests/2"
     );
+}
+
+#[test]
+fn a_merge_on_the_branch_itself_has_to_get_there_too() {
+    let f = Fx::new();
+    f.through_test();
+    f.branch("K-1", "master");
+    f.commit("one");
+    f.push("K-1", F);
+    f.merge(10, F, "test");
+    assert_eq!(way(&f.only(&[]))[0], (F, "test", Done, Some(10)));
+
+    // `test` has master's commit, but not the merge with its resolution.
+    f.elsewhere("test", "hot");
+    f.merge(11, "test", "master");
+    run(
+        &f.repo,
+        &["merge", "-q", "--no-ff", "-m", "resolved", "origin/master"],
+    );
+    let b = f.only(&[]);
+    assert_eq!(way(&b)[0].2, Unpushed);
+    assert_eq!(way(&b)[1].2, Waiting);
+    f.push("K-1", F);
+    assert_eq!(way(&f.only(&[]))[0].2, Ready);
+    let open = [seen("api", 12, F, "test", SeenState::Open)];
+    // The fixture's `origin` is a path, which no answer of Bitbucket matches.
+    let url = "ssh://git@h/iaas/api.git";
+    run(&f.repo, &["config", "remote.origin.url", url]);
+    let b = f.read(&open);
+    assert_eq!(b.origin.as_deref(), Some("IAAS/api"));
+    assert_eq!(way(&b.branches[0])[0], (F, "test", Open, Some(12)));
+}
+
+#[test]
+fn a_merge_made_in_a_terminal_counts() {
+    let f = Fx::new();
+    f.through_test();
+    f.branch("K-1", "master");
+    f.commit("one");
+    f.push("K-1", F);
+    f.take("test");
+    let theirs = format!("origin/{F}");
+    run(&f.others, &["merge", "-q", "--no-ff", "--no-edit", &theirs]);
+    run(&f.others, &["push", "-q", "origin", "test"]);
+    run(&f.repo, &["fetch", "-q"]);
+    let b = f.only(&[]);
+    assert_eq!(way(&b)[0], (F, "test", Done, None));
+    assert_eq!(way(&b)[1].2, Ready);
+    let from = |message: &str| parse_merge(&format!("sha\x1f{message}")).unwrap().from;
+    assert_eq!(from("Merge branch 'a/b' into test"), Some("a/b".into()));
+    assert_eq!(
+        from("Merge branch 'a' of ssh://h/r into test"),
+        Some("a".into())
+    );
+    assert_eq!(from("Something else"), None);
+}
+
+#[test]
+fn a_task_merged_twice_is_not_the_staging_branch() {
+    let f = Fx::new();
+    f.branch("K-1", "master");
+    for id in [1, 2] {
+        f.commit("more");
+        f.push("K-1", F);
+        f.merge(id, F, "master");
+    }
+    f.commit("last");
+    let b = f.only(&[]);
+    assert_eq!((b.remote.as_str(), b.push), (F, PushState::Ready));
+    assert_eq!(way(&b), [(F, "master", Unpushed, None)]);
+}
+
+#[test]
+fn a_failed_fetch_is_not_a_fetch() {
+    let f = Fx::new();
+    f.through_test();
+    f.branch("K-1", "master");
+    assert!(push::fetch_all([f.repo.clone()].into()).is_empty());
+    assert!(f.read(&[]).fetched.is_some());
+    // One branch says nothing about the others.
+    run(&f.repo, &["fetch", "-q", "origin", "master"]);
+    assert_eq!(f.read(&[]).fetched, None);
+    assert!(push::fetch_all([f.repo.clone()].into()).is_empty());
+    std::fs::rename(&f.origin, f.dir.path().join("away")).unwrap();
+    assert_eq!(push::fetch_all([f.repo.clone()].into()).len(), 1);
+    assert_eq!(f.read(&[]).fetched, None);
+}
+
+#[test]
+fn a_failure_of_git_is_told() {
+    let f = Fx::new();
+    let tree = f.worktree("a", &["-b", "K-1", "master"]);
+    let read =
+        |tree: &TaskRepo| read(std::slice::from_ref(tree), "K-1", &HashMap::new(), &[]).remove(0);
+    assert_eq!(read(&tree).error, None);
+    let head = f.repo.join(".git/refs/remotes/origin/master");
+    std::fs::create_dir_all(head.parent().unwrap()).unwrap();
+    std::fs::write(&head, "1234567890123456789012345678901234567890\n").unwrap();
+    let broken = read(&tree);
+    assert!(broken.error.is_some(), "{broken:?}");
+    assert!(broken.branches.is_empty());
+    std::fs::rename(&f.repo, f.dir.path().join("moved")).unwrap();
+    assert!(read(&tree).error.is_some());
+}
+
+#[test]
+fn hooks_run_in_the_worktree_of_the_branch() {
+    let f = Fx::new();
+    let tree = f.worktree("a", &["-b", "K-1", "master"]);
+    let hooks = f.dir.path().join("hooks");
+    std::fs::create_dir(&hooks).unwrap();
+    let told = f.dir.path().join("told");
+    let body = format!("pwd -P > '{}'", told.display());
+    crate::testing::script(&hooks.join("pre-push"), &body);
+    run(
+        &f.repo,
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+    let tip = f.commit_in(&tree.path, "one");
+    let trees = [tree.clone()];
+    let place = worktree_of(&trees, &f.repo, "K-1").unwrap();
+    push::push(place, "K-1", F, &tip).unwrap();
+    let ran_in = std::fs::read_to_string(told).unwrap();
+    assert_eq!(Path::new(ran_in.trim()), worktree::canon(&tree.path));
+    assert_eq!(worktree_of(&trees, &f.repo, "other"), None);
 }

@@ -56,6 +56,7 @@ const repo = (...branches: TaskBranch[]): RepoPulls => ({
   path: "/r/api",
   origin: "IAAS/api",
   fetched: null,
+  error: null,
   branches,
   detached: [],
 });
@@ -295,9 +296,15 @@ describe("asking for a pull request", () => {
   });
 });
 
+it("tells when git failed", async () => {
+  api.getPulls.mockResolvedValue([{ ...repo(), error: "no such folder" }]);
+  show();
+  expect((await screen.findByRole("alert")).textContent).toBe("no such folder");
+});
+
 it("fetches only on a click and tells what failed", async () => {
   show();
-  await screen.findByText("Not fetched yet");
+  await screen.findByText(/is not known/);
   expect(api.fetchTaskRepos).not.toHaveBeenCalled();
   api.fetchTaskRepos.mockResolvedValue({
     "/r/api": { code: "git_failed", message: "Check the VPN" },

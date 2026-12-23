@@ -23,6 +23,8 @@ export const writeBase = (repoPath: string, name: string) =>
 export function showBranchInDiff(taskKey: string, repo: TaskRepo): void {
   keep(repoKey(taskKey), repo.dir);
   keep(scopeKey(repo.path), { kind: "branch" } satisfies Scope);
+  keep(wantedKey(repo.path), null);
+  keep(noteKey(taskKey), null);
 }
 
 /** Makes the Diff tab show a file, also when it is opened later. */

@@ -8,7 +8,7 @@
 
 ## What a real failure is here
 - Anything that writes to Jira (only `GET /rest/api/2/search` and `/rest/api/2/field` are allowed).
-- Git doing anything beyond `worktree list --porcelain`, `worktree add`, `rev-parse`, `show-ref`, `symbolic-ref`, the read-only `diff`, `log`, `reflog show`, `merge-base`, `ls-files` of the Diff tab, and `for-each-ref`, `rev-list`, `log`, `status`, `remote get-url`, `config --get`, `check-ref-format`, `push`, `fetch` of the Pull requests tab in production code; the Diff tab writing anything in a checkout, `.git/index` included; touching the user's main checkout (checkout/reset).
+- Git doing anything beyond `worktree list --porcelain`, `worktree add`, `rev-parse`, `show-ref`, `symbolic-ref`, the read-only `diff`, `log`, `reflog show`, `merge-base`, `ls-files` of the Diff tab, and `for-each-ref`, `rev-list`, `log`, `status`, `remote get-url`, `config --get`, `check-ref-format`, `push`, `branch --set-upstream-to`, `fetch --prune` of the Pull requests tab in production code; the Diff tab writing anything in a checkout, `.git/index` included; touching the user's main checkout (checkout/reset).
 - A push or a fetch without the user's click, a forced push, a push to a base branch or to another name than shown, commits pushed that the user has not seen counted; a branch shown as merged when it is not; a git process that waits for a prompt nobody sees.
 - A worktree created without the user's confirmation, or different from the plan the user confirmed.
 - The Jira token stored anywhere but the macOS Keychain, logged, or echoed.

@@ -1,11 +1,12 @@
 //! How far a task's branches have got: what is to be pushed, and the pull
-//! requests on the way to the default branch. Read with git from what the last
-//! fetch brought; pull requests that are not merged come from `seen`.
+//! requests on the way to the default branch. Whether commits are in a branch is
+//! told by git, from what the last fetch brought. Pull requests known from
+//! chats (`seen`) are the open ones, and stand in for a merge not recognized.
 
 pub mod push;
 pub mod seen;
 
-use crate::git::{line, stdout};
+use crate::git::{git, line, stdout};
 use crate::review::{Branches, find_base};
 use crate::worktree::{self, TaskRepo};
 use seen::{Seen, SeenState};
@@ -29,8 +30,10 @@ pub struct RepoPulls {
     pub path: PathBuf,
     /// `PROJECT/slug` of `origin`.
     pub origin: Option<String>,
-    /// When `origin` was last fetched.
+    /// When `origin` was last fetched, if that can be told.
     pub fetched: Option<String>,
+    /// Git failed: nothing below is known.
+    pub error: Option<String>,
     pub branches: Vec<TaskBranch>,
     /// Worktree folders that are not on a branch.
     pub detached: Vec<String>,
@@ -157,6 +160,15 @@ pub fn read(
     })
 }
 
+/// Git's answer. Unlike `line`, a failure is one: it must not look like a
+/// branch with nothing to push.
+fn ask(repo: &Path, args: &[&str]) -> Result<String, String> {
+    let text = String::from_utf8_lossy(&stdout(repo, args)?)
+        .trim()
+        .to_string();
+    Ok(text)
+}
+
 /// A local branch as `for-each-ref` tells it.
 struct Local {
     name: String,
@@ -165,23 +177,34 @@ struct Local {
     upstream: Option<String>,
 }
 
-fn local_branches(repo: &Path) -> Vec<Local> {
-    let format = "--format=%(refname:lstrip=2)%1f%(objectname)%1f%(upstream)";
-    line(repo, &["for-each-ref", format, "refs/heads"])
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| {
-            let mut parts = l.split('\x1f');
-            Some(Local {
-                name: parts.next()?.to_string(),
-                tip: parts.next()?.to_string(),
-                upstream: parts
-                    .next()?
-                    .strip_prefix("refs/remotes/origin/")
-                    .map(String::from),
-            })
-        })
-        .collect()
+fn read_branches(repo: &Path) -> Result<(Vec<Local>, Branches), String> {
+    const ORIGIN: &str = "refs/remotes/origin/";
+    let format = "--format=%(refname)%1f%(objectname)%1f%(upstream)";
+    let refs = ask(repo, &["for-each-ref", format, "refs/heads", ORIGIN])?;
+    let mut local = Vec::new();
+    let mut origin = HashSet::new();
+    for l in refs.lines() {
+        let parts: Vec<&str> = l.split('\x1f').collect();
+        let [name, tip, upstream] = parts[..] else {
+            return Err(format!("Unexpected answer of git for-each-ref: {l}"));
+        };
+        if let Some(name) = name.strip_prefix(ORIGIN) {
+            if name != "HEAD" {
+                origin.insert(name.to_string());
+            }
+        } else if let Some(name) = name.strip_prefix("refs/heads/") {
+            local.push(Local {
+                name: name.to_string(),
+                tip: tip.to_string(),
+                upstream: upstream.strip_prefix(ORIGIN).map(String::from),
+            });
+        }
+    }
+    let all = Branches {
+        local: local.iter().map(|l| l.name.clone()).collect(),
+        origin,
+    };
+    Ok((local, all))
 }
 
 /// Whether `name` has the task's key in it, not the beginning of another one.
@@ -195,8 +218,9 @@ fn names_task(name: &str, key: &str) -> bool {
     })
 }
 
-/// A merge into a branch, as Bitbucket words it: `Pull request #N: …`, then
-/// `Merge in PROJECT/slug from A to B`.
+/// A merge into a branch. Bitbucket words it `Pull request #N: …`, then
+/// `Merge in PROJECT/slug from A to B`; git `Merge branch 'A' into B` or
+/// `Merge remote-tracking branch 'origin/A' into B`.
 struct Merge {
     sha: String,
     id: Option<u32>,
@@ -212,7 +236,14 @@ fn parse_merge(record: &str) -> Option<Merge> {
     let from = message
         .lines()
         .filter_map(|l| l.trim().strip_prefix("Merge in ")?.split_once(" from "))
-        .find_map(|(_, names)| Some(names.rsplit_once(" to ")?.0.to_string()));
+        .find_map(|(_, names)| Some(names.rsplit_once(" to ")?.0))
+        .or_else(|| {
+            let quoted = message
+                .strip_prefix("Merge branch '")
+                .or_else(|| message.strip_prefix("Merge remote-tracking branch 'origin/"))?;
+            Some(quoted.split_once('\'')?.0)
+        })
+        .map(String::from);
     Some(Merge {
         sha: sha.to_string(),
         id,
@@ -225,7 +256,7 @@ fn origin_ref(branch: &str) -> String {
 }
 
 /// The merges `origin/<branch>` is made of, newest first.
-fn merges(repo: &Path, branch: &str) -> Vec<Merge> {
+fn merges(repo: &Path, branch: &str) -> Result<Vec<Merge>, String> {
     let args = [
         "log",
         "--first-parent",
@@ -237,21 +268,23 @@ fn merges(repo: &Path, branch: &str) -> Vec<Merge> {
         &origin_ref(branch),
         "--",
     ];
-    line(repo, &args)
-        .unwrap_or_default()
-        .split('\x1e')
-        .filter_map(parse_merge)
-        .collect()
+    let log = ask(repo, &args)?;
+    Ok(log.split('\x1e').filter_map(parse_merge).collect())
 }
 
-/// `rev-list --count` of the arguments; `None` when git cannot tell.
-fn count(repo: &Path, args: &[&str]) -> Option<u64> {
+/// `rev-list --count` of the arguments.
+fn count(repo: &Path, args: &[&str]) -> Result<u64, String> {
     let all: Vec<&str> = ["rev-list", "--count"]
         .iter()
         .chain(args)
         .copied()
         .collect();
-    line(repo, &all)?.parse().ok()
+    number(&ask(repo, &all)?)
+}
+
+fn number(said: &str) -> Result<u64, String> {
+    said.parse()
+        .map_err(|_| format!("Unexpected answer of git rev-list: {said}"))
 }
 
 /// The way of changes to the default branch.
@@ -264,11 +297,16 @@ struct Route {
 
 impl Route {
     /// With the merges into the default branch, which tell it.
-    fn read(repo: &Path, all: &Branches) -> (Route, Vec<Merge>) {
+    fn read(repo: &Path, all: &Branches) -> Result<(Route, Vec<Merge>), String> {
         let main = worktree::default_branch_of(repo, |b| all.origin.contains(b));
-        let merges = main.as_deref().map(|m| merges(repo, m)).unwrap_or_default();
-        let staging = find_staging(&merges, all);
-        (Route { main, staging }, merges)
+        let Some(main) = main else {
+            let staging = None;
+            return Ok((Route { main, staging }, Vec::new()));
+        };
+        let merges = merges(repo, &main)?;
+        let staging = find_staging(&merges, &main, all);
+        let main = Some(main);
+        Ok((Route { main, staging }, merges))
     }
 
     /// Where work ends up: never pushed to from here.
@@ -281,20 +319,24 @@ impl Route {
     }
 }
 
-/// The branch more than half of the last merges into the default one are from.
-fn find_staging(merges: &[Merge], all: &Branches) -> Option<String> {
+/// The branch more than half of the last merges into `main` are from. A name
+/// not known for it needs some more of them: a task's branch may be merged
+/// twice.
+fn find_staging(merges: &[Merge], main: &str, all: &Branches) -> Option<String> {
     let mut times: HashMap<&str, usize> = HashMap::new();
     let mut total = 0;
     for from in merges
         .iter()
         .filter_map(|m| m.from.as_deref())
+        .filter(|from| *from != main)
         .take(ROUTE_MERGES)
     {
         *times.entry(from).or_default() += 1;
         total += 1;
     }
     let (name, most) = times.into_iter().max_by_key(|(_, n)| *n)?;
-    (most > 1 && most * 2 > total && all.origin.contains(name)).then(|| name.to_string())
+    let enough = if BASES.contains(&name) { 2 } else { 5 };
+    (most >= enough && most * 2 > total && all.origin.contains(name)).then(|| name.to_string())
 }
 
 /// What a remote's address says about a Bitbucket repository.
@@ -346,16 +388,49 @@ impl Origin {
     }
 }
 
-/// When the repository or a worktree of it was last fetched.
-fn fetched(repo: &Path) -> Option<String> {
+/// When the branches of the route were last fetched, by the repository or a
+/// worktree of it. A fetch that fails leaves `FETCH_HEAD` empty, and one of a
+/// single branch names only that.
+fn fetched(repo: &Path, route: &Route) -> Option<String> {
     let git = repo.join(".git");
     let trees = std::fs::read_dir(git.join("worktrees"));
     let trees = trees.into_iter().flatten().flatten().map(|e| e.path());
+    let main = route.main.as_ref()?;
+    let needed: Vec<String> = [Some(main), route.staging.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(|b| format!("branch '{b}' of "))
+        .collect();
     let last = std::iter::once(git)
         .chain(trees)
-        .filter_map(|d| d.join("FETCH_HEAD").metadata().ok()?.modified().ok())
+        .map(|d| d.join("FETCH_HEAD"))
+        .filter(|f| {
+            std::fs::read_to_string(f).is_ok_and(|text| needed.iter().all(|n| text.contains(n)))
+        })
+        .filter_map(|f| f.metadata().ok()?.modified().ok())
         .max()?;
     Some(chrono::DateTime::<chrono::Utc>::from(last).to_rfc3339())
+}
+
+/// The branch checked out in a worktree; `None` when it is on none.
+fn branch_of(worktree: &Path) -> Result<Option<String>, String> {
+    let out = git(worktree, &["symbolic-ref", "--short", "-q", "HEAD"])?;
+    match out.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        )),
+        Some(1) => Ok(None),
+        _ => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+    }
+}
+
+/// The task's worktree of `repo` that `branch` is checked out in.
+pub fn worktree_of<'a>(trees: &'a [TaskRepo], repo: &Path, branch: &str) -> Option<&'a Path> {
+    trees
+        .iter()
+        .filter(|t| t.repo == repo)
+        .find(|t| branch_of(&t.path).is_ok_and(|b| b.as_deref() == Some(branch)))
+        .map(|t| t.path.as_path())
 }
 
 /// What is known of one repository while its branches are read.
@@ -378,11 +453,45 @@ fn read_repo(
     targets: &HashMap<String, String>,
     seen: &[Seen],
 ) -> RepoPulls {
-    let all = Branches::read(repo);
-    let (route, into_main) = Route::read(repo, &all);
+    let mut out = RepoPulls {
+        name: repo
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        path: repo.to_path_buf(),
+        origin: None,
+        fetched: None,
+        error: None,
+        branches: Vec::new(),
+        detached: Vec::new(),
+    };
+    if let Err(e) = fill(&mut out, trees, key, targets, seen) {
+        out.branches.clear();
+        out.detached.clear();
+        out.error = Some(e);
+    }
+    out
+}
+
+fn fill(
+    out: &mut RepoPulls,
+    trees: &[&TaskRepo],
+    key: &str,
+    targets: &HashMap<String, String>,
+    seen: &[Seen],
+) -> Result<(), String> {
+    let path = out.path.clone();
+    let repo = path.as_path();
+    let (local, all) = read_branches(repo)?;
+    let (route, into_main) = Route::read(repo, &all)?;
     let merges = route.main.iter().cloned().zip([into_main]).collect();
     let url = line(repo, &["remote", "get-url", "origin"]);
     let origin = url.as_deref().and_then(Origin::parse);
+    out.fetched = fetched(repo, &route);
+    out.origin = origin
+        .as_ref()
+        .map(|o| format!("{}/{}", o.project.to_uppercase(), o.slug));
     let is_here = |s: &&Seen| {
         origin.as_ref().is_some_and(|o| {
             o.slug.eq_ignore_ascii_case(&s.slug) && o.project.eq_ignore_ascii_case(&s.project)
@@ -399,35 +508,20 @@ fn read_repo(
     };
 
     let mut checked_out: HashMap<String, &TaskRepo> = HashMap::new();
-    let mut detached = Vec::new();
     for tree in trees {
-        match line(&tree.path, &["symbolic-ref", "--short", "-q", "HEAD"]) {
+        match branch_of(&tree.path)? {
             Some(branch) => drop(checked_out.insert(branch, tree)),
-            None => detached.push(tree.dir.clone()),
+            None => out.detached.push(tree.dir.clone()),
         }
     }
-    let mut branches = Vec::new();
-    for l in local_branches(repo) {
+    for l in local {
         let tree = checked_out.get(&l.name).copied();
         if tree.is_some() || (names_task(&l.name, key) && !reader.route.is_base(&l.name)) {
-            branches.push(reader.branch(&l, tree, targets));
+            out.branches.push(reader.branch(&l, tree, targets)?);
         }
     }
-    branches.sort_by_key(|b| b.worktree.is_none());
-    RepoPulls {
-        name: repo
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-        path: repo.to_path_buf(),
-        origin: reader
-            .origin
-            .map(|o| format!("{}/{}", o.project.to_uppercase(), o.slug)),
-        fetched: fetched(repo),
-        branches,
-        detached,
-    }
+    out.branches.sort_by_key(|b| b.worktree.is_none());
+    Ok(())
 }
 
 impl Reader<'_> {
@@ -449,15 +543,15 @@ impl Reader<'_> {
         local: &Local,
         tree: Option<&TaskRepo>,
         targets: &HashMap<String, String>,
-    ) -> TaskBranch {
+    ) -> Result<TaskBranch, String> {
         let (remote, renamable) = self.remote_name(local);
         let published = self.all.origin.contains(&remote);
         let tip = local.tip.as_str();
         let (to_push, behind) = if published {
-            self.apart(tip, &origin_ref(&remote))
+            self.apart(tip, &origin_ref(&remote))?
         } else {
-            let new = count(self.repo, &[tip, "--not", "--remotes=origin"]);
-            (new.unwrap_or(0), 0)
+            let new = count(self.repo, &[tip, "--not", "--remotes=origin"])?;
+            (new, 0)
         };
         let push = if self.route.is_base(&local.name) {
             PushState::Base
@@ -478,13 +572,16 @@ impl Reader<'_> {
             published,
             to_push,
             behind,
-            uncommitted: tree.map_or(0, |t| uncommitted(&t.path)),
+            uncommitted: match tree {
+                Some(t) => uncommitted(&t.path)?,
+                None => 0,
+            },
             push,
             targets: Vec::new(),
             steps: Vec::new(),
         };
         if matches!(push, PushState::Base | PushState::NoOrigin) {
-            return out;
+            return Ok(out);
         }
         let made_from = find_base(self.repo, &local.name, &self.all);
         out.targets = self.targets(made_from.as_deref(), &out.remote);
@@ -493,26 +590,30 @@ impl Reader<'_> {
             .filter(|t| out.targets.contains(t))
             .cloned()
             .or_else(|| self.first_target(made_from));
-        let Some(first) = first else { return out };
-        let step = self.first_step(&out, first);
-        let promotion = (self.route.staging.as_ref() == Some(&step.to))
-            .then(|| self.promotion(&out, &step))
-            .flatten();
+        let Some(first) = first else {
+            return Ok(out);
+        };
+        let step = self.first_step(&out, first)?;
+        let promotion = match self.route.main.clone() {
+            Some(main) if self.route.staging.as_ref() == Some(&step.to) => {
+                Some(self.promotion(&out, &step, main)?)
+            }
+            _ => None,
+        };
         if step.state == StepState::Unpushed {
             out.push = PushState::Ready;
         }
         out.steps.push(step);
         out.steps.extend(promotion);
-        out
+        Ok(out)
     }
 
     /// How many commits only `tip` has, and how many only `other`.
-    fn apart(&self, tip: &str, other: &str) -> (u64, u64) {
+    fn apart(&self, tip: &str, other: &str) -> Result<(u64, u64), String> {
         let range = format!("{tip}...{other}");
-        let args = ["rev-list", "--count", "--left-right", &range];
-        let both = line(self.repo, &args).unwrap_or_default();
-        let mut counts = both.split_whitespace().map(|n| n.parse().unwrap_or(0));
-        (counts.next().unwrap_or(0), counts.next().unwrap_or(0))
+        let both = ask(self.repo, &["rev-list", "--count", "--left-right", &range])?;
+        let (mine, theirs) = both.split_once('\t').unwrap_or((&both, ""));
+        Ok((number(mine)?, number(theirs)?))
     }
 
     /// Where the branch's pull request goes unless the user says otherwise.
@@ -536,11 +637,12 @@ impl Reader<'_> {
         out
     }
 
-    fn merges(&mut self, branch: &str) -> &[Merge] {
-        let repo = self.repo;
-        self.merges
-            .entry(branch.to_string())
-            .or_insert_with(|| merges(repo, branch))
+    fn merges(&mut self, branch: &str) -> Result<&[Merge], String> {
+        if !self.merges.contains_key(branch) {
+            let read = merges(self.repo, branch)?;
+            self.merges.insert(branch.to_string(), read);
+        }
+        Ok(&self.merges[branch])
     }
 
     fn pr(&self, id: u32) -> PullRequest {
@@ -552,144 +654,151 @@ impl Reader<'_> {
 
     /// The pull request of a chat's answer that is not known to be over. One
     /// told as merged stays until the merge is fetched.
-    fn open(&mut self, from: &str, to: &str) -> Option<u32> {
+    fn open(&mut self, from: &str, to: &str) -> Result<Option<u32>, String> {
         let seen = self
             .seen
             .iter()
             .filter(|s| s.from == from && s.to == to)
             .max_by_key(|s| s.id)
-            .filter(|s| s.state != SeenState::Declined)?
-            .id;
-        let merged = self.merges(to).iter().any(|m| m.id == Some(seen));
-        (!merged).then_some(seen)
+            .filter(|s| s.state != SeenState::Declined)
+            .map(|s| s.id);
+        let Some(id) = seen else { return Ok(None) };
+        let merged = self.merges(to)?.iter().any(|m| m.id == Some(id));
+        Ok((!merged).then_some(id))
     }
 
-    /// Commits `tip` has and none of `targets` on `origin` does. Merges are not
-    /// counted: a promotion leaves one in `master` that `test` never gets.
-    fn missing(&self, tip: &str, targets: &[&str]) -> Option<u64> {
+    /// Commits of `kind` that `tip` has and none of `targets` on `origin` does.
+    fn missing(&self, tip: &str, targets: &[&str], kind: &[&str]) -> Result<u64, String> {
         let targets: Vec<String> = targets.iter().map(|t| origin_ref(t)).collect();
-        let mut args = vec!["--no-merges", tip, "--not"];
+        let mut args = kind.to_vec();
+        args.extend([tip, "--not"]);
         args.extend(targets.iter().map(String::as_str));
         count(self.repo, &args)
     }
 
+    /// Whether `to` has all of `tip`. A promotion leaves a merge in the default
+    /// branch that the staging one never gets: only those may be missing.
+    fn is_in(&self, tip: &str, to: &str) -> Result<bool, String> {
+        let mut known = vec![to];
+        known.extend(self.route.main.as_deref());
+        Ok(self.missing(tip, &[to], &["--no-merges"])? == 0
+            && self.missing(tip, &known, &["--merges"])? == 0)
+    }
+
     /// Whether `tip` has nothing but what the default branch and `to` have.
-    fn only_main(&self, tip: &str, to: &str) -> bool {
-        let main = self.route.main.as_deref();
-        main.is_some_and(|main| main != to && self.missing(tip, &[main, to]) == Some(0))
+    fn is_fresh(&self, tip: &str, to: &str) -> Result<bool, String> {
+        match self.route.main.as_deref() {
+            Some(main) => Ok(self.missing(tip, &[main, to], &[])? == 0),
+            None => Ok(false),
+        }
     }
 
     /// The branch's own pull request.
-    fn first_step(&mut self, b: &TaskBranch, to: String) -> Step {
-        let missing = self.missing(&b.tip, &[&to]);
-        let open = self.open(&b.remote, &to);
+    fn first_step(&mut self, b: &TaskBranch, to: String) -> Result<Step, String> {
+        let is_in = self.is_in(&b.tip, &to)?;
+        let open = self.open(&b.remote, &to)?;
+        // The merge, and its pull request when that is known.
         let merged = self
-            .merges(&to)
+            .merges(&to)?
             .iter()
             .find(|m| m.from.as_deref() == Some(&b.remote))
-            .and_then(|m| m.id)
+            .map(|m| m.id)
             .or_else(|| {
                 self.seen
                     .iter()
                     .filter(|s| s.from == b.remote && s.to == to && s.state == SeenState::Merged)
-                    .map(|s| s.id)
+                    .map(|s| Some(s.id))
                     .max()
             });
-        let (state, pr) = match missing {
-            Some(0) => match merged.or(open) {
-                Some(id) => (StepState::Done, Some(id)),
+        let (state, pr) = if is_in {
+            match merged.or(open.map(Some)) {
+                Some(id) => (StepState::Done, id),
                 None => (StepState::Nothing, None),
-            },
-            // Just made from `main`, which may have commits that `to` lacks.
-            _ if merged.is_none() && !b.published && self.only_main(&b.tip, &to) => {
-                (StepState::Nothing, None)
             }
-            _ if open.is_some() => (StepState::Open, open),
-            _ if !b.published || b.to_push > 0 => (StepState::Unpushed, None),
-            _ => (StepState::Ready, None),
+        } else if merged.is_none() && !b.published && self.is_fresh(&b.tip, &to)? {
+            // Just made from the default branch, which may be ahead of `to`.
+            (StepState::Nothing, None)
+        } else if open.is_some() {
+            (StepState::Open, open)
+        } else if !b.published || b.to_push > 0 {
+            (StepState::Unpushed, None)
+        } else {
+            (StepState::Ready, None)
         };
-        Step {
+        Ok(Step {
             from: b.remote.clone(),
             to,
             state,
             pr: pr.map(|id| self.pr(id)),
             promotion: false,
             brings: None,
-        }
+        })
     }
 
     /// The pull request from the staging branch to the default one, which
     /// brings everyone's changes.
-    fn promotion(&mut self, b: &TaskBranch, first: &Step) -> Option<Step> {
-        let main = self.route.main.clone()?;
+    fn promotion(&mut self, b: &TaskBranch, first: &Step, main: String) -> Result<Step, String> {
         let staging = &first.to;
-        let step = |state, pr| Step {
+        let step = |state, pr, brings| Step {
             from: staging.clone(),
             to: main.clone(),
             state,
             pr,
             promotion: true,
-            brings: None,
+            brings,
         };
         if first.state != StepState::Done {
-            return Some(step(StepState::Waiting, None));
+            return Ok(step(StepState::Waiting, None, None));
         }
-        if self.missing(&b.tip, &[&main]) == Some(0) {
-            let pr = self.brought_by(&b.tip, &main).map(|id| self.pr(id));
-            return Some(step(StepState::Done, pr));
+        if self.is_in(&b.tip, &main)? {
+            let pr = self.brought_by(&b.tip, &main)?.map(|id| self.pr(id));
+            return Ok(step(StepState::Done, pr, None));
         }
-        let open = self.open(staging, &main).map(|id| self.pr(id));
+        let brings = Brings {
+            commits: self.missing(&origin_ref(staging), &[&main], &["--no-merges"])?,
+            own: self.own_commits(&b.remote, staging, &main)?,
+        };
+        let open = self.open(staging, &main)?.map(|id| self.pr(id));
         let state = match open {
             Some(_) => StepState::Open,
             None => StepState::Ready,
         };
-        let brings = Brings {
-            commits: self.missing(&origin_ref(staging), &[&main]).unwrap_or(0),
-            own: self.own_commits(&b.remote, staging, &main),
-        };
-        Some(Step {
-            brings: Some(brings),
-            ..step(state, open)
-        })
+        Ok(step(state, open, Some(brings)))
     }
 
     /// Commits that merges of `from` brought to `staging` and `main` lacks.
-    fn own_commits(&mut self, from: &str, staging: &str, main: &str) -> u64 {
+    fn own_commits(&mut self, from: &str, staging: &str, main: &str) -> Result<u64, String> {
         let brought: Vec<String> = self
-            .merges(staging)
+            .merges(staging)?
             .iter()
             .filter(|m| m.from.as_deref() == Some(from))
             .map(|m| m.sha.clone())
             .collect();
         let main = origin_ref(main);
-        brought
-            .iter()
-            .filter_map(|m| {
-                let (theirs, before) = (format!("{m}^2"), format!("{m}^1"));
-                count(
-                    self.repo,
-                    &["--no-merges", &theirs, "--not", &before, &main],
-                )
-            })
-            .sum()
+        let mut own = 0;
+        for m in brought {
+            let (theirs, before) = (format!("{m}^2"), format!("{m}^1"));
+            let args = ["--no-merges", &theirs, "--not", &before, &main];
+            own += count(self.repo, &args)?;
+        }
+        Ok(own)
     }
 
     /// The pull request that brought `tip` to `branch`.
-    fn brought_by(&mut self, tip: &str, branch: &str) -> Option<u32> {
+    fn brought_by(&mut self, tip: &str, branch: &str) -> Result<Option<u32>, String> {
         let range = format!("{tip}..{}", origin_ref(branch));
-        let after = line(self.repo, &["rev-list", "--ancestry-path", &range])?;
+        let after = ask(self.repo, &["rev-list", "--ancestry-path", &range])?;
         let after: HashSet<&str> = after.lines().collect();
-        self.merges(branch)
-            .iter()
-            .rfind(|m| after.contains(m.sha.as_str()))?
-            .id
+        let merges = self.merges(branch)?;
+        let first = merges.iter().rfind(|m| after.contains(m.sha.as_str()));
+        Ok(first.and_then(|m| m.id))
     }
 }
 
 /// How many files `git status` lists. The index is not refreshed.
-fn uncommitted(worktree: &Path) -> u64 {
-    stdout(worktree, &["status", "--porcelain"])
-        .map_or(0, |o| o.iter().filter(|b| **b == b'\n').count() as u64)
+fn uncommitted(worktree: &Path) -> Result<u64, String> {
+    let files = stdout(worktree, &["status", "--porcelain"])?;
+    Ok(files.iter().filter(|b| **b == b'\n').count() as u64)
 }
 
 #[cfg(test)]

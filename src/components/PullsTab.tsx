@@ -102,7 +102,7 @@ export default function PullsTab(props: Props) {
         <span className="muted">
           {oldest
             ? `As of the last fetch, ${relativeTime(oldest)}`
-            : "Not fetched yet"}
+            : "When origin was last fetched is not known"}
         </span>
         <span className="review-space" />
         {error && <ErrorDot message={error.message} />}
@@ -150,6 +150,7 @@ function Repository({
   return (
     <section className="pulls-repo" aria-label={repo.name}>
       <header>{repo.name}</header>
+      {repo.error !== null && <ErrorBanner message={repo.error} />}
       {children}
       {repo.branches.filter((b) => !isSpare(b)).map(row)}
       {repo.detached.map((dir) => (
@@ -311,7 +312,7 @@ function PullStep({
     s.state === "unpushed"
       ? "Push the branch first"
       : s.state === "waiting"
-        ? `The branch is not in ${s.from} yet`
+        ? `No merge of the branch into ${s.from} was found`
         : undefined;
   const url = s.pr?.url;
   return (

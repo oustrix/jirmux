@@ -59,7 +59,7 @@ function ModelNote({ onDismiss }: { onDismiss: () => void }) {
       </div>
     );
   if (model?.state === "downloading") {
-    const pct = model.total && Math.floor((model.done / model.total) * 100);
+    const pct = Math.floor((model.done / model.total) * 100);
     return (
       <div className="chat-note" role="status">
         <span>Downloading the speech model… {pct}%</span>
@@ -72,6 +72,8 @@ function ModelNote({ onDismiss }: { onDismiss: () => void }) {
       </div>
     );
   }
+  if (!model && !error) return null;
+  const size = model && ` of ${(model.total / 1e9).toFixed(1)} GB`;
   const download = () => {
     setError(null);
     downloadVoiceModel().catch((e) => setError(toApiError(e).message));
@@ -80,7 +82,7 @@ function ModelNote({ onDismiss }: { onDismiss: () => void }) {
     <div className="chat-note">
       <span>
         {error && <b className="err-text">{error} </b>}
-        Voice typing needs a speech model, 1.1 GB. Speech is recognised on this
+        Voice typing needs a speech model{size}. Speech is recognised on this
         Mac.
       </span>
       <button type="button" className="primary" onClick={download}>

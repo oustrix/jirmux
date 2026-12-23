@@ -1275,7 +1275,8 @@ button {
   border-radius: 8px;
   color: var(--warn);
 }
-.chat-dot {
+.chat-dot,
+.voice-dot {
   display: inline-block;
   width: 8px;
   height: 8px;
@@ -1713,11 +1714,7 @@ button {
   font-variant-numeric: tabular-nums;
 }
 .voice-dot {
-  display: inline-block;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--err);
+  color: var(--err);
 }
 .model-menu {
   position: relative;

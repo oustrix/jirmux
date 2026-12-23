@@ -2,9 +2,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { cancelVoice, startVoice, stopVoice } from "./api";
 import { type ApiError, toApiError } from "./errors";
 
-/** The backend records no longer either. */
-const LIMIT_S = 300;
-
 /** `starting` lasts while macOS asks for access to the microphone. */
 export type VoiceState = "idle" | "starting" | "recording" | "recognising";
 
@@ -12,8 +9,11 @@ export type VoiceState = "idle" | "starting" | "recording" | "recognising";
 interface Take {
   /** The backend's, once it records. */
   number?: number;
+  limit?: number;
   stopped?: boolean;
 }
+
+export type Voice = ReturnType<typeof useVoice>;
 
 /** Voice typing of one composer. `onSaid` gets the text. */
 export function useVoice(issueKey: string, onSaid: (said: string) => void) {
@@ -49,12 +49,13 @@ export function useVoice(issueKey: string, onSaid: (said: string) => void) {
     setSeconds(0);
     setState("starting");
     try {
-      const number = await startVoice();
+      const { number, limit_s } = await startVoice();
       if (current.current !== take) {
         await cancelVoice(number).catch(() => {});
         return;
       }
       take.number = number;
+      take.limit = limit_s;
       setState("recording");
     } catch (e) {
       if (current.current === take) end(e);
@@ -73,10 +74,8 @@ export function useVoice(issueKey: string, onSaid: (said: string) => void) {
     try {
       const text = await stopVoice(take.number, issueKey);
       if (current.current !== take) return;
-      if (text) {
-        end();
-        said.current(text);
-      } else end({ code: "no_speech", message: "No speech heard" });
+      end();
+      said.current(text);
     } catch (e) {
       if (current.current === take) end(e);
     }
@@ -90,7 +89,7 @@ export function useVoice(issueKey: string, onSaid: (said: string) => void) {
     const timer = setInterval(() => {
       const passed = Math.floor((Date.now() - began) / 1000);
       setSeconds(passed);
-      if (passed >= LIMIT_S) void stop();
+      if (passed >= (current.current?.limit ?? 0)) void stop();
     }, 250);
     return () => clearInterval(timer);
   }, [state, stop]);

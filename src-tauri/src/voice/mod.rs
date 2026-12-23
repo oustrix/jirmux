@@ -6,15 +6,18 @@ mod mic;
 pub mod model;
 
 use crate::config::{self, lock};
-use crate::proc;
-use mic::{MicError, Recording};
+use crate::worktree::TaskRepo;
+use crate::{proc, worktree};
+use mic::Recording;
 use model::Model;
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
+use ts_rs::TS;
 
-/// The longest recording. The UI stops there too.
+/// The longest recording.
 const LIMIT: Duration = Duration::from_secs(300);
 
 /// 100 s of speech take about 6 s on an M5 Pro.
@@ -32,23 +35,30 @@ const NAMES_MAX_CHARS: usize = 200;
 
 /// What Whisper is given to read before it listens: common words first, the
 /// task's own last, where they are never cut.
-fn hints(key: &str, repos: &[String], branches: &[String]) -> String {
-    let mut names: Vec<&str> = Vec::new();
-    let mut room = NAMES_MAX_CHARS;
-    for name in repos.iter().chain(branches).map(String::as_str) {
-        let length = name.chars().count() + 2;
-        if name != key && !names.contains(&name) && length <= room {
-            room -= length;
-            names.push(name);
-        }
-    }
+fn hints(key: &str, names: impl Iterator<Item = String>) -> String {
     let mut out = format!("{TERMS} Задача {key}");
+    let mut seen = vec![key.to_string()];
+    let mut room = NAMES_MAX_CHARS;
     for name in names {
-        out.push_str(", ");
-        out.push_str(name);
+        let length = name.chars().count() + 2;
+        if length <= room && !seen.contains(&name) {
+            room -= length;
+            out.push_str(", ");
+            out.push_str(&name);
+            seen.push(name);
+        }
     }
     out.push('.');
     out
+}
+
+/// The hints for a chat about the task whose worktrees are in `root/<key>`.
+fn task_hints(root: &Path, key: &str) -> String {
+    let found = worktree::task_repos(&root.join(key));
+    let repo = |r: &TaskRepo| Some(r.repo.file_name()?.to_string_lossy().into_owned());
+    let repos = found.iter().filter_map(repo);
+    let branches = found.iter().filter_map(|r| worktree::branch(&r.path));
+    hints(key, repos.chain(branches))
 }
 
 /// The text in the output of `whisper-cli`: a segment per line.
@@ -91,8 +101,7 @@ impl Programs {
         })
     }
 
-    fn run(cmd: &mut Command, name: &str) -> Result<Vec<u8>, String> {
-        let cmd = std::mem::replace(cmd, Command::new(""));
+    fn run(cmd: Command, name: &str) -> Result<Vec<u8>, String> {
         let out = proc::output(cmd, name, Some(RECOGNISE_TIMEOUT))?;
         if out.status.success() {
             return Ok(out.stdout);
@@ -101,21 +110,53 @@ impl Programs {
         Err(format!("The speech could not be recognised: {why}"))
     }
 
-    /// The text said in `wav`, empty without speech. Whisper makes words up out
-    /// of silence, so the detector is asked first; but Whisper then hears the
-    /// whole recording, as cut by the detector it is understood worse.
-    fn recognise(&self, model: &Path, wav: &Path, hints: &str) -> Result<String, String> {
+    /// The text said in `wav`. Whisper makes words up out of silence, so the
+    /// detector is asked first; but Whisper then hears the whole recording, as
+    /// cut by the detector it is understood worse.
+    fn recognise(&self, model: &Path, wav: &Path, hints: &str) -> Result<String, VoiceError> {
         let mut detect = Command::new(&self.detector);
         detect.arg("-np").arg("-vm").arg(&self.detector_model);
-        let found = Self::run(detect.arg("-f").arg(wav), "the speech detector")?;
+        detect.arg("-f").arg(wav);
+        let found = Self::run(detect, "the speech detector")?;
         if !String::from_utf8_lossy(&found).contains("Speech segment 0") {
-            return Ok(String::new());
+            return Err(VoiceError::NoSpeech);
         }
         let mut whisper = Command::new(&self.whisper);
         whisper.args(["-np", "-nt", "-l", "ru", "--carry-initial-prompt"]);
-        whisper.arg("--prompt").arg(hints).arg("-m").arg(model);
-        Self::run(whisper.arg("-f").arg(wav), "Whisper").map(|out| spoken(&out))
+        whisper.arg("--prompt").arg(hints);
+        whisper.arg("-m").arg(model).arg("-f").arg(wav);
+        let text = spoken(&Self::run(whisper, "Whisper")?);
+        if text.is_empty() {
+            return Err(VoiceError::NoSpeech);
+        }
+        Ok(text)
     }
+}
+
+/// Why nothing was typed.
+#[derive(Debug, PartialEq)]
+enum VoiceError {
+    NoModel,
+    /// The user does not let jirmux hear.
+    NoAccess,
+    NoDevice,
+    NoSpeech,
+    Failed(String),
+}
+
+impl From<String> for VoiceError {
+    fn from(message: String) -> Self {
+        VoiceError::Failed(message)
+    }
+}
+
+/// A recording that has begun.
+#[derive(Serialize, TS)]
+#[ts(export)]
+pub struct VoiceTake {
+    pub number: u32,
+    /// It gets no longer than that.
+    pub limit_s: u32,
 }
 
 /// Voice typing of the whole app, managed by Tauri.
@@ -127,34 +168,27 @@ pub struct Voice {
     current: Mutex<(u32, Option<Recording>)>,
 }
 
-#[derive(Debug)]
-enum StartError {
-    NoModel,
-    Mic(MicError),
-    Other(String),
-}
-
 impl Voice {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let home = config::home_dir().join(".jirmux");
         let dir = home.join("voice");
         // Left by a jirmux that did not get to delete them.
         let _ = std::fs::remove_dir_all(&dir);
         Voice {
-            model: Model::new(&home.join("models"), model::URL, model::SHA256),
+            model: Model::new(&home.join("models"), model::URL, model::SIZE, model::SHA256),
             dir,
             current: Mutex::default(),
         }
     }
 
-    /// Starts a recording, in place of one under way, and tells its number.
-    fn start(&self) -> Result<u32, StartError> {
+    /// Starts a recording, in place of one under way.
+    fn start(&self) -> Result<VoiceTake, VoiceError> {
         use std::os::unix::fs::DirBuilderExt;
         if self.model.file().is_none() {
-            return Err(StartError::NoModel);
+            return Err(VoiceError::NoModel);
         }
         if Programs::find().is_none() {
-            return Err(StartError::Other(
+            return Err(VoiceError::Failed(
                 "This build has no speech recognition: run scripts/whisper.sh".into(),
             ));
         }
@@ -162,13 +196,16 @@ impl Voice {
             .recursive(true)
             .mode(0o700)
             .create(&self.dir)
-            .map_err(|e| StartError::Other(format!("Could not record: {e}")))?;
+            .map_err(|e| VoiceError::Failed(format!("Could not record: {e}")))?;
         let path = self.dir.join(format!("{}.wav", uuid::Uuid::new_v4()));
-        let recording = Recording::start(&path, LIMIT).map_err(StartError::Mic)?;
+        let recording = Recording::start(&path, LIMIT)?;
         let mut current = lock(&self.current);
         current.0 += 1;
         current.1 = Some(recording);
-        Ok(current.0)
+        Ok(VoiceTake {
+            number: current.0,
+            limit_s: LIMIT.as_secs() as u32,
+        })
     }
 
     /// The recording, if it is still the one under way.
@@ -177,41 +214,50 @@ impl Voice {
         (current.0 == number).then(|| current.1.take()).flatten()
     }
 
-    /// `hints` is called once the microphone is off.
-    fn stop(&self, number: u32, hints: impl FnOnce() -> String) -> Result<String, String> {
-        let gone = "The recording is gone. Try again.";
-        let recording = self.take(number).ok_or(gone)?;
+    /// Ends the recording and tells what was said in it.
+    fn stop(&self, number: u32, root: &Path, key: &str) -> Result<String, VoiceError> {
+        let gone = |what: &str| VoiceError::Failed(format!("{what} is gone. Try again."));
+        let recording = self.take(number).ok_or_else(|| gone("The recording"))?;
+        // First of all: the microphone is off.
         let wav = recording.stop();
-        let model = self.model.file().ok_or("The speech model is gone")?;
-        let programs = Programs::find().ok_or("Speech recognition is gone")?;
-        programs.recognise(model, wav, &hints())
-    }
-}
-
-impl Default for Voice {
-    fn default() -> Self {
-        Self::new()
+        let model = self.model.file().ok_or(VoiceError::NoModel)?;
+        let programs = Programs::find().ok_or_else(|| gone("Speech recognition"))?;
+        programs.recognise(model, wav, &task_hints(root, key))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::script;
+    use crate::testing::{git, script};
 
     #[test]
     fn hints_end_with_the_tasks_names() {
-        let names = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let out = hints(
-            "ABC-1",
-            &names(&["network-api", "network-api"]),
-            &names(&["ABC-1", "feature/ABC-1"]),
-        );
+        let names = ["network-api", "network-api", "ABC-1", "feature/ABC-1"];
+        let out = hints("ABC-1", names.into_iter().map(String::from));
         assert!(out.starts_with(TERMS));
         assert!(out.ends_with(" Задача ABC-1, network-api, feature/ABC-1."));
-        let many: Vec<String> = (0..100).map(|n| format!("repository-{n}")).collect();
-        let long = hints("ABC-1", &many, &[]);
+        let long = hints("ABC-1", (0..100).map(|n| format!("repository-{n}")));
         assert!(long.chars().count() < TERMS.chars().count() + NAMES_MAX_CHARS + 20);
+    }
+
+    #[test]
+    fn a_task_is_told_by_its_repositories_and_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("network-api");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        for (at, how) in [("a", "-bfeature/ABC-1"), ("b", "--detach")] {
+            let at = dir.path().join("ABC-1").join(at);
+            git(&repo, &["worktree", "add", "-q", how, at.to_str().unwrap()]);
+        }
+        let out = task_hints(dir.path(), "ABC-1");
+        assert!(
+            out.ends_with(" Задача ABC-1, network-api, feature/ABC-1."),
+            "{out}"
+        );
+        assert!(task_hints(dir.path(), "ABC-2").ends_with(" Задача ABC-2."));
     }
 
     #[test]
@@ -254,7 +300,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = programs(dir.path(), "echo 'Detected 0 speech segments:'", "exit 9");
         let text = p.recognise(Path::new("m"), Path::new("a"), "");
-        assert_eq!(text.unwrap(), "");
+        assert_eq!(text, Err(VoiceError::NoSpeech));
     }
 
     #[test]
@@ -262,6 +308,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = programs(dir.path(), SPEECH, "echo 'no memory' >&2; exit 3");
         let text = p.recognise(Path::new("m"), Path::new("a"), "");
-        assert!(text.unwrap_err().ends_with(": no memory"));
+        let Err(VoiceError::Failed(why)) = text else {
+            panic!("{text:?}")
+        };
+        assert!(why.ends_with(": no memory"));
     }
 }

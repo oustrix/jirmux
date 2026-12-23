@@ -6,7 +6,7 @@ import {
   screen,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { VoiceModel } from "../api";
+import type { VoiceModel, VoiceTake } from "../api";
 import { snapshot } from "../chat.fixture";
 import { forgetKept } from "../useKept";
 
@@ -33,9 +33,12 @@ beforeEach(() => {
   for (const f of Object.values(api))
     f.mockReset().mockResolvedValue(undefined);
   onSend.mockReset().mockResolvedValue(true);
-  api.startVoice.mockResolvedValue(7);
+  api.startVoice.mockResolvedValue({ number: 7, limit_s: 300 });
   api.stopVoice.mockResolvedValue("said this");
-  api.getVoiceModel.mockResolvedValue({ state: "missing" });
+  api.getVoiceModel.mockResolvedValue({
+    state: "missing",
+    total: 1_081_140_203,
+  });
   api.onVoiceModel.mockImplementation(async (cb) => {
     modelChanged = cb;
     return () => {};
@@ -149,7 +152,7 @@ describe("holding Space", () => {
   });
 
   it("let go while macOS still asks for access, nothing is left recording", async () => {
-    let started: (n: number) => void = () => {};
+    let started: (t: VoiceTake) => void = () => {};
     api.startVoice.mockReturnValue(
       new Promise((r) => {
         started = r;
@@ -160,7 +163,7 @@ describe("holding Space", () => {
     await release();
     expect(screen.queryByRole("status")).toBeNull();
     expect(api.cancelVoice).not.toHaveBeenCalled();
-    await act(async () => started(9));
+    await act(async () => started({ number: 9, limit_s: 300 }));
     expect(api.cancelVoice).toHaveBeenCalledWith(9);
     expect(api.stopVoice).not.toHaveBeenCalled();
   });
@@ -253,7 +256,10 @@ describe("when nothing was typed", () => {
   };
 
   it("says that there was no speech", async () => {
-    api.stopVoice.mockResolvedValue("");
+    api.stopVoice.mockRejectedValue({
+      code: "no_speech",
+      message: "No speech heard",
+    });
     show();
     type("Fix");
     await hold();
@@ -278,6 +284,7 @@ describe("when nothing was typed", () => {
         failed = r;
       }),
     );
+    expect(screen.getByText(/speech model of 1\.1 GB/)).toBeTruthy();
     expect(api.downloadVoiceModel).not.toHaveBeenCalled();
     fireEvent.click(button("Download"));
     act(() => modelChanged({ state: "downloading", done: 30, total: 120 }));
@@ -285,7 +292,12 @@ describe("when nothing was typed", () => {
     fireEvent.click(button("Cancel"));
     expect(api.cancelVoiceDownload).toHaveBeenCalledOnce();
 
-    act(() => modelChanged({ state: "missing" }));
+    act(() =>
+      modelChanged({
+        state: "missing",
+        total: 1_081_140_203,
+      }),
+    );
     await act(async () => failed({ code: "error", message: "Offline." }));
     expect(screen.getByText("Offline.")).toBeTruthy();
     fireEvent.click(button("Download"));

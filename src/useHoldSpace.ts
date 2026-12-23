@@ -26,9 +26,13 @@ export function useHoldSpace(
   const timer = useRef<number | undefined>(undefined);
   const holding = useRef(false);
 
-  const forget = () => {
-    clearTimeout(timer.current);
-    timer.current = undefined;
+  const forget = () => clearTimeout(timer.current);
+  /** The key is up, or nobody will tell when it is. */
+  const release = (then: () => void) => {
+    forget();
+    if (!holding.current) return;
+    holding.current = false;
+    then();
   };
   useEffect(() => () => clearTimeout(timer.current), []);
 
@@ -50,7 +54,6 @@ export function useHoldSpace(
       const { value, selectionStart, selectionEnd } = el;
       forget();
       timer.current = window.setTimeout(() => {
-        timer.current = undefined;
         holding.current = true;
         latest.current.restore(value, selectionStart, selectionEnd);
         latest.current.start();
@@ -58,18 +61,9 @@ export function useHoldSpace(
       return true;
     },
     onKeyUp: (e: KeyboardEvent) => {
-      if (e.code !== "Space") return;
-      forget();
-      if (!holding.current) return;
-      holding.current = false;
-      latest.current.stop();
+      if (e.code === "Space") release(latest.current.stop);
     },
     /** No `keyup` comes after that. */
-    onBlur: () => {
-      forget();
-      if (!holding.current) return;
-      holding.current = false;
-      latest.current.cancel();
-    },
+    onBlur: () => release(latest.current.cancel),
   };
 }

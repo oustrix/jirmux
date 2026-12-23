@@ -1,5 +1,6 @@
 //! Recording from the microphone with AVFoundation.
 
+use super::VoiceError;
 use block2::RcBlock;
 use objc2::AnyThread;
 use objc2::rc::Retained;
@@ -17,14 +18,6 @@ use std::time::Duration;
 
 /// `kAudioFormatLinearPCM`: "lpcm".
 const LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
-
-#[derive(Debug, PartialEq)]
-pub enum MicError {
-    /// The user does not let jirmux hear.
-    Access,
-    NoDevice,
-    Failed(String),
-}
 
 /// A recording under way. Dropping it stops it and deletes its file.
 pub struct Recording {
@@ -70,33 +63,33 @@ fn settings() -> Option<Retained<NSDictionary<NSString, AnyObject>>> {
 }
 
 /// A recorder into `path` that does not record yet.
-fn recorder(path: &Path) -> Result<Retained<AVAudioRecorder>, MicError> {
+fn recorder(path: &Path) -> Result<Retained<AVAudioRecorder>, VoiceError> {
     let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
     let settings = settings().ok_or_else(not_started)?;
     // SAFETY: the settings hold numbers under the keys that expect them.
     unsafe {
         AVAudioRecorder::initWithURL_settings_error(AVAudioRecorder::alloc(), &url, &settings)
     }
-    .map_err(|e| MicError::Failed(e.localizedDescription().to_string()))
+    .map_err(|e| VoiceError::Failed(e.localizedDescription().to_string()))
 }
 
-fn not_started() -> MicError {
-    MicError::Failed("The microphone could not be started".into())
+fn not_started() -> VoiceError {
+    VoiceError::Failed("The microphone could not be started".into())
 }
 
 impl Recording {
     /// Records into `path` (a WAV) for at most `limit`. Blocks while macOS asks
     /// the user for access.
-    pub fn start(path: &Path, limit: Duration) -> Result<Self, MicError> {
+    pub fn start(path: &Path, limit: Duration) -> Result<Self, VoiceError> {
         if !access() {
-            return Err(MicError::Access);
+            return Err(VoiceError::NoAccess);
         }
         // SAFETY: the media type is a constant of the framework.
         let device = unsafe {
             AVMediaTypeAudio.and_then(|a| AVCaptureDevice::defaultDeviceWithMediaType(a))
         };
         if device.is_none() {
-            return Err(MicError::NoDevice);
+            return Err(VoiceError::NoDevice);
         }
         let recorder = recorder(path)?;
         // From here on the file is deleted whatever happens.

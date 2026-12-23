@@ -10,9 +10,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 use ts_rs::TS;
 
-pub const NAME: &str = "ggml-large-v3-q5_0.bin";
 pub const URL: &str =
     "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin";
+/// In bytes.
+pub const SIZE: u64 = 1_081_140_203;
 pub const SHA256: &str = "d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1";
 
 /// Progress is told once per so many bytes.
@@ -22,11 +23,14 @@ const TELL_EVERY: u64 = 4 << 20;
 #[ts(export)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum VoiceModel {
-    Missing,
+    Missing {
+        /// In bytes, as below.
+        #[ts(type = "number")]
+        total: u64,
+    },
     Downloading {
         #[ts(type = "number")]
         done: u64,
-        /// 0: not known yet.
         #[ts(type = "number")]
         total: u64,
     },
@@ -37,13 +41,14 @@ pub enum VoiceModel {
 struct Current {
     /// Of the download that counts: one that was cancelled finds another.
     number: u64,
-    /// Done and total, while one runs.
-    progress: Option<(u64, u64)>,
+    /// Bytes that are here, while one runs.
+    done: Option<u64>,
 }
 
 pub struct Model {
     file: PathBuf,
     url: String,
+    size: u64,
     sha256: String,
     current: Mutex<Current>,
 }
@@ -58,10 +63,12 @@ impl Drop for Part {
 }
 
 impl Model {
-    pub fn new(dir: &Path, url: &str, sha256: &str) -> Self {
+    /// The file is called as in `url`.
+    pub fn new(dir: &Path, url: &str, size: u64, sha256: &str) -> Self {
         Model {
-            file: dir.join(NAME),
+            file: dir.join(url.rsplit('/').next().unwrap_or(url)),
             url: url.into(),
+            size,
             sha256: sha256.into(),
             current: Mutex::default(),
         }
@@ -73,17 +80,18 @@ impl Model {
     }
 
     pub fn status(&self) -> VoiceModel {
-        match lock(&self.current).progress {
-            Some((done, total)) => VoiceModel::Downloading { done, total },
+        let total = self.size;
+        match lock(&self.current).done {
+            Some(done) => VoiceModel::Downloading { done, total },
             None if self.file().is_some() => VoiceModel::Ready,
-            None => VoiceModel::Missing,
+            None => VoiceModel::Missing { total },
         }
     }
 
     pub fn cancel(&self) {
         let mut current = lock(&self.current);
         current.number += 1;
-        current.progress = None;
+        current.done = None;
     }
 
     /// Downloads the model unless it is here or on its way. `changed` is
@@ -92,11 +100,11 @@ impl Model {
     pub async fn download(&self, changed: impl Fn()) -> Result<(), String> {
         let number = {
             let mut current = lock(&self.current);
-            if current.progress.is_some() || self.file().is_some() {
+            if current.done.is_some() || self.file().is_some() {
                 return Ok(());
             }
             current.number += 1;
-            current.progress = Some((0, 0));
+            current.done = Some(0);
             current.number
         };
         changed();
@@ -106,18 +114,18 @@ impl Model {
             if current.number != number {
                 return Ok(());
             }
-            current.progress = None;
+            current.done = None;
         }
         changed();
         result
     }
 
     /// False once the download was cancelled.
-    fn tell(&self, number: u64, done: u64, total: u64) -> bool {
+    fn tell(&self, number: u64, done: u64) -> bool {
         let mut current = lock(&self.current);
         let counts = current.number == number;
         if counts {
-            current.progress = Some((done, total));
+            current.done = Some(done);
         }
         counts
     }
@@ -133,15 +141,9 @@ impl Model {
         let http = http.no_proxy();
         // Redirects to the storage of Hugging Face are followed: nothing
         // secret is sent, and the content is checked.
-        let mut answer = http
-            .build()
-            .and_then(|c| c.get(&self.url).build().map(|r| (c, r)))
-            .map(|(c, r)| c.execute(r))
-            .map_err(failed)?
-            .await
-            .and_then(|a| a.error_for_status())
-            .map_err(failed)?;
-        let total = answer.content_length().unwrap_or(0);
+        let client = http.build().map_err(failed)?;
+        let answer = client.get(&self.url).send().await;
+        let mut answer = answer.and_then(|a| a.error_for_status()).map_err(failed)?;
 
         if let Some(dir) = self.file.parent() {
             std::fs::create_dir_all(dir).map_err(disk)?;
@@ -154,7 +156,7 @@ impl Model {
             file.write_all(&bytes).map_err(disk)?;
             hash.update(&bytes);
             done += bytes.len() as u64;
-            if !self.tell(number, done, total) {
+            if !self.tell(number, done) {
                 return Ok(());
             }
             if done - told >= TELL_EVERY {
@@ -185,6 +187,8 @@ mod tests {
     /// SHA-256 of "model".
     const GOOD: &str = "9372c470eeadd5ecd9c3c74c2b3cb633f8e2f2fad799250a0f70d652b6b825e4";
 
+    const MISSING: VoiceModel = VoiceModel::Missing { total: 5 };
+
     async fn server(answer: ResponseTemplate) -> MockServer {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -202,8 +206,8 @@ mod tests {
     async fn downloads_once() {
         let server = server(ResponseTemplate::new(200).set_body_string("model")).await;
         let dir = tempfile::tempdir().unwrap();
-        let model = Model::new(dir.path(), &server.uri(), GOOD);
-        assert_eq!(model.status(), VoiceModel::Missing);
+        let model = Model::new(dir.path(), &format!("{}/m.bin", server.uri()), 5, GOOD);
+        assert_eq!(model.status(), MISSING);
         let seen = Mutex::new(Vec::new());
         model
             .download(|| lock(&seen).push(model.status()))
@@ -212,7 +216,7 @@ mod tests {
         assert_eq!(
             *lock(&seen),
             [
-                VoiceModel::Downloading { done: 0, total: 0 },
+                VoiceModel::Downloading { done: 0, total: 5 },
                 VoiceModel::Ready
             ]
         );
@@ -230,10 +234,10 @@ mod tests {
             ResponseTemplate::new(404),
         ] {
             let server = server(answer).await;
-            let model = Model::new(dir.path(), &server.uri(), GOOD);
+            let model = Model::new(dir.path(), &format!("{}/m.bin", server.uri()), 5, GOOD);
             for _ in 0..2 {
                 assert!(model.download(|| ()).await.is_err());
-                assert_eq!(model.status(), VoiceModel::Missing);
+                assert_eq!(model.status(), MISSING);
                 assert_eq!(files(dir.path()), 0);
             }
         }
@@ -246,18 +250,23 @@ mod tests {
             .set_delay(Duration::from_millis(200));
         let server = server(slow).await;
         let dir = tempfile::tempdir().unwrap();
-        let model = Arc::new(Model::new(dir.path(), &server.uri(), GOOD));
+        let model = Arc::new(Model::new(
+            dir.path(),
+            &format!("{}/m.bin", server.uri()),
+            5,
+            GOOD,
+        ));
         let running = tokio::spawn({
             let model = model.clone();
             async move { model.download(|| ()).await }
         });
-        while model.status() == VoiceModel::Missing {
+        while model.status() == MISSING {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         model.cancel();
-        assert_eq!(model.status(), VoiceModel::Missing);
+        assert_eq!(model.status(), MISSING);
         running.await.unwrap().unwrap();
-        assert_eq!(model.status(), VoiceModel::Missing);
+        assert_eq!(model.status(), MISSING);
         assert_eq!(files(dir.path()), 0);
     }
 }

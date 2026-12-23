@@ -332,8 +332,9 @@ fn parse_files(out: &[u8], unmerged: &HashSet<String>) -> Vec<ChangedFile> {
         }
     }
     // Without counts only the file's time differs: the index, which is not
-    // refreshed here, does not know that the content is the same. A conflict
-    // may have none either: changed here and deleted there.
+    // refreshed here, does not know that the content is the same. Binary files
+    // never have any: see `only_touched`. A conflict may have none either:
+    // changed here and deleted there.
     files.retain(|f| {
         f.status != FileStatus::Modified
             || f.binary
@@ -346,6 +347,40 @@ fn parse_files(out: &[u8], unmerged: &HashSet<String>) -> Vec<ChangedFile> {
         f.removed = f.removed.or(Some(0));
     }
     files
+}
+
+/// Binary files of `files` whose time alone changed. The patch has nothing to
+/// say about them, while the list of files does not tell them apart.
+fn only_touched(repo: &Path, from: &str, files: &[ChangedFile]) -> Result<HashSet<String>, String> {
+    let binary: Vec<&str> = files
+        .iter()
+        .filter(|f| f.binary && f.status == FileStatus::Modified)
+        .map(|f| f.path.as_str())
+        .collect();
+    if binary.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let changed = |paths: &[&str]| {
+        let mut args = DIFF.to_vec();
+        args.extend(["--patch", from, "--"]);
+        let paths: Vec<String> = paths.iter().map(|p| literal(p)).collect();
+        args.extend(paths.iter().map(String::as_str));
+        let patch = stdout(repo, &args)?;
+        let header = b"diff --git ";
+        let lines = patch.split(|b| *b == b'\n');
+        Ok::<_, String>(lines.filter(|l| l.starts_with(header)).count())
+    };
+    // Mostly all of them did change: asked at once.
+    if changed(&binary)? >= binary.len() {
+        return Ok(HashSet::new());
+    }
+    let mut touched = HashSet::new();
+    for path in binary {
+        if changed(&[path])? == 0 {
+            touched.insert(path.to_string());
+        }
+    }
+    Ok(touched)
 }
 
 /// Files left with a conflict: compared with a commit they look modified.
@@ -569,6 +604,8 @@ pub fn changes(repo: &Path, scope: &Scope, base: Option<&str>) -> Result<Changes
     let mut new = new?.unwrap_or_default();
     let mut files = parse_files(&diff?, &unmerged?.unwrap_or_default());
     if on_disk {
+        let touched = only_touched(repo, &from, &files)?;
+        files.retain(|f| !touched.contains(&f.path));
         // Taken out of the index but still on disk: it is there, not deleted.
         let there: HashSet<&String> = new.iter().collect();
         files.retain(|f| !there.contains(&f.path));
@@ -720,6 +757,7 @@ pub fn file_diff(
 mod tests {
     use super::*;
     use crate::testing::git as run;
+    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
     use std::time::Duration;
     use tempfile::TempDir;
@@ -1167,6 +1205,33 @@ mod tests {
         file_diff(d, &c.from, None, "a.go", None).unwrap();
         assert!(before == index());
         assert!(!ran.exists());
+    }
+
+    #[test]
+    fn a_binary_file_that_was_only_touched_is_not_listed() {
+        let t = fixture();
+        let d = t.path();
+        for name in ["same.png", "new.png", "mode.png", "*.png"] {
+            write(d, name, "a\0b");
+        }
+        commit(d, "images");
+        let touch = |name: &str| {
+            let f = fs::File::options().write(true).open(d.join(name)).unwrap();
+            f.set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+                .unwrap();
+        };
+        let listed = || {
+            let c = changes(d, &Scope::Uncommitted, None).unwrap();
+            paths(&c).into_iter().map(String::from).collect::<Vec<_>>()
+        };
+        touch("same.png");
+        touch("*.png");
+        assert!(listed().is_empty());
+        write(d, "new.png", "a\0c");
+        assert_eq!(listed(), ["new.png"]);
+        let mode = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(d.join("mode.png"), mode).unwrap();
+        assert_eq!(listed(), ["mode.png", "new.png"]);
     }
 
     #[test]

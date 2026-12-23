@@ -436,7 +436,8 @@ impl Chat {
 
     /// Something a quit would interrupt or lose.
     fn unfinished(&self) -> bool {
-        self.at_work() || !self.queue.is_empty()
+        let unread = self.last.as_ref().is_some_and(|l| !l.read);
+        self.at_work() || !self.queue.is_empty() || unread
     }
 
     /// Moves messages from the feed to the front of the queue. `held`: they
@@ -1138,6 +1139,11 @@ impl Manager {
             self.end_process(c);
         }
         self.reload(c);
+        if let Some(l) = c.last.take_if(|l| !l.read) {
+            // Its turn is over, but Claude never said it read it.
+            let held = !l.queued;
+            c.requeue(vec![l], held);
+        }
         // From here on the feed is ahead of the transcript.
         c.read = None;
         c.issue = Some(issue.clone());
@@ -1847,13 +1853,14 @@ mod tests {
     }
 
     /// Helpers for the fake: `rec` records the message like Claude Code does,
-    /// `ok`/`ask` print the usual events. `read` skips what jirmux asks about the
+    /// `started` says that it was read, `ok`/`ask` print the usual events. `read` skips what jirmux asks about the
     /// model and the context; `command read` does not.
     const LIB: &str = r#"
 echo "$@" >> "$OUT/args"; echo x >> "$OUT/starts"
 all="$*"; id=${all##* }
 read() { while command read -r line; do case "$line" in *get_settings*|*get_context_usage*) ;; *) eval "$2=\$line"; return 0;; esac; done; eval "$2="; return 1; }
 rec() { printf '%s\n' "$1" >> "$OUT/$id.jsonl"; }
+started() { u=${1#*\"uuid\":\"}; echo '{"type":"command_lifecycle","state":"started","command_uuid":"'${u%%\"*}'"}'; }
 ok() { echo '{"type":"result","subtype":"success","is_error":false}'; }
 stopped() { echo '{"type":"result","subtype":"error_during_execution","is_error":true}'; }
 say() { printf '{"type":"assistant","message":{"id":"%s","content":[{"type":"text","text":"%s"}]}}\n' "$1" "$2"; }
@@ -1949,7 +1956,7 @@ ask() { printf '{"type":"control_request","request_id":"%s","request":{"subtype"
         }
     }
 
-    const LOOP_OK: &str = r#"while read -r l; do rec "$l"; case "$l" in *'"type":"user"'*) say m$((n=n+1)) hi; ok;; esac; done"#;
+    const LOOP_OK: &str = r#"while read -r l; do rec "$l"; case "$l" in *'"type":"user"'*) started "$l"; say m$((n=n+1)) hi; ok;; esac; done"#;
 
     #[test]
     fn turn_goes_working_to_finished_and_the_process_stays() {
@@ -3830,6 +3837,21 @@ while read -r l; do rec "$l"
         f.send(&id, "do it").unwrap();
         f.eventually("back", || f.queue(&id) == [held("do it")]);
         assert_eq!((f.sent(&id).len(), f.m.unfinished()), (0, 1));
+    }
+
+    #[test]
+    fn a_new_message_does_not_replace_one_that_was_not_read() {
+        // The process still lives after the error.
+        let f = fx("stopped; until [ -f \"$OUT/go\" ]; do sleep 0.02; done; exit 1");
+        let id = f.chat();
+        f.send(&id, "one").unwrap();
+        f.until(ChatState::Failed);
+        assert_eq!(f.m.unfinished(), 1);
+        f.send(&id, "two").unwrap();
+        assert_eq!(f.queue(&id), [held("one")]);
+        std::fs::write(f.host.dir.join("go"), "").unwrap();
+        f.eventually("back", || f.queue(&id).len() == 2);
+        assert_eq!(f.queue(&id), [held("two"), held("one")]);
     }
 
     #[test]

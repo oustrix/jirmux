@@ -1,3 +1,4 @@
+use crate::http::{self, error_chain, is_tls};
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -142,8 +143,7 @@ pub enum JiraError {
 /// Certificate failures get their own variant so the UI can offer to trust
 /// the certificate; everything else stays a plain network error.
 fn classify_network(chain: String) -> JiraError {
-    let lower = chain.to_lowercase();
-    if lower.contains("certificate") || lower.contains("unknownissuer") {
+    if is_tls(&chain) {
         JiraError::Tls(chain)
     } else {
         JiraError::Network(chain)
@@ -402,47 +402,10 @@ pub struct JiraClient {
     epics: Mutex<HashMap<String, String>>,
 }
 
-/// The error and all its sources, joined with ": ". reqwest's own message is
-/// only "error sending request"; the reason (TLS, DNS, refused) is in sources.
-fn error_chain(e: &dyn std::error::Error) -> String {
-    let mut parts: Vec<String> = vec![e.to_string()];
-    let mut cur = e.source();
-    while let Some(c) = cur {
-        let m = c.to_string();
-        if !parts.iter().any(|p| p == &m) {
-            parts.push(m);
-        }
-        cur = c.source();
-    }
-    parts.join(": ")
-}
-
 impl JiraClient {
     /// `insecure_tls` turns off certificate verification for this client only.
     pub fn new(base: String, token: String, insecure_tls: bool) -> Self {
-        let http = reqwest::Client::builder();
-        // The mock server is on this machine: a proxy from the environment
-        // would only lose requests to it.
-        #[cfg(test)]
-        let http = http.no_proxy();
-        let http = http
-            .timeout(Duration::from_secs(8))
-            .danger_accept_invalid_certs(insecure_tls)
-            // Redirects stay on the origin they started from: description
-            // images must come from the Jira host only.
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                let same = attempt
-                    .previous()
-                    .first()
-                    .is_some_and(|first| first.origin() == attempt.url().origin());
-                if !same || attempt.previous().len() > 10 {
-                    attempt.stop()
-                } else {
-                    attempt.follow()
-                }
-            }))
-            .build()
-            .expect("reqwest client");
+        let http = http::client(Duration::from_secs(8), insecure_tls);
         let base = base.trim_end_matches('/').to_string();
         Self {
             base_url: ammonia::Url::parse(&base).ok(),

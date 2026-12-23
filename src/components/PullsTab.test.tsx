@@ -16,9 +16,9 @@ const api = vi.hoisted(() => ({
   pushBranch: vi.fn(),
   fetchTaskRepos: vi.fn(),
   openUrl: vi.fn(),
-  listChats: vi.fn(),
-  newChat: vi.fn(),
-  sendChatMessage: vi.fn(),
+  loadPullRequests: vi.fn(),
+  draftPullRequest: vi.fn(),
+  createPullRequest: vi.fn(),
 }));
 vi.mock("../api", () => api);
 
@@ -55,6 +55,7 @@ const repo = (...branches: TaskBranch[]): RepoPulls => ({
   name: "api",
   path: "/r/api",
   origin: "IAAS/api",
+  hosting: "ready",
   fetched: null,
   error: null,
   branches,
@@ -70,17 +71,23 @@ const unpushed = (over: Partial<TaskBranch> = {}) =>
     ...over,
   });
 
-const onOpenChat = vi.fn();
+const onConnectBitbucket = vi.fn();
 const onOpenDiff = vi.fn();
 const show = () =>
   render(
-    <PullsTab issue={issue} onOpenChat={onOpenChat} onOpenDiff={onOpenDiff} />,
+    <PullsTab
+      issue={issue}
+      onOpenDiff={onOpenDiff}
+      onConnectBitbucket={onConnectBitbucket}
+    />,
   );
 const button = (name: string | RegExp) =>
   screen.getByRole<HTMLButtonElement>("button", { name });
-const asks = () =>
+/** Bitbucket was asked when the tab opened, and told. */
+const loaded = () => screen.findByRole("button", { name: "Refresh" });
+const creates = () =>
   screen.getAllByRole<HTMLButtonElement>("button", {
-    name: "Ask for a pull request ▾",
+    name: "Create pull request",
   });
 
 beforeEach(() => {
@@ -88,9 +95,8 @@ beforeEach(() => {
   api.pushBranch.mockResolvedValue(undefined);
   api.fetchTaskRepos.mockResolvedValue({});
   api.openUrl.mockResolvedValue(undefined);
-  api.listChats.mockResolvedValue([]);
-  api.newChat.mockResolvedValue("new");
-  api.sendChatMessage.mockResolvedValue(undefined);
+  api.loadPullRequests.mockResolvedValue({});
+  api.createPullRequest.mockResolvedValue(undefined);
 });
 afterEach(() => {
   cleanup();
@@ -104,7 +110,7 @@ describe("push", () => {
     api.getPulls.mockResolvedValue([repo(unpushed({ uncommitted: 2 }))]);
     show();
     expect(await screen.findByText("2 uncommitted files")).toBeTruthy();
-    expect(asks().map((b) => b.disabled)).toEqual([true, true]);
+    expect(creates().map((b) => b.disabled)).toEqual([true, true]);
     api.getPulls.mockResolvedValue([repo(branch())]);
     fireEvent.click(button("Push"));
     expect(api.pushBranch).toHaveBeenCalledWith(
@@ -115,7 +121,9 @@ describe("push", () => {
     );
     expect(await screen.findByText("pushed")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Push" })).toBeNull();
-    expect(asks().map((b) => b.disabled)).toEqual([false, true]);
+    await waitFor(() =>
+      expect(creates().map((b) => b.disabled)).toEqual([false, true]),
+    );
   });
 
   it("keeps a typed name while the user is elsewhere", async () => {
@@ -126,9 +134,11 @@ describe("push", () => {
     unmount();
     show();
     await input();
+    await loaded();
+    const reads = api.getPulls.mock.calls.length;
     fireEvent.click(button("Push"));
     expect(api.pushBranch.mock.calls[0][3]).toBe("fix/K-1");
-    await waitFor(() => expect(api.getPulls).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(api.getPulls).toHaveBeenCalledTimes(reads + 1));
     // The old list still offers the push: it must not go to another name.
     fireEvent.click(await screen.findByRole("button", { name: "Push" }));
     expect(api.pushBranch.mock.calls[1][3]).toBe("fix/K-1");
@@ -245,57 +255,97 @@ describe("the way to master", () => {
   });
 });
 
-describe("asking for a pull request", () => {
-  it("sends the branches to a new chat and opens it", async () => {
-    show();
-    await screen.findByText("pushed");
-    fireEvent.click(asks()[0]);
-    fireEvent.click(await screen.findByRole("button", { name: "+ New chat" }));
-    await waitFor(() => expect(onOpenChat).toHaveBeenCalledWith("new"));
-    const [id, , text, anyway] = api.sendChatMessage.mock.calls[0];
-    expect([id, anyway]).toEqual(["new", false]);
-    expect(text).toContain(`IAAS/api, from \`${F}\` to \`test\``);
-    expect(text).toContain("/wt/K-1/api");
-    expect(text).toContain("do not push");
-    expect(text).toContain("It is for K-1");
-  });
-
-  it("asks before writing to a chat that is open elsewhere", async () => {
-    const steps = [
-      step(F, "test", { state: "done" }),
-      step("test", "master", { state: "ready" }),
-    ];
-    api.getPulls.mockResolvedValue([repo(branch({ steps }))]);
-    api.listChats.mockResolvedValue([
-      { id: "c1", title: "Fix", state: "not_running", last_activity: null },
-    ]);
-    api.sendChatMessage.mockRejectedValueOnce({
-      code: "open_elsewhere",
-      message: "This chat is open elsewhere",
+describe("creating a pull request", () => {
+  const ann = { name: "ann", display_name: "Ann A" };
+  const bob = { name: "bob", display_name: "Bob B" };
+  beforeEach(() => {
+    api.draftPullRequest.mockResolvedValue({
+      title: "K-1 Do it",
+      description: "- one",
+      reviewers: [ann, bob],
+      reviewers_error: null,
     });
+  });
+  const openForm = async () => {
+    await waitFor(() => expect(creates()[0].disabled).toBe(false));
+    fireEvent.click(creates()[0]);
+    return screen.findByLabelText<HTMLInputElement>("Title");
+  };
+
+  it("sends what stands in the form, only on Create", async () => {
     show();
-    await screen.findByText("✓ in test");
-    fireEvent.click(asks()[0]);
-    fireEvent.click(await screen.findByRole("button", { name: /Fix/ }));
-    fireEvent.click(await screen.findByRole("button", { name: "Send anyway" }));
-    await waitFor(() => expect(onOpenChat).toHaveBeenCalledWith("c1"));
-    expect(api.sendChatMessage).toHaveBeenLastCalledWith(
-      "c1",
-      issue,
-      expect.stringContaining("not only K-1"),
-      true,
+    const title = await openForm();
+    expect(title.value).toBe("K-1 Do it");
+    fireEvent.change(title, { target: { value: " K-1 Better " } });
+    fireEvent.click(screen.getByLabelText("Ann A"));
+    expect(api.createPullRequest).not.toHaveBeenCalled();
+    fireEvent.click(button("Create"));
+    await waitFor(() => expect(screen.queryByLabelText("Title")).toBeNull());
+    expect(api.createPullRequest).toHaveBeenCalledWith(
+      "K-1",
+      "/r/api",
+      expect.objectContaining({ from: F, to: "test" }),
+      "K-1 Better",
+      "- one",
+      ["bob"],
     );
   });
 
-  it("can be done again: a pull request may have been declined", async () => {
+  it("keeps the form after leaving the tab and after a failure", async () => {
+    api.createPullRequest.mockRejectedValue({
+      code: "error",
+      message: "Only one may be open",
+    });
+    const { unmount } = show();
+    fireEvent.change(await openForm(), { target: { value: "Mine" } });
+    unmount();
+    show();
+    const title = await screen.findByLabelText<HTMLInputElement>("Title");
+    expect(title.value).toBe("Mine");
+    const asked = api.loadPullRequests.mock.calls.length;
+    fireEvent.click(button("Create"));
+    expect(await screen.findByText(/Only one may be open/)).toBeTruthy();
+    expect(screen.getByLabelText("Title")).toBeTruthy();
+    // It may be there already.
+    expect(api.loadPullRequests).toHaveBeenCalledTimes(asked + 1);
+    await waitFor(() => expect(button("Cancel").disabled).toBe(false));
+    fireEvent.click(button("Cancel"));
+    expect(screen.queryByLabelText("Title")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("waits until Bitbucket told what is there", async () => {
+    let told = (_: object) => {};
+    api.loadPullRequests.mockReturnValue(
+      new Promise((resolve) => {
+        told = resolve;
+      }),
+    );
+    show();
+    await screen.findByText("pushed");
+    expect(creates()[0].disabled).toBe(true);
+    told({ "/r/api": { code: "error", message: "No such repository" } });
+    expect(await screen.findByText("No such repository")).toBeTruthy();
+    expect(creates()[0].disabled).toBe(false);
+  });
+
+  it("is not offered for an open one or without Bitbucket", async () => {
     const steps = [
       step(F, "test", { state: "open", pr: { id: 5, url: null } }),
     ];
-    api.getPulls.mockResolvedValue([repo(branch({ steps }))]);
+    api.getPulls.mockResolvedValue([
+      repo(branch({ steps })),
+      { ...repo(branch()), path: "/r/web", hosting: "elsewhere" },
+      { ...repo(branch()), path: "/r/db", hosting: "not_connected" },
+    ]);
     show();
-    fireEvent.click(await screen.findByRole("button", { name: "Ask again ▾" }));
-    expect(screen.getByRole("button", { name: "+ New chat" })).toBeTruthy();
-    expect(screen.getByText("#5")).toBeTruthy();
+    expect(await screen.findByText("#5")).toBeTruthy();
+    expect(screen.getByText("not on the connected Bitbucket")).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "Create pull request" }),
+    ).toBeNull();
+    fireEvent.click(button("Connect…"));
+    expect(onConnectBitbucket).toHaveBeenCalled();
   });
 });
 
@@ -308,6 +358,8 @@ it("tells when git failed", async () => {
 it("fetches only on a click and tells what failed", async () => {
   show();
   await screen.findByText(/is not known/);
+  await loaded();
+  expect(api.loadPullRequests).toHaveBeenCalledTimes(1);
   expect(api.fetchTaskRepos).not.toHaveBeenCalled();
   api.fetchTaskRepos.mockResolvedValue({
     "/r/api": { code: "git_failed", message: "Check the VPN" },
@@ -316,7 +368,8 @@ it("fetches only on a click and tells what failed", async () => {
   expect((await screen.findByRole("alert")).textContent).toContain(
     "Check the VPN",
   );
-  expect(api.getPulls).toHaveBeenCalledTimes(2);
+  // Bitbucket is asked all the same.
+  await waitFor(() => expect(api.loadPullRequests).toHaveBeenCalledTimes(2));
 });
 
 const Shown = () => <i>{useKept(repoKey("K-1"), "none")[0]}</i>;

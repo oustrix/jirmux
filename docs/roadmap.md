@@ -277,7 +277,7 @@ The last steps happen in jirmux, and Rex is no longer a requirement.
 │ ALFAIAAS-123 → origin/feature/ALFAIAAS-123  ✓ pushed     │
 │ │ branch → test                         #41 ↗  ✓ in test │
 │ │ test → master   7 commits, 3 of them from this branch  │
-│ │                              [Ask for a pull request ▾]│
+│ │                                 [Create pull request]│
 └──────────────────────────────────────────────────────────┘
 ```
 
@@ -291,9 +291,9 @@ The stage ships in two parts.
       each of them, or straight to `master`; the first target can be changed
 - [x] Push only by the user's click, never by the agent; never a force push
 - [x] Push errors are readable: SSH key not loaded, VPN, rejected by the remote
-- [x] The agent opens the pull request through the Bitbucket MCP server; its link
-      is shown in the task. Known gaps: an open pull request that no chat of the
-      task has seen is not shown; a squash merge is not recognized
+- [x] Pull requests are read and created through Bitbucket's REST API, with a token
+      of jirmux's own; a form with a suggested title, the commits and the default
+      reviewers (at first a chat was asked to do it through an MCP server)
 - [x] Refresh fetches `origin`, only by a click
 
 ### Part 4b: no Rex (done)
@@ -305,8 +305,9 @@ The stage ships in two parts.
 
 - An own tab, not a strip in the Diff tab: a task has several repositories,
   several branches in one of them, and several pull requests for a branch.
-- Whether a branch is merged is asked of git, not of Bitbucket: no other token
-  or client is needed. The price is a fetch, which stays the user's click.
+- Whether a branch is merged is asked of git. Bitbucket tells the open pull
+  requests and the merges git cannot see (squashes).
+- Push and fetch stay with git: Bitbucket's API cannot take commits.
 
 Done when: a task gets from the board to a pull request with Rex not installed.
 

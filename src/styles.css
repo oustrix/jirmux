@@ -2465,10 +2465,40 @@ b.pulls-name {
 .pulls-warn {
   color: var(--warn);
 }
-.pulls .review-pop.chats-pop {
-  top: calc(100% + 2px);
-  right: 0;
-  bottom: auto;
+.pulls-repo > header small {
+  margin-left: 8px;
+  font-weight: 400;
+}
+.pulls-form {
+  display: grid;
+  gap: 6px;
+  margin: 4px 0 8px 6px;
+  padding-left: 14px;
+  border-left: 2px solid var(--accent);
+}
+.pulls .pulls-form > input {
+  width: 100%;
+  font: inherit;
+}
+.pulls-form textarea {
+  field-sizing: content;
+  min-height: 84px;
+  max-height: 320px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: inherit;
+  font: inherit;
+  resize: vertical;
+}
+.pulls-form label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.pulls-form input[type="checkbox"] {
+  width: auto;
 }
 .pulls .error-banner {
   margin: 6px 0;

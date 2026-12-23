@@ -45,6 +45,8 @@ const base: Settings = {
   repo_root: null,
   has_token: false,
   jira_insecure_tls: false,
+  bitbucket_url: "",
+  bitbucket_insecure_tls: false,
   agent_env: [{ name: "FOO", value: "1" }],
   status_order: [],
   default_status_order: [],

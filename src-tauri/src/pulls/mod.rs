@@ -1,15 +1,16 @@
 //! How far a task's branches have got: what is to be pushed, and the pull
 //! requests on the way to the default branch. Whether commits are in a branch is
-//! told by git, from what the last fetch brought. Pull requests known from
-//! chats (`seen`) are the open ones, and stand in for a merge not recognized.
+//! told by git, from what the last fetch brought. Pull requests come from
+//! Bitbucket as last asked: they tell the open ones, and the merges git does not
+//! recognize.
 
+pub mod draft;
 pub mod push;
-pub mod seen;
 
+use crate::bitbucket::{Pr, PrState, Site, repo_id};
 use crate::git::{git, line, stdout};
 use crate::review::{Branches, created_from, find_base};
 use crate::worktree::{self, TaskRepo};
-use seen::{Seen, SeenState};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -30,6 +31,7 @@ pub struct RepoPulls {
     pub path: PathBuf,
     /// `PROJECT/slug` of `origin`.
     pub origin: Option<String>,
+    pub hosting: Hosting,
     /// When `origin` was last fetched, if that can be told.
     pub fetched: Option<String>,
     /// Git failed: nothing below is known.
@@ -37,6 +39,18 @@ pub struct RepoPulls {
     pub branches: Vec<TaskBranch>,
     /// Worktree folders that are not on a branch.
     pub detached: Vec<String>,
+}
+
+/// Whether pull requests of the repository can be seen and created.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum Hosting {
+    Ready,
+    /// There is no connection to Bitbucket.
+    NotConnected,
+    /// `origin` is not on the server jirmux is connected to.
+    Elsewhere,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
@@ -143,7 +157,7 @@ pub fn read(
     repos: &[TaskRepo],
     key: &str,
     targets: &HashMap<String, String>,
-    seen: &[Seen],
+    site: Option<&Site>,
 ) -> Vec<RepoPulls> {
     let mut by_repo: BTreeMap<&Path, Vec<&TaskRepo>> = BTreeMap::new();
     for r in repos {
@@ -152,7 +166,7 @@ pub fn read(
     std::thread::scope(|s| {
         let all: Vec<_> = by_repo
             .into_iter()
-            .map(|(repo, trees)| s.spawn(move || read_repo(repo, &trees, key, targets, seen)))
+            .map(|(repo, trees)| s.spawn(move || read_repo(repo, &trees, key, targets, site)))
             .collect();
         all.into_iter()
             .map(|t| t.join().expect("does not panic"))
@@ -341,10 +355,10 @@ fn find_staging(merges: &[Merge], main: &str, all: &Branches) -> Option<String> 
 
 /// What a remote's address says about a Bitbucket repository.
 #[derive(Debug, PartialEq)]
-struct Origin {
-    host: String,
-    project: String,
-    slug: String,
+pub struct Origin {
+    pub host: String,
+    pub project: String,
+    pub slug: String,
 }
 
 impl Origin {
@@ -374,18 +388,25 @@ impl Origin {
             })
     }
 
-    fn pull_request(&self, id: u32) -> String {
+    /// `base`: the server's address when it is known better than from git's.
+    fn pull_request(&self, base: Option<&str>, id: u32) -> String {
         let Origin {
             host,
             project,
             slug,
         } = self;
+        let base = base.map_or_else(|| format!("https://{host}"), String::from);
         let owner = match project.strip_prefix('~') {
             Some(user) => format!("users/{user}"),
             None => format!("projects/{}", project.to_uppercase()),
         };
-        format!("https://{host}/{owner}/repos/{slug}/pull-requests/{id}")
+        format!("{base}/{owner}/repos/{slug}/pull-requests/{id}")
     }
+}
+
+/// Where `origin` of the repository is, if on a Bitbucket.
+pub fn origin_of(repo: &Path) -> Option<Origin> {
+    Origin::parse(&line(repo, &["remote", "get-url", "origin"])?)
 }
 
 /// When the branches of the route were last fetched, by the repository or a
@@ -455,8 +476,10 @@ struct Reader<'a> {
     has_origin: bool,
     /// When its address is one of Bitbucket.
     origin: Option<Origin>,
-    /// Pull requests of this repository told in chats.
-    seen: Vec<&'a Seen>,
+    /// Where its pages are, when jirmux is connected to it.
+    web: Option<String>,
+    /// Pull requests of this repository, as last told.
+    prs: Vec<&'a Pr>,
     merges: HashMap<String, Vec<Merge>>,
 }
 
@@ -465,7 +488,7 @@ fn read_repo(
     trees: &[&TaskRepo],
     key: &str,
     targets: &HashMap<String, String>,
-    seen: &[Seen],
+    site: Option<&Site>,
 ) -> RepoPulls {
     let mut out = RepoPulls {
         name: repo
@@ -475,12 +498,13 @@ fn read_repo(
             .into_owned(),
         path: repo.to_path_buf(),
         origin: None,
+        hosting: Hosting::NotConnected,
         fetched: None,
         error: None,
         branches: Vec::new(),
         detached: Vec::new(),
     };
-    if let Err(e) = fill(&mut out, trees, key, targets, seen) {
+    if let Err(e) = fill(&mut out, trees, key, targets, site) {
         out.branches.clear();
         out.detached.clear();
         out.error = Some(e);
@@ -493,7 +517,7 @@ fn fill(
     trees: &[&TaskRepo],
     key: &str,
     targets: &HashMap<String, String>,
-    seen: &[Seen],
+    site: Option<&Site>,
 ) -> Result<(), String> {
     let path = out.path.clone();
     let repo = path.as_path();
@@ -502,19 +526,27 @@ fn fill(
     let merges = route.main.iter().cloned().zip([into_main]).collect();
     let url = line(repo, &["remote", "get-url", "origin"]);
     let origin = url.as_deref().and_then(Origin::parse);
+    let here = |site: &&Site| origin.as_ref().is_some_and(|o| site.is_at(&o.host));
+    out.hosting = match site {
+        None => Hosting::NotConnected,
+        Some(site) if here(&site) => Hosting::Ready,
+        Some(_) => Hosting::Elsewhere,
+    };
+    let site = site.filter(here);
     out.fetched = fetched(repo, &route);
     out.origin = origin
         .as_ref()
         .map(|o| format!("{}/{}", o.project.to_uppercase(), o.slug));
-    let is_here = |s: &&Seen| {
-        origin.as_ref().is_some_and(|o| {
-            o.slug.eq_ignore_ascii_case(&s.slug) && o.project.eq_ignore_ascii_case(&s.project)
-        })
-    };
+    let id = origin.as_ref().map(|o| repo_id(&o.project, &o.slug));
+    let prs = site.map(|s| s.prs.as_slice()).unwrap_or_default();
     let mut reader = Reader {
         repo,
         all,
-        seen: seen.iter().filter(is_here).collect(),
+        prs: prs
+            .iter()
+            .filter(|p| Some(&p.repo) == id.as_ref())
+            .collect(),
+        web: site.map(|s| s.base.clone()),
         route,
         has_origin: url.is_some(),
         origin,
@@ -538,7 +570,7 @@ fn fill(
     Ok(())
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
     /// The name a branch gets on `origin`, and whether the user may change it.
     fn remote_name(&self, local: &Local) -> Result<(String, bool), String> {
         let name = &local.name;
@@ -625,13 +657,17 @@ impl Reader<'_> {
         let Some(first) = first else {
             return Ok(out);
         };
-        let step = self.first_step(&out, first)?;
+        let (step, landed) = self.first_step(&out, first)?;
         let promotion = match self.route.main.clone() {
             Some(main) if self.route.staging.as_ref() == Some(&step.to) => {
-                Some(self.promotion(&out, &step, main)?)
+                Some(self.promotion(&out, &step, landed, main)?)
             }
             _ => None,
         };
+        if landed.is_some() && !published {
+            // Merged and deleted there: a push would only bring it back.
+            (out.push, out.to_push) = (PushState::Nothing, 0);
+        }
         if step.state == StepState::Unpushed {
             out.push = PushState::Ready;
         }
@@ -680,23 +716,53 @@ impl Reader<'_> {
     fn pr(&self, id: u32) -> PullRequest {
         PullRequest {
             id,
-            url: self.origin.as_ref().map(|o| o.pull_request(id)),
+            url: self
+                .origin
+                .as_ref()
+                .map(|o| o.pull_request(self.web.as_deref(), id)),
         }
     }
 
-    /// The pull request of a chat's answer that is not known to be over. One
-    /// told as merged stays until the merge is fetched.
+    /// The open pull request, unless a later fetch brought its merge.
     fn open(&mut self, from: &str, to: &str) -> Result<Option<u32>, String> {
-        let seen = self
-            .seen
+        let open = self
+            .prs
             .iter()
-            .filter(|s| s.from == from && s.to == to)
-            .max_by_key(|s| s.id)
-            .filter(|s| s.state != SeenState::Declined)
-            .map(|s| s.id);
-        let Some(id) = seen else { return Ok(None) };
+            .filter(|p| p.from == from && p.to == to && p.state == PrState::Open)
+            .map(|p| p.id)
+            .max();
+        let Some(id) = open else { return Ok(None) };
         let merged = self.merges(to)?.iter().any(|m| m.id == Some(id));
         Ok((!merged).then_some(id))
+    }
+
+    /// The merged pull request that took all of the branch, though git does not
+    /// find its commits in `to`: a squash, or a merge that is not fetched yet.
+    fn landed(&self, b: &TaskBranch, to: &str) -> Result<Option<&'a Pr>, String> {
+        let merged = |p: &&&Pr| p.from == b.remote && p.to == to && p.state == PrState::Merged;
+        let mut tips = vec![b.tip.clone()];
+        if b.published && b.behind > 0 {
+            tips.push(origin_ref(&b.remote));
+        }
+        for pr in self.prs.iter().filter(merged) {
+            let Some(took) = pr.tip.as_deref().filter(|t| self.has(t)) else {
+                continue;
+            };
+            let mut left = 0;
+            for tip in &tips {
+                left += count(self.repo, &[tip, "--not", took])?;
+            }
+            if left == 0 {
+                return Ok(Some(pr));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the commit is in the repository.
+    fn has(&self, commit: &str) -> bool {
+        let commit = format!("{commit}^{{commit}}");
+        line(self.repo, &["rev-parse", "--verify", "--quiet", &commit]).is_some()
     }
 
     /// Commits of `kind` that `tip` has and none of `targets` on `origin` does.
@@ -732,8 +798,8 @@ impl Reader<'_> {
         }
     }
 
-    /// The branch's own pull request.
-    fn first_step(&mut self, b: &TaskBranch, to: String) -> Result<Step, String> {
+    /// The branch's own pull request, and what `landed` found.
+    fn first_step(&mut self, b: &TaskBranch, to: String) -> Result<(Step, Option<&'a Pr>), String> {
         let is_in = self.is_all_in(b, &to)?;
         let open = self.open(&b.remote, &to)?;
         // The merge, and its pull request when that is known.
@@ -743,17 +809,20 @@ impl Reader<'_> {
             .find(|m| m.is_of(b))
             .map(|m| m.id)
             .or_else(|| {
-                self.seen
+                self.prs
                     .iter()
-                    .filter(|s| s.from == b.remote && s.to == to && s.state == SeenState::Merged)
-                    .map(|s| Some(s.id))
+                    .filter(|p| p.from == b.remote && p.to == to && p.state == PrState::Merged)
+                    .map(|p| Some(p.id))
                     .max()
             });
+        let landed = if is_in { None } else { self.landed(b, &to)? };
         let (state, pr) = if is_in {
             match merged.or(open.map(Some)) {
                 Some(id) => (StepState::Done, id),
                 None => (StepState::Nothing, None),
             }
+        } else if let Some(pr) = landed {
+            (StepState::Done, Some(pr.id))
         } else if merged.is_none() && !b.published && self.is_fresh(&b.tip, &to)? {
             // Just made from the default branch, which may be ahead of `to`.
             (StepState::Nothing, None)
@@ -767,19 +836,26 @@ impl Reader<'_> {
         } else {
             (StepState::Ready, None)
         };
-        Ok(Step {
+        let step = Step {
             from: b.remote.clone(),
             to,
             state,
             pr: pr.map(|id| self.pr(id)),
             promotion: false,
             brings: None,
-        })
+        };
+        Ok((step, landed))
     }
 
     /// The pull request from the staging branch to the default one, which
     /// brings everyone's changes.
-    fn promotion(&mut self, b: &TaskBranch, first: &Step, main: String) -> Result<Step, String> {
+    fn promotion(
+        &mut self,
+        b: &TaskBranch,
+        first: &Step,
+        landed: Option<&Pr>,
+        main: String,
+    ) -> Result<Step, String> {
         let staging = &first.to;
         let step = |state, pr, brings| Step {
             from: staging.clone(),
@@ -792,13 +868,26 @@ impl Reader<'_> {
         if first.state != StepState::Done {
             return Ok(step(StepState::Waiting, None, None));
         }
-        if self.is_all_in(b, &main)? {
-            let pr = self.brought_by(&b.tip, &main)?.map(|id| self.pr(id));
+        // The commit a squash made stands for the branch.
+        let squash = landed
+            .and_then(|p| p.merge.as_deref())
+            .filter(|m| self.has(m));
+        let is_in = match squash {
+            Some(made) => self.missing(made, &[&main], &[])? == 0,
+            None => self.is_all_in(b, &main)?,
+        };
+        if is_in {
+            let pr = self
+                .brought_by(squash.unwrap_or(&b.tip), &main)?
+                .map(|id| self.pr(id));
             return Ok(step(StepState::Done, pr, None));
         }
         let brings = Brings {
             commits: self.missing(&origin_ref(staging), &[&main], &["--no-merges"])?,
-            own: self.own_commits(b, staging, &main)?,
+            own: match landed {
+                Some(_) => u64::from(squash.is_some()),
+                None => self.own_commits(b, staging, &main)?,
+            },
         };
         let open = self.open(staging, &main)?.map(|id| self.pr(id));
         let state = match open {

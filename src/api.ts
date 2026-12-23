@@ -17,6 +17,7 @@ import type { ClaudeInfo } from "./bindings/ClaudeInfo";
 import type { CodeIndexProgress } from "./bindings/CodeIndexProgress";
 import type { CodeIndexStatus } from "./bindings/CodeIndexStatus";
 import type { DayOff } from "./bindings/DayOff";
+import type { Draft } from "./bindings/Draft";
 import type { Elsewhere } from "./bindings/Elsewhere";
 import type { EnvVar } from "./bindings/EnvVar";
 import type { FileDiff } from "./bindings/FileDiff";
@@ -31,6 +32,7 @@ import type { RepoPulls } from "./bindings/RepoPulls";
 import type { Scope } from "./bindings/Scope";
 import type { SessionSummary } from "./bindings/SessionSummary";
 import type { Settings } from "./bindings/Settings";
+import type { Step } from "./bindings/Step";
 import type { TaskBranch } from "./bindings/TaskBranch";
 import type { TaskRepo } from "./bindings/TaskRepo";
 import type { WorktreePlan } from "./bindings/WorktreePlan";
@@ -58,6 +60,7 @@ export type { CommandInfo } from "./bindings/CommandInfo";
 export type { ContextUse } from "./bindings/ContextUse";
 export type { DayOff } from "./bindings/DayOff";
 export type { Diff } from "./bindings/Diff";
+export type { Draft } from "./bindings/Draft";
 export type { Elsewhere } from "./bindings/Elsewhere";
 export type { EnvVar } from "./bindings/EnvVar";
 export type { FileDiff } from "./bindings/FileDiff";
@@ -185,6 +188,40 @@ export const pushBranch = (
 /** Fetches `origin` of the task's repositories; what failed, by path. */
 export const fetchTaskRepos = (key: string) =>
   call<Record<string, ApiError>>("fetch_task_repos", { key });
+
+/** Asks Bitbucket about the task's pull requests, for `getPulls` to tell; what
+ * failed, by the repository's path. */
+export const loadPullRequests = (key: string) =>
+  call<Record<string, ApiError>>("load_pull_requests", { key });
+
+/** What to put into the form of a new pull request. */
+export const draftPullRequest = (issue: Issue, repo: string, step: Step) =>
+  call<Draft>("draft_pull_request", {
+    issue,
+    repo,
+    from: step.from,
+    to: step.to,
+    promotion: step.promotion,
+  });
+
+export const createPullRequest = (
+  key: string,
+  repo: string,
+  step: Step,
+  title: string,
+  description: string,
+  /** Their names. */
+  reviewers: string[],
+) =>
+  call<void>("create_pull_request", {
+    key,
+    repo,
+    from: step.from,
+    to: step.to,
+    title,
+    description,
+    reviewers,
+  });
 
 /** Hides the chat from jirmux; Claude Code keeps its transcript. */
 export const deleteChat = (id: string) => call<void>("delete_chat", { id });
@@ -361,3 +398,13 @@ export const onAnalysisProgress = (
 /** The analysis queue changed: queued tasks may have moved. */
 export const onAnalysisQueue = (cb: () => void): Promise<UnlistenFn> =>
   listen("analysis-queue", () => cb());
+
+/** Checks the server, then saves it. An empty `token`: the saved one. */
+export const connectBitbucket = (
+  url: string,
+  token: string,
+  insecureTls: boolean,
+) => call<void>("connect_bitbucket", { url, token, insecureTls });
+
+/** Forgets the address and the token. */
+export const disconnectBitbucket = () => call<void>("disconnect_bitbucket");

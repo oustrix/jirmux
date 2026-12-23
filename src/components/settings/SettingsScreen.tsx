@@ -19,6 +19,7 @@ import { formatVersion } from "../../updater";
 import type { useUpdater } from "../../useUpdater";
 import AboutSection from "./AboutSection";
 import AgentSection from "./AgentSection";
+import BitbucketSection from "./BitbucketSection";
 import BoardSection from "./BoardSection";
 import JiraSection from "./JiraSection";
 import ReposSection from "./ReposSection";
@@ -35,6 +36,12 @@ const META: Record<
     desc: "Server address and access token.",
     glyph: "J",
     color: "#3b82f6",
+  },
+  bitbucket: {
+    title: "Bitbucket",
+    desc: "Server address and access token for pull requests.",
+    glyph: "P",
+    color: "#0ea5e9",
   },
   repos: {
     title: "Repositories",
@@ -67,6 +74,7 @@ const PANES: Record<
   ComponentType<SectionProps>
 > = {
   jira: JiraSection,
+  bitbucket: BitbucketSection,
   repos: ReposSection,
   agent: AgentSection,
   board: BoardSection,
@@ -89,6 +97,7 @@ export default function SettingsScreen({
   onClose,
   updater,
   jira,
+  start = "jira",
 }: {
   /** `changed`: a save touched something the board depends on. */
   onClose: (changed: boolean) => void;
@@ -98,11 +107,13 @@ export default function SettingsScreen({
    * screen: a reopened screen shows it, and the caller learns how it ended.
    */
   jira: JiraStore;
+  /** The section to open first. */
+  start?: SectionId;
 }) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [loadError, setLoadError] = useState<ApiError | null>(null);
   const [query, setQuery] = useState("");
-  const [section, setSection] = useState<SectionId>("jira");
+  const [section, setSection] = useState<SectionId>(start);
   const searchRef = useRef<HTMLInputElement>(null);
   const mainRef = useRef<HTMLElement>(null);
   // Set once a save touches a field in BOARD_FIELDS.

@@ -1,8 +1,11 @@
-import { type ReactNode, useCallback, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useState } from "react";
 import {
+  createPullRequest,
+  draftPullRequest,
   fetchTaskRepos,
   getPulls,
   type Issue,
+  loadPullRequests,
   openUrl,
   pushBranch,
   type RepoPulls,
@@ -12,54 +15,30 @@ import {
 import { showBranchInDiff } from "../diffPlace";
 import { type ApiError, toApiError } from "../errors";
 import { plural } from "../plural";
-import {
-  isSpare,
-  pullRequestMessage,
-  readTargets,
-  writeTarget,
-} from "../pulls";
+import { isSpare, readTargets, writeTarget } from "../pulls";
 import { relativeTime } from "../time";
 import { useKept } from "../useKept";
 import { usePoll } from "../usePoll";
-import { usePopup } from "../usePopup";
-import { useSendToChat } from "../useSendToChat";
 import { useVisible } from "../useVisible";
-import { ChatPicker, SendTrouble } from "./ChatPicker";
+import { useWork } from "../useWork";
 import ErrorBanner from "./ErrorBanner";
 import ErrorDot from "./ErrorDot";
+import PullForm, { type PullDraft } from "./PullForm";
 
 const POLL_MS = 5_000;
 
 interface Props {
   issue: Issue;
-  onOpenChat: (id: string) => void;
   onOpenDiff: () => void;
+  onConnectBitbucket: () => void;
 }
 
 interface TabContext extends Props {
   refresh: () => void;
-}
-
-/** What talks to `origin` goes on when the user leaves the tab. */
-interface Work {
-  busy: boolean;
-  error: ApiError | null;
-}
-const IDLE: Work = { busy: false, error: null };
-
-function useWork(key: string, onEnd: () => void) {
-  const [work, setWork] = useKept<Work>(key, IDLE);
-  const run = async (job: () => Promise<void>) => {
-    setWork({ busy: true, error: null });
-    try {
-      await job();
-      setWork(IDLE);
-    } catch (e) {
-      setWork({ busy: false, error: toApiError(e) });
-    }
-    onEnd();
-  };
-  return { ...work, run, dismiss: () => setWork(IDLE) };
+  /** Asks Bitbucket again, then refreshes. */
+  reload: () => void;
+  /** Bitbucket is being asked: what it knows may still change. */
+  loading: boolean;
 }
 
 /** How far every branch of the task has got, in every repository. */
@@ -71,7 +50,16 @@ export default function PullsTab(props: Props) {
     { active: useVisible() },
   );
   const { data: repos, error, refresh } = poll;
-  const fetching = useWork(`pulls-fetch/${key}`, refresh);
+  const loading = useWork(`pulls-load/${key}`, refresh);
+  const [unasked, setUnasked] = useKept<Record<string, ApiError>>(
+    `pulls-unasked/${key}`,
+    {},
+  );
+  const reload = () =>
+    void loading.run(async () => setUnasked(await loadPullRequests(key)));
+  // biome-ignore lint/correctness/useExhaustiveDependencies: once, when the tab opens; the task does not change while it is open.
+  useEffect(reload, []);
+  const fetching = useWork(`pulls-fetch/${key}`, reload);
   const [failed, setFailed] = useKept<Record<string, ApiError>>(
     `pulls-failed/${key}`,
     {},
@@ -80,6 +68,7 @@ export default function PullsTab(props: Props) {
     setFailed({});
     return fetching.run(async () => setFailed(await fetchTaskRepos(key)));
   };
+  const busy = fetching.busy || loading.busy;
 
   if (!repos)
     return error ? (
@@ -95,7 +84,10 @@ export default function PullsTab(props: Props) {
     );
   // The oldest one, or none when some repository was never fetched.
   const oldest = repos.map((r) => r.fetched ?? "").sort()[0];
-  const tab = { ...props, refresh };
+  const tab = { ...props, refresh, reload, loading: loading.busy };
+  const connected = !repos.some(
+    (r) => r.error === null && r.hosting === "not_connected",
+  );
   return (
     <div className="pulls">
       <div className="pulls-line">
@@ -108,15 +100,28 @@ export default function PullsTab(props: Props) {
         {error && <ErrorDot message={error.message} />}
         <button
           type="button"
-          disabled={fetching.busy}
-          title="git fetch in the repositories of the task"
+          disabled={busy}
+          title="git fetch in the repositories of the task, then their pull requests from Bitbucket"
           onClick={() => void fetchAll()}
         >
-          {fetching.busy ? "Refreshing…" : "Refresh"}
+          {busy ? "Refreshing…" : "Refresh"}
         </button>
       </div>
       {fetching.error && (
         <ErrorBanner {...fetching.error} onDismiss={fetching.dismiss} />
+      )}
+      {loading.error && (
+        <ErrorBanner {...loading.error} onDismiss={loading.dismiss} />
+      )}
+      {!connected && (
+        <div className="pulls-line">
+          <span className="muted">
+            Connect Bitbucket to see and create pull requests
+          </span>
+          <button type="button" onClick={props.onConnectBitbucket}>
+            Connect…
+          </button>
+        </div>
       )}
       {repos.map((r) => (
         <Repository key={r.path} tab={tab} repo={r}>
@@ -128,6 +133,7 @@ export default function PullsTab(props: Props) {
               }
             />
           )}
+          {unasked[r.path] && <ErrorBanner {...unasked[r.path]} />}
         </Repository>
       ))}
     </div>
@@ -149,7 +155,12 @@ function Repository({
   );
   return (
     <section className="pulls-repo" aria-label={repo.name}>
-      <header>{repo.name}</header>
+      <header>
+        {repo.name}
+        {repo.origin && repo.hosting === "elsewhere" && (
+          <small className="muted">not on the connected Bitbucket</small>
+        )}
+      </header>
       {repo.error !== null && <ErrorBanner message={repo.error} />}
       {children}
       {repo.branches.filter((b) => !isSpare(b)).map(row)}
@@ -297,18 +308,37 @@ function PullStep({
   branch: TaskBranch;
   step: Step;
 }) {
-  const [picking, setPicking] = useState(false);
-  const { root, button } = usePopup(picking, () => setPicking(false));
-  const to = useSendToChat({
-    stateKey: `pull-ask/${branch.id}\n${s.to}`,
-    issue: tab.issue,
-    message: () => pullRequestMessage(tab.issue.key, repo, branch, s),
-    onOpen: tab.onOpenChat,
-  });
+  const formKey = `${branch.id}\n${s.from}\n${s.to}`;
+  const [draft, setDraft] = useKept<PullDraft | null>(
+    `pull-draft/${formKey}`,
+    null,
+  );
+  const drafting = useWork(`pull-drafting/${formKey}`, () => {});
+  // Also after a failure: somebody may have created one, or the answer got lost.
+  const creating = useWork(`pull-creating/${formKey}`, tab.reload);
+  const open = () =>
+    drafting.run(async () => {
+      const suggested = await draftPullRequest(tab.issue, repo.path, s);
+      setDraft({ ...suggested, without: [] });
+    });
+  const create = (d: PullDraft) =>
+    creating.run(async () => {
+      const names = d.reviewers.map((r) => r.name);
+      await createPullRequest(
+        tab.issue.key,
+        repo.path,
+        s,
+        d.title.trim(),
+        d.description.trim(),
+        names.filter((n) => !d.without.includes(n)),
+      );
+      setDraft(null);
+    });
   const [linkError, setLinkError] = useState<string | null>(null);
 
   const settled = s.state === "done" || s.state === "open";
-  const canAsk = s.state === "ready" || s.state === "open";
+  const canCreate = s.state === "ready";
+  const form = canCreate && repo.hosting === "ready" ? draft : null;
   const why =
     s.state === "unpushed"
       ? "Push the branch first"
@@ -318,7 +348,7 @@ function PullStep({
   const url = s.pr?.url;
   return (
     <>
-      <div className={`pulls-line pulls-step ${s.state}`} ref={root}>
+      <div className={`pulls-line pulls-step ${s.state}`}>
         <span className="pulls-name">
           {s.promotion ? s.from : "branch"} →{" "}
           {!s.promotion && !settled && branch.targets.length > 1 ? (
@@ -361,41 +391,45 @@ function PullStep({
           ))}
         {s.state === "done" && <span className="pulls-ok">✓ in {s.to}</span>}
         {s.state === "nothing" && <span className="muted">no new commits</span>}
-        {s.state !== "done" && s.state !== "nothing" && (
-          <button
-            type="button"
-            className={s.state === "open" ? "link" : undefined}
-            ref={button}
-            aria-expanded={picking}
-            disabled={!canAsk || to.sending}
-            title={why}
-            onClick={() => {
-              if (!picking) to.reset();
-              setPicking(!picking);
-            }}
-          >
-            {to.sending
-              ? "Asking…"
-              : s.state === "open"
-                ? "Ask again ▾"
-                : "Ask for a pull request ▾"}
-          </button>
-        )}
-        {picking && canAsk && (
-          <ChatPicker
-            taskKey={tab.issue.key}
-            onPick={(chat) => {
-              setPicking(false);
-              void to.send(chat);
-            }}
-            onError={to.setError}
-          />
-        )}
+        {repo.hosting === "ready" &&
+          !settled &&
+          s.state !== "nothing" &&
+          !form && (
+            <button
+              type="button"
+              disabled={!canCreate || drafting.busy || tab.loading}
+              title={why}
+              onClick={() => void open()}
+            >
+              {drafting.busy ? "Preparing…" : "Create pull request"}
+            </button>
+          )}
       </div>
+      {form && (
+        <PullForm
+          draft={form}
+          busy={creating.busy}
+          onChange={setDraft}
+          onCancel={() => {
+            creating.dismiss();
+            setDraft(null);
+          }}
+          onCreate={() => void create(form)}
+        />
+      )}
+      {[drafting, creating].map(
+        ({ error, dismiss }, i) =>
+          error && (
+            <ErrorBanner
+              key={i === 0 ? "draft" : "create"}
+              {...error}
+              onDismiss={dismiss}
+            />
+          ),
+      )}
       {linkError && (
         <ErrorBanner message={linkError} onDismiss={() => setLinkError(null)} />
       )}
-      <SendTrouble to={to} blocked={!canAsk} />
     </>
   );
 }

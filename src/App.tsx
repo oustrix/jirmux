@@ -28,6 +28,7 @@ import TaskView from "./components/TaskView";
 import type { View } from "./components/TopBar";
 import type { ApiError } from "./errors";
 import { createJiraStore } from "./jiraStore";
+import type { SectionId } from "./settingsSearch";
 import { useActiveChats } from "./useActiveChats";
 import { useAnalysisStates } from "./useAnalysisStates";
 import { keep } from "./useKept";
@@ -68,6 +69,7 @@ export default function App() {
     refresh();
   }, [refresh]);
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsStart, setSettingsStart] = useState<SectionId>("jira");
   const showSettingsRef = useRef(showSettings);
   showSettingsRef.current = showSettings;
   // Lives as long as the app: a Jira check outlives the settings screen.
@@ -96,9 +98,10 @@ export default function App() {
     dropClosedTask();
     setView(v);
   };
-  const openSettings = () => {
+  const openSettings = (start: SectionId = "jira") => {
     dropClosedTask();
     setJiraFailure(null);
+    setSettingsStart(start);
     setShowSettings(true);
   };
   const closeSettings = (changed: boolean) => {
@@ -206,7 +209,12 @@ export default function App() {
   if (onboarding) return withDialog(<Onboarding onDone={refresh} />);
   if (showSettings) {
     return withDialog(
-      <SettingsScreen updater={updater} jira={jira} onClose={closeSettings} />,
+      <SettingsScreen
+        updater={updater}
+        jira={jira}
+        start={settingsStart}
+        onClose={closeSettings}
+      />,
     );
   }
   if (!data) {
@@ -216,7 +224,7 @@ export default function App() {
         {message ? (
           <>
             <span className="err-text">{message}</span>
-            <button type="button" onClick={openSettings}>
+            <button type="button" onClick={() => openSettings()}>
               Settings
             </button>
           </>
@@ -284,6 +292,7 @@ export default function App() {
                       boardError={boardError}
                       jump={task?.jump ?? 0}
                       onBack={closeTask}
+                      onConnectBitbucket={() => openSettings("bitbucket")}
                     />
                   ),
                 },

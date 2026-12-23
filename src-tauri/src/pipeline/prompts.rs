@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use super::agents::{Access, Agent, Skill};
-use super::engine::Run;
+use super::engine::{Owed, Run};
 use super::result::{Solution, StepResult, WantedRepo};
 use super::scheme::{PipeKind, PipeStep, ResultKind};
 
@@ -107,7 +107,52 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
     if run.scheme.access_of(&step.id, &run.agents) == Some(Access::Edit) {
         parts.push(format!("Work in:\n{}", places_list(&run.place_notes())));
     }
+    if let Some(s) = run.steps.get(&step.id) {
+        // What was sent back is known only to the chat that proposed it.
+        if let Some(result) = &s.result
+            && s.owed.iter().any(|o| matches!(o, Owed::SentBack(_)))
+        {
+            parts.push(format!("You proposed before:\n\n{}", result_text(result)));
+        }
+        // The solution is above.
+        let rest = s.owed.iter().filter(|&o| *o != Owed::Solution).cloned();
+        parts.push(owed(run, &rest.collect::<Vec<_>>()));
+    }
     parts.push(END.to_string());
+    parts.retain(|p| !p.is_empty());
+    parts.join("\n\n")
+}
+
+/// One message with all a step's chat is owed, but for its task.
+pub fn owed(run: &Run, owed: &[Owed]) -> String {
+    let mut parts: Vec<String> = owed
+        .iter()
+        .filter_map(|o| match o {
+            Owed::Task | Owed::GoOn => None,
+            Owed::Analysis => Some(analysis_redone()),
+            Owed::Solution => {
+                let solution = run.approved.as_ref()?;
+                Some(new_solution(solution, &run.place_notes()))
+            }
+            Owed::SentBack(comment) => Some(sent_back(comment)),
+            Owed::ReposAdded(repos) => {
+                let mut places = run.place_notes();
+                places.retain(|p| repos.contains(&p.repo));
+                Some(repos_added(&places))
+            }
+            Owed::ReposRefused(comment) => Some(repos_refused(comment)),
+            Owed::BadBlock(error) => Some(bad_block(error)),
+            Owed::Uncommitted(repos) => Some(uncommitted(repos)),
+        })
+        .collect();
+    if owed.contains(&Owed::GoOn) {
+        parts.push(match parts.is_empty() && !owed.contains(&Owed::Task) {
+            true => go_on(),
+            false => {
+                "You may have been told this before: then go on from where you stopped.".into()
+            }
+        });
+    }
     parts.join("\n\n")
 }
 

@@ -482,6 +482,7 @@ where
     Fut: std::future::Future<Output = Result<(), JiraError>>,
 {
     let _connect = st.connect.lock().await;
+    let before = lock(&st.config).jira_url.clone();
     let result = check_and_save(
         st,
         config_path,
@@ -493,10 +494,17 @@ where
         set_token,
     )
     .await;
-    // On failure drop the cached client anyway: even a failed config write
-    // may come after the token was replaced.
-    *st.jira.lock().await = result.as_ref().ok().cloned();
-    result.map(|_| ())
+    match result {
+        Ok(client) => *st.jira.lock().await = Some(client),
+        Err(e) => {
+            // The old connection goes on, unless its address was lost.
+            if lock(&st.config).jira_url != before {
+                *st.jira.lock().await = None;
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -526,8 +534,22 @@ where
         c.jira_url = url.to_string();
         c.jira_insecure_tls = insecure;
     };
+    let restore = |c: &mut Config, old: &Config| {
+        c.jira_url = old.jira_url.clone();
+        c.jira_insecure_tls = old.jira_insecure_tls;
+    };
     let moved = url != saved_url;
-    save_connection(st, config_path, url, moved, new_token, set_token, put).await?;
+    save_connection(
+        st,
+        config_path,
+        url,
+        moved,
+        new_token,
+        set_token,
+        put,
+        restore,
+    )
+    .await?;
     Ok(client)
 }
 
@@ -551,7 +573,9 @@ async fn token_for(
 
 /// Saves a checked connection: the token, then what `put` changes. Whatever
 /// fails halfway, a new token is never left with the address of another server.
-/// `moved`: the address is not the saved one.
+/// `moved`: the address is not the saved one. `restore` takes back what `put`
+/// changed.
+#[allow(clippy::too_many_arguments)]
 async fn save_connection(
     st: &Arc<AppState>,
     config_path: PathBuf,
@@ -560,37 +584,32 @@ async fn save_connection(
     new_token: Option<String>,
     set_token: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
     put: impl Fn(&mut Config, &str) + Send + 'static,
+    restore: impl Fn(&mut Config, &Config) + Send + 'static,
 ) -> Result<(), CmdError> {
     let st = st.clone();
     blocking(move || {
-        let with = |cfg: &Config, url: &str| {
-            update_config(&config_path, cfg, |c| {
-                put(c, url);
+        let save = |change: &dyn Fn(&mut Config)| {
+            let mut cfg = lock(&st.config);
+            *cfg = update_config(&config_path, &cfg, |c| {
+                change(c);
                 Ok(())
-            })
+            })?;
+            Ok::<_, CmdError>(())
         };
         if let Some(t) = new_token {
+            let before = lock(&st.config).clone();
             if moved {
-                // Only in the file: until the end the app goes on as it was.
-                with(&lock(&st.config), "")?;
+                // In memory too: another section may save meanwhile, and nobody
+                // may take the old address with the new token.
+                save(&|c| put(c, ""))?;
             }
             // Not under the config's lock: macOS may ask the user first.
             if let Err(e) = set_token(&t) {
-                config::save_config(&config_path, &lock(&st.config)).map_err(|e| e.to_string())?;
+                save(&|c| restore(c, &before))?;
                 return Err(e.into());
             }
         }
-        let mut cfg = lock(&st.config);
-        match with(&cfg, &url) {
-            Ok(saved) => *cfg = saved,
-            Err(e) => {
-                if moved {
-                    put(&mut cfg, "");
-                }
-                return Err(e);
-            }
-        }
-        Ok(())
+        save(&|c| put(c, &url))
     })
     .await
 }
@@ -689,20 +708,32 @@ fn wait_burst<T>(
 /// The shared Jira client, created on first use. The Keychain is read
 /// without holding the client mutex.
 async fn jira_client(state: &AppState) -> Result<Arc<JiraClient>, CmdError> {
+    jira_connection(state, || config::get_token(config::JIRA_TOKEN)).await
+}
+
+async fn jira_connection(
+    state: &AppState,
+    saved_token: impl FnOnce() -> Option<String> + Send + 'static,
+) -> Result<Arc<JiraClient>, CmdError> {
     if let Some(c) = state.jira.lock().await.clone() {
         return Ok(c);
     }
-    let (url, insecure_tls) = {
+    let saved = || {
         let cfg = lock(&state.config);
         (cfg.jira_url.trim().to_string(), cfg.jira_insecure_tls)
     };
+    let (url, insecure_tls) = saved();
     if url.is_empty() {
         return Err(CmdError::not_configured());
     }
-    let token = blocking(|| Ok(config::get_token(config::JIRA_TOKEN)))
+    let token = blocking(move || Ok(saved_token()))
         .await?
         .ok_or_else(CmdError::not_configured)?;
     let mut guard = state.jira.lock().await;
+    // Changed meanwhile: the token may be for the new address.
+    if guard.is_none() && saved() != (url.clone(), insecure_tls) {
+        return Err("The connection to Jira is being changed".to_string().into());
+    }
     Ok(guard
         .get_or_insert_with(|| Arc::new(JiraClient::new(url, token, insecure_tls)))
         .clone())
@@ -768,17 +799,23 @@ async fn apply_bitbucket(
     let token = token.ok_or_else(|| CmdError::from("Enter a token for this server".to_string()))?;
     let client = Bitbucket::new(&url, token, insecure);
     client.check().await?;
-    let mut guard = st.bitbucket.lock().await;
-    // Read again if the rest fails halfway.
-    *guard = None;
     let put = move |c: &mut Config, url: &str| {
         c.bitbucket_url = url.to_string();
         c.bitbucket_insecure_tls = insecure;
     };
+    let restore = |c: &mut Config, old: &Config| {
+        c.bitbucket_url = old.bitbucket_url.clone();
+        c.bitbucket_insecure_tls = old.bitbucket_insecure_tls;
+    };
     let moved = url != saved_url;
-    save_connection(st, config_path, url, moved, new, set_token, put).await?;
-    *guard = Some(Arc::new(client));
-    Ok(())
+    let saved = save_connection(st, config_path, url, moved, new, set_token, put, restore).await;
+    let mut guard = st.bitbucket.lock().await;
+    if saved.is_ok() {
+        *guard = Some(Arc::new(client));
+    } else if lock(&st.config).bitbucket_url != saved_url {
+        *guard = None;
+    }
+    saved
 }
 
 // ---- Tauri commands ----
@@ -2118,6 +2155,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_client_is_not_made_of_an_old_address_and_a_new_token() {
+        let st = state_with(base_cfg());
+        let st2 = st.clone();
+        let changed = jira_connection(&st, move || {
+            lock(&st2.config).jira_url = "https://new.example".into();
+            Some("new".into())
+        });
+        assert!(changed.await.is_err());
+        assert!(st.jira.lock().await.is_none());
+        jira_connection(&st, || Some("new".into())).await.unwrap();
+        assert!(st.jira.lock().await.is_some());
+    }
+
+    #[tokio::test]
     async fn a_failure_while_saving_never_pairs_a_token_with_another_address() {
         let t = tempfile::tempdir().unwrap();
         let path = t.path().join("config.toml");
@@ -2284,7 +2335,11 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.code, "auth");
-        assert!(st.jira.lock().await.is_none());
+        // The old connection goes on.
+        assert!(Arc::ptr_eq(
+            &st.jira.lock().await.clone().unwrap(),
+            &checked
+        ));
     }
 
     fn named_repos(root: &Path, names: &[&str]) -> Vec<Repo> {

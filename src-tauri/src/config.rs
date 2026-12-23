@@ -357,11 +357,16 @@ pub fn augmented_path() -> std::ffi::OsString {
 }
 
 pub fn load_config(path: &Path) -> Config {
-    std::fs::read_to_string(path)
+    let mut cfg: Config = std::fs::read_to_string(path)
         .ok()
         .and_then(|s| toml::from_str::<toml::Table>(&s).ok())
         .and_then(|t| migrate_repo_roots(t).try_into().ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // As they are saved now: whether an address is another one is told by it.
+    for url in [&mut cfg.jira_url, &mut cfg.bitbucket_url] {
+        *url = url.trim().trim_end_matches('/').to_string();
+    }
+    cfg
 }
 
 /// `repo_roots = [...]` (several folders) became `repo_root`: keep the first
@@ -710,6 +715,14 @@ to = "10000-01-01"
         for name in ["PATH", "HOME", "Status", "HTTP_PROXY"] {
             assert!(!zsh_reserved(name), "{name}");
         }
+    }
+
+    #[test]
+    fn addresses_written_by_hand_are_cleaned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "jira_url = \" https://jira.example/ \"").unwrap();
+        assert_eq!(load_config(&path).jira_url, "https://jira.example");
     }
 
     #[test]

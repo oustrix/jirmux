@@ -7,7 +7,7 @@ pub mod push;
 pub mod seen;
 
 use crate::git::{git, line, stdout};
-use crate::review::{Branches, find_base};
+use crate::review::{Branches, created_from, find_base};
 use crate::worktree::{self, TaskRepo};
 use seen::{Seen, SeenState};
 use serde::Serialize;
@@ -425,12 +425,26 @@ fn branch_of(worktree: &Path) -> Result<Option<String>, String> {
 }
 
 /// The task's worktree of `repo` that `branch` is checked out in.
-pub fn worktree_of<'a>(trees: &'a [TaskRepo], repo: &Path, branch: &str) -> Option<&'a Path> {
-    trees
-        .iter()
-        .filter(|t| t.repo == repo)
-        .find(|t| branch_of(&t.path).is_ok_and(|b| b.as_deref() == Some(branch)))
-        .map(|t| t.path.as_path())
+pub fn worktree_of<'a>(
+    trees: &'a [TaskRepo],
+    repo: &Path,
+    branch: &str,
+) -> Result<Option<&'a Path>, String> {
+    for tree in trees.iter().filter(|t| t.repo == repo) {
+        if branch_of(&tree.path)?.as_deref() == Some(branch) {
+            return Ok(Some(&tree.path));
+        }
+    }
+    Ok(None)
+}
+
+impl Merge {
+    /// In a terminal the local branch may be merged, by its own name.
+    fn is_of(&self, b: &TaskBranch) -> bool {
+        self.from
+            .as_ref()
+            .is_some_and(|f| *f == b.remote || *f == b.name)
+    }
 }
 
 /// What is known of one repository while its branches are read.
@@ -527,15 +541,25 @@ fn fill(
 impl Reader<'_> {
     /// The name a branch gets on `origin`, and whether the user may change it.
     fn remote_name(&self, local: &Local) -> (String, bool) {
-        if let Some(up) = local.upstream.as_ref().filter(|u| !self.route.is_base(u)) {
+        let name = &local.name;
+        if let Some(up) = local.upstream.as_ref().filter(|u| self.is_own(name, u)) {
             return (up.clone(), false);
         }
-        let name = &local.name;
         let known = self.all.origin.contains(name);
         if known || name.contains('/') {
             return (name.clone(), !known);
         }
         (format!("feature/{name}"), true)
+    }
+
+    /// Whether the upstream is where the branch goes. After `git checkout -b X
+    /// origin/Y` it is where the branch came from: a push there would land on
+    /// somebody else's branch. When the reflog does not tell, it is not trusted.
+    fn is_own(&self, name: &str, upstream: &str) -> bool {
+        !self.route.is_base(upstream)
+            && (upstream == name
+                || upstream.strip_prefix("feature/") == Some(name)
+                || created_from(self.repo, name).is_some_and(|from| from != upstream))
     }
 
     fn branch(
@@ -685,6 +709,13 @@ impl Reader<'_> {
             && self.missing(tip, &known, &["--merges"])? == 0)
     }
 
+    /// Whether `to` has all of the branch: what is here, and what `origin` has
+    /// of it beyond that.
+    fn is_all_in(&self, b: &TaskBranch, to: &str) -> Result<bool, String> {
+        Ok(self.is_in(&b.tip, to)?
+            && (!b.published || b.behind == 0 || self.is_in(&origin_ref(&b.remote), to)?))
+    }
+
     /// Whether `tip` has nothing but what the default branch and `to` have.
     fn is_fresh(&self, tip: &str, to: &str) -> Result<bool, String> {
         match self.route.main.as_deref() {
@@ -695,13 +726,13 @@ impl Reader<'_> {
 
     /// The branch's own pull request.
     fn first_step(&mut self, b: &TaskBranch, to: String) -> Result<Step, String> {
-        let is_in = self.is_in(&b.tip, &to)?;
+        let is_in = self.is_all_in(b, &to)?;
         let open = self.open(&b.remote, &to)?;
         // The merge, and its pull request when that is known.
         let merged = self
             .merges(&to)?
             .iter()
-            .find(|m| m.from.as_deref() == Some(&b.remote))
+            .find(|m| m.is_of(b))
             .map(|m| m.id)
             .or_else(|| {
                 self.seen
@@ -718,9 +749,12 @@ impl Reader<'_> {
         } else if merged.is_none() && !b.published && self.is_fresh(&b.tip, &to)? {
             // Just made from the default branch, which may be ahead of `to`.
             (StepState::Nothing, None)
+        } else if !b.published {
+            // The branch may be gone from `origin` with its pull request.
+            (StepState::Unpushed, open)
         } else if open.is_some() {
             (StepState::Open, open)
-        } else if !b.published || b.to_push > 0 {
+        } else if b.to_push > 0 {
             (StepState::Unpushed, None)
         } else {
             (StepState::Ready, None)
@@ -750,13 +784,13 @@ impl Reader<'_> {
         if first.state != StepState::Done {
             return Ok(step(StepState::Waiting, None, None));
         }
-        if self.is_in(&b.tip, &main)? {
+        if self.is_all_in(b, &main)? {
             let pr = self.brought_by(&b.tip, &main)?.map(|id| self.pr(id));
             return Ok(step(StepState::Done, pr, None));
         }
         let brings = Brings {
             commits: self.missing(&origin_ref(staging), &[&main], &["--no-merges"])?,
-            own: self.own_commits(&b.remote, staging, &main)?,
+            own: self.own_commits(b, staging, &main)?,
         };
         let open = self.open(staging, &main)?.map(|id| self.pr(id));
         let state = match open {
@@ -766,12 +800,12 @@ impl Reader<'_> {
         Ok(step(state, open, Some(brings)))
     }
 
-    /// Commits that merges of `from` brought to `staging` and `main` lacks.
-    fn own_commits(&mut self, from: &str, staging: &str, main: &str) -> Result<u64, String> {
+    /// Commits that merges of the branch brought to `staging` and `main` lacks.
+    fn own_commits(&mut self, b: &TaskBranch, staging: &str, main: &str) -> Result<u64, String> {
         let brought: Vec<String> = self
             .merges(staging)?
             .iter()
-            .filter(|m| m.from.as_deref() == Some(from))
+            .filter(|m| m.is_of(b))
             .map(|m| m.sha.clone())
             .collect();
         let main = origin_ref(main);

@@ -982,7 +982,7 @@ pub async fn push_branch(
                 "The repository is no longer in the task".to_string(),
             ));
         }
-        let place = pulls::worktree_of(&trees, &repo, &branch).unwrap_or(&repo);
+        let place = pulls::worktree_of(&trees, &repo, &branch)?.unwrap_or(&repo);
         pulls::push::push(place, &branch, &remote, &tip)
     })
     .await

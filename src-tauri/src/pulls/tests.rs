@@ -496,9 +496,98 @@ fn hooks_run_in_the_worktree_of_the_branch() {
     );
     let tip = f.commit_in(&tree.path, "one");
     let trees = [tree.clone()];
-    let place = worktree_of(&trees, &f.repo, "K-1").unwrap();
+    let place = worktree_of(&trees, &f.repo, "K-1").unwrap().unwrap();
     push::push(place, "K-1", F, &tip).unwrap();
     let ran_in = std::fs::read_to_string(told).unwrap();
     assert_eq!(Path::new(ran_in.trim()), worktree::canon(&tree.path));
-    assert_eq!(worktree_of(&trees, &f.repo, "other"), None);
+    assert_eq!(worktree_of(&trees, &f.repo, "other"), Ok(None));
+    std::fs::remove_file(tree.path.join(".git")).unwrap();
+    assert!(worktree_of(&trees, &f.repo, "K-1").is_err());
+}
+
+#[test]
+fn an_upstream_the_branch_was_made_from_is_not_where_it_goes() {
+    let f = Fx::new();
+    run(&f.others, &["push", "-q", "origin", "master:master-prod"]);
+    run(&f.repo, &["fetch", "-q"]);
+    let tracked = [
+        "checkout",
+        "-q",
+        "--track",
+        "-b",
+        "K-1",
+        "origin/master-prod",
+    ];
+    run(&f.repo, &tracked);
+    f.commit("one");
+    let b = f.only(&[]);
+    assert_eq!(
+        (b.remote.as_str(), b.renamable, b.published),
+        (F, true, false)
+    );
+    // Nor when the reflog has forgotten.
+    std::fs::remove_file(f.repo.join(".git/logs/refs/heads/K-1")).unwrap();
+    assert_eq!(f.only(&[]).remote, F);
+    // Its own name on `origin` is one, wherever it was made from.
+    f.push("K-1", F);
+    assert_eq!(
+        (f.only(&[]).remote.as_str(), f.only(&[]).renamable),
+        (F, false)
+    );
+}
+
+#[test]
+fn commits_only_origin_has_count_too() {
+    let f = Fx::new();
+    run(
+        &f.repo,
+        &["config", "remote.origin.url", "ssh://git@h/iaas/api.git"],
+    );
+    let url = f.origin.to_str().unwrap().to_string();
+    let fetch = || {
+        run(
+            &f.repo,
+            &["fetch", "-q", &url, "+refs/heads/*:refs/remotes/origin/*"],
+        )
+    };
+    // Somebody pushed the branch; the one made here has nothing yet.
+    run(&f.others, &["push", "-q", "origin", "master:feature/K-1"]);
+    f.elsewhere(F, "theirs");
+    fetch();
+    f.branch("K-1", "master");
+    let open = [seen("api", 12, F, "master", SeenState::Open)];
+    let b = f.only(&open);
+    assert_eq!((b.published, b.to_push, b.behind), (true, 0, 1));
+    assert_eq!(way(&b), [(F, "master", Open, Some(12))]);
+    assert_eq!(way(&f.only(&[]))[0].2, Ready);
+}
+
+#[test]
+fn an_open_pull_request_of_a_branch_gone_from_origin_waits_for_a_push() {
+    let f = Fx::new();
+    run(
+        &f.repo,
+        &["config", "remote.origin.url", "ssh://git@h/iaas/api.git"],
+    );
+    f.branch("K-1", "master");
+    f.commit("one");
+    let open = [seen("api", 12, F, "master", SeenState::Open)];
+    assert_eq!(way(&f.only(&open)), [(F, "master", Unpushed, Some(12))]);
+}
+
+#[test]
+fn a_merge_of_the_local_branch_counts() {
+    let f = Fx::new();
+    f.through_test();
+    f.branch("K-1", "master");
+    f.commit("one");
+    f.push("K-1", F);
+    run(&f.repo, &["checkout", "-q", "-b", "test", "origin/test"]);
+    run(&f.repo, &["merge", "-q", "--no-ff", "--no-edit", "K-1"]);
+    run(&f.repo, &["push", "-q", "origin", "test"]);
+    run(&f.repo, &["checkout", "-q", "K-1"]);
+    let b = f.only(&[]);
+    assert_eq!(way(&b)[0], (F, "test", Done, None));
+    assert_eq!(way(&b)[1].2, Ready);
+    assert_eq!(b.steps[1].brings.as_ref().unwrap().own, 1);
 }

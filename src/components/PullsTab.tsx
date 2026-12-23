@@ -186,8 +186,9 @@ function Branch({
 
   const push = () =>
     pushing.run(async () => {
+      // What was typed stays: until the list is read again the row still offers
+      // the push, and it must not go to another name.
       await pushBranch(tab.issue.key, repo.path, b, remote);
-      setTyped(null);
     });
 
   const { worktree } = b;

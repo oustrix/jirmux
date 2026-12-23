@@ -179,10 +179,8 @@ fn short_name(name: &str) -> &str {
     name.strip_prefix("origin/").unwrap_or(name)
 }
 
-/// The branch `branch` was made from: what its reflog says, else the default
-/// one. Never `branch` itself, as after a checkout of `origin/<branch>`.
-pub(crate) fn find_base(repo: &Path, branch: &str, all: &Branches) -> Option<String> {
-    let fits = |name: &str| name != branch && all.has(name);
+/// What the reflog of `branch` says it was created from, while it remembers.
+pub(crate) fn created_from(repo: &Path, branch: &str) -> Option<String> {
     let reflog = line(
         repo,
         &[
@@ -194,11 +192,16 @@ pub(crate) fn find_base(repo: &Path, branch: &str, all: &Branches) -> Option<Str
             "--",
         ],
     );
-    let made_from = reflog
-        .as_deref()
-        .and_then(|r| r.lines().last()?.split_once("Created from "))
-        .map(|(_, from)| short_name(from.trim()).to_string());
-    made_from
+    let reflog = reflog?;
+    let (_, from) = reflog.lines().last()?.split_once("Created from ")?;
+    Some(short_name(from.trim()).to_string())
+}
+
+/// The branch `branch` was made from: what its reflog says, else the default
+/// one. Never `branch` itself, as after a checkout of `origin/<branch>`.
+pub(crate) fn find_base(repo: &Path, branch: &str, all: &Branches) -> Option<String> {
+    let fits = |name: &str| name != branch && all.has(name);
+    created_from(repo, branch)
         .filter(|n| fits(n))
         .or_else(|| worktree::default_branch_of(repo, fits))
 }

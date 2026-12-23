@@ -129,6 +129,9 @@ describe("push", () => {
     fireEvent.click(button("Push"));
     expect(api.pushBranch.mock.calls[0][3]).toBe("fix/K-1");
     await waitFor(() => expect(api.getPulls).toHaveBeenCalledTimes(3));
+    // The old list still offers the push: it must not go to another name.
+    fireEvent.click(await screen.findByRole("button", { name: "Push" }));
+    expect(api.pushBranch.mock.calls[1][3]).toBe("fix/K-1");
   });
 
   it("is not started twice, also after leaving the tab", async () => {

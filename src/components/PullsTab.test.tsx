@@ -315,6 +315,26 @@ describe("creating a pull request", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("forgets the text of a pull request that is there now", async () => {
+    show();
+    await openForm();
+    const state = (state: Step["state"]) =>
+      api.getPulls.mockResolvedValue([
+        repo(branch({ steps: [step(F, "test", { state })] })),
+      ]);
+    for (const next of ["open", "ready"] as const) {
+      state(next);
+      fireEvent.click(button("Refresh"));
+      await waitFor(() =>
+        expect(
+          screen.queryAllByRole("button", { name: /^Create/ }),
+        ).toHaveLength(next === "open" ? 0 : 1),
+      );
+      await loaded();
+    }
+    expect(screen.queryByLabelText("Title")).toBeNull();
+  });
+
   it("waits until Bitbucket told what is there", async () => {
     let told = (_: object) => {};
     api.loadPullRequests.mockReturnValue(

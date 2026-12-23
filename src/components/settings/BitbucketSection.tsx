@@ -1,6 +1,6 @@
-import { useState } from "react";
-import { connectBitbucket, disconnectBitbucket } from "../../api";
-import { toApiError } from "../../errors";
+import { useEffect, useRef, useState } from "react";
+import { connectBitbucket, disconnectBitbucket, getSettings } from "../../api";
+import { useWork } from "../../useWork";
 import { normalizeUrl, TLS_LABEL } from "./JiraSection";
 import { Group, Row, type SectionProps, Toggle } from "./ui";
 import "./connection.css";
@@ -15,38 +15,49 @@ export default function BitbucketSection({
   highlight,
 }: SectionProps) {
   const saved = settings.bitbucket_url;
-  const [url, setUrl] = useState(saved);
+  // null: not edited here.
+  const [urlEdit, setUrl] = useState<string | null>(null);
+  const [insecureEdit, setInsecure] = useState<boolean | null>(null);
   const [token, setToken] = useState("");
-  const [insecure, setInsecure] = useState(settings.bitbucket_insecure_tls);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const url = urlEdit ?? saved;
+  const insecure = insecureEdit ?? settings.bitbucket_insecure_tls;
+  // A check goes on when the settings are closed; opened again, they show it.
+  const work = useWork("bitbucket-connect", () => {});
+  const { busy } = work;
+  const error = work.error?.message ?? null;
 
   const typed = normalizeUrl(url);
   // The saved token is for the saved address only.
   const stored = saved !== "" && typed === saved;
-  const run = async (job: () => Promise<void>) => {
-    setBusy(true);
-    setError(null);
-    try {
-      await job();
-      setToken("");
-    } catch (e) {
-      setError(toApiError(e).message);
-    }
-    setBusy(false);
-  };
   const connect = () =>
-    run(async () => {
-      await connectBitbucket(typed, token.trim(), insecure);
-      onChanged({ bitbucket_url: typed, bitbucket_insecure_tls: insecure });
-    });
-  const disconnect = () =>
-    run(async () => {
-      await disconnectBitbucket();
-      setUrl("");
-      setInsecure(false);
-      onChanged({ bitbucket_url: "", bitbucket_insecure_tls: false });
-    });
+    work.run(() => connectBitbucket(typed, token.trim(), insecure));
+  const disconnect = () => work.run(disconnectBitbucket);
+
+  const now = useRef({ work, onChanged });
+  now.current = { work, onChanged };
+  const wasBusy = useRef(busy);
+  useEffect(() => {
+    const ended = wasBusy.current && !busy;
+    wasBusy.current = busy;
+    if (!ended) return;
+    getSettings().then(
+      ({ bitbucket_url, bitbucket_insecure_tls }) => {
+        now.current.onChanged({ bitbucket_url, bitbucket_insecure_tls });
+        if (now.current.work.error) return;
+        setUrl(null);
+        setInsecure(null);
+        setToken("");
+      },
+      () => {},
+    );
+  }, [busy]);
+  // An error was seen once the settings are left.
+  useEffect(
+    () => () => {
+      if (!now.current.work.busy) now.current.work.dismiss();
+    },
+    [],
+  );
 
   const ready = !busy && typed !== "" && (stored || token.trim() !== "");
   const onEnter = (e: React.KeyboardEvent) => {

@@ -9,12 +9,15 @@ export interface PullDraft extends Draft {
 export default function PullForm({
   draft: d,
   busy,
+  waiting,
   onChange,
   onCancel,
   onCreate,
 }: {
   draft: PullDraft;
   busy: boolean;
+  /** Bitbucket is being asked: there may be one already. */
+  waiting: boolean;
   onChange: (draft: PullDraft) => void;
   onCancel: () => void;
   onCreate: () => void;
@@ -77,7 +80,7 @@ export default function PullForm({
         <button
           type="submit"
           className="primary"
-          disabled={busy || d.title.trim() === ""}
+          disabled={busy || waiting || d.title.trim() === ""}
         >
           {busy ? "Creating…" : "Create"}
         </button>

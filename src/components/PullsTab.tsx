@@ -336,6 +336,11 @@ function PullStep({
   const [linkError, setLinkError] = useState<string | null>(null);
 
   const settled = s.state === "done" || s.state === "open";
+  // The text of a pull request that is there now is not for the next one.
+  const over = settled && draft !== null && !creating.busy;
+  useEffect(() => {
+    if (over) setDraft(null);
+  }, [over, setDraft]);
   const canCreate = s.state === "ready";
   const form = canCreate && repo.hosting === "ready" ? draft : null;
   const why =
@@ -410,6 +415,7 @@ function PullStep({
         <PullForm
           draft={form}
           busy={creating.busy}
+          waiting={tab.loading}
           onChange={setDraft}
           onCancel={() => {
             creating.dismiss();

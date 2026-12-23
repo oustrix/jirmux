@@ -4,6 +4,7 @@
 use crate::config::lock;
 use crate::http::{self, error_chain, is_tls};
 use crate::review::is_object;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -50,6 +51,8 @@ pub struct Pr {
     pub tip: Option<String>,
     /// The commit a merged one became in `to`.
     pub merge: Option<String>,
+    /// When it was merged or declined.
+    pub closed: Option<DateTime<Utc>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
@@ -98,7 +101,15 @@ pub struct Bitbucket {
     http: reqwest::Client,
     /// What was told, by repository and source branch. It goes with the
     /// connection: another server or token starts anew.
-    known: Mutex<HashMap<(String, String), Vec<Pr>>>,
+    known: Mutex<HashMap<(String, String), Told>>,
+}
+
+#[derive(Default)]
+struct Told {
+    prs: Vec<Pr>,
+    /// How many were created from here: an answer asked for before the last of
+    /// them does not know it.
+    created: u32,
 }
 
 impl Bitbucket {
@@ -114,7 +125,10 @@ impl Bitbucket {
     pub fn site(&self) -> Site {
         Site {
             base: self.base.clone(),
-            prs: lock(&self.known).values().flatten().cloned().collect(),
+            prs: lock(&self.known)
+                .values()
+                .flat_map(|t| t.prs.iter().cloned())
+                .collect(),
         }
     }
 
@@ -140,6 +154,10 @@ impl Bitbucket {
         from: &str,
         only_open: bool,
     ) -> Result<(), BitbucketError> {
+        let repo = repo_id(project, slug);
+        let key = (repo.clone(), from.to_string());
+        let created = |known: &HashMap<_, Told>| known.get(&key).map_or(0, |t| t.created);
+        let before = created(&lock(&self.known));
         let at = format!("refs/heads/{from}");
         let query = [
             ("at", at.as_str()),
@@ -150,11 +168,14 @@ impl Bitbucket {
         ];
         let url = format!("{}/pull-requests", self.repo_url(project, slug));
         let (answer, _) = self.send(self.http.get(url).query(&query)).await?;
-        let repo = repo_id(project, slug);
         let values = answer.get("values").and_then(Value::as_array);
         let values = values.ok_or_else(|| BitbucketError::Parse("no pull requests".into()))?;
-        let prs = values.iter().filter_map(|v| parse(v, &repo)).collect();
-        lock(&self.known).insert((repo, from.to_string()), prs);
+        let prs = values.iter().filter_map(|v| parse(v, &repo).transpose());
+        let prs = prs.collect::<Result<_, _>>()?;
+        let mut known = lock(&self.known);
+        if created(&known) == before {
+            known.entry(key).or_default().prs = prs;
+        }
         Ok(())
     }
 
@@ -224,21 +245,27 @@ impl Bitbucket {
             "reviewers": reviewers.map(|r| json!({ "user": { "name": r } })).collect::<Vec<_>>(),
         });
         let url = format!("{}/pull-requests", self.repo_url(project, slug));
-        let answer = match self.send(self.http.post(url).json(&body)).await {
-            Ok((answer, _)) => answer,
-            Err(e) => {
-                // Somebody may have created one, or only the answer got lost.
-                let _ = self.load(project, slug, new.from, only_open).await;
-                return Err(e);
-            }
-        };
+        let posted = self.send(self.http.post(url).json(&body)).await;
         let repo = repo_id(project, slug);
-        // Created anyway: when its answer is odd the next Refresh finds it.
-        if let Some(pr) = parse(&answer, &repo) {
-            let key = (repo, new.from.to_string());
-            lock(&self.known).entry(key).or_default().push(pr);
+        if let Ok((answer, _)) = &posted
+            && let Ok(Some(pr)) = parse(answer, &repo)
+        {
+            let mut known = lock(&self.known);
+            let told = known.entry((repo, new.from.to_string())).or_default();
+            told.created += 1;
+            told.prs.push(pr);
+            return Ok(());
         }
-        Ok(())
+        // Somebody may have created one, or only the answer got lost.
+        let _ = self.load(project, slug, new.from, only_open).await;
+        let is_new = |p: &Pr| {
+            p.repo == repo && p.from == new.from && p.to == new.to && p.state == PrState::Open
+        };
+        match posted {
+            Ok(_) | Err(BitbucketError::Parse(_)) if self.site().prs.iter().any(is_new) => Ok(()),
+            Ok(_) => Err(BitbucketError::Parse("no pull request in it".into())),
+            Err(e) => Err(e),
+        }
     }
 
     /// `project` and `slug` have only characters fit for a URL, see
@@ -285,34 +312,43 @@ impl Bitbucket {
     }
 }
 
-/// `None` for one from or to a fork, or of a shape that is not known.
-fn parse(v: &Value, repo: &str) -> Option<Pr> {
-    let side = |name: &str| {
-        let side = v.get(name)?;
-        let of = side.get("repository")?;
-        let project = of.pointer("/project/key")?.as_str()?;
-        let same = repo_id(project, of.get("slug")?.as_str()?) == repo;
-        let branch = side.get("id")?.as_str()?.strip_prefix("refs/heads/")?;
-        same.then(|| branch.to_string())
+/// `None` for one from a fork. `repo` is what was asked for: the answer may call
+/// a repository that was renamed or moved by another name.
+fn parse(v: &Value, repo: &str) -> Result<Option<Pr>, BitbucketError> {
+    let odd = |what: &str| BitbucketError::Parse(format!("a pull request without {what}"));
+    let id_of = |at: &str| v.pointer(at).and_then(Value::as_u64);
+    let source = id_of("/fromRef/repository/id").ok_or_else(|| odd("its source"))?;
+    let target = id_of("/toRef/repository/id").ok_or_else(|| odd("its target"))?;
+    if source != target {
+        return Ok(None);
+    }
+    let branch = |at: &str| {
+        let id = v.pointer(at).and_then(Value::as_str);
+        let name = id.and_then(|id| id.strip_prefix("refs/heads/"));
+        name.map(String::from).ok_or_else(|| odd("its branches"))
     };
     // They become arguments of git.
     let commit = |at: &str| {
         let id = v.pointer(at)?.as_str()?;
         is_object(id).then(|| id.to_string())
     };
-    Some(Pr {
+    let id = id_of("/id").and_then(|id| id.try_into().ok());
+    let closed = v.get("closedDate").and_then(Value::as_i64);
+    Ok(Some(Pr {
         repo: repo.to_string(),
-        id: v.get("id")?.as_u64()?.try_into().ok()?,
-        from: side("fromRef")?,
-        to: side("toRef")?,
-        state: match v.get("state")?.as_str()? {
-            "OPEN" => PrState::Open,
-            "MERGED" => PrState::Merged,
-            _ => PrState::Declined,
+        id: id.ok_or_else(|| odd("its number"))?,
+        from: branch("/fromRef/id")?,
+        to: branch("/toRef/id")?,
+        state: match v.get("state").and_then(Value::as_str) {
+            Some("OPEN") => PrState::Open,
+            Some("MERGED") => PrState::Merged,
+            Some("DECLINED") => PrState::Declined,
+            _ => return Err(odd("a known state")),
         },
         tip: commit("/fromRef/latestCommit"),
         merge: commit("/properties/mergeCommit/id"),
-    })
+        closed: closed.and_then(DateTime::from_timestamp_millis),
+    }))
 }
 
 #[cfg(test)]
@@ -330,6 +366,7 @@ pub(crate) mod tests {
             state,
             tip: None,
             merge: None,
+            closed: None,
         }
     }
 
@@ -337,12 +374,14 @@ pub(crate) mod tests {
     const PULLS: &str = "/rest/api/1.0/projects/IAAS/repos/api/pull-requests";
 
     fn told(id: u32, state: &str, slug: &str) -> Value {
+        // Renamed since: only the ids tell a fork.
         let side = |branch: &str, slug: &str| {
             json!({"id": format!("refs/heads/{branch}"), "latestCommit": SHA,
-                "repository": {"slug": slug, "project": {"key": "IAAS"}}})
+                "repository": {"id": slug.len(), "slug": "new-name"}})
         };
         json!({"id": id, "state": state, "fromRef": side("feature/K-1", slug),
-            "toRef": side("test", "api"), "properties": {"mergeCommit": {"id": SHA}}})
+            "toRef": side("test", "api"), "closedDate": 1_700_000_000_000_i64,
+            "properties": {"mergeCommit": {"id": SHA}}})
     }
 
     async fn answers(m: &str, at: &str, status: u16, body: Value) -> MockServer {
@@ -388,6 +427,8 @@ pub(crate) mod tests {
         use PrState::*;
         assert_eq!(short, [(3, Open), (2, Merged), (1, Declined), (5, Open)]);
         assert_eq!(site.prs[1].merge.as_deref(), Some(SHA));
+        assert_eq!(site.prs[1].closed.unwrap().timestamp(), 1_700_000_000);
+        assert_eq!(site.prs[1].repo, "iaas/api");
         assert_eq!(
             (site.prs[0].from.as_str(), site.prs[0].to.as_str()),
             ("feature/K-1", "test")
@@ -422,6 +463,65 @@ pub(crate) mod tests {
         };
         b.create("IAAS", "api", &new, false).await.unwrap();
         assert_eq!(b.site().prs[0].id, 7);
+    }
+
+    const NEW: NewPr = NewPr {
+        from: "feature/K-1",
+        to: "test",
+        title: "T",
+        description: "",
+        reviewers: &[],
+    };
+
+    #[tokio::test]
+    async fn after_a_failed_creation_it_looks_what_is_there() {
+        for (status, fails) in [(409, true), (201, false)] {
+            // Without a pull request in the answer, whatever the status.
+            let server = answers("POST", PULLS, status, json!({})).await;
+            let values = json!({"values": [told(8, "OPEN", "api")]});
+            Mock::given(method("GET"))
+                .and(path(PULLS))
+                .respond_with(ResponseTemplate::new(200).set_body_json(values))
+                .mount(&server)
+                .await;
+            let b = client(&server);
+            assert_eq!(b.create("IAAS", "api", &NEW, false).await.is_err(), fails);
+            assert_eq!(b.site().prs[0].id, 8);
+        }
+        let server = answers("POST", PULLS, 200, json!({"login": "page"})).await;
+        assert!(
+            client(&server)
+                .create("IAAS", "api", &NEW, false)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_older_answer_does_not_hide_a_new_pull_request() {
+        let server = answers("POST", PULLS, 201, told(7, "OPEN", "api")).await;
+        let late = ResponseTemplate::new(200).set_delay(Duration::from_millis(300));
+        Mock::given(method("GET"))
+            .respond_with(late.set_body_json(json!({"values": []})))
+            .mount(&server)
+            .await;
+        let b = client(&server);
+        let create = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            b.create("IAAS", "api", &NEW, false).await
+        };
+        let (loaded, created) = tokio::join!(b.load("IAAS", "api", NEW.from, false), create);
+        assert!(loaded.is_ok() && created.is_ok());
+        assert_eq!(b.site().prs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_cannot_be_read_is_a_failure() {
+        let mut odd = told(1, "OPEN", "api");
+        odd["toRef"] = json!({});
+        let server = answers("GET", PULLS, 200, json!({"values": [odd]})).await;
+        let b = client(&server);
+        assert!(b.load("IAAS", "api", NEW.from, false).await.is_err());
     }
 
     #[tokio::test]

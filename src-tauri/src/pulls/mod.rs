@@ -11,6 +11,7 @@ use crate::bitbucket::{Pr, PrState, Site, repo_id};
 use crate::git::{git, line, stdout};
 use crate::review::{Branches, created_from, find_base};
 use crate::worktree::{self, TaskRepo};
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -101,7 +102,8 @@ pub enum PushState {
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum StepState {
-    /// The target has the branch's commits.
+    /// The target has the branch's commits, or a merged pull request took all
+    /// of them.
     Done,
     /// There is a pull request, not merged as far as known.
     Open,
@@ -109,7 +111,7 @@ pub enum StepState {
     Ready,
     /// There are commits to push first.
     Unpushed,
-    /// The step before is not done.
+    /// The step before is not done, or its merge is not fetched yet.
     Waiting,
     /// The branch has no commits the target does not have.
     Nothing,
@@ -408,7 +410,7 @@ pub fn origin_of(repo: &Path) -> Option<Origin> {
 /// When the branches of the route were last fetched, by the repository or a
 /// worktree of it. A fetch that fails leaves `FETCH_HEAD` empty, and one of a
 /// single branch names only that.
-fn fetched(repo: &Path, route: &Route) -> Option<String> {
+fn fetched(repo: &Path, route: &Route) -> Option<DateTime<Utc>> {
     let git = repo.join(".git");
     let trees = std::fs::read_dir(git.join("worktrees"));
     let trees = trees.into_iter().flatten().flatten().map(|e| e.path());
@@ -426,7 +428,7 @@ fn fetched(repo: &Path, route: &Route) -> Option<String> {
         })
         .filter_map(|f| f.metadata().ok()?.modified().ok())
         .max()?;
-    Some(chrono::DateTime::<chrono::Utc>::from(last).to_rfc3339())
+    Some(last.into())
 }
 
 /// The branch checked out in a worktree; `None` when it is on none.
@@ -469,6 +471,7 @@ struct Reader<'a> {
     repo: &'a Path,
     all: Branches,
     route: Route,
+    fetched: Option<DateTime<Utc>>,
     hosting: Hosting,
     has_origin: bool,
     /// When its address is one of Bitbucket.
@@ -519,7 +522,7 @@ fn fill(
     let path = out.path.clone();
     let (mut reader, local) = Reader::new(&path, site)?;
     out.hosting = reader.hosting;
-    out.fetched = fetched(&path, &reader.route);
+    out.fetched = reader.fetched.map(|t| t.to_rfc3339());
     out.origin = reader
         .origin
         .as_ref()
@@ -600,6 +603,7 @@ impl<'a> Reader<'a> {
             repo,
             all,
             hosting,
+            fetched: fetched(repo, &route),
             prs: prs
                 .iter()
                 .filter(|p| Some(&p.repo) == id.as_ref())
@@ -834,10 +838,13 @@ impl<'a> Reader<'a> {
         }
         for pr in merged {
             let made = pr.merge.as_deref().filter(|m| self.has(m));
-            // A target made anew may have lost it.
+            // A target made anew may have lost it. One that is not here was
+            // merged after the last fetch, or was lost before it.
             let there = match made {
                 Some(made) => self.missing(made, &[to], &[])? == 0,
-                None => true,
+                None => pr
+                    .closed
+                    .is_some_and(|merged| self.fetched.is_none_or(|last| last < merged)),
             };
             if there && took_all(&[pr])? {
                 return Ok(Some(Landed { id: pr.id, made }));
@@ -971,8 +978,9 @@ impl<'a> Reader<'a> {
         }
         let brings = Brings {
             commits: self.missing(&origin_ref(staging), &[&main], &["--no-merges"])?,
+            // A squash leaves nothing git could count by.
             own: match made {
-                Some(_) => 1,
+                Some(_) => self.own_commits(b, staging, &main)?.max(1),
                 None => self.own_commits(b, staging, &main)?,
             },
         };

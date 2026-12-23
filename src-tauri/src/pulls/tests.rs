@@ -293,6 +293,7 @@ fn pull_requests_are_open_until_merged_or_declined() {
     // Merged, but the merge is not fetched: no reason to open another one.
     let merged = Pr {
         tip: Some(open.tip.clone()),
+        closed: Some(Utc::now()),
         ..one(7, PrState::Merged)
     };
     assert_eq!(way(&f.only(&[merged])), [(F, "master", Done, Some(7))]);
@@ -332,12 +333,17 @@ fn a_squash_is_a_merge_and_later_work_starts_over() {
     assert_eq!((b.push, b.to_push), (PushState::Nothing, 0));
 
     // Not fetched yet: merged, but how far it got is not known.
-    let unknown = Pr {
+    let hour = chrono::Duration::hours(1);
+    let unknown = |closed| Pr {
         merge: Some("1".repeat(40)),
+        closed: Some(closed),
         ..squash.clone()
     };
-    let b = f.only(&[unknown]);
+    let b = f.only(&[unknown(Utc::now() + hour)]);
     assert_eq!((way(&b)[0].2, way(&b)[1].2), (Done, Waiting));
+    // Merged before the last fetch, which did not bring it: lost.
+    let b = f.only(&[unknown(Utc::now() - hour)]);
+    assert_eq!((way(&b)[0].2, b.push), (Unpushed, PushState::Ready));
 
     // `test` was made anew without it.
     let test = "refs/remotes/origin/test";

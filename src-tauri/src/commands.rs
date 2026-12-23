@@ -3,7 +3,7 @@ use crate::analysis::runner::{
     AnalysisSummary, AnalysisView, BoardTask, ClaudeCall, Deps, Env, Runner,
 };
 use crate::analysis::store::{AnalysisState, Store};
-use crate::bitbucket::{Bitbucket, BitbucketError, NewPr};
+use crate::bitbucket::{Bitbucket, BitbucketError, NewPr, Site};
 use crate::chat::manager::ChatError;
 use crate::chat::store::JsonMap;
 use crate::code_index::{self, CodeIndexStatus, IndexedProject};
@@ -32,7 +32,7 @@ const BITBUCKET_REQUESTS: usize = 6;
 pub struct AppState {
     pub config: Mutex<Config>,
     pub jira: tokio::sync::Mutex<Option<Arc<JiraClient>>>,
-    /// Held for a whole Jira connect (token read, check, Keychain and config
+    /// Held for a whole connect or disconnect, of Jira and of Bitbucket (token read, check, Keychain and config
     /// writes, client cache), so two connects never interleave their writes.
     pub connect: tokio::sync::Mutex<()>,
     pub watching: AtomicBool,
@@ -50,10 +50,9 @@ pub struct AppState {
     pub hidden_chats: JsonMap<()>,
     /// Board-poll Jira lookups for the analysis that failed lately.
     failed_lookups: FailedLookups,
-    /// The connection to Bitbucket, once asked for; `Some(None)`: none is set
-    /// up. `connect` is held for a change of it, so that a slow server does not
-    /// hold up those who only read it.
-    bitbucket: tokio::sync::Mutex<Option<Option<Arc<Bitbucket>>>>,
+    /// The connection to Bitbucket, once used. `connect` is held for a change
+    /// of it, so that a slow server does not hold up those who only read it.
+    bitbucket: tokio::sync::Mutex<Option<Arc<Bitbucket>>>,
 }
 
 impl AppState {
@@ -661,20 +660,43 @@ async fn jira_client(state: &AppState) -> Result<Arc<JiraClient>, CmdError> {
 
 /// The connection to Bitbucket, made on first use; `None` when none is set up.
 async fn bitbucket(state: &AppState) -> Result<Option<Arc<Bitbucket>>, CmdError> {
-    let mut guard = state.bitbucket.lock().await;
-    if let Some(known) = guard.as_ref() {
-        return Ok(known.clone());
+    connection(state, || config::get_token(config::BITBUCKET_TOKEN)).await
+}
+
+async fn connection(
+    state: &AppState,
+    saved_token: impl FnOnce() -> Option<String> + Send + 'static,
+) -> Result<Option<Arc<Bitbucket>>, CmdError> {
+    if let Some(client) = state.bitbucket.lock().await.clone() {
+        return Ok(Some(client));
     }
-    let (url, insecure) = {
+    let saved = || {
         let cfg = lock(&state.config);
         (cfg.bitbucket_url.clone(), cfg.bitbucket_insecure_tls)
     };
-    let mut client = None;
-    if !url.is_empty() {
-        let token = blocking(|| Ok(config::get_token(config::BITBUCKET_TOKEN))).await?;
-        client = token.map(|t| Arc::new(Bitbucket::new(&url, t, insecure)));
+    let (url, insecure) = saved();
+    if url.is_empty() {
+        return Ok(None);
     }
-    Ok(guard.insert(client).clone())
+    // Not under the lock: macOS may ask the user first.
+    let token = blocking(move || Ok(saved_token())).await?.ok_or_else(|| {
+        CmdError::from("The Bitbucket token could not be read from the Keychain".to_string())
+    })?;
+    let mut guard = state.bitbucket.lock().await;
+    if guard.is_none() && saved() == (url.clone(), insecure) {
+        *guard = Some(Arc::new(Bitbucket::new(&url, token, insecure)));
+    }
+    Ok(guard.clone())
+}
+
+/// What is known of Bitbucket without asking it or the Keychain.
+async fn known_site(state: &AppState) -> Option<Site> {
+    if let Some(client) = state.bitbucket.lock().await.as_ref() {
+        return Some(client.site());
+    }
+    let base = lock(&state.config).bitbucket_url.clone();
+    let prs = Vec::new();
+    (!base.is_empty()).then_some(Site { base, prs })
 }
 
 /// Saves the connection once the server took the token. Without a new token the
@@ -705,10 +727,18 @@ async fn apply_bitbucket(
     *guard = None;
     let state = st.clone();
     blocking(move || {
+        let mut cfg = lock(&state.config);
         if let Some(t) = new {
+            if !same {
+                // A failure in between must not leave the token with the
+                // address of another server.
+                *cfg = update_config(&config_path, &cfg, |c| {
+                    c.bitbucket_url = String::new();
+                    Ok(())
+                })?;
+            }
             set_token(&t)?;
         }
-        let mut cfg = lock(&state.config);
         *cfg = update_config(&config_path, &cfg, |c| {
             c.bitbucket_url = url;
             c.bitbucket_insecure_tls = insecure;
@@ -717,7 +747,7 @@ async fn apply_bitbucket(
         Ok(())
     })
     .await?;
-    *guard = Some(Some(Arc::new(client)));
+    *guard = Some(Arc::new(client));
     Ok(())
 }
 
@@ -1087,7 +1117,7 @@ pub async fn get_pulls(
     key: String,
     targets: HashMap<String, String>,
 ) -> Result<Vec<RepoPulls>, CmdError> {
-    let site = bitbucket(&state).await?.map(|b| b.site());
+    let site = known_site(&state).await;
     blocking(move || {
         let repos = task_repos(&key)?;
         Ok(pulls::read(&repos, &key, &targets, site.as_ref()))
@@ -1867,6 +1897,7 @@ mod tests {
         let saved = Arc::new(Mutex::new(None));
         let connect = async |url: &str, token: &str| {
             let (get, set) = (saved.clone(), saved.clone());
+            let (at, asked) = (path.clone(), server_url("", url).unwrap_or_default());
             apply_bitbucket(
                 &st,
                 path.clone(),
@@ -1875,6 +1906,9 @@ mod tests {
                 true,
                 move || get.lock().unwrap().clone(),
                 move |t| {
+                    // Never with the address of another server.
+                    let written = config::load_config(&at).bitbucket_url;
+                    assert!(written.is_empty() || written == asked);
                     *set.lock().unwrap() = Some(t.to_string());
                     Ok(())
                 },
@@ -1901,6 +1935,32 @@ mod tests {
         assert_eq!(e.message, "Enter a token for this server");
         assert!(other.received_requests().await.unwrap().is_empty());
         assert_eq!(config::load_config(&path).bitbucket_url, server.uri());
+        Mock::given(header("Authorization", "Bearer new"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"values": []})),
+            )
+            .mount(&other)
+            .await;
+        connect(&other.uri(), "new").await.unwrap();
+        assert_eq!(config::load_config(&path).bitbucket_url, other.uri());
+    }
+
+    #[tokio::test]
+    async fn a_token_that_cannot_be_read_is_told_and_tried_again() {
+        let st = state_with(Config {
+            bitbucket_url: "https://git.example".into(),
+            ..base_cfg()
+        });
+        assert!(connection(&st, || None).await.is_err());
+        // The tab goes on without pull requests.
+        assert_eq!(known_site(&st).await.unwrap().base, "https://git.example");
+        assert!(
+            connection(&st, || Some("t".into()))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(connection(&st, || panic!("known")).await.unwrap().is_some());
     }
 
     #[tokio::test]

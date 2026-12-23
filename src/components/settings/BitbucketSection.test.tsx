@@ -7,10 +7,12 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Settings } from "../../bindings/Settings";
+import { forgetKept } from "../../useKept";
 
 const api = vi.hoisted(() => ({
   connectBitbucket: vi.fn(),
   disconnectBitbucket: vi.fn(),
+  getSettings: vi.fn(),
 }));
 vi.mock("../../api", () => api);
 
@@ -32,12 +34,20 @@ const type = (label: string, value: string) =>
 const button = (name: string) =>
   screen.getByRole<HTMLButtonElement>("button", { name });
 
+const stored = (url = "") =>
+  api.getSettings.mockResolvedValue({
+    bitbucket_url: url,
+    bitbucket_insecure_tls: false,
+  });
+
 beforeEach(() => {
   api.connectBitbucket.mockResolvedValue(undefined);
   api.disconnectBitbucket.mockResolvedValue(undefined);
+  stored();
 });
 afterEach(() => {
   cleanup();
+  forgetKept();
   vi.resetAllMocks();
 });
 
@@ -48,6 +58,7 @@ it("saves only on Connect and forgets the typed token", async () => {
   expect(button("Connect").disabled).toBe(true);
   type("Bitbucket token", " secret ");
   expect(api.connectBitbucket).not.toHaveBeenCalled();
+  stored("https://git.example");
   fireEvent.click(button("Connect"));
   await waitFor(() =>
     expect(onChanged).toHaveBeenCalledWith({
@@ -72,7 +83,29 @@ it("tells why the server was not connected", async () => {
   show("https://git.example");
   fireEvent.click(button("Connect"));
   expect(await screen.findByText("No way")).toBeTruthy();
-  expect(onChanged).not.toHaveBeenCalled();
+  expect(screen.getByDisplayValue("https://git.example")).toBeTruthy();
+});
+
+it("shows how a check ended after the settings were closed", async () => {
+  let end = () => {};
+  api.connectBitbucket.mockReturnValue(
+    new Promise<void>((resolve) => {
+      end = resolve;
+    }),
+  );
+  const { unmount } = show("https://git.example");
+  fireEvent.click(button("Connect"));
+  unmount();
+  show();
+  expect(screen.getByText("Checking…")).toBeTruthy();
+  stored("https://git.example");
+  end();
+  await waitFor(() =>
+    expect(onChanged).toHaveBeenCalledWith({
+      bitbucket_url: "https://git.example",
+      bitbucket_insecure_tls: false,
+    }),
+  );
 });
 
 it("wants a new token for another address", () => {

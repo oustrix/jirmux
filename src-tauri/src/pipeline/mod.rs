@@ -4,6 +4,8 @@
 pub mod agents;
 pub mod commands;
 pub mod engine;
+#[cfg(test)]
+mod live;
 pub mod places;
 pub mod prompts;
 pub mod result;

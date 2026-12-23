@@ -304,7 +304,7 @@ fn repo_root(st: &AppState) -> Option<PathBuf> {
 }
 
 /// What the tab shows; a ready pipeline counts as looked at from here on.
-fn look(
+pub(super) fn look(
     st: &AppState,
     agents: &AgentStore,
     scheme: &Path,
@@ -464,23 +464,29 @@ fn skills_for(agent: &Agent) -> Vec<Skill> {
 
 // ---- the app as the worker sees it ----
 
-struct AppWorld {
-    app: AppHandle,
-    state: Arc<AppState>,
-    chats: Arc<Manager>,
+pub(super) struct AppWorld {
+    /// None in the live test.
+    pub app: Option<AppHandle>,
+    pub state: Arc<AppState>,
+    pub chats: Arc<Manager>,
+    pub agents: AgentStore,
+    /// The file of the scheme.
+    pub scheme: PathBuf,
 }
 
 /// Loads the pipelines and sets them to work.
 pub fn startup(app: &AppHandle, state: &Arc<AppState>, chats: &Chats) {
     let world = Arc::new(AppWorld {
-        app: app.clone(),
+        app: Some(app.clone()),
         state: state.clone(),
         chats: chats.manager.clone(),
+        agents: agent_store(),
+        scheme: scheme_path(),
     });
     load(&state.pipelines, world);
 }
 
-fn load(pipelines: &Arc<Pipelines>, world: Arc<dyn World>) {
+pub(super) fn load(pipelines: &Arc<Pipelines>, world: Arc<dyn World>) {
     pipelines.startup(world.clone());
     for run in pipelines.all() {
         // One that ended while jirmux quit was told to nobody.
@@ -501,7 +507,7 @@ impl World for AppWorld {
     }
 
     fn plan(&self) -> Result<(Scheme, Vec<Agent>), String> {
-        plan(&agent_store(), &scheme_path())
+        plan(&self.agents, &self.scheme)
     }
 
     fn analysis(&self, key: &str) -> Option<(i64, PathBuf)> {
@@ -534,7 +540,9 @@ impl World for AppWorld {
     }
 
     fn changed(&self, key: &str) {
-        let _ = self.app.emit("pipeline-changed", key);
+        if let Some(app) = &self.app {
+            let _ = app.emit("pipeline-changed", key);
+        }
     }
 
     fn notify(&self, issue: &Issue, news: News, step: &str) {

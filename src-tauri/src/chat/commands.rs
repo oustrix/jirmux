@@ -59,7 +59,7 @@ struct AppHost {
 }
 
 /// Where Claude Code keeps the transcript of a chat run in `cwd`.
-fn transcript_path(projects: &Path, cwd: &Path, id: &str) -> PathBuf {
+pub(crate) fn transcript_path(projects: &Path, cwd: &Path, id: &str) -> PathBuf {
     let cwd = crate::worktree::canon(cwd);
     projects
         .join(sessions::encode_project_name(&cwd))
@@ -69,7 +69,7 @@ fn transcript_path(projects: &Path, cwd: &Path, id: &str) -> PathBuf {
 /// What a chat is started with.
 fn context_of(st: &AppState, issue: &Issue, cwd: &Path) -> ChatContext {
     let repo_root = lock(&st.config).repo_root.clone();
-    let task_dir = config::worktrees_root().join(&issue.key);
+    let task_dir = st.worktrees.path.join(&issue.key);
     let projects = sessions::projects_dir();
     let store = st.analysis.store();
     let suggested = store.load(&issue.key).map(|s| s.repos).unwrap_or_default();
@@ -612,7 +612,7 @@ pub fn quit(app: AppHandle, chats: SharedChats<'_>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::analysis::store::AnalysisState;
     use crate::chat::store::JsonMap;
@@ -653,9 +653,18 @@ mod tests {
         assert!(p.to_string_lossy().ends_with("-real-dir/id.jsonl"), "{p:?}");
     }
 
+    /// The chats of the app over `state`; what they keep is in `dir`.
+    pub(crate) fn manager(state: Arc<AppState>, dir: &Path) -> Arc<Manager> {
+        Arc::new(Manager::new(Arc::new(host_of(state, dir))))
+    }
+
     fn host(dir: &Path) -> AppHost {
+        host_of(Arc::new(AppState::for_tests(dir.join("wt"))), dir)
+    }
+
+    fn host_of(state: Arc<AppState>, dir: &Path) -> AppHost {
         AppHost {
-            state: Arc::new(AppState::for_tests(dir.join("wt"))),
+            state,
             modes: ModeStore::new(dir.join("modes.json")),
             models: ModelStore::new(dir.join("models.json")),
             agents: AgentChats::new(dir.join("agent-chats.json")),
@@ -733,6 +742,8 @@ mod tests {
             .unwrap();
         assert!(l.context.note.starts_with("You are working on"));
         assert!(l.context.note.ends_with("\nPropose one solution."));
+        let folder = format!("The task's folder is {}.", cwd.display());
+        assert!(l.context.note.contains(&folder), "{}", l.context.note);
         let agent = l.agent.unwrap();
         assert!(agent.fixed_mode);
         let args = agent.args.join(" ");

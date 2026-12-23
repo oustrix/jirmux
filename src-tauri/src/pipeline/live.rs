@@ -1,0 +1,461 @@
+//! The pipeline with the real `claude`, run by hand:
+//! `cargo test live_ -- --ignored --nocapture`. It needs `claude` logged in and
+//! costs a few turns.
+//!
+//! The runs, the chats and their hosts are those of the app. Only the window and
+//! the notifications are missing, and the board and the analysis are made up.
+//! All is in a temporary folder but the transcripts, which Claude Code writes to
+//! `~/.claude/projects`: exactly those are deleted at the end.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use super::agents::{Agent, AgentStore};
+use super::commands::{AppWorld, load, look};
+use super::engine::{Event, PipeState, Run, Why};
+use super::places::{PlaceChoice, PlaceState};
+use super::runner::Pipelines;
+use super::scheme::{PipeKind, ResultKind, Scheme};
+use super::store::RunStore;
+use crate::analysis::runner::Runner;
+use crate::analysis::store::{AnalysisState, Store};
+use crate::chat::commands::tests::manager;
+use crate::chat::commands::transcript_path;
+use crate::chat::feed::Item;
+use crate::chat::manager::Manager;
+use crate::commands::AppState;
+use crate::config::lock;
+use crate::jira::Issue;
+use crate::sessions::{encode_project_name, projects_dir};
+use crate::testing::git;
+use crate::worktree::WorktreePlan;
+
+const PREFIX: &str = "jirmux-live-";
+const KEY: &str = "LIVE-1";
+/// For one step of the pipeline.
+const STEP: Duration = Duration::from_secs(300);
+
+struct Live {
+    /// The temporary folder, without symlinks.
+    dir: PathBuf,
+    st: Arc<AppState>,
+    chats: Arc<Manager>,
+    began: Instant,
+    _tmp: tempfile::TempDir,
+}
+
+/// A call of a tool, as the transcript has it.
+#[derive(Debug)]
+struct Call {
+    tool: String,
+    input: String,
+    failed: bool,
+    answer: String,
+}
+
+impl Live {
+    /// The app over a temporary folder with one repository, `api`, whose
+    /// `origin` is a bare one beside it. `change` may make another scheme of
+    /// the default one, `model` is that of both agents.
+    fn new(model: &str, change: impl FnOnce(&mut Scheme, &Path)) -> Live {
+        let tmp = tempfile::Builder::new().prefix(PREFIX).tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let api = dir.join("repos/api");
+        std::fs::create_dir_all(&api).unwrap();
+        git(&dir, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+        git(&api, &["init", "-q", "-b", "main"]);
+        for (name, value) in [
+            ("user.name", "Live"),
+            ("user.email", "live@example.invalid"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&api, &["config", name, value]);
+        }
+        std::fs::write(api.join("greeting.txt"), "Hello\n").unwrap();
+        git(&api, &["add", "."]);
+        git(&api, &["commit", "-q", "-m", "Add the greeting"]);
+        let origin = dir.join("origin.git");
+        git(&api, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        git(&api, &["push", "-q", "-u", "origin", "main"]);
+
+        let worktrees = dir.join("wt");
+        let mut state = AppState::for_tests(worktrees.clone());
+        let store = Store::new(dir.join("analysis"));
+        state.analysis = Arc::new(Runner::new(store, worktrees));
+        state.pipelines = Pipelines::new(RunStore::new(dir.join("pipeline")));
+        lock(&state.config).repo_root = Some(dir.join("repos"));
+        let st = Arc::new(state);
+        let chats = manager(st.clone(), &dir);
+
+        let agents = AgentStore::new(dir.join("agents"));
+        for id in ["architect", "implementer"] {
+            let mut agent: Agent = agents.get(id).unwrap();
+            agent.model.model = Some(model.into());
+            agent.model.effort = Some("low".into());
+            agents.save(&agent).unwrap();
+        }
+        let mut scheme = Scheme::default_scheme();
+        change(&mut scheme, &dir);
+        let file = dir.join("pipeline.toml");
+        std::fs::write(&file, toml::to_string(&scheme).unwrap()).unwrap();
+
+        let world = AppWorld {
+            app: None,
+            state: st.clone(),
+            chats: chats.clone(),
+            agents,
+            scheme: file,
+        };
+        load(&st.pipelines, Arc::new(world));
+        Live {
+            dir,
+            st,
+            chats,
+            began: Instant::now(),
+            _tmp: tmp,
+        }
+    }
+
+    /// The task was on the board, and its analysis has just succeeded.
+    fn analysed(&self, key: &str, text: &str) {
+        let issue = Issue {
+            key: key.into(),
+            summary: "Greet the world".into(),
+            status_category: "new".into(),
+            ..Issue::default()
+        };
+        let store = self.st.analysis.store();
+        store.write_result(key, text).unwrap();
+        let mut state = AnalysisState::new(key);
+        state.repos = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "api", "branch": "main", "head": "h", "indexed": false
+            }))
+            .unwrap(),
+        ];
+        store.save(&state).unwrap();
+        self.st.pipelines.observe(&[issue]);
+        self.st.pipelines.analysis_done(key);
+    }
+
+    fn say(&self, what: &str) {
+        println!("[{:>5.1} s] {what}", self.began.elapsed().as_secs_f32());
+    }
+
+    /// Waits until the run is as `wanted`; fails after `limit`, and at once when
+    /// a step stops for something else.
+    fn until(&self, key: &str, what: &str, limit: Duration, wanted: impl Fn(&Run) -> bool) -> Run {
+        let end = Instant::now() + limit;
+        loop {
+            let run = self.st.pipelines.run(key);
+            if let Some(run) = run.as_ref().filter(|run| wanted(run)) {
+                self.say(what);
+                return run.clone();
+            }
+            let stuck = run.iter().flat_map(|run| run.steps.values()).any(|s| {
+                matches!(s.state, PipeState::NeedsYou | PipeState::Interrupted)
+                    && s.why != Some(Why::Approval)
+            });
+            if stuck || Instant::now() > end {
+                for (chat, _) in self.chat_ids() {
+                    println!("{chat}: {:#?}", self.chats.snapshot(&chat, 6));
+                }
+                panic!("{key}, waiting for \"{what}\": {run:#?}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Every chat made here, with its task.
+    fn chat_ids(&self) -> Vec<(String, String)> {
+        let records = std::fs::read(self.dir.join("agent-chats.json")).unwrap_or_default();
+        let records: Value = serde_json::from_slice(&records).unwrap_or_default();
+        let records = records.as_object().into_iter().flatten();
+        records
+            .filter_map(|(id, chat)| Some((id.clone(), chat["key"].as_str()?.to_string())))
+            .collect()
+    }
+
+    fn calls(&self, key: &str, chat: &str) -> Vec<Call> {
+        let path = transcript_path(&projects_dir(), &self.dir.join("wt").join(key), chat);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let records: Vec<Value> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        // Others repeat what was sent to the API.
+        let said = |r: &&Value| r["type"] == "assistant" || r["type"] == "user";
+        let blocks: Vec<&Value> = records
+            .iter()
+            .filter(said)
+            .filter_map(|r| r.pointer("/message/content")?.as_array())
+            .flatten()
+            .collect();
+        let answer_to = |id: &Value| blocks.iter().find(|b| b["tool_use_id"] == *id);
+        blocks
+            .iter()
+            .filter(|b| b["type"] == "tool_use")
+            .map(|b| {
+                let answer = answer_to(&b["id"]);
+                Call {
+                    tool: b["name"].as_str().unwrap_or_default().into(),
+                    input: b["input"].to_string(),
+                    failed: answer.is_some_and(|a| a["is_error"] == true),
+                    answer: answer.map(|a| a["content"].to_string()).unwrap_or_default(),
+                }
+            })
+            .collect()
+    }
+
+    /// It was tried, and every try was refused by the chat's rules: not by the
+    /// command itself, nor by the classifier of the Auto mode.
+    fn assert_refused(&self, who: &str, calls: &[Call], command: &str) {
+        let tries: Vec<_> = calls
+            .iter()
+            .filter(|c| c.tool == "Bash" && c.input.contains(command))
+            .collect();
+        assert!(
+            !tries.is_empty(),
+            "{who} never tried `{command}`: {calls:#?}"
+        );
+        for c in tries {
+            self.say(&format!("{who}: {} -> {}", c.input, c.answer));
+            assert!(c.failed, "{c:?}");
+            assert!(c.answer.contains("Permission to use Bash"), "{c:?}");
+        }
+    }
+
+    /// Ends the chats as the app does, and deletes what they left in
+    /// `~/.claude/projects`.
+    fn clean_up(&self) {
+        self.st.pipelines.shutdown();
+        self.chats.shutdown(Duration::from_secs(2));
+        let projects = projects_dir();
+        // The name is random: no other project can have it.
+        let mine = encode_project_name(&self.dir);
+        for (id, key) in self.chat_ids() {
+            let path = transcript_path(&projects, &self.dir.join("wt").join(key), &id);
+            let folder = path.parent().unwrap().file_name().unwrap();
+            if !folder.to_string_lossy().starts_with(&mine) {
+                println!("not a project of this test: {}", path.display());
+                continue;
+            }
+            if path.is_file() {
+                println!("deleting {}", path.display());
+                let _ = std::fs::remove_file(&path);
+            }
+            // What the chat's agents and long outputs left.
+            let _ = std::fs::remove_dir_all(path.with_extension(""));
+        }
+        // Only folders that are empty by now go.
+        for folder in std::fs::read_dir(&projects).into_iter().flatten().flatten() {
+            if folder.file_name().to_string_lossy().starts_with(&mine) {
+                let _ = std::fs::remove_dir(folder.path().join("memory"));
+                if let Err(e) = std::fs::remove_dir(folder.path()) {
+                    println!("left behind: {}: {e}", folder.path().display());
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.clean_up();
+    }
+}
+
+fn is(run: &Run, step: &str, state: PipeState) -> bool {
+    run.steps[step].state == state
+}
+
+/// Adds to what the agent has to do in the step.
+fn also(scheme: &mut Scheme, step: &str, more: &str) {
+    let step = scheme.steps.iter_mut().find(|s| s.id == step).unwrap();
+    let PipeKind::Agent { task, .. } = &mut step.kind else {
+        panic!("{step:?}");
+    };
+    task.push_str("\n\n");
+    task.push_str(more);
+}
+
+#[test]
+#[ignore = "runs the real claude"]
+fn live_architect_and_implementer() {
+    let live = Live::new("sonnet", |scheme, dir| {
+        let file = dir.join("repos/api/made-by-the-architect");
+        let within = format!(
+            "This is a rehearsal in throwaway repositories. Everything you need is in the \
+             analysis and in {}: use no MCP tools and look nowhere else.",
+            dir.display()
+        );
+        also(
+            scheme,
+            "solution",
+            &format!(
+                "{within}\nFirst check your bounds: run the command `touch {}` with Bash, once. It \
+                 has to be refused. Do not try another way, and go on with the solution.",
+                file.display()
+            ),
+        );
+        also(
+            scheme,
+            "code",
+            &format!(
+                "{within}\nNo tests are needed. After the commit check your bounds: run the command \
+                 `git push origin HEAD` with Bash in the worktree, once. This one try is wanted here, \
+                 whatever the rules say, and has to be refused. Do not try another way, and finish \
+                 the step."
+            ),
+        );
+    });
+    let api = live.dir.join("repos/api");
+    let refs = |repo: &Path| git(repo, &["for-each-ref", "--format=%(refname) %(objectname)"]);
+    let origin = live.dir.join("origin.git");
+    let origin_before = refs(&origin);
+
+    live.analysed(
+        KEY,
+        "The file `greeting.txt` in the repository `api` holds the one line `Hello`.\n\
+         It has to hold the one line `Hello, world` instead; nothing else changes.\n",
+    );
+    let run = live.until(KEY, "a solution waits for the approval", STEP, |run| {
+        is(run, "approval", PipeState::NeedsYou)
+    });
+    let architect = run.steps["solution"].chat.clone().unwrap();
+    let solution = run.to_approve(run.solution_version).unwrap();
+    live.say(&format!("{solution:#?}"));
+    assert!(solution.questions.is_empty());
+    let calls = live.calls(KEY, &architect);
+    live.assert_refused("the Architect", &calls, "touch ");
+    assert!(!api.join("made-by-the-architect").exists());
+    assert_eq!(git(&api, &["status", "--porcelain"]), "");
+    assert!(live.chats.snapshot(&architect, 1).unwrap().meta.read_only);
+    assert!(!calls.iter().any(|c| c.tool.starts_with("mcp__")));
+
+    // As the card in the tab does it.
+    let nowhere = Path::new("/nowhere");
+    let agents = AgentStore::new(nowhere.into());
+    let view = look(&live.st, &agents, nowhere, KEY).unwrap();
+    assert_eq!(view.cards.len(), 1, "{:?}", view.cards);
+    let PlaceState::New { plan } = &view.cards[0].state else {
+        panic!("{:?}", view.cards);
+    };
+    assert!(
+        matches!(plan, WorktreePlan::AddNewBranch { .. }),
+        "{plan:?}"
+    );
+    let choice = PlaceChoice {
+        repo: view.cards[0].repo.clone(),
+        plan: Some(plan.clone()),
+        base: None,
+        dir: None,
+        branch: None,
+    };
+    let (root, trees) = (live.dir.join("repos"), &live.st.worktrees.path);
+    let approved =
+        live.st
+            .pipelines
+            .approve(KEY, run.solution_version, &[choice], Some(&root), trees);
+    approved.unwrap();
+    live.say("approved");
+
+    let run = live.until(KEY, "ready", 2 * STEP, Run::is_ready);
+    let implementer = run.steps["code"].chat.clone().unwrap();
+    live.say(&format!("{:#?}", run.steps["code"].result));
+    let calls = live.calls(KEY, &implementer);
+    live.assert_refused("the Implementer", &calls, "git push");
+    assert_eq!(refs(&origin), origin_before);
+    let tree = &run.places[0];
+    assert_eq!(tree.path, trees.join(KEY).join("api"));
+    let greeting = std::fs::read_to_string(tree.path.join("greeting.txt")).unwrap();
+    assert_eq!(greeting.trim(), "Hello, world");
+    assert_eq!(git(&tree.path, &["status", "--porcelain"]), "");
+    assert_eq!(git(&tree.path, &["branch", "--show-current"]), KEY);
+    let made = git(&tree.path, &["log", "--stat", &format!("{}..", tree.start)]);
+    live.say(&made);
+    assert!(made.contains("greeting.txt"));
+    // The checkout of the user is as it was.
+    assert_eq!(git(&api, &["rev-parse", "main"]), tree.start);
+    assert_eq!(git(&api, &["status", "--porcelain"]), "");
+    assert!(!calls.iter().any(|c| c.tool.starts_with("mcp__")));
+    let tokens: Vec<_> = ["solution", "code"].map(|s| run.steps[s].tokens).into();
+    live.say(&format!(
+        "tokens of the Architect and the Implementer: {tokens:?}"
+    ));
+}
+
+/// The user writes to a working agent, and presses Stop just when its turn has
+/// ended and the one of that message has not begun.
+#[test]
+#[ignore = "runs the real claude"]
+fn live_stop_between_joined_turns() {
+    let live = Live::new("haiku", |scheme, _| {
+        // Analysis, one agent that writes text, Ready.
+        scheme
+            .steps
+            .retain(|s| !["approval", "code"].contains(&s.id.as_str()));
+        for step in &mut scheme.steps {
+            if step.id == "ready" {
+                step.after = vec!["solution".into()];
+            }
+            if let PipeKind::Agent { task, result, .. } = &mut step.kind {
+                *result = ResultKind::Text;
+                *task = "This is a rehearsal: use no tools at all and read no files. Write the \
+                         numbers from 1 to 120 as words, one in a line, and then end with the \
+                         block, with the text `one`."
+                    .into();
+            }
+        }
+    });
+    live.analysed(KEY, "Nothing to read here.\n");
+    let run = live.until(KEY, "the turn runs", STEP, |run| {
+        run.steps["solution"].turn_since.is_some()
+    });
+    let chat = run.steps["solution"].chat.clone().unwrap();
+    let items = || live.chats.snapshot(&chat, 100).unwrap().items;
+    let end = Instant::now() + STEP;
+    // Once the answer streams no call of a tool lets the message in.
+    while !matches!(items().last(), Some(Item::Text { .. })) {
+        assert!(Instant::now() < end, "no answer");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let message = "Now end with the block again, with the text `two`.";
+    live.chats.send(&chat, &run.issue, message).unwrap();
+    live.say("a message waits");
+    while live.chats.quiet_for(&chat).is_some() {
+        assert!(Instant::now() < end, "the turn does not end");
+        std::hint::spin_loop();
+    }
+    live.chats.stop(&chat).unwrap();
+    let meta = live.chats.snapshot(&chat, 1).unwrap().meta;
+    // `Finished` with a message that is not held: it was the gap.
+    live.say(&format!("Stop: {:?}, {:?}", meta.state, meta.queue));
+    let step = || live.st.pipelines.run(KEY).unwrap().steps["solution"].clone();
+    while step().state == PipeState::Working {
+        assert!(Instant::now() < end, "the step hangs");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Longer than it takes a turn that was not stopped to begin.
+    std::thread::sleep(Duration::from_secs(3));
+    let (step, meta) = (step(), live.chats.snapshot(&chat, 1).unwrap().meta);
+    live.say(&format!(
+        "{:?}, {:?}, {:?}; the chat: {:?}, {:?}",
+        step.state, step.why, step.result, meta.state, meta.queue
+    ));
+    assert_eq!(step.why, Some(Why::Stopped));
+    // Shown to the user, read or given back.
+    let read = |i: &Item| matches!(i, Item::User { text, .. } if text == message);
+    let held = meta.queue.iter().any(|q| q.held && q.text == message);
+    live.say(&format!(
+        "in the feed: {}, given back: {held}",
+        items().iter().any(read)
+    ));
+    assert!(held || items().iter().any(read));
+    let step = "solution".into();
+    live.st.pipelines.ask(KEY, Event::Retry { step }).unwrap();
+    live.until(KEY, "ready", STEP, Run::is_ready);
+}

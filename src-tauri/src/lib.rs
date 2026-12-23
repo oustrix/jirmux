@@ -10,6 +10,7 @@ pub mod http;
 pub mod jira;
 pub mod launch;
 mod menu;
+pub mod pipeline;
 pub mod proc;
 pub mod pulls;
 pub mod review;

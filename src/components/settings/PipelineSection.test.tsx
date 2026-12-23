@@ -170,3 +170,29 @@ it("reads the scheme anew when it is shown again", async () => {
   view.rerender(<Screen />);
   expect(await screen.findByText("broken")).toBeTruthy();
 });
+
+it("a change of an agent without an answer does not stop the reading", async () => {
+  vi.useFakeTimers();
+  try {
+    const { agentWrite } = await import("./agentWrites");
+    const write = agentWrite(new Promise<void>(() => {}));
+    const failed = expect(write).rejects.toMatchObject({
+      message: expect.stringMatching(/^No answer/),
+    });
+    render(<Screen />);
+    await act(() => vi.advanceTimersByTimeAsync(9_000));
+    expect(api.pipelineScheme).not.toHaveBeenCalled();
+    await act(() => vi.advanceTimersByTimeAsync(1_500));
+    expect(screen.getByText("Solution")).toBeTruthy();
+    await failed;
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("reads the scheme again when the window gets the focus", async () => {
+  await open();
+  const read = api.pipelineScheme.mock.calls.length;
+  await act(async () => void fireEvent.focus(window));
+  expect(api.pipelineScheme.mock.calls.length).toBe(read + 1);
+});

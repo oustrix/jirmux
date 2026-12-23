@@ -29,6 +29,7 @@ const dialog = vi.hoisted(() => ({
 }));
 vi.mock("../../dialog", () => dialog);
 
+import { forgetKept } from "../../useKept";
 import AgentsSection from "./AgentsSection";
 
 const agent = (id: string, over: Partial<Agent> = {}): Agent => ({
@@ -64,6 +65,17 @@ const put = (a: Agent) => {
   );
 };
 
+/** As the backend: only over what the file holds. */
+const save = async (a: Agent, was: Agent) => {
+  const now = files.find((e) => e.agent.id === a.id);
+  if (!now || now.error || JSON.stringify(now.agent) !== JSON.stringify(was))
+    throw { code: "agent_changed", message: "changed meanwhile" };
+  put(a);
+};
+/** The user edits the file of the first agent. */
+const byHand = (over: Partial<Agent>) => put({ ...files[0].agent, ...over });
+const sent = () => api.saveAgent.mock.calls.map(([a]) => a);
+
 /** An answer that comes when told. */
 function later<T>() {
   let resolve!: (v: T) => void;
@@ -91,7 +103,7 @@ beforeEach(() => {
     entry(agent("tester", { skills: ["go-tests", "lost"] })),
   ];
   api.listAgents.mockImplementation(async () => files);
-  api.saveAgent.mockImplementation(async (a: Agent) => put(a));
+  api.saveAgent.mockImplementation(save);
   api.createAgent.mockImplementation(async (name: string) => {
     const made = agent(name.toLowerCase().replaceAll(" ", "-"), { name });
     files = [...files, entry(made)];
@@ -117,9 +129,12 @@ beforeEach(() => {
   dialog.confirmResetAgent.mockResolvedValue(true);
   dialog.confirmDeleteAgent.mockResolvedValue(true);
 });
-afterEach(() => {
+afterEach(async () => {
   cleanup();
   vi.useRealTimers();
+  // The last saves of the closed form answer.
+  await settle();
+  forgetKept();
   vi.clearAllMocks();
 });
 
@@ -165,7 +180,7 @@ describe("saving", () => {
     expect(await screen.findByText("Saved")).toBeTruthy();
     fireEvent.blur(field("Prompt"));
     expect(api.saveAgent.mock.calls).toEqual([
-      [{ ...ARCHITECT, prompt: "Think." }],
+      [{ ...ARCHITECT, prompt: "Think." }, ARCHITECT],
     ]);
     // It differs from the built-in one now.
     expect(await screen.findByRole("button", { name: /^Reset/ })).toBeTruthy();
@@ -184,16 +199,14 @@ describe("saving", () => {
     expect(api.saveAgent).not.toHaveBeenCalled();
     type("Name", "Ann");
     fireEvent.blur(field("Name"));
-    expect(api.saveAgent.mock.calls).toEqual([
-      [{ ...ARCHITECT, name: "Ann", prompt: "Think." }],
-    ]);
+    expect(sent()).toEqual([{ ...ARCHITECT, name: "Ann", prompt: "Think." }]);
     await settle();
   });
 
   it("an answer keeps what is typed meanwhile", async () => {
     const answer = later<void>();
-    api.saveAgent.mockImplementationOnce((a: Agent) =>
-      answer.promise.then(() => put(a)),
+    api.saveAgent.mockImplementationOnce((a: Agent, was: Agent) =>
+      answer.promise.then(() => save(a, was)),
     );
     await open();
     type("Prompt", "One.");
@@ -212,8 +225,8 @@ describe("saving", () => {
 
   it("switching agents in the middle of a save does not mix them", async () => {
     const answer = later<void>();
-    api.saveAgent.mockImplementationOnce((a: Agent) =>
-      answer.promise.then(() => put(a)),
+    api.saveAgent.mockImplementationOnce((a: Agent, was: Agent) =>
+      answer.promise.then(() => save(a, was)),
     );
     await open();
     type("Prompt", "Think.");
@@ -281,27 +294,10 @@ describe("saving", () => {
     expect(api.saveAgent).not.toHaveBeenCalled();
   });
 
-  it("a file changed by hand shows, except where something is typed", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    await open();
-    type("Prompt", "Mine");
-    put({ ...ARCHITECT, name: "Bob", prompt: "Theirs" });
-    await act(() => vi.advanceTimersByTimeAsync(5_000));
-    expect(value("Name")).toBe("Bob");
-    expect(value("Prompt")).toBe("Mine");
-    fireEvent.blur(field("Prompt"));
-    await settle();
-    expect(files[0].agent).toEqual({
-      ...ARCHITECT,
-      name: "Bob",
-      prompt: "Mine",
-    });
-  });
-
   it("reopened at once, it reads the files after the last save", async () => {
     const answer = later<void>();
-    api.saveAgent.mockImplementationOnce((a: Agent) =>
-      answer.promise.then(() => put(a)),
+    api.saveAgent.mockImplementationOnce((a: Agent, was: Agent) =>
+      answer.promise.then(() => save(a, was)),
     );
     const view = await open();
     type("Prompt", "Last words.");
@@ -312,6 +308,256 @@ describe("saving", () => {
     await act(async () => answer.resolve());
     await screen.findByRole("button", { name: /^Architect/ });
     expect(value("Prompt")).toBe("Last words.");
+  });
+});
+
+describe("a file changed by hand", () => {
+  const CLASH = /^The file was changed too/;
+
+  it("shows, and what is typed elsewhere in the agent stays", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    await open();
+    type("Prompt", "Mine");
+    byHand({ name: "Bob" });
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    expect(value("Name")).toBe("Bob");
+    expect(value("Prompt")).toBe("Mine");
+    expect(screen.queryByText(CLASH)).toBeNull();
+    fireEvent.blur(field("Prompt"));
+    await settle();
+    expect(files[0].agent).toEqual({
+      ...ARCHITECT,
+      name: "Bob",
+      prompt: "Mine",
+    });
+  });
+
+  it("is read again when the window gets the focus", async () => {
+    await open();
+    byHand({ name: "Bob" });
+    fireEvent.focus(window);
+    await waitFor(() => expect(value("Name")).toBe("Bob"));
+  });
+
+  it("is not written over by an agent read before", async () => {
+    files[0] = entry({ ...ARCHITECT, access: "edit" }, { builtin: true });
+    await open();
+    byHand({ access: "read", prompt: "Theirs" });
+    type("Name", "Ann");
+    fireEvent.blur(field("Name"));
+    await settle();
+    // Merged, and saved again by itself.
+    expect(sent()).toHaveLength(2);
+    expect(files[0].agent).toEqual({
+      ...ARCHITECT,
+      name: "Ann",
+      access: "read",
+      prompt: "Theirs",
+    });
+    expect(value("Prompt")).toBe("Theirs");
+    expect(button("Read").getAttribute("aria-pressed")).toBe("true");
+    expect(screen.queryByText("changed meanwhile")).toBeNull();
+  });
+
+  it("is not written over when it is broken", async () => {
+    await open();
+    files[0] = { ...files[0], error: "architect.md: half a" };
+    type("Name", "Ann");
+    fireEvent.blur(field("Name"));
+    expect(await screen.findByText("architect.md: half a")).toBeTruthy();
+    expect(sent()).toHaveLength(1);
+    // Mended: what was typed is still there, and saved.
+    files[0] = entry({ ...ARCHITECT, prompt: "Theirs" }, { builtin: true });
+    fireEvent.focus(window);
+    await waitFor(() => expect(files[0].agent.name).toBe("Ann"));
+    expect(files[0].agent.prompt).toBe("Theirs");
+  });
+
+  it("is not written over while the list cannot be read", async () => {
+    await open();
+    api.listAgents.mockRejectedValue({ code: "error", message: "no list" });
+    byHand({ access: "edit" });
+    type("Name", "Ann");
+    for (let i = 0; i < 3; i++) {
+      fireEvent.blur(field("Name"));
+      await settle();
+    }
+    expect(files[0].agent.name).toBe("Architect");
+    expect(value("Name")).toBe("Ann");
+    expect(screen.getByText("changed meanwhile")).toBeTruthy();
+    expect(screen.getByText("no list")).toBeTruthy();
+  });
+
+  /** The prompt changed on both sides, the name only here. */
+  const clash = async () => {
+    const view = await open();
+    byHand({ prompt: "Theirs" });
+    type("Name", "Ann");
+    type("Prompt", "Mine");
+    fireEvent.blur(field("Prompt"));
+    await screen.findByText(CLASH);
+    return view;
+  };
+
+  it("in the same field: asks, and saves nothing meanwhile", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    await clash();
+    expect(value("Prompt")).toBe("Mine");
+    expect(screen.getByText("Theirs")).toBeTruthy();
+    fireEvent.blur(field("Prompt"));
+    choose(/^Implementer/);
+    choose(/^Architect/);
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(screen.getByText(CLASH)).toBeTruthy();
+    expect(sent()).toHaveLength(1);
+    expect(files[0].agent).toEqual({ ...ARCHITECT, prompt: "Theirs" });
+    fireEvent.click(button("Keep mine"));
+    await settle();
+    expect(files[0].agent).toEqual({
+      ...ARCHITECT,
+      name: "Ann",
+      prompt: "Mine",
+    });
+    expect(screen.queryByText(CLASH)).toBeNull();
+  });
+
+  it("in the same field: the file's can be taken", async () => {
+    await clash();
+    fireEvent.click(button("Take the file's"));
+    await settle();
+    expect(value("Prompt")).toBe("Theirs");
+    // The rest of what was typed is saved.
+    expect(files[0].agent).toEqual({
+      ...ARCHITECT,
+      name: "Ann",
+      prompt: "Theirs",
+    });
+    expect(screen.queryByText(CLASH)).toBeNull();
+  });
+
+  it("a clash is still asked about after the settings were closed", async () => {
+    const view = await clash();
+    view.unmount();
+    render(section());
+    expect(await screen.findByText(CLASH)).toBeTruthy();
+    expect(value("Prompt")).toBe("Mine");
+    expect(files[0].agent.prompt).toBe("Theirs");
+  });
+
+  it("access chosen here just now is asked about, not lowered unseen", async () => {
+    files[0] = entry({ ...ARCHITECT, access: "edit" });
+    await open();
+    byHand({ access: "read" });
+    // Back to what the file had: it differs from the file all the same.
+    fireEvent.click(button("Read"));
+    fireEvent.click(button("Edit code"));
+    await screen.findByText(CLASH);
+    expect(button("Edit code").getAttribute("aria-pressed")).toBe("true");
+    expect(files[0].agent.access).toBe("read");
+    fireEvent.click(button("Keep mine"));
+    await settle();
+    expect(files[0].agent.access).toBe("edit");
+  });
+
+  it("a refused save of closed settings is merged when they open", async () => {
+    const view = await open();
+    byHand({ access: "edit" });
+    type("Name", "Ann");
+    view.unmount();
+    await settle();
+    expect(files[0].agent.name).toBe("Architect");
+    render(section());
+    await waitFor(() => expect(files[0].agent.name).toBe("Ann"));
+    expect(files[0].agent.access).toBe("edit");
+  });
+
+  it("a clash holds back an access chosen here until it is answered", async () => {
+    files[0] = entry({ ...ARCHITECT, model: { model: null, effort: null } });
+    await open();
+    byHand({ model: { model: "sonnet", effort: null } });
+    fireEvent.change(select("Model"), { target: { value: "opus" } });
+    fireEvent.click(button("Edit code"));
+    await settle();
+    expect(files[0].agent.access).toBe("read");
+    expect(screen.getByText(CLASH)).toBeTruthy();
+    fireEvent.click(button("Take the file's"));
+    await settle();
+    expect(files[0].agent.model.model).toBe("sonnet");
+    expect(files[0].agent.access).toBe("edit");
+  });
+});
+
+describe("answers that do not come", () => {
+  it("a save without an answer stops nothing, and a late one is ignored", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const answer = later<void>();
+    api.saveAgent.mockImplementationOnce((a: Agent, was: Agent) =>
+      answer.promise.then(() => save(a, was)),
+    );
+    await open();
+    type("Prompt", "One.");
+    fireEvent.blur(field("Prompt"));
+    const read = api.listAgents.mock.calls.length;
+    await act(() => vi.advanceTimersByTimeAsync(9_000));
+    expect(api.listAgents.mock.calls.length).toBe(read);
+    await act(() => vi.advanceTimersByTimeAsync(6_000));
+    expect(api.listAgents.mock.calls.length).toBeGreaterThan(read);
+    expect(screen.getByText(/^No answer/)).toBeTruthy();
+    expect(value("Prompt")).toBe("One.");
+    type("Prompt", "One. Two.");
+    await act(async () => answer.resolve());
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    // It was written after all: ours, so there is nothing to ask.
+    expect(value("Prompt")).toBe("One. Two.");
+    expect(screen.queryByText(/changed too/)).toBeNull();
+    fireEvent.blur(field("Prompt"));
+    await settle();
+    expect(files[0].agent.prompt).toBe("One. Two.");
+    expect(screen.queryByText(/^No answer/)).toBeNull();
+  });
+
+  it("a save that failed after the settings were closed is told", async () => {
+    const answer = later<void>();
+    api.saveAgent.mockReturnValueOnce(answer.promise);
+    const view = await open();
+    type("Prompt", "Last words.");
+    view.unmount();
+    await act(async () => answer.reject({ code: "error", message: "no disk" }));
+    const again = render(section());
+    expect(await screen.findByText("no disk")).toBeTruthy();
+    expect(value("Prompt")).toBe("Last words.");
+    expect(files[0].agent.prompt).toBe(ARCHITECT.prompt);
+    fireEvent.blur(field("Prompt"));
+    await settle();
+    expect(files[0].agent.prompt).toBe("Last words.");
+    expect(screen.queryByText("no disk")).toBeNull();
+    again.unmount();
+    render(section());
+    await screen.findByRole("button", { name: /^Architect/ });
+    expect(screen.queryByText("no disk")).toBeNull();
+  });
+
+  it("after a reset nothing can be changed until the agent is read again", async () => {
+    files[0] = entry(
+      { ...ARCHITECT, prompt: "Other." },
+      { builtin: true, changed: true },
+    );
+    await open();
+    const answer = later<AgentEntry[]>();
+    api.resetAgent.mockImplementation(async () => {
+      files[0] = entry(ARCHITECT, { builtin: true });
+      api.listAgents.mockReturnValueOnce(answer.promise);
+    });
+    fireEvent.click(button("Reset to default"));
+    await settle();
+    expect(field("Prompt").matches(":disabled")).toBe(true);
+    fireEvent.click(button("Edit code"));
+    fireEvent.blur(field("Prompt"));
+    await act(async () => answer.resolve(files));
+    expect(value("Prompt")).toBe(ARCHITECT.prompt);
+    expect(field("Prompt").matches(":disabled")).toBe(false);
+    expect(api.saveAgent).not.toHaveBeenCalled();
+    expect(files[0].agent).toEqual(ARCHITECT);
   });
 });
 

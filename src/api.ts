@@ -503,7 +503,9 @@ export const onPipelineChanged = (
 
 export const listAgents = () => call<AgentEntry[]>("list_agents");
 
-export const saveAgent = (agent: Agent) => call<void>("save_agent", { agent });
+/** Fails with `agent_changed` when the file does not hold `was` any more. */
+export const saveAgent = (agent: Agent, was: Agent) =>
+  call<void>("save_agent", { agent, was });
 
 export const createAgent = (name: string) =>
   call<Agent>("create_agent", { name });

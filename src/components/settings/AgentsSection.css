@@ -45,7 +45,36 @@
   min-width: 0;
 }
 .ag-form {
+  min-width: 0;
+  margin: 0;
   padding: 16px;
+  border: 0;
+}
+.ag-form:disabled {
+  opacity: 0.6;
+}
+.ag-clash {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--warn);
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+.ag-clash p {
+  margin: 0;
+}
+.ag-clash dl {
+  max-height: 240px;
+  margin: 6px 0 10px;
+  overflow-y: auto;
+}
+.ag-clash dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+.ag-clash dd {
+  margin: 0 0 6px;
+  white-space: pre-wrap;
 }
 .ag-f {
   min-width: 0;

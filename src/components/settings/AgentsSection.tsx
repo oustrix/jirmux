@@ -24,15 +24,14 @@ import {
 import { confirmDeleteAgent, confirmResetAgent } from "../../dialog";
 import { toApiError } from "../../errors";
 import { useClaudeInfo } from "../../useClaudeInfo";
+import { useKept } from "../../useKept";
 import { usePoll } from "../../usePoll";
 import { useSerialSave } from "../../useSerialSave";
 import { findModel } from "../ModelMenu";
-import { afterAgentWrites, agentWrite } from "./agentWrites";
+import { agentWrite, useAgentFiles } from "./agentWrites";
 import "./AgentsSection.css";
 import { type PaneProps, SaveMark } from "./ui";
 
-/** Files may be changed by hand meanwhile. */
-const FILES_MS = 5_000;
 const SKILLS_MS = 60_000;
 
 const ACCESS: [Access, string][] = [
@@ -47,18 +46,24 @@ const SERVERS: [McpServer, string][] = [
 const ID = /^[a-z0-9-]+$/;
 
 const FIELDS = ["name", "prompt", "model", "access", "skills", "mcp"] as const;
+type AgentField = (typeof FIELDS)[number];
+const FIELD_NAMES: Record<AgentField, string> = {
+  name: "Name",
+  prompt: "Prompt",
+  model: "Model and effort",
+  access: "Access",
+  skills: "Skills",
+  mcp: "MCP servers",
+};
 const equal = (a: unknown, b: unknown) =>
   JSON.stringify(a) === JSON.stringify(b);
 const same = (a: Agent, b: Agent) => FIELDS.every((f) => equal(a[f], b[f]));
 
-/** `now` with the fields where `typed` differs from what it began with. */
-function merge(typed: Agent, was: Agent, now: Agent): Agent {
-  const next = { ...now };
-  for (const f of FIELDS) {
-    if (!equal(typed[f], was[f])) Object.assign(next, { [f]: typed[f] });
-  }
-  return same(next, typed) ? typed : next;
-}
+/** `to` with these fields of `from`. */
+const withFields = (to: Agent, from: Agent, fields: AgentField[]): Agent => ({
+  ...to,
+  ...Object.fromEntries(fields.map((f) => [f, from[f]])),
+});
 
 const nameError = (a: Agent) => (a.name.trim() ? null : "The name is empty");
 const promptError = (a: Agent) =>
@@ -70,13 +75,20 @@ const oneLine = (text: string) => text.replace(/\p{Cc}/gu, " ");
 type Claude = { info: ClaudeInfo | null; error: string | null };
 type Skills = { list: string; names: string[] | null };
 type Op = { save: Agent } | "reset" | "delete";
+type Failure = { message: string; op: "save" | "reset" | "delete" };
+
+/** What a form that is closed leaves to the next one of its agent: text that is
+ * not in the file. */
+type Left = {
+  typed: Agent;
+  saved: Agent;
+  clash: AgentField[];
+  wanted: boolean;
+  failure: Failure | null;
+};
 
 export default function AgentsSection({ highlight, active }: PaneProps) {
-  const { data, error, refresh } = usePoll(
-    () => afterAgentWrites(listAgents),
-    FILES_MS,
-    { active },
-  );
+  const { data, error, refresh } = useAgentFiles(listAgents, active);
   const { data: found } = usePoll(listSkills, SKILLS_MS, { active });
   const claude = useClaudeInfo(active);
   const names = found?.map((s) => s.name) ?? null;
@@ -223,60 +235,166 @@ function AgentForm({
   onWritten: () => void;
 }) {
   const { id } = entry.agent;
-  const [draft, setDraft] = useState(entry.agent);
+  const [left, setLeft] = useKept<Left | null>(`agent:${id}`, null);
+  const [draft, setDraft] = useState(left?.typed ?? entry.agent);
   // As `draft`, also between two renders.
-  const typed = useRef(entry.agent);
-  // What the file holds, and what it will hold after the saves on their way.
-  const saved = useRef(entry.agent);
-  const target = useRef(entry.agent);
-  const deleted = useRef(false);
+  const typed = useRef(draft);
+  // What the file held when last read or written, and what it will hold after
+  // the saves on their way.
+  const saved = useRef(left?.saved ?? entry.agent);
+  const target = useRef(saved.current);
+  // Sent, without a word that it was saved: it may be in the file all the same.
+  const unsure = useRef<Agent[]>([]);
+  // Something was to be saved and is not yet.
+  const wanted = useRef(left?.wanted ?? false);
+  // An access was chosen since the file was read, maybe the one it had then.
+  const choseAccess = useRef(false);
+  // The fields changed both here and in the file. Nothing is saved meanwhile.
+  const [clash, setClash] = useState(left?.clash ?? []);
+  const clashing = useRef(clash);
+  const [failure, setFailure] = useState(left?.failure ?? null);
+  // After a reset until the original is read, and while it is deleted.
+  const [blocked, setBlocked] = useState(false);
+  const blocking = useRef(false);
+  const mounted = useRef(true);
   const [skill, setSkill] = useState("");
 
+  const block = (on: boolean) => {
+    blocking.current = on;
+    setBlocked(on);
+  };
+  const setClashing = (fields: AgentField[]) => {
+    if (fields.length === 0 && clashing.current.length === 0) return;
+    clashing.current = fields;
+    setClash(fields);
+  };
   const show = (next: Agent) => {
     typed.current = next;
     setDraft(next);
+    setClashing(
+      clashing.current.filter((f) => !equal(next[f], saved.current[f])),
+    );
+  };
+  const keep = (failure: Failure | null) => {
+    const lost = !blocking.current && !same(typed.current, saved.current);
+    setLeft(
+      lost
+        ? {
+            typed: typed.current,
+            saved: saved.current,
+            clash: clashing.current,
+            wanted: wanted.current,
+            failure,
+          }
+        : null,
+    );
   };
 
-  const { submit, status, error } = useSerialSave<Op>(
-    async (op, { isLatest }) => {
-      try {
-        if (op === "reset") await agentWrite(resetAgent(id));
-        else if (op === "delete") await agentWrite(deleteAgent(id));
-        else await agentWrite(saveAgent(op.save));
-      } catch (e) {
-        // The next blur sends it again.
-        if (isLatest()) target.current = saved.current;
-        throw e;
+  const { submit, status } = useSerialSave<Op>(async (op, { isLatest }) => {
+    const kind = typeof op === "string" ? op : "save";
+    let failure: Failure | null = null;
+    try {
+      if (op === "reset") await agentWrite(resetAgent(id));
+      else if (op === "delete") await agentWrite(deleteAgent(id));
+      else {
+        unsure.current.push(op.save);
+        await agentWrite(saveAgent(op.save, saved.current));
+        saved.current = op.save;
+        if (isLatest()) wanted.current = false;
       }
-      if (op === "delete") deleted.current = true;
-      // What was typed goes too; the list brings the original.
-      else if (op === "reset") show(target.current);
-      else saved.current = op.save;
+      unsure.current = [];
+      if (op === "reset") {
+        wanted.current = false;
+        // What was typed goes too; the list brings the original.
+        setClashing([]);
+        show(saved.current);
+      }
       onWritten();
-    },
-  );
-
-  useEffect(() => {
-    // One with an error only stands in for the file.
-    if (entry.error) return;
-    const next = merge(typed.current, target.current, entry.agent);
-    saved.current = entry.agent;
-    target.current = entry.agent;
-    typed.current = next;
-    setDraft(next);
-  }, [entry]);
+    } catch (e) {
+      const { code, message } = toApiError(e);
+      const refused = code === "agent_changed";
+      if (refused) unsure.current.pop();
+      if (isLatest()) {
+        target.current = saved.current;
+        // Once the file is read again; else the next blur sends it.
+        wanted.current = refused;
+        failure = { message, op: kind };
+        setFailure(failure);
+        block(false);
+      }
+      if (refused) onWritten();
+      throw e;
+    } finally {
+      if (!mounted.current) keep(failure);
+    }
+  });
+  const send = (op: Op) => {
+    setFailure(null);
+    submit(op);
+  };
 
   const commit = () => {
     const next = typed.current;
-    if (deleted.current || entry.error) return;
+    if (blocking.current || entry.error) return;
     if (nameError(next) || promptError(next)) return;
+    if (clashing.current.length > 0) {
+      wanted.current = true;
+      return;
+    }
     if (same(next, target.current)) return;
     target.current = next;
-    submit({ save: next });
+    wanted.current = true;
+    send({ save: next });
   };
-  const edit = (patch: Partial<Agent>) => show({ ...typed.current, ...patch });
+
+  /** The file was read: its changes and those made here are put together. */
+  const adopt = () => {
+    block(false);
+    // One with an error only stands in for the file.
+    if (entry.error) return;
+    const theirs = entry.agent;
+    const mine: AgentField[] = [];
+    const both: AgentField[] = [];
+    for (const f of FIELDS) {
+      const now = typed.current[f];
+      if (equal(now, theirs[f])) continue;
+      const ours = unsure.current.some((a) => equal(a[f], theirs[f]));
+      const was = ours ? theirs[f] : saved.current[f];
+      const chosen =
+        !equal(now, was) || (f === "access" && choseAccess.current);
+      const asked = clashing.current.includes(f);
+      if (chosen || asked) mine.push(f);
+      if (asked || (chosen && !equal(theirs[f], was))) both.push(f);
+    }
+    const next = withFields(theirs, typed.current, mine);
+    saved.current = theirs;
+    target.current = theirs;
+    choseAccess.current = false;
+    setClashing(both);
+    show(same(next, typed.current) ? typed.current : next);
+    // It is in the file, or is about to be sent again, or asked about.
+    if (mine.length === 0 || wanted.current)
+      setFailure((f) => (f?.op === "save" ? null : f));
+    if (mine.length === 0) wanted.current = false;
+    if (wanted.current) commit();
+  };
+  const adoptRef = useRef(adopt);
+  adoptRef.current = adopt;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: every reading is a new entry
+  useEffect(() => adoptRef.current(), [entry]);
+
+  const edit = (patch: Partial<Agent>) => {
+    if (!blocking.current) show({ ...typed.current, ...patch });
+  };
   const choose = (patch: Partial<Agent>) => {
+    if (patch.access) choseAccess.current = true;
     edit(patch);
+    commit();
+  };
+  const answer = (mine: boolean) => {
+    const fields = clashing.current;
+    setClashing([]);
+    if (!mine) show(withFields(typed.current, saved.current, fields));
     commit();
   };
   const addSkill = () => {
@@ -296,10 +414,22 @@ function AgentForm({
     if (shown) return () => leave.current();
   }, [shown]);
 
+  const close = useRef(() => {});
+  close.current = () => keep(failure);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      close.current();
+    };
+  }, []);
+
   const ask = async (op: "reset" | "delete") => {
     const { name } = entry.agent;
     const sure = op === "reset" ? confirmResetAgent : confirmDeleteAgent;
-    if (await sure(name)) submit(op);
+    if (!(await sure(name))) return;
+    block(true);
+    send(op);
   };
 
   const onSkillKey = (e: KeyboardEvent) => {
@@ -324,7 +454,10 @@ function AgentForm({
           Delete
         </button>
       )}
-      <SaveMark status={status} message={error?.message} />
+      <SaveMark
+        status={status === "error" ? "idle" : status}
+        error={failure?.message}
+      />
     </div>
   );
 
@@ -339,7 +472,10 @@ function AgentForm({
   const badName = nameError(draft);
   const badPrompt = promptError(draft);
   return (
-    <div className="ag-form" hidden={!shown}>
+    <fieldset className="ag-form" hidden={!shown} disabled={blocked}>
+      {clash.length > 0 && (
+        <Clash fields={clash} theirs={saved.current} onAnswer={answer} />
+      )}
       <Field label="Name" error={badName}>
         <input
           className="ag-in"
@@ -415,6 +551,63 @@ function AgentForm({
         )}
       </fieldset>
       {acts}
+    </fieldset>
+  );
+}
+
+/** Asks which of two changes of the same fields stays. */
+function Clash({
+  fields,
+  theirs,
+  onAnswer,
+}: {
+  fields: AgentField[];
+  theirs: Agent;
+  onAnswer: (mine: boolean) => void;
+}) {
+  const said = (f: AgentField): string => {
+    switch (f) {
+      case "name":
+      case "prompt":
+        return theirs[f];
+      case "model":
+        return [theirs.model.model, theirs.model.effort]
+          .map((v) => v ?? "default")
+          .join(" · ");
+      case "access":
+        return ACCESS.find(([a]) => a === theirs.access)?.[1] ?? "";
+      case "skills":
+        return theirs.skills.join(", ") || "none";
+      case "mcp":
+        return (
+          SERVERS.filter(([s]) => theirs.mcp.includes(s))
+            .map(([, name]) => name)
+            .join("; ") || "none"
+        );
+    }
+  };
+  return (
+    <div className="ag-clash" role="alert">
+      <p>
+        The file was changed too, in what you changed here. Yours is not saved
+        until you choose. The file has:
+      </p>
+      <dl>
+        {fields.map((f) => (
+          <div key={f}>
+            <dt>{FIELD_NAMES[f]}</dt>
+            <dd>{said(f)}</dd>
+          </div>
+        ))}
+      </dl>
+      <div className="ag-acts">
+        <button type="button" onClick={() => onAnswer(true)}>
+          Keep mine
+        </button>
+        <button type="button" onClick={() => onAnswer(false)}>
+          Take the file's
+        </button>
+      </div>
     </div>
   );
 }

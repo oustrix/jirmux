@@ -4,15 +4,11 @@ import {
   pipelineScheme,
   setPipelineSettings,
 } from "../../api";
-import { usePoll } from "../../usePoll";
 import { useSerialSave } from "../../useSerialSave";
 import PipelineGraph from "../PipelineGraph";
-import { afterAgentWrites } from "./agentWrites";
+import { useAgentFiles } from "./agentWrites";
 import "./PipelineSection.css";
 import { Group, type PaneProps, Row, SaveMark, Toggle } from "./ui";
-
-/** The file is edited by hand meanwhile. */
-const FILE_MS = 5_000;
 
 type Limit = "tasks" | "architects";
 const LIMITS: [Limit, string][] = [
@@ -130,11 +126,7 @@ export default function PipelineSection({
 /** What new pipelines start with, as the file says it now. */
 function SchemeView({ active }: { active: boolean }) {
   // The agents count too: a step is checked against its agent.
-  const { data, error } = usePoll(
-    () => afterAgentWrites(pipelineScheme),
-    FILE_MS,
-    { active },
-  );
+  const { data, error } = useAgentFiles(pipelineScheme, active);
   const wrong = error ?? data?.error;
   const step = data?.error?.step;
   return (

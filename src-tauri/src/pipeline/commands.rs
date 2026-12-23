@@ -4,7 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -429,8 +429,25 @@ fn delete_unused(agents: &AgentStore, scheme: &Path, id: &str) -> Result<(), Str
     agents.delete(id)
 }
 
+/// Saves `agent` over the one it was made from. Refuses (`agent_changed`) when
+/// the file holds something else by now, or cannot be read: the user changes
+/// it by hand too.
+fn save_over(agents: &AgentStore, agent: &Agent, was: &Agent) -> Result<(), CmdError> {
+    if agents.get(&agent.id).as_ref() != Ok(was) {
+        return Err(CmdError::agent_changed());
+    }
+    Ok(agents.save(agent)?)
+}
+
 fn agent_store() -> AgentStore {
     AgentStore::new(config::home_dir().join(".jirmux/agents"))
+}
+
+/// Between comparing an agent's file and writing it nothing else may change it.
+fn change_agents<T>(f: impl FnOnce(&AgentStore) -> Result<T, CmdError>) -> Result<T, CmdError> {
+    static CHANGING: Mutex<()> = Mutex::new(());
+    let _guard = lock(&CHANGING);
+    f(&agent_store())
 }
 
 fn scheme_path() -> PathBuf {
@@ -654,25 +671,26 @@ pub async fn list_agents() -> Result<Vec<AgentEntry>, CmdError> {
     blocking(|| Ok(agent_store().list()?)).await
 }
 
+/// `was`: the agent the user changed, as `list_agents` told it.
 #[tauri::command]
-pub async fn save_agent(agent: Agent) -> Result<(), CmdError> {
-    blocking(move || Ok(agent_store().save(&agent)?)).await
+pub async fn save_agent(agent: Agent, was: Agent) -> Result<(), CmdError> {
+    blocking(move || change_agents(|agents| save_over(agents, &agent, &was))).await
 }
 
 #[tauri::command]
 pub async fn create_agent(name: String) -> Result<Agent, CmdError> {
-    blocking(move || Ok(new_agent(&agent_store(), &name)?)).await
+    blocking(move || change_agents(|agents| Ok(new_agent(agents, &name)?))).await
 }
 
 /// A built-in one, back to what it was.
 #[tauri::command]
 pub async fn reset_agent(id: String) -> Result<(), CmdError> {
-    blocking(move || Ok(agent_store().reset(&id)?)).await
+    blocking(move || change_agents(|agents| Ok(agents.reset(&id)?))).await
 }
 
 #[tauri::command]
 pub async fn delete_agent(id: String) -> Result<(), CmdError> {
-    blocking(move || Ok(delete_unused(&agent_store(), &scheme_path(), &id)?)).await
+    blocking(move || change_agents(|agents| Ok(delete_unused(agents, &scheme_path(), &id)?))).await
 }
 
 #[tauri::command]
@@ -1087,6 +1105,50 @@ pub(crate) mod tests {
         assert_ne!(reads.note, edits.note);
         let approval = scheme.step("approval").unwrap();
         assert!(agent_chat(&issue("K-1"), approval, agent, &[]).is_err());
+    }
+
+    #[test]
+    fn an_agent_is_saved_only_over_the_one_it_was_made_from() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agents = AgentStore::new(tmp.path().join("agents"));
+        let refused = |agent: &Agent, was: &Agent| {
+            let e = save_over(&agents, agent, was).unwrap_err();
+            assert_eq!(e.code, "agent_changed");
+        };
+        let named = |agent: &Agent, name: &str| Agent {
+            name: name.into(),
+            ..agent.clone()
+        };
+        // A built-in one without a file, then with one.
+        let original = agents.get("implementer").unwrap();
+        let first = named(&original, "First");
+        save_over(&agents, &first, &original).unwrap();
+        save_over(&agents, &named(&first, "Second"), &first).unwrap();
+        refused(&named(&first, "Third"), &first);
+
+        // By hand: less access. It stays.
+        let by_hand = Agent {
+            access: Access::Read,
+            ..agents.get("implementer").unwrap()
+        };
+        agents.save(&by_hand).unwrap();
+        refused(&first, &named(&first, "Second"));
+        assert_eq!(agents.get("implementer"), Ok(by_hand.clone()));
+
+        // Broken by hand, and gone.
+        let file = tmp.path().join("agents/implementer.md");
+        std::fs::write(&file, "half a").unwrap();
+        refused(&first, &by_hand);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "half a");
+        let own = new_agent(&agents, "Own").unwrap();
+        agents.delete("own").unwrap();
+        refused(&named(&own, "Other"), &own);
+        assert!(agents.get("own").is_err());
+
+        // What cannot be saved is told as such.
+        let was = agents.get("architect").unwrap();
+        let e = save_over(&agents, &named(&was, " "), &was).unwrap_err();
+        assert_eq!(e.code, "error");
     }
 
     #[test]

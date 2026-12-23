@@ -135,8 +135,8 @@ pub(crate) type Shared<'a> = State<'a, Arc<AppState>>;
 
 /// Error returned by every command. `code` is stable and branched on by the
 /// frontend: `not_configured`, `plan_changed`, `auth`, `tls`, `reserved_var`,
-/// `open_elsewhere`, `branch_moved`, `git_failed`, the codes of `ChatError`, or
-/// `error`. `message` is for display; `detail` carries machine-readable data for
+/// `open_elsewhere`, `branch_moved`, `git_failed`, `agent_changed`, the codes of
+/// `ChatError`, or `error`. `message` is for display; `detail` carries machine-readable data for
 /// codes that need it (`reserved_var`: the variable name,
 /// `git_failed`: what git said).
 #[derive(Serialize, Debug, Clone, PartialEq, TS)]
@@ -173,6 +173,13 @@ impl CmdError {
         Self::new(
             "not_configured",
             "Jira is not configured: enter the URL and token",
+        )
+    }
+    /// An agent's file is not what the user's changes were made to.
+    pub(crate) fn agent_changed() -> Self {
+        Self::new(
+            "agent_changed",
+            "The agent's file has changed meanwhile: not saved",
         )
     }
     pub(crate) fn plan_changed() -> Self {

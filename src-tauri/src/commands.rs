@@ -727,23 +727,25 @@ async fn apply_bitbucket(
     *guard = None;
     let state = st.clone();
     blocking(move || {
-        let mut cfg = lock(&state.config);
+        let save = |url: String| {
+            let mut cfg = lock(&state.config);
+            *cfg = update_config(&config_path, &cfg, |c| {
+                c.bitbucket_url = url;
+                c.bitbucket_insecure_tls = insecure;
+                Ok(())
+            })?;
+            Ok::<_, CmdError>(())
+        };
         if let Some(t) = new {
             if !same {
                 // A failure in between must not leave the token with the
                 // address of another server.
-                *cfg = update_config(&config_path, &cfg, |c| {
-                    c.bitbucket_url = String::new();
-                    Ok(())
-                })?;
+                save(String::new())?;
             }
+            // Not under the config's lock: macOS may ask the user first.
             set_token(&t)?;
         }
-        *cfg = update_config(&config_path, &cfg, |c| {
-            c.bitbucket_url = url;
-            c.bitbucket_insecure_tls = insecure;
-            Ok(())
-        })?;
+        save(url)?;
         Ok(())
     })
     .await?;

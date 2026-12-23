@@ -315,6 +315,23 @@ describe("creating a pull request", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("holds a kept form back until Bitbucket told what is there", async () => {
+    const { unmount } = show();
+    await openForm();
+    unmount();
+    let told = (_: object) => {};
+    api.loadPullRequests.mockReturnValue(
+      new Promise((resolve) => {
+        told = resolve;
+      }),
+    );
+    show();
+    const title = await screen.findByLabelText<HTMLInputElement>("Title");
+    expect([button("Create").disabled, title.disabled]).toEqual([true, false]);
+    told({});
+    await waitFor(() => expect(button("Create").disabled).toBe(false));
+  });
+
   it("forgets the text of a pull request that is there now", async () => {
     show();
     await openForm();

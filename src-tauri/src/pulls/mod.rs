@@ -544,6 +544,9 @@ fn by_repo(repos: &[TaskRepo]) -> BTreeMap<&Path, Vec<&TaskRepo>> {
     out
 }
 
+/// How far the server's clock may be from this one, and how long a fetch takes.
+const CLOCKS_APART: chrono::Duration = chrono::Duration::minutes(10);
+
 /// Whose pull requests matter to a task, in one repository.
 pub struct Sources {
     pub path: PathBuf,
@@ -840,11 +843,14 @@ impl<'a> Reader<'a> {
             let made = pr.merge.as_deref().filter(|m| self.has(m));
             // A target made anew may have lost it. One that is not here was
             // merged after the last fetch, or was lost before it.
-            let there = match made {
-                Some(made) => self.missing(made, &[to], &[])? == 0,
-                None => pr
-                    .closed
-                    .is_some_and(|merged| self.fetched.is_none_or(|last| last < merged)),
+            let there = match (made, &pr.merge) {
+                (Some(made), _) => self.missing(made, &[to], &[])? == 0,
+                (None, Some(_)) => pr.closed.is_some_and(|merged| {
+                    let since = merged + CLOCKS_APART;
+                    self.fetched.is_none_or(|last| last < since)
+                }),
+                // Bitbucket names none: nothing to look for.
+                (None, None) => true,
             };
             if there && took_all(&[pr])? {
                 return Ok(Some(Landed { id: pr.id, made }));

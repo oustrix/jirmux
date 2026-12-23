@@ -341,6 +341,13 @@ fn a_squash_is_a_merge_and_later_work_starts_over() {
     };
     let b = f.only(&[unknown(Utc::now() + hour)]);
     assert_eq!((way(&b)[0].2, way(&b)[1].2), (Done, Waiting));
+    // Or Bitbucket does not name the commit, before the last fetch or after.
+    let nameless = Pr {
+        merge: None,
+        ..unknown(Utc::now() - hour)
+    };
+    let b = f.only(&[nameless]);
+    assert_eq!((way(&b)[0].2, way(&b)[1].2), (Done, Waiting));
     // Merged before the last fetch, which did not bring it: lost.
     let b = f.only(&[unknown(Utc::now() - hour)]);
     assert_eq!((way(&b)[0].2, b.push), (Unpushed, PushState::Ready));

@@ -348,7 +348,7 @@ function PullStep({
       ? "Push the branch first"
       : s.state === "waiting"
         ? branch.steps[0].state === "done"
-          ? `Refresh first: the merge into ${s.from} is not fetched yet`
+          ? `How far the merge into ${s.from} got is not known here: try Refresh`
           : `No merge of the branch into ${s.from} was found`
         : undefined;
   const url = s.pr?.url;

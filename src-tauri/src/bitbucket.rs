@@ -167,16 +167,35 @@ impl Bitbucket {
             ("limit", PULLS_MAX),
         ];
         let url = format!("{}/pull-requests", self.repo_url(project, slug));
-        let (answer, _) = self.send(self.http.get(url).query(&query)).await?;
+        let (answer, _) = self.send(self.http.get(&url).query(&query)).await?;
         let values = answer.get("values").and_then(Value::as_array);
         let values = values.ok_or_else(|| BitbucketError::Parse("no pull requests".into()))?;
         let prs = values.iter().filter_map(|v| parse(v, &repo).transpose());
-        let prs = prs.collect::<Result<_, _>>()?;
+        let mut prs = prs.collect::<Result<Vec<_>, _>>()?;
+        let nameless = |p: &&mut Pr| p.state == PrState::Merged && p.merge.is_none();
+        for pr in prs.iter_mut().filter(nameless) {
+            // A server may leave the commit out of a list. It never changes.
+            let known = self.known_merge(&key, pr.id);
+            pr.merge = match known {
+                Some(known) => Some(known),
+                None => {
+                    let one = self.http.get(format!("{url}/{}", pr.id));
+                    let (one, _) = self.send(one).await?;
+                    parse(&one, &repo)?.and_then(|p| p.merge)
+                }
+            };
+        }
         let mut known = lock(&self.known);
         if created(&known) == before {
             known.entry(key).or_default().prs = prs;
         }
         Ok(())
+    }
+
+    fn known_merge(&self, key: &(String, String), id: u32) -> Option<String> {
+        let known = lock(&self.known);
+        let pr = known.get(key)?.prs.iter().find(|p| p.id == id)?;
+        pr.merge.clone()
     }
 
     /// Who Bitbucket's own page would add; not the user, who may not review.
@@ -513,6 +532,23 @@ pub(crate) mod tests {
         let (loaded, created) = tokio::join!(b.load("IAAS", "api", NEW.from, false), create);
         assert!(loaded.is_ok() && created.is_ok());
         assert_eq!(b.site().prs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn asks_once_for_a_merge_commit_the_list_left_out() {
+        let mut bare = told(2, "MERGED", "api");
+        bare["properties"] = json!({});
+        let server = answers("GET", PULLS, 200, json!({"values": [bare]})).await;
+        Mock::given(path(format!("{PULLS}/2")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(told(2, "MERGED", "api")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let b = client(&server);
+        for _ in 0..2 {
+            b.load("IAAS", "api", NEW.from, false).await.unwrap();
+            assert_eq!(b.site().prs[0].merge.as_deref(), Some(SHA));
+        }
     }
 
     #[tokio::test]

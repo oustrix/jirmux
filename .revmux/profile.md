@@ -37,6 +37,6 @@
 - New chats start in the Auto permission mode; the `claude` process of a finished chat is stopped after 15 idle minutes, unless something would be lost with it (`Chat::rests`).
 - New branch is based on the local default branch without fetch.
 - Branch name is exactly the Jira key; no `feature/` prefix. On `origin` it gets `feature/<KEY>` unless the user changes it.
-- "Merged" is as of the last fetch, and the tab says when that was. Pull requests are as of the last time Bitbucket was asked: when the tab opens, on Refresh, after creating one.
+- "Merged" is as of the last fetch, and the tab says when that was. Pull requests are as of the last time Bitbucket was asked: when the tab opens and on Refresh; one created here is added from the server's answer.
 - macOS only; UI copy is English.
 - No manual refresh button: the board syncs only automatically (10 s poll, plus after saving settings). Settings open with Cmd+, (no gear button).

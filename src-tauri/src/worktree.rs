@@ -201,9 +201,19 @@ pub fn branches_present(repo: &Path, keys: &[String]) -> Vec<String> {
     args.extend(refs.iter().map(String::as_str));
     // Exit code 1 means some (or all) refs are missing; stdout still lists
     // the ones found.
-    let Ok(out) = git(repo, &args) else {
-        return Vec::new();
+    let out = match git(repo, &args) {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!("Cannot look for branches in {}: {e}", repo.display());
+            return Vec::new();
+        }
     };
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        // Killed, or no repository: told, as it looks like "no branches".
+        let why = String::from_utf8_lossy(&out.stderr);
+        let (repo, why) = (repo.display(), why.trim());
+        eprintln!("Cannot look for branches in {repo}: {}: {why}", out.status);
+    }
     let text = String::from_utf8_lossy(&out.stdout);
     let found: std::collections::HashSet<&str> = text
         .lines()

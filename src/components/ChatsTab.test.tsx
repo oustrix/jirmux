@@ -350,6 +350,28 @@ describe("Escape", () => {
     expect(esc().defaultPrevented).toBe(true);
   });
 
+  it("closes the confirmation also at the moment it appears", async () => {
+    render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
+    fireEvent.click(await screen.findByText("1 repository"));
+    await click("+ Add…");
+    let pressed = false;
+    const seen = new MutationObserver(() => {
+      if (pressed || !screen.queryByRole("button", { name: "Create" })) return;
+      pressed = true;
+      window.document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", cancelable: true }),
+      );
+    });
+    seen.observe(document.body, { childList: true, subtree: true });
+    await click("repo");
+    await waitFor(() => expect(pressed).toBe(true));
+    seen.disconnect();
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Create" })).toBeNull(),
+    );
+    expect(screen.getByPlaceholderText("Search repositories…")).toBeTruthy();
+  });
+
   it("is left to a dialog on top", async () => {
     render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
     fireEvent.click(await screen.findByText("1 repository"));

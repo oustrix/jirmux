@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   type AnalysisState,
   type ChatSummary,
@@ -130,8 +137,9 @@ export default function ChatsTab({ issue, onOpenDiff }: Props) {
   // Escape closes what is open here, else goes from the chat to its row. It
   // never leaves the task or stops Claude. On the document: runs after the
   // components inside, which may take the key, and before TaskView's listener
-  // on the window.
-  useEffect(() => {
+  // on the window. A layout effect: a key pressed right after something opened
+  // must find the listener that knows of it.
+  useLayoutEffect(() => {
     const h = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
       // It is for the dialog on top.

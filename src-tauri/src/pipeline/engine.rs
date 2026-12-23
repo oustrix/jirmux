@@ -290,9 +290,13 @@ impl StepRun {
         self.owed.contains(&Owed::Task)
     }
 
-    /// The turn that was told did not end well: it has to be told again.
-    fn untold(&mut self) {
-        if std::mem::take(&mut self.told) && !self.owed.is_empty() {
+    /// The turn that was told did not end well: what it was told is told again.
+    /// One that `worked` has at least read its task, which came first.
+    fn untold(&mut self, worked: bool) {
+        if std::mem::take(&mut self.told) {
+            if worked {
+                self.owed.retain(|o| *o != Owed::Task);
+            }
             self.owe(Owed::GoOn);
         }
     }
@@ -556,7 +560,13 @@ impl Run {
             Event::Pause => self.paused = true,
             Event::Continue => {
                 self.paused = false;
-                for id in self.ids(|s| s.state == PipeState::Interrupted) {
+                // A question is answered in the chat, unless its agent was not
+                // told all.
+                let stands = |s: &StepRun| {
+                    s.state == PipeState::Interrupted
+                        || s.why == Some(Why::Question) && !s.owed.is_empty()
+                };
+                for id in self.ids(stands) {
                     self.step_mut(&id)?.start_counting_again();
                     self.resume(&id, actions);
                 }
@@ -676,7 +686,7 @@ impl Run {
             return;
         };
         if s.owes_task() && !s.told {
-            // Nothing makes sense before the task: `answered` starts it anew.
+            // Nothing makes sense before the task, which only the runner sends.
             return;
         }
         let text = match prompts::owed(self, &s.owed) {
@@ -694,7 +704,15 @@ impl Run {
     fn user_said(&mut self, id: &str, what: Owed, actions: &mut Vec<Action>) -> Result<(), String> {
         let s = self.step_mut(id)?;
         s.start_counting_again();
-        s.said.push(what.clone());
+        if matches!(what, Owed::ReposAdded(_)) {
+            // They are among the worktrees a new chat is told; what was refused
+            // before no longer holds.
+            for told in [&mut s.said, &mut s.owed] {
+                told.retain(|o| !matches!(o, Owed::ReposRefused(_)));
+            }
+        } else {
+            s.said.push(what.clone());
+        }
         s.owe(what);
         self.resume(id, actions);
         Ok(())
@@ -717,9 +735,8 @@ impl Run {
         }
         match s.state {
             PipeState::Working => return,
-            // It is about to start, has nothing to do yet, or a step before it
-            // works again.
-            PipeState::Waiting if s.owed.is_empty() || s.owes_task() || !led_to => return,
+            // It has nothing to do yet, or a step before it works again.
+            PipeState::Waiting if s.owed.is_empty() || !led_to => return,
             PipeState::Done if !edits => {
                 // A discussion: the result stays.
                 if by_user {
@@ -735,7 +752,9 @@ impl Run {
         }
         s.set(PipeState::Working, None);
         // The user has told it to go on.
-        s.owed.retain(|o| *o != Owed::GoOn);
+        if s.owed == [Owed::GoOn] {
+            s.owed.clear();
+        }
         if !s.owed.is_empty() {
             self.tell(&id, actions);
         }
@@ -747,12 +766,13 @@ impl Run {
         };
         s.close_turn(now);
         s.tokens += end.tokens;
+        let worked = end.tokens > 0;
         // An end from before the message that was cut may come first and be
         // taken for the stopped one. The step then says "Stopped" with the
         // second end, and as nothing is counted as read here, trying again
         // tells it all.
         if std::mem::take(&mut s.cut) {
-            s.untold();
+            s.untold(worked);
             // Continue was faster than the end.
             if s.state == PipeState::Working {
                 self.resume(&id, actions);
@@ -760,7 +780,7 @@ impl Run {
             return;
         }
         if end.stopped || end.error.is_some() {
-            s.untold();
+            s.untold(worked);
         } else if std::mem::take(&mut s.told) {
             s.owed.clear();
         }
@@ -770,8 +790,16 @@ impl Run {
                 Some(e) => self.failed(&id, e, now, actions),
                 None => self.answered(&id, &end.text, now, actions),
             },
-            PipeState::Done if !end.stopped && end.error.is_none() => {
-                self.discussed(&id, &end.text, actions);
+            _ if end.stopped || end.error.is_some() => {}
+            PipeState::Done => self.discussed(&id, &end.text, actions),
+            // The user wrote to a step that a step before it holds up.
+            PipeState::Waiting => {
+                let kind = self.result_kind(&id);
+                if kind.is_some_and(|kind| read_block(&end.text, kind) == Block::None)
+                    && let Some(s) = self.steps.get_mut(&id)
+                {
+                    s.need(Why::Question, actions);
+                }
             }
             _ => {}
         }
@@ -806,11 +834,19 @@ impl Run {
             return;
         };
         let block = read_block(text, kind);
-        // The user wrote to a chat that never got its task. A result is taken
-        // even so, unless there is something it cannot know of.
-        let more = |o: &Owed| !matches!(o, Owed::Task | Owed::GoOn);
-        if s.owes_task() && (block == Block::None || s.owed.iter().any(more)) {
-            return self.resume(id, actions);
+        // Whatever is owed, a question is the user's to read. An end that would
+        // take the step further has to know all but what it answers itself.
+        let further = matches!(block, Block::NeedsRepos(_) | Block::Result(_));
+        if further {
+            s.owed.retain(|o| {
+                !matches!(
+                    o,
+                    Owed::Task | Owed::GoOn | Owed::BadBlock(_) | Owed::Uncommitted(_)
+                )
+            });
+            if !s.owed.is_empty() {
+                return self.resume(id, actions);
+            }
         }
         match block {
             Block::None if s.reopened => {}
@@ -1013,9 +1049,8 @@ impl Run {
             // The first message names the analysis, the approved solution and
             // the worktrees by itself.
             s.owed.retain(|o| matches!(o, Owed::Uncommitted(_)));
-            let said = s.said.iter().filter(|o| !matches!(o, Owed::ReposAdded(_)));
-            s.owed
-                .splice(0..0, [Owed::Task].into_iter().chain(said.cloned()));
+            let said = s.said.iter().cloned();
+            s.owed.splice(0..0, [Owed::Task].into_iter().chain(said));
             s.set(PipeState::Waiting, None);
         } else {
             self.resume(id, actions);
@@ -1030,7 +1065,7 @@ impl Run {
             s.sent = false;
             s.cut = false;
             s.silent = false;
-            s.untold();
+            s.untold(false);
         }
         for id in self.ids(|s| s.state == PipeState::Working) {
             if self.edits(&id) || self.paused {
@@ -1379,6 +1414,8 @@ mod tests {
         let actions = turn(&mut run, "solution", QUESTION);
         assert_eq!(actions, [Notify(News::NeedsYou)]);
         is(&run, "solution", NeedsYou, Some(Why::Question));
+        // Only an answer goes on, not Continue.
+        ignored(&mut run, Event::Continue);
         turn(&mut run, "solution", &proposal("One"));
         is(&run, "solution", Done, None);
     }
@@ -2347,27 +2384,20 @@ mod tests {
         ok(&mut run, started("code"));
         let actions = ok(&mut run, fail("code", "died", None));
         assert_eq!(actions, [Notify(News::NeedsYou)]);
-        // The user writes to an agent that never got its task.
-        let actions = turn(&mut run, "code", "What is the task?");
-        assert_eq!(actions, []);
+        // The user writes to an agent that never got its task, and is told
+        // what it says. Only Try again sends the task.
+        let actions = turn(&mut run, "code", QUESTION);
+        assert_eq!(actions, [Notify(News::NeedsYou)]);
+        is(&run, "code", NeedsYou, Some(Why::Question));
+        assert!(run.startable().is_empty());
+        ok(&mut run, retry("code"));
         assert_eq!(run.startable(), ["code"]);
+        assert!(first_message(&run, "code").contains(TOLD_BEFORE));
 
         let mut run = in_first_code();
         ok(&mut run, Event::Restarted);
         assert_eq!(ok(&mut run, Event::Continue), []);
         assert_eq!(run.startable(), ["code"]);
-
-        // Nor does what the user writes after a stop or a restart tell it.
-        let mut cut = in_first_code();
-        ok(&mut cut, Event::Stop);
-        ok(&mut cut, stopped("code"));
-        let mut restarted = in_first_code();
-        ok(&mut restarted, Event::Restarted);
-        for mut run in [cut, restarted] {
-            assert_eq!(turn(&mut run, "code", "What is the task?"), []);
-            ok(&mut run, Event::Continue);
-            assert_eq!(run.startable(), ["code"]);
-        }
 
         // The user had it read the task; a new solution it cannot know of.
         let mut run = in_first_code();
@@ -2381,9 +2411,128 @@ mod tests {
         assert!(matches!(actions[..], [CheckClean { .. }]));
         turn(&mut run, "solution", &proposal("Two"));
         assert_eq!(ok(&mut run, approved(2)), []);
-        assert_eq!(ok(&mut run, end("code", CODE)), []);
-        assert_eq!(run.startable(), ["code"]);
-        assert!(first_message(&run, "code").contains("Two"));
+        says(&ok(&mut run, end("code", CODE)), "code", &["Two"]);
+        assert!(run.startable().is_empty());
+    }
+
+    const TOLD_BEFORE: &str = "You may have been told this before";
+
+    /// First turns that were cut, each in a way of its own; the user may write.
+    fn cut_in_the_first_turn(step: &str) -> Vec<Run> {
+        let first = || match step {
+            "code" => in_first_code(),
+            _ => {
+                let mut run = new_run();
+                begin(&mut run, step);
+                ok(&mut run, started(step));
+                run
+            }
+        };
+        let mut in_chat = first();
+        ok(&mut in_chat, stopped(step));
+        let mut paused = first();
+        ok(&mut paused, Event::Pause);
+        ok(&mut paused, stopped(step));
+        let mut by_stop = first();
+        ok(&mut by_stop, Event::Stop);
+        ok(&mut by_stop, stopped(step));
+        // Waits for its start again, which the pause holds up.
+        let mut waits = first();
+        ok(&mut waits, Event::Pause);
+        ok(&mut waits, fail(step, "died", None));
+        is(&waits, step, Waiting, None);
+        let mut restarted = first();
+        ok(&mut restarted, Event::Restarted);
+        vec![in_chat, paused, by_stop, waits, restarted]
+    }
+
+    #[test]
+    fn a_question_after_a_cut_first_turn_reaches_the_user() {
+        for (step, block) in [("solution", proposal("One")), ("code", CODE.into())] {
+            for run in cut_in_the_first_turn(step) {
+                let mut asks = run.clone();
+                let actions = turn(&mut asks, step, QUESTION);
+                assert_eq!(actions, [Notify(News::NeedsYou)], "{step}");
+                is(&asks, step, NeedsYou, Some(Why::Question));
+                ok(&mut asks, Event::Tick);
+                assert!(asks.startable().is_empty());
+                // What it never read goes out when the user says so.
+                let mut retried = asks.clone();
+                ok(&mut retried, retry(step));
+                ok(&mut asks, Event::Continue);
+                ok(&mut retried, Event::Continue);
+                for run in [asks, retried] {
+                    assert_eq!(run.startable(), [step]);
+                    assert!(first_message(&run, step).contains(TOLD_BEFORE));
+                }
+
+                let mut ends = run;
+                turn(&mut ends, step, &block);
+                if step == "code" {
+                    clean(&mut ends, step);
+                }
+                is(&ends, step, Done, None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_question_from_a_step_that_waits_for_another_reaches_the_user() {
+        let mut run = two_codes();
+        ok(&mut run, end("code", CODE));
+        clean(&mut run, "code");
+        begin_told(&mut run, "code2");
+        ok(&mut run, started("code"));
+        ok(&mut run, end("code2", BAD));
+        is(&run, "code2", Waiting, None);
+        let actions = turn(&mut run, "code2", QUESTION);
+        assert_eq!(actions, [Notify(News::NeedsYou)]);
+        is(&run, "code2", NeedsYou, Some(Why::Question));
+    }
+
+    #[test]
+    fn a_cut_turn_that_worked_has_read_its_task() {
+        let worked = |stopped: bool| {
+            let error = (!stopped).then(|| ChatError::new("died", "it died"));
+            Event::TurnEnded(TurnEnd {
+                chat: "code".into(),
+                text: String::new(),
+                error,
+                stopped,
+                tokens: 7,
+            })
+        };
+        let mut run = in_first_code();
+        assert_eq!(ok(&mut run, worked(false)), [go_on("code")]);
+        let mut run = in_first_code();
+        ok(&mut run, worked(true));
+        assert_eq!(ok(&mut run, retry("code")), [go_on("code")]);
+        let mut run = in_first_code();
+        ok(&mut run, Event::Stop);
+        ok(&mut run, worked(true));
+        assert_eq!(ok(&mut run, Event::Continue), [go_on("code")]);
+        // The rest may not have been read.
+        let mut run = told_two(in_first_code());
+        ok(&mut run, worked(true));
+        says(&ok(&mut run, retry("code")), "code", &["Two", TOLD_BEFORE]);
+    }
+
+    #[test]
+    fn repositories_added_later_undo_a_refusal() {
+        let mut run = in_code();
+        ok(&mut run, end("code", NEEDS));
+        let (step, comment) = ("code".to_string(), "Not now".to_string());
+        ok(&mut run, Event::ReposRefused { step, comment });
+        turn(&mut run, "code", NEEDS);
+        let refused = run.clone();
+        let (step, places) = ("code".to_string(), vec![place("web")]);
+        ok(&mut run, Event::ReposAdded { step, places });
+        for (mut run, told) in [(run, false), (refused, true)] {
+            let chat = "code".into();
+            ok(&mut run, Event::ChatGone { chat });
+            ok(&mut run, retry("code"));
+            assert_eq!(first_message(&run, "code").contains("Not now"), told);
+        }
     }
 
     #[test]

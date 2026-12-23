@@ -20,6 +20,7 @@ import type { DayOff } from "./bindings/DayOff";
 import type { Elsewhere } from "./bindings/Elsewhere";
 import type { EnvVar } from "./bindings/EnvVar";
 import type { FileDiff } from "./bindings/FileDiff";
+import type { FileId } from "./bindings/FileId";
 import type { Issue } from "./bindings/Issue";
 import type { IssueDetails } from "./bindings/IssueDetails";
 import type { ModelChoice } from "./bindings/ModelChoice";
@@ -58,6 +59,7 @@ export type { Diff } from "./bindings/Diff";
 export type { Elsewhere } from "./bindings/Elsewhere";
 export type { EnvVar } from "./bindings/EnvVar";
 export type { FileDiff } from "./bindings/FileDiff";
+export type { FileId } from "./bindings/FileId";
 export type { FileStatus } from "./bindings/FileStatus";
 export type { Issue } from "./bindings/Issue";
 export type { IssueDetails } from "./bindings/IssueDetails";
@@ -151,6 +153,10 @@ export const getFileDiff = (
     path: file.path,
     oldPath: file.old_path,
   });
+
+/** Of the file on disk: tells whether its content is another one. */
+export const getFileId = (key: string, dir: string, path: string) =>
+  call<FileId>("get_file_id", { key, dir, path });
 
 /** Hides the chat from jirmux; Claude Code keeps its transcript. */
 export const deleteChat = (id: string) => call<void>("delete_chat", { id });

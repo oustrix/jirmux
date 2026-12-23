@@ -1,6 +1,9 @@
 import {
+  createContext,
+  type MouseEvent,
   memo,
   type ReactNode,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -25,7 +28,19 @@ import {
 } from "../diffRows";
 import { colourLines, markTokens, type Token } from "../highlight";
 import { plural } from "../plural";
+import {
+  type Anchor,
+  anchorAt,
+  type Comment,
+  type Place as LineNumbers,
+  linesIn,
+  locate,
+  placeOf,
+  type Range,
+  withDraft,
+} from "../review";
 import { useKeys } from "../useKeys";
+import ReviewNote, { type FileReview } from "./ReviewNote";
 
 /** Scrolling done by a jump, not by the user, ends within this time. */
 const JUMP_MS = 150;
@@ -58,8 +73,11 @@ const Gap = ({ lines }: { lines: number }) => (
   <div className="diff-gap">{plural(lines, "unchanged line")}</div>
 );
 
+/** For the comments; git's own notes have none. */
+const lineOf = (row: Row) => (row.kind === "note" ? undefined : row.index);
+
 /** One side of a split row. */
-function Half({
+const Half = memo(function Half({
   row,
   side,
   look,
@@ -70,18 +88,23 @@ function Half({
 }) {
   if (!row) return <div className="diff-half none" />;
   return (
-    <div className={`diff-half ${row.kind}`}>
+    <div
+      className={`diff-half ${row.kind}`}
+      data-line={lineOf(row)}
+      data-side={side}
+    >
       <span className="diff-num">{row[side] ?? ""}</span>
       <span className="diff-mark">{MARK[row.kind]}</span>
       <Code row={row} look={look} />
     </div>
   );
-}
+});
 
-const UnifiedRow = ({ row, look }: { row: Row; look: Look }) => (
+const UnifiedRow = memo(({ row, look }: { row: Row; look: Look }) => (
   <div
     className={`diff-line ${row.kind}`}
     data-row={row.index}
+    data-line={lineOf(row)}
     data-change={row.change ?? undefined}
   >
     <span className="diff-num">{row.old ?? ""}</span>
@@ -89,34 +112,93 @@ const UnifiedRow = ({ row, look }: { row: Row; look: Look }) => (
     <span className="diff-mark">{MARK[row.kind]}</span>
     <Code row={row} look={look} />
   </div>
-);
+));
+
+/** A comment and its lines in this diff; null when they are gone. */
+interface Placed {
+  comment: Comment;
+  range: Range | null;
+  place: LineNumbers;
+  /** By `index`; empty when they are gone. */
+  lines: number[];
+}
+
+/** A context, so that typing draws the editor again and not the lines. */
+const ReviewContext = createContext<FileReview | null>(null);
+
+function NoteHere({ comment, range, place }: Placed) {
+  const review = useContext(ReviewContext);
+  return (
+    review && (
+      <ReviewNote
+        comment={comment}
+        place={place}
+        gone={!range}
+        review={review}
+      />
+    )
+  );
+}
+
+/** The lines a row shows, by `index`. */
+const shownIn = (r: Line | Pair): (number | undefined)[] =>
+  isGap(r) ? [] : "left" in r ? [r.left?.index, r.right?.index] : [r.index];
+
+const AnyRow = memo(function AnyRow({
+  row: r,
+  look,
+}: {
+  row: Line | Pair;
+  look: Look;
+}) {
+  if (isGap(r)) return <Gap lines={r.gap} />;
+  if (!("left" in r)) return <UnifiedRow row={r} look={look} />;
+  const first = r.left ?? r.right;
+  return (
+    <div
+      className="diff-pair"
+      data-row={first?.index}
+      data-change={first?.change ?? undefined}
+    >
+      <Half row={r.left} side="old" look={look} />
+      <Half row={r.right} side="now" look={look} />
+    </div>
+  );
+});
 
 // Every row is laid out, also off screen: heights guessed with
 // `content-visibility` make WebKit scroll to the wrong place.
-const Rows = memo(({ rows, look }: { rows: (Line | Pair)[]; look: Look }) => (
-  <div>
-    {rows.map((r, i) => {
-      if (isGap(r))
-        // biome-ignore lint/suspicious/noArrayIndexKey: lines never move
-        return <Gap key={i} lines={r.gap} />;
-      if (!("left" in r))
-        // biome-ignore lint/suspicious/noArrayIndexKey: lines never move
-        return <UnifiedRow key={i} row={r} look={look} />;
-      return (
-        <div
-          // biome-ignore lint/suspicious/noArrayIndexKey: lines never move
-          key={i}
-          className="diff-pair"
-          data-row={(r.left ?? r.right)?.index}
-          data-change={(r.left ?? r.right)?.change ?? undefined}
-        >
-          <Half row={r.left} side="old" look={look} />
-          <Half row={r.right} side="now" look={look} />
-        </div>
-      );
-    })}
-  </div>
-));
+const Rows = memo(
+  ({
+    rows,
+    look,
+    notes,
+  }: {
+    rows: (Line | Pair)[];
+    look: Look;
+    notes: Placed[];
+  }) => {
+    const ends = new Map<number, Placed[]>();
+    for (const n of notes)
+      if (n.range) ends.set(n.range.to, [...(ends.get(n.range.to) ?? []), n]);
+    const draw = (n: Placed) => <NoteHere key={n.comment.id} {...n} />;
+    return (
+      <div>
+        {/* One list: an editor that moves in it keeps the focus. */}
+        {[
+          ...notes.filter((n) => !n.range).map(draw),
+          ...rows.flatMap((r, i) => [
+            // biome-ignore lint/suspicious/noArrayIndexKey: lines never move
+            <AnyRow key={i} row={r} look={look} />,
+            ...[...new Set(shownIn(r))]
+              .flatMap((l) => (l !== undefined && ends.get(l)) || [])
+              .map(draw),
+          ]),
+        ]}
+      </div>
+    );
+  },
+);
 
 /** The line at the top of the screen, and how far below the edge it starts. */
 export interface Place {
@@ -155,6 +237,58 @@ function lastAbove(
   return rows[from - 1] ?? null;
 }
 
+type Side = LineNumbers["side"];
+
+/** Lines being picked with the mouse; `side` in the split view. */
+interface Drag extends Range {
+  side: Side | undefined;
+}
+
+/** The line of the diff under the mouse, on the side the drag began. */
+function lineUnder(target: Element, side: Side | undefined): number | null {
+  let row = target.closest<HTMLElement>("[data-line]");
+  if (row && side && row.dataset.side !== side)
+    row =
+      row.parentElement?.querySelector<HTMLElement>(
+        `[data-line][data-side="${side}"]`,
+      ) ?? null;
+  return row ? Number(row.dataset.line) : null;
+}
+
+const ordered = ({ from, to }: Range): Range => ({
+  from: Math.min(from, to),
+  to: Math.max(from, to),
+});
+
+/**
+ * Marks the picked and the commented lines. By hand: drawing thousands of
+ * rows for every line the mouse goes over is slow.
+ */
+function markLines(el: HTMLElement, drag: Drag | null, notes: Placed[]): void {
+  const picked = drag && ordered(drag);
+  // An unchanged line of the split view stands on both sides: only the one
+  // the comment was made on is marked.
+  const on = (side: Side) =>
+    new Set(notes.flatMap((n) => (n.place.side === side ? n.lines : [])));
+  const noted = { old: on("old"), now: on("now") };
+  for (const row of el.querySelectorAll<HTMLElement>("[data-line]")) {
+    const line = Number(row.dataset.line);
+    const { side, mark: before } = row.dataset;
+    const twice = side && row.classList.contains("same");
+    const sides: Side[] = twice ? [side as Side] : ["old", "now"];
+    const isNoted = sides.some((s) => noted[s].has(line));
+    const mark =
+      picked && picked.from <= line && line <= picked.to && side === drag.side
+        ? "picked"
+        : isNoted
+          ? "noted"
+          : undefined;
+    if (mark === before) continue;
+    if (mark) row.dataset.mark = mark;
+    else delete row.dataset.mark;
+  }
+}
+
 interface Props {
   diff: Diff;
   path: string;
@@ -164,6 +298,9 @@ interface Props {
   /** Where the reader was; null opens the file at its first change. */
   place: Place | null;
   onPlace: (p: Place) => void;
+  review: FileReview;
+  /** Lines were picked for a new comment. */
+  onComment: (a: Anchor) => void;
   /** Shown on the left of the status line. */
   children?: ReactNode;
 }
@@ -180,7 +317,31 @@ export default function FileDiffView(p: Props) {
     () => ({ colours: colourLines(all, path), spans: wordSpans(all) }),
     [all, path],
   );
-  const lines = useMemo(() => (fold ? foldLines(all) : all), [all, fold]);
+  const { comments, draft } = p.review;
+  const written = withDraft(comments, draft);
+  // Typing moves nothing, nor does editing one that has its place already.
+  const newId = written === comments ? null : draft?.id;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: see above
+  const notes = useMemo<Placed[]>(
+    () =>
+      written.map((comment) => {
+        const range = locate(comment, all);
+        return {
+          comment,
+          range,
+          place: placeOf(comment, range, all),
+          lines: range ? linesIn(comment, range, all) : [],
+        };
+      }),
+    [all, comments, newId],
+  );
+  const lines = useMemo(() => {
+    if (!fold) return all;
+    const keep = new Set<number>();
+    for (const { range } of notes)
+      if (range) for (let i = range.from; i <= range.to; i++) keep.add(i);
+    return foldLines(all, undefined, keep);
+  }, [all, fold, notes]);
   const rows = useMemo(
     () => (split ? pairLines(lines) : lines),
     [lines, split],
@@ -240,6 +401,47 @@ export default function FileDiffView(p: Props) {
     latestMeasure.current(opening && !known);
   }, [all]);
 
+  const drag = useRef<Drag | null>(null);
+  // An update gives the lines other numbers: what was being picked is let go.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: see above
+  useLayoutEffect(() => {
+    return () => {
+      drag.current = null;
+    };
+  }, [all]);
+  const mark = () => box.current && markLines(box.current, drag.current, notes);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: after the rows are drawn
+  useLayoutEffect(() => void mark(), [rows, notes]);
+  const onMouseDown = (e: MouseEvent) => {
+    const row = (e.target as Element)
+      .closest(".diff-num")
+      ?.closest<HTMLElement>("[data-line]");
+    if (!row || e.button !== 0 || e.ctrlKey) return;
+    const line = Number(row.dataset.line);
+    // Selects no text on the way.
+    e.preventDefault();
+    const side = row.dataset.side as Side | undefined;
+    drag.current = { from: line, to: line, side };
+    mark();
+    const over = (e: Event) => {
+      const now = drag.current && lineUnder(e.target as Element, side);
+      if (!drag.current || now === null || now === drag.current.to) return;
+      drag.current.to = now;
+      mark();
+    };
+    const drop = () => {
+      window.removeEventListener("mouseover", over);
+      const range = drag.current;
+      if (!range) return;
+      drag.current = null;
+      mark();
+      const anchor = anchorAt(all, ordered(range), side);
+      if (anchor) p.onComment(anchor);
+    };
+    window.addEventListener("mouseover", over);
+    window.addEventListener("mouseup", drop, { once: true });
+  };
+
   // Another view has other heights.
   const view = `${split} ${fold}`;
   const lastView = useRef(view);
@@ -266,6 +468,7 @@ export default function FileDiffView(p: Props) {
         className="review-lines"
         ref={box}
         onScroll={onScroll}
+        onMouseDown={onMouseDown}
         // biome-ignore lint/a11y/noNoninteractiveTabindex: scrolled with keys
         tabIndex={0}
         aria-label={path}
@@ -273,7 +476,9 @@ export default function FileDiffView(p: Props) {
         {changes === 0 && !diff.cut && (
           <div className="review-note">No changed lines in this file</div>
         )}
-        <Rows rows={rows} look={look} />
+        <ReviewContext value={p.review}>
+          <Rows rows={rows} look={look} notes={notes} />
+        </ReviewContext>
         {diff.cut && (
           <div className="review-note">
             {lines.length ? "… the rest is cut off" : "Too long to show"}
@@ -288,7 +493,7 @@ export default function FileDiffView(p: Props) {
           </span>
         )}
         <span className="review-keys">
-          j k files · [ ] hunks · s split · c changes only
+          j k files · [ ] hunks · s split · c changes only · v viewed
         </span>
       </footer>
     </>

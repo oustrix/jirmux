@@ -1,4 +1,4 @@
-/** A text in localStorage: best-effort, null when there is none. */
+/** A text in localStorage; null when there is none. */
 export function readText(key: string): string | null {
   try {
     return localStorage.getItem(key);
@@ -7,10 +7,12 @@ export function readText(key: string): string | null {
   }
 }
 
-export function writeText(key: string, value: string): void {
+export function writeText(key: string, value: string): boolean {
   try {
     localStorage.setItem(key, value);
+    return true;
   } catch {
-    // storage unavailable: the value is not remembered
+    // Full or unavailable: the value is not remembered.
+    return false;
   }
 }

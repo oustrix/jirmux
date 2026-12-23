@@ -5,8 +5,11 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { useContext } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Issue, IssueDetails } from "../api";
+import { DiffLink } from "../diffLink";
+import { forgetKept } from "../useKept";
 
 const api = vi.hoisted(() => ({
   getIssueDetails: vi.fn(),
@@ -26,8 +29,27 @@ const api = vi.hoisted(() => ({
   getAnalysisState: vi.fn(),
   onAnalysisProgress: vi.fn(),
   onAnalysisQueue: vi.fn(),
+  getChanges: vi.fn(),
+  getFileDiff: vi.fn(),
+  newChat: vi.fn(),
+  sendChatMessage: vi.fn(),
 }));
 vi.mock("../api", () => api);
+vi.mock("./ChatView", () => ({
+  default: function Chat({ id }: { id: string }) {
+    const open = useContext(DiffLink)("api/b.txt");
+    return (
+      <div>
+        chat {id}
+        {open && (
+          <button type="button" onClick={open}>
+            Open in Diff
+          </button>
+        )}
+      </div>
+    );
+  },
+}));
 
 import TaskView from "./TaskView";
 
@@ -70,6 +92,8 @@ beforeEach(() => {
   api.getAnalysisState.mockResolvedValue(null);
   api.onAnalysisProgress.mockResolvedValue(() => {});
   localStorage.clear();
+  forgetKept();
+  Element.prototype.scrollIntoView = vi.fn();
 });
 afterEach(cleanup);
 
@@ -217,5 +241,68 @@ describe("TaskView", () => {
     show({ onBack });
     fireEvent.click(screen.getByRole("button", { name: "← Board" }));
     expect(onBack).toHaveBeenCalledTimes(1);
+  });
+
+  it("goes from a chat to a file, and with its comments to a chat", async () => {
+    const changed = (path: string) => ({
+      path,
+      old_path: null,
+      status: "modified",
+      added: 1,
+      removed: 0,
+      binary: false,
+      stamp: "1",
+    });
+    api.listTaskRepos.mockResolvedValue([
+      { dir: "api", path: "/wt/A-1/api", repo: "/src/api" },
+    ]);
+    api.getChanges.mockResolvedValue({
+      branch: "A-1",
+      base: "master",
+      bases: ["master"],
+      forked: true,
+      commits: [],
+      from: "f",
+      to: null,
+      files: [changed("a.txt"), changed("b.txt")],
+      cut: false,
+    });
+    api.getFileDiff.mockResolvedValue({
+      diff: {
+        hunks: [{ old_start: 1, new_start: 1, lines: ["+hello"] }],
+        cut: false,
+      },
+      binary: false,
+    });
+    const row = {
+      id: "c1",
+      title: "First",
+      last_activity: null,
+      user_messages: 1,
+      state: "not_running",
+    };
+    api.listChats.mockResolvedValue([row]);
+    show({});
+    fireEvent.click(screen.getByRole("tab", { name: /Chats/ }));
+    fireEvent.click(await screen.findByText("First"));
+    fireEvent.click(await screen.findByText("Open in Diff"));
+    expect(await screen.findByRole("region", { name: "b.txt" })).toBeTruthy();
+
+    const diffTab = () => screen.getByRole("tab", { name: /Diff/ });
+    expect(diffTab().textContent).toBe("Diff");
+    fireEvent.mouseDown(document.querySelector(".diff-num") as Element);
+    fireEvent.mouseUp(window);
+    const editor = screen.getByRole("textbox", { name: "Comment" });
+    fireEvent.change(editor, { target: { value: "Hi?" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(diffTab().textContent).toBe("Diff1");
+
+    api.newChat.mockResolvedValue("c2");
+    api.sendChatMessage.mockResolvedValue(undefined);
+    api.listChats.mockResolvedValue([row, { ...row, id: "c2", title: null }]);
+    fireEvent.click(screen.getByRole("button", { name: /Send to chat/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "+ New chat" }));
+    expect(await screen.findByText("chat c2")).toBeTruthy();
+    expect(diffTab().textContent).toBe("Diff");
   });
 });

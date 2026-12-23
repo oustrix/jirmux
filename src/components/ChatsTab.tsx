@@ -17,8 +17,9 @@ import {
   type TaskRepo,
   type WorktreePlan,
 } from "../api";
-import { atWork, openChatKey } from "../chats";
+import { atWork, openChatKey, titleOf } from "../chats";
 import { confirmDeleteChat, showChatMenu } from "../dialog";
+import { DiffLink, fileOf } from "../diffLink";
 import { toApiError } from "../errors";
 import { plural } from "../plural";
 import { pushRecent } from "../recentRepos";
@@ -35,10 +36,14 @@ import RepoPicker from "./RepoPicker";
 
 const ELSEWHERE_POLL_MS = 5_000;
 
-const titleOf = (c: ChatSummary) => c.title ?? "New chat";
+interface Props {
+  issue: Issue;
+  /** `path` is inside the repository. */
+  onOpenDiff: (repo: TaskRepo, path: string) => void;
+}
 
 /** The task's chats beside the open one, and the repositories they work in. */
-export default function ChatsTab({ issue }: { issue: Issue }) {
+export default function ChatsTab({ issue, onOpenDiff }: Props) {
   const key = issue.key;
   const [chats, setChats] = useState<ChatSummary[] | null>(null);
   const [repos, setRepos] = useState<TaskRepo[]>([]);
@@ -92,7 +97,13 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
       })
       .catch((e) => current() && setError(toApiError(e).message));
     listTaskRepos(key)
-      .then((r) => current() && setRepos(r))
+      .then((r) => {
+        if (!current()) return;
+        // The same ones: the feed is not drawn again.
+        setRepos((old) =>
+          JSON.stringify(old) === JSON.stringify(r) ? old : r,
+        );
+      })
       .catch(() => {});
   }, [key, setOpen]);
   useEffect(load, [load]);
@@ -206,6 +217,13 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
     () => repos.map((r) => r.repo.split("/").at(-1) ?? r.dir),
     [repos],
   );
+  const diffLink = useCallback(
+    (file: string) => {
+      const at = fileOf(file, repos);
+      return at && (() => onOpenDiff(at.repo, at.path));
+    },
+    [repos, onOpenDiff],
+  );
   const current = chats?.find((c) => c.id === open);
 
   return (
@@ -305,13 +323,15 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
             onError={setError}
           />
         ) : open ? (
-          <ChatView
-            key={open}
-            id={open}
-            issue={issue}
-            title={current ? titleOf(current) : "New chat"}
-            elsewhere={elsewhere?.[open]}
-          />
+          <DiffLink value={diffLink}>
+            <ChatView
+              key={open}
+              id={open}
+              issue={issue}
+              title={current ? titleOf(current) : "New chat"}
+              elsewhere={elsewhere?.[open]}
+            />
+          </DiffLink>
         ) : (
           <div className="placeholder">Pick a chat or start a new one</div>
         )}

@@ -13,6 +13,7 @@
 - The Jira token stored anywhere but the macOS Keychain, logged, or echoed.
 - A chat linked to the wrong task (linking is by cwd: `~/.jirmux/worktrees/<KEY>` or inside it), or resumed in the wrong directory.
 - A chat whose work is lost, that runs without the user knowing, that cannot be answered or stopped, or that is shown as working when it waits for the user (and the reverse). A message sent twice. Two processes writing to one chat without the user's consent.
+- A review comment lost without the user knowing, shown at a line it is not about, or sent twice; a file shown as viewed though its content changed.
 - A permission granted that the user did not give, or a permission mode wider than the user chose.
 - The analysis's sandbox weakened by anything done for the chats.
 - Shell injection through paths/ids/names passed to `zsh -lc` for `rex run`, the analysis or a chat.

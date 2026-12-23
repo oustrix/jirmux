@@ -81,6 +81,17 @@ describe("foldLines", () => {
     // The input is not touched.
     expect(lines[0]).toEqual({ gap: 10 });
   });
+
+  it("keeps the lines it is told to", () => {
+    const lines = diffLines(diff([1, 1, ["+n", " a", " b", " c", " d"]]));
+    expect(foldLines(lines, 1, new Set([3])).map(show)).toEqual([
+      ":1:n",
+      "1:2:a",
+      "~1",
+      "3:4:c",
+      "~1",
+    ]);
+  });
 });
 
 describe("what is left out", () => {

@@ -341,7 +341,9 @@ button {
   color: var(--muted);
   font-weight: 600;
 }
-.task-head .link {
+.task-head .link,
+.review-tab .link,
+.chat-action .link {
   background: none;
   border: none;
   color: var(--accent);
@@ -1618,7 +1620,8 @@ button {
 }
 .model-pop,
 .slash-list,
-.chat-switch-pop {
+.chat-switch-pop,
+.review-pop {
   position: absolute;
   z-index: 5;
   padding: 6px;
@@ -1981,11 +1984,17 @@ button {
     --code-builtin: #ed8796;
   }
 }
-.tab-content:has(> .review) {
+.tab-content:has(> .review-tab) {
   overflow: hidden;
 }
-.review {
+.review-tab {
   height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.review {
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
 }
@@ -2173,6 +2182,172 @@ div.review-dir {
 }
 .review-keys {
   margin-left: auto;
+}
+.review-lines [data-line] {
+  position: relative;
+}
+.review-lines [data-line] > .diff-num {
+  cursor: pointer;
+}
+.review-lines [data-line]:hover > .diff-num:first-child::before {
+  content: "+";
+  position: absolute;
+  left: 2px;
+  width: 18px;
+  border-radius: 4px;
+  background: var(--accent);
+  color: var(--card);
+  text-align: center;
+  pointer-events: none;
+}
+.review-lines [data-mark] {
+  box-shadow: inset 3px 0 var(--accent);
+}
+.review-lines [data-mark="picked"] {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.note-box {
+  max-width: 720px;
+  margin: 4px 16px 6px 14ch;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  background: var(--bg);
+  font:
+    13px / 1.45 -apple-system,
+    system-ui,
+    sans-serif;
+}
+.note-box.gone {
+  margin-left: 12px;
+  border-left-color: var(--warn);
+}
+.note-box:focus-within {
+  border-color: var(--accent);
+}
+.note-box pre {
+  overflow: hidden;
+  margin: 0;
+  padding: 7px 10px 0;
+  color: var(--muted);
+  font: 12px var(--mono);
+  text-decoration: line-through;
+  text-overflow: ellipsis;
+}
+.review-tab .link:not(:hover) {
+  color: var(--muted);
+}
+/* First in the row, so that a long name does not push it out. */
+.chat-action .link {
+  float: right;
+  margin-left: 10px;
+}
+.note-text {
+  padding: 7px 10px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.note-box textarea {
+  display: block;
+  width: 100%;
+  min-height: 58px;
+  padding: 8px 10px;
+  border: none;
+  outline: none;
+  resize: vertical;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+.note-box footer {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 10px 7px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.note-box footer > :first-child {
+  flex: 1;
+}
+.review-missing {
+  overflow-y: auto;
+  flex: 0 1 auto;
+}
+.review-path {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.review-path label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  color: var(--muted);
+  font:
+    12px system-ui,
+    sans-serif;
+  white-space: nowrap;
+}
+.notes-count {
+  color: var(--accent);
+  font-size: 11px;
+}
+.seen {
+  width: 1ch;
+  color: var(--ok);
+}
+.tab-content button.review-row.viewed .review-name {
+  color: var(--muted);
+}
+.send-bar {
+  flex: none;
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 7px 12px;
+  border-top: 1px solid var(--border);
+}
+.review-pop {
+  bottom: calc(100% + 4px);
+  left: 12px;
+  width: min(480px, 100% - 24px);
+  max-height: 50vh;
+  overflow-y: auto;
+}
+.review-pop.chats-pop {
+  right: 12px;
+  left: auto;
+  width: 340px;
+}
+.tab-content .review-pop button {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  background: none;
+  text-align: left;
+}
+.tab-content .review-pop button:is(:hover, :focus-visible) {
+  background: var(--col);
+}
+.review-pop span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.review-pop small {
+  max-width: 60%;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .hljs-keyword,
 .hljs-literal,

@@ -338,6 +338,28 @@ describe("Escape", () => {
     expect(esc().defaultPrevented).toBe(true);
   });
 
+  it("closes the confirmation at the very moment it appears", async () => {
+    render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
+    fireEvent.click(await screen.findByText("1 repository"));
+    await click("+ Add…");
+    const repo = await screen.findByRole("button", { name: "repo" });
+    const create = () => screen.queryByRole("button", { name: "Create" });
+    // Told of the change before effects that wait for the paint have run.
+    const pressed = new Promise<void>((done) => {
+      const seen = new MutationObserver(() => {
+        if (!create()) return;
+        seen.disconnect();
+        esc();
+        done();
+      });
+      seen.observe(document.body, { childList: true, subtree: true });
+    });
+    fireEvent.click(repo);
+    await waitFor(() => pressed);
+    expect(create()).toBeNull();
+    expect(screen.getByPlaceholderText("Search repositories…")).toBeTruthy();
+  });
+
   it("is left to a dialog on top", async () => {
     render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
     fireEvent.click(await screen.findByText("1 repository"));

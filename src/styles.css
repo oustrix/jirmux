@@ -1275,7 +1275,8 @@ button {
   border-radius: 8px;
   color: var(--warn);
 }
-.chat-dot {
+.chat-dot,
+.voice-dot {
   display: inline-block;
   width: 8px;
   height: 8px;
@@ -1695,6 +1696,25 @@ button {
 .composer-bar .grow,
 .chat-status .grow {
   flex: 1;
+}
+.voice-button svg {
+  display: block;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+}
+.tab-content .voice-button[aria-pressed="true"] {
+  border-color: var(--err);
+  color: var(--err);
+}
+.voice-state {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.voice-dot {
+  color: var(--err);
 }
 .model-menu {
   position: relative;

@@ -1,11 +1,22 @@
-import { type KeyboardEvent, useId, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import type { ChatMeta, ClaudeInfo, CommandInfo, ModelChoice } from "../api";
 import { atWork } from "../chats";
 import { findCommands, namesOf, slashQuery } from "../slash";
+import { useHoldSpace } from "../useHoldSpace";
 import { useKept } from "../useKept";
+import { useVoice } from "../useVoice";
+import { insertSaid } from "../voice";
 import MessageQueue from "./MessageQueue";
 import ModelMenu from "./ModelMenu";
 import SlashList, { optionId } from "./SlashList";
+import VoiceControl from "./VoiceControl";
+import VoiceNote from "./VoiceNote";
 
 const MODES = [
   ["auto", "Auto"],
@@ -16,6 +27,7 @@ const MODES = [
 
 interface Props {
   chatId: string;
+  issueKey: string;
   meta: ChatMeta;
   /** Nothing can be written now. */
   disabled: boolean;
@@ -40,6 +52,7 @@ const before = (first: string) => (old: string) =>
 
 export default function Composer({
   chatId,
+  issueKey,
   meta,
   disabled,
   autoFocus,
@@ -59,7 +72,33 @@ export default function Composer({
   const inFlight = useRef(false);
   const box = useRef<HTMLTextAreaElement>(null);
   const busy = atWork(meta.state);
-  const canSend = !sending && !disabled && text.trim() !== "";
+
+  // Where the selection goes once the text that voice typing sets is shown.
+  const select = useRef<[number, number] | null>(null);
+  useLayoutEffect(() => {
+    if (!select.current) return;
+    box.current?.setSelectionRange(...select.current);
+    select.current = null;
+  });
+  const put = (next: string, from: number, to: number) => {
+    select.current = [from, to];
+    setText(next);
+    setListing(false);
+  };
+  const voice = useVoice(issueKey, (said) => {
+    const el = box.current;
+    if (!el) return;
+    const next = insertSaid(el.value, el.selectionStart, el.selectionEnd, said);
+    put(next.text, next.caret, next.caret);
+  });
+  const speaking = voice.state !== "idle";
+  const space = useHoldSpace(box, speaking, disabled, {
+    restore: put,
+    start: () => void voice.start(),
+    stop: () => void voice.stop(),
+    cancel: voice.cancel,
+  });
+  const canSend = !sending && !disabled && !speaking && text.trim() !== "";
 
   const listId = useId();
   // Typing opens the list of commands; Escape, sending and leaving the message
@@ -137,7 +176,12 @@ export default function Composer({
         }}
         onSendHeld={onSendHeld}
       />
-      <div className="composer">
+      {voice.problem && (
+        <div className="chat-notes">
+          <VoiceNote problem={voice.problem} onDismiss={voice.dismiss} />
+        </div>
+      )}
+      <div className="composer" data-no-swipe={speaking ? "" : undefined}>
         {chosen && (
           <SlashList
             id={listId}
@@ -157,9 +201,13 @@ export default function Composer({
           aria-controls={chosen && listId}
           aria-activedescendant={chosen && optionId(listId, chosen)}
           onChange={(e) => type(e.target.value)}
-          onBlur={() => setListing(false)}
+          onBlur={() => {
+            setListing(false);
+            space.onBlur();
+          }}
+          onKeyUp={space.onKeyUp}
           onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing) return;
+            if (e.nativeEvent.isComposing || space.onKeyDown(e)) return;
             if (listKey(e)) {
               e.preventDefault();
               return;
@@ -191,6 +239,7 @@ export default function Composer({
             <span className="muted">after this turn</span>
           )}
           <span className="grow" />
+          <VoiceControl voice={voice} disabled={disabled} />
           {busy && (
             <button type="button" onClick={onStop}>
               Stop

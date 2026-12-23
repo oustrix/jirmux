@@ -16,6 +16,7 @@ pub mod review;
 pub mod sessions;
 #[cfg(test)]
 mod testing;
+pub mod voice;
 pub mod worktree;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -23,6 +24,8 @@ pub fn run() {
     let state = std::sync::Arc::new(commands::AppState::load());
     let runner = state.analysis.clone();
     let chats = std::sync::Arc::new(chat::commands::Chats::new(state.clone()));
+    let voice = std::sync::Arc::new(voice::Voice::new());
+    let voice_page = voice.clone();
     let (chats_setup, chats_window) = (chats.clone(), chats.clone());
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -33,6 +36,7 @@ pub fn run() {
         .on_menu_event(menu::on_event)
         .manage(state.clone())
         .manage(chats.clone())
+        .manage(voice.clone())
         .setup(move |app| {
             menu::add_settings_icon();
             let handle = app.handle().clone();
@@ -46,6 +50,12 @@ pub fn run() {
                 commands::start_watcher(handle, st);
             });
             Ok(())
+        })
+        .on_page_load(move |_, page| {
+            // Nobody on a new page knows of a recording of the old one.
+            if let tauri::webview::PageLoadEvent::Started = page.event() {
+                voice_page.end();
+            }
         })
         .on_window_event(move |window, event| {
             // The only window: closing it quits.
@@ -123,11 +133,20 @@ pub fn run() {
             chat::commands::watch_chat,
             chat::commands::busy_chats,
             chat::commands::quit,
+            voice::commands::start_voice,
+            voice::commands::stop_voice,
+            voice::commands::cancel_voice,
+            voice::commands::get_voice_model,
+            voice::commands::download_voice_model,
+            voice::commands::cancel_voice_download,
+            voice::commands::open_microphone_settings,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(move |_, event| {
             if let tauri::RunEvent::Exit = event {
+                // First: the others may take seconds.
+                voice.shutdown();
                 std::thread::scope(|s| {
                     s.spawn(|| runner.shutdown());
                     s.spawn(|| chats.shutdown());

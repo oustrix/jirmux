@@ -1,0 +1,202 @@
+import type {
+  Agent,
+  Issue,
+  PipelineView,
+  PipeStep,
+  PlaceCard,
+  Run,
+  Solution,
+  StepRun,
+} from "./api";
+
+export const ISSUE: Issue = {
+  key: "K-1",
+  summary: "Do it",
+  status: "In Progress",
+  status_category: "indeterminate",
+  issue_type: "Bug",
+  priority: "High",
+  updated: "",
+  sprints: [],
+};
+
+const agent = (id: string, name: string, access: Agent["access"]): Agent => ({
+  id,
+  name,
+  prompt: "",
+  model: { model: null, effort: null },
+  access,
+  skills: [],
+  mcp: [],
+});
+
+const STEPS: PipeStep[] = [
+  {
+    id: "analysis",
+    name: "Analysis",
+    after: [],
+    pos: [0, 0],
+    kind: "analysis",
+  },
+  {
+    id: "solution",
+    name: "Solution",
+    after: ["analysis"],
+    pos: [128, 0],
+    kind: "agent",
+    agent: "architect",
+    task: "",
+    access: null,
+    result: "solution",
+  },
+  {
+    id: "approval",
+    name: "Approval",
+    after: ["solution"],
+    pos: [256, 0],
+    kind: "approval",
+  },
+  {
+    id: "code",
+    name: "Code",
+    after: ["approval"],
+    pos: [384, 0],
+    kind: "agent",
+    agent: "implementer",
+    task: "",
+    access: null,
+    result: "code",
+  },
+  { id: "ready", name: "Ready", after: ["code"], pos: [512, 0], kind: "ready" },
+];
+
+export const stepRun = (over: Partial<StepRun> = {}): StepRun => ({
+  state: "waiting",
+  why: null,
+  chat: null,
+  started_at: null,
+  finished_at: null,
+  worked: 0,
+  tokens: 0,
+  result: null,
+  silent: false,
+  turn_since: null,
+  ...over,
+});
+
+const DONE = stepRun({ state: "done", finished_at: 1000 });
+
+export const solution = (...names: string[]): Solution => ({
+  text: "The plan",
+  repos: names.map((name) => ({ name, why: `why ${name}` })),
+  questions: [],
+});
+
+/** Analysed, the solution proposed by the chat `arch`, waiting for the user;
+ * `steps` changes that. */
+export const pipeRun = (
+  steps: Record<string, Partial<StepRun>> = {},
+  over: Partial<Run> = {},
+): Run => {
+  const all: Record<string, StepRun> = {
+    analysis: DONE,
+    solution: {
+      ...DONE,
+      chat: "arch",
+      worked: 240,
+      tokens: 310_000,
+      result: { kind: "solution", ...solution("api", "web") },
+    },
+    approval: stepRun({ state: "needs_you", why: { kind: "approval" } }),
+    code: stepRun(),
+    ready: stepRun(),
+  };
+  for (const [id, s] of Object.entries(steps)) all[id] = { ...all[id], ...s };
+  return {
+    issue: ISSUE,
+    scheme: { steps: STEPS },
+    agents: [
+      agent("architect", "Architect", "read"),
+      agent("implementer", "Implementer", "edit"),
+    ],
+    analysis_at: 0,
+    started_at: 0,
+    paused: false,
+    steps: all,
+    solution_version: 3,
+    approved: null,
+    offered: null,
+    places: [],
+    task_changed: false,
+    seen: false,
+    ...over,
+  };
+};
+
+/** Approved, with the chat `impl` at work. */
+export const codeRun = (
+  code: Partial<StepRun> = {},
+  over: Partial<Run> = {},
+  ready: Partial<StepRun> = {},
+): Run =>
+  pipeRun(
+    {
+      approval: DONE,
+      code: { state: "working", chat: "impl", ...code },
+      ready,
+    },
+    {
+      approved: solution("api", "web"),
+      places: [{ repo: "api", path: "/wt/K-1/api", start: "abc" }],
+      ...over,
+    },
+  );
+
+export const newPlace = (
+  repo: string,
+  base: string | null = "master",
+): PlaceCard => ({
+  repo,
+  why: `why ${repo}`,
+  state: {
+    kind: "new",
+    plan: {
+      kind: "AddNewBranch",
+      path: `/wt/K-1/${repo}`,
+      branch: "K-1",
+      base,
+      local_branches: ["master", "release"],
+    },
+  },
+});
+
+export const placeThere = (
+  repo: string,
+  ...trees: { dir: string; branch?: string; uncommitted?: number }[]
+): PlaceCard => ({
+  repo,
+  why: `why ${repo}`,
+  state: {
+    kind: "there",
+    trees: trees.map((t) => ({
+      path: `/wt/K-1/${t.dir}`,
+      branch: "K-1",
+      uncommitted: 0,
+      ...t,
+    })),
+  },
+});
+
+export const pipeView = (
+  run: Run | null,
+  over: Partial<PipelineView> = {},
+): PipelineView => ({
+  run,
+  solution_html: run && "<p>The plan</p>",
+  offered_html: run?.offered ? "<p>A better plan</p>" : null,
+  text_html: {},
+  cards: [],
+  error: null,
+  can_start: null,
+  ...over,
+});

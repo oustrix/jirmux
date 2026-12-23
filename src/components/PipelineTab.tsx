@@ -1,0 +1,680 @@
+import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
+import {
+  addPipelineRepos,
+  approveSolution,
+  continuePipeline,
+  dropOffer,
+  type Issue,
+  type PipelineView,
+  type PipeStep,
+  pausePipeline,
+  type RepoDone,
+  type Run,
+  refusePipelineRepos,
+  retryStep,
+  type StepRun,
+  sendBackSolution,
+  startPipeline,
+  stopPipeline,
+} from "../api";
+import { tokens } from "../chatStatus";
+import {
+  agentName,
+  cardsFor,
+  controls,
+  defaultStep,
+  joined,
+  ledTo,
+  moment,
+  type Standing,
+  solutionStep,
+  spent,
+  standing,
+  startsNext,
+  stateOf,
+  total,
+  workedFor,
+} from "../pipeline";
+import { usePipeline } from "../usePipelines";
+import { useWork } from "../useWork";
+import ApprovalCard, { Questions } from "./ApprovalCard";
+import ErrorBanner from "./ErrorBanner";
+import JiraHtml from "./JiraHtml";
+import PipelineGraph from "./PipelineGraph";
+import "./Pipeline.css";
+
+interface Props {
+  issue: Issue;
+  onOpenChat: (id: string) => void;
+  onOpenAnalysis: () => void;
+  onOpenDiff: () => void;
+  onOpenPulls: () => void;
+}
+
+/** What agents do with the task, step by step, and what they ask the user. */
+export default function PipelineTab(props: Props) {
+  // What is loaded, chosen and asked is of one task.
+  return <Pipeline key={props.issue.key} {...props} />;
+}
+
+type Loaded = ReturnType<typeof usePipeline>;
+const nothing = () => {};
+
+/** One request at a time. It is over only when the view that follows it is
+ * here: until then its button would send it again. */
+function useAsk(key: string, { readAt, error, reload }: Loaded) {
+  const work = useWork(key, nothing);
+  const { busy } = work;
+  const [old, setOld] = useState<Date | null>(null);
+  const was = useRef(busy);
+  // Not when the job ends: the tab may have been left and opened again.
+  useLayoutEffect(() => {
+    if (was.current && !busy) {
+      setOld(readAt);
+      reload();
+    }
+    was.current = busy;
+  }, [busy, readAt, reload]);
+  const awaited = old !== null && old === readAt && error === null;
+  return { ...work, busy: busy || awaited };
+}
+type Ask = ReturnType<typeof useAsk>;
+
+function AskError({ ask: { error, dismiss } }: { ask: Ask }) {
+  if (!error) return null;
+  const message =
+    error.code === "plan_changed"
+      ? "The plan has changed, please check again"
+      : error.message;
+  return (
+    <ErrorBanner message={message} detail={error.detail} onDismiss={dismiss} />
+  );
+}
+
+function Pipeline(props: Props) {
+  const { issue } = props;
+  const { key } = issue;
+  const loaded = usePipeline(key);
+  const { view, error, reload } = loaded;
+  /** Start, Pause, Continue and Stop: not held up by a slow approval. */
+  const control = useAsk(`pipeline-control/${key}`, loaded);
+  /** The answers to a step. */
+  const answer = useAsk(`pipeline-answer/${key}`, loaded);
+  const [chosen, setChosen] = useState<string | null>(null);
+
+  if (!view)
+    return error ? (
+      <div className="tab-pad">
+        <ErrorBanner message={error.message} />
+        <button type="button" onClick={reload}>
+          Retry
+        </button>
+      </div>
+    ) : (
+      <div className="tab-pad muted">Loading…</div>
+    );
+
+  const { run } = view;
+  const start = (again: boolean) => (
+    <button
+      type="button"
+      className={again ? undefined : "primary"}
+      disabled={control.busy || answer.busy || view.can_start !== null}
+      onClick={() =>
+        void control.run(async () => {
+          await startPipeline(issue, again);
+          setChosen(null);
+        })
+      }
+    >
+      {again ? "Start over" : "Start"}
+    </button>
+  );
+  const errors = (
+    <>
+      {error && <ErrorBanner message={error.message} />}
+      {view.error !== null && <ErrorBanner message={view.error} />}
+      <AskError ask={control} />
+      <AskError ask={answer} />
+    </>
+  );
+  if (!run)
+    return (
+      <>
+        <div className="pl-bar">
+          <b>Pipeline</b>
+        </div>
+        {errors}
+        <div className="tab-pad">
+          <div>
+            An Architect proposes a solution from the task's analysis. Once you
+            approve it, an Implementer writes the code in the task's worktrees.
+          </div>
+          {start(false)}
+          {view.can_start !== null && (
+            <div className="muted">{view.can_start}</div>
+          )}
+        </div>
+      </>
+    );
+
+  const steps = run.scheme.steps;
+  const step =
+    steps.find((s) => s.id === chosen) ??
+    steps.find((s) => s.id === defaultStep(run));
+  return (
+    <>
+      <Header run={run} control={control} />
+      {errors}
+      {run.approved === null && (
+        <div className="pl-line">
+          {start(true)}
+          <span className="muted">
+            {view.can_start ?? "with the current agents and pipeline"}
+          </span>
+        </div>
+      )}
+      {run.task_changed && (
+        <div className="pl-line pl-warn">
+          ⚠ The task has changed since the solution was approved
+        </div>
+      )}
+      <PipelineGraph
+        scheme={run.scheme}
+        run={run}
+        selected={step?.id ?? null}
+        onSelect={setChosen}
+      />
+      {step && (
+        <StepPanel
+          key={step.id}
+          {...props}
+          view={view}
+          run={run}
+          step={step}
+          control={control}
+          answer={answer}
+          // Answered: the tab moves on to what comes next.
+          onAnswered={() => setChosen((c) => (c === step.id ? null : c))}
+        />
+      )}
+    </>
+  );
+}
+
+const STANDING: Record<Standing, string> = {
+  needs_you: "● needs you",
+  working: "● working",
+  ready: "✓ ready",
+  paused: "paused",
+  interrupted: "● interrupted",
+  waiting: "waiting",
+};
+
+function Header({ run, control }: { run: Run; control: Ask }) {
+  const { key } = run.issue;
+  const state = standing(run);
+  const can = controls(run);
+  const sum = total(run, Date.now() / 1000);
+  const button = (name: string, ask: (key: string) => Promise<void>) => (
+    <button
+      type="button"
+      disabled={control.busy}
+      onClick={() => void control.run(() => ask(key))}
+    >
+      {name}
+    </button>
+  );
+  return (
+    <div className="pl-bar">
+      <b>Pipeline</b>
+      <span className={`pl-state ${state}`}>{STANDING[state]}</span>
+      {can.goOn && run.paused && state !== "paused" && (
+        <span className="muted">paused: nothing new starts</span>
+      )}
+      <span className="pl-space" />
+      <span className="muted">
+        {spent(sum.seconds)} · {tokens(sum.tokens)} tokens
+      </span>
+      {can.pause && button("Pause", pausePipeline)}
+      {can.goOn && button("Continue", continuePipeline)}
+      {can.stop && button("Stop", stopPipeline)}
+    </div>
+  );
+}
+
+interface StepProps extends Props {
+  view: PipelineView;
+  run: Run;
+  step: PipeStep;
+  control: Ask;
+  answer: Ask;
+  onAnswered: () => void;
+}
+
+/** What a step asks, does or has brought. */
+function StepPanel(p: StepProps) {
+  const { view, run, step, answer } = p;
+  const s = run.steps[step.id];
+  if (!s) return null;
+  const { key } = run.issue;
+  const { offered } = run;
+  const architect = solutionStep(run);
+  const proposal = architect && run.steps[architect.id];
+  const next = joined(startsNext(run)) || "the next step";
+  const discuss = proposal?.chat && (
+    <OpenChat id={proposal.chat} name="Discuss in chat" {...p} />
+  );
+
+  if (step.kind === "approval" && s.state === "needs_you" && proposal) {
+    const { result } = proposal;
+    const proposed = result?.kind === "solution" ? result : null;
+    return (
+      <ApprovalCard
+        id={`pipeline-solution/${key}`}
+        title={`${agentName(run, architect)} proposes a solution`}
+        meta={effort(proposal)}
+        cards={cardsFor(view.cards, proposed?.repos ?? [])}
+        html={view.solution_html}
+        questions={proposed?.questions}
+        // Paused, nothing starts by an approval.
+        then={
+          run.paused ? `${next} starts once you continue` : `starts ${next}`
+        }
+        busy={answer.busy || p.control.busy}
+        approve={run.paused ? "Approve" : "Approve and start"}
+        onApprove={(choices) =>
+          void answer.run(async () => {
+            await approveSolution(key, run.solution_version, choices);
+            p.onAnswered();
+          })
+        }
+        reply={{
+          label: "Send back",
+          hint: "What should be different?",
+          needed: true,
+          onSend: (text, sent) =>
+            void answer.run(async () => {
+              await sendBackSolution(key, text);
+              sent();
+              p.onAnswered();
+            }),
+        }}
+      >
+        {discuss}
+      </ApprovalCard>
+    );
+  }
+
+  if (s.why?.kind === "repos") {
+    const { repos } = s.why;
+    return (
+      <ApprovalCard
+        id={`pipeline-repos/${key}/${step.id}`}
+        title={`${agentName(run, step)} needs ${repos.length > 1 ? "more repositories" : "one more repository"}`}
+        meta={effort(s)}
+        cards={cardsFor(view.cards, repos)}
+        then={`${agentName(run, step)} goes on`}
+        busy={answer.busy || p.control.busy}
+        approve="Add"
+        onApprove={(choices) =>
+          void answer.run(async () => {
+            await addPipelineRepos(key, step.id, choices);
+            p.onAnswered();
+          })
+        }
+        reply={{
+          label: "Refuse",
+          hint: "Why, or what to do instead (may be empty)",
+          needed: false,
+          onSend: (text, sent) =>
+            void answer.run(async () => {
+              await refusePipelineRepos(key, step.id, text);
+              sent();
+              p.onAnswered();
+            }),
+        }}
+      >
+        {s.chat && <OpenChat id={s.chat} {...p} />}
+      </ApprovalCard>
+    );
+  }
+
+  return (
+    <>
+      {offered && step.id === architect?.id && (
+        <ApprovalCard
+          id={`pipeline-offer/${key}`}
+          title={`${agentName(run, architect)} offers a new solution`}
+          cards={cardsFor(view.cards, offered.repos)}
+          html={view.offered_html}
+          questions={offered.questions}
+          then={`${next} gets it in place of the approved one`}
+          busy={answer.busy || p.control.busy}
+          approve="Approve the new solution"
+          onApprove={(choices) =>
+            void answer.run(async () => {
+              await approveSolution(key, run.solution_version, choices);
+              p.onAnswered();
+            })
+          }
+        >
+          <button
+            type="button"
+            disabled={answer.busy || p.control.busy}
+            onClick={() =>
+              void answer.run(async () => {
+                await dropOffer(key);
+                p.onAnswered();
+              })
+            }
+          >
+            Keep the old one
+          </button>
+          {discuss}
+        </ApprovalCard>
+      )}
+      <Plain {...p} s={s} />
+    </>
+  );
+}
+
+/** "4m · 310k tokens" */
+const effort = (s: StepRun) =>
+  [
+    workedFor(s, 0) > 0 || s.turn_since !== null
+      ? spent(workedFor(s, Date.now() / 1000))
+      : "",
+    s.tokens > 0 ? `${tokens(s.tokens)} tokens` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+function OpenChat({
+  id,
+  name = "Open chat",
+  primary,
+  onOpenChat,
+}: {
+  id: string;
+  name?: string;
+  primary?: boolean;
+  onOpenChat: (id: string) => void;
+}) {
+  return (
+    <button
+      type="button"
+      className={primary ? "primary" : undefined}
+      onClick={() => onOpenChat(id)}
+    >
+      {name}
+    </button>
+  );
+}
+
+/** A step that asks for no worktrees. */
+function Plain(p: StepProps & { s: StepRun }) {
+  const { run, step, s, view } = p;
+  const now = Date.now() / 1000;
+  const calls =
+    s.state === "needs_you" ||
+    (s.state === "interrupted" && s.why?.kind !== "limit");
+  const ready = step.kind === "ready" && s.state === "done";
+  const meta = [
+    agentName(run, step),
+    ready ? "" : stateOf(s),
+    effort(s),
+    s.finished_at !== null ? `finished ${moment(s.finished_at, now)}` : "",
+  ];
+  return (
+    <section
+      className={`pl-panel${calls ? " needs_you" : ""}`}
+      aria-label={step.name}
+    >
+      <div className="pl-top">
+        <h3>{ready ? "Ready for you" : step.name}</h3>
+        <span className="muted">{meta.filter(Boolean).join(" · ")}</span>
+      </div>
+      <Situation {...p} now={now} />
+      {step.kind === "approval" && s.state === "done" && <Places run={run} />}
+      {step.kind === "agent" && <Result view={view} step={step} s={s} />}
+      {ready && <Summary run={run} view={view} />}
+    </section>
+  );
+}
+
+/** Why the step stands where it does, and the buttons that lead on. */
+function Situation(p: StepProps & { s: StepRun; now: number }) {
+  const { run, step, s, now } = p;
+  const { key } = run.issue;
+  const { why } = s;
+  const gone = why?.kind === "chat_deleted";
+  const chat = (primary = false) =>
+    s.chat && !gone && <OpenChat id={s.chat} primary={primary} {...p} />;
+  const retry = (name = "Try again") => (
+    <button
+      type="button"
+      className={name === "Try again" ? "primary" : undefined}
+      disabled={p.answer.busy || p.control.busy}
+      onClick={() =>
+        void p.answer.run(async () => {
+          await retryStep(key, step.id);
+          p.onAnswered();
+        })
+      }
+    >
+      {name}
+    </button>
+  );
+  const goOn = (
+    <button
+      type="button"
+      className="primary"
+      disabled={p.control.busy}
+      onClick={() => void p.control.run(() => continuePipeline(key))}
+    >
+      Continue
+    </button>
+  );
+  const say = (text: ReactNode, buttons?: ReactNode) => (
+    <>
+      {text && <p>{text}</p>}
+      <div className="pl-acts">{buttons}</div>
+    </>
+  );
+  const who = agentName(run, step) || "The step";
+  const againOrChat = (
+    <>
+      {retry()}
+      {chat()}
+    </>
+  );
+  const goOnOrChat = (
+    <>
+      {goOn}
+      {chat()}
+    </>
+  );
+
+  if (s.state === "waiting")
+    return say(
+      !ledTo(run, step.id)
+        ? "Starts when the steps before it are done."
+        : run.paused
+          ? "The pipeline is paused: the step starts once you continue."
+          : "Waits for its turn: other tasks are at work, or the usage limit is reached.",
+      chat(),
+    );
+  if (s.state === "working")
+    return say(
+      s.silent
+        ? `Nothing was heard from ${who} for 10 minutes: see in its chat what it does.`
+        : `${who} is at work. You can write to it at any time.`,
+      <>
+        {chat(true)}
+        {step.kind === "agent" && step.result === "code" && (
+          <button type="button" onClick={p.onOpenDiff}>
+            Open Diff
+          </button>
+        )}
+      </>,
+    );
+  if (s.state === "done") {
+    if (step.kind === "analysis")
+      return say(
+        null,
+        <button type="button" onClick={p.onOpenAnalysis}>
+          Open Analysis
+        </button>,
+      );
+    if (step.kind === "ready")
+      return say(
+        null,
+        <>
+          <button type="button" className="primary" onClick={p.onOpenPulls}>
+            Open Pull requests
+          </button>
+          <button type="button" onClick={p.onOpenDiff}>
+            Open Diff
+          </button>
+        </>,
+      );
+    return say(null, chat());
+  }
+  switch (why?.kind) {
+    case "question":
+      return say(
+        `${who} has a question, or has stopped without a result. Read its chat and reply there: the step goes on with your answer.`,
+        chat(true),
+      );
+    case "no_block":
+      return say(
+        `${who} has not told its result in the form jirmux can read, though it was asked again.`,
+        againOrChat,
+      );
+    case "failed":
+      return say(<span className="pl-err">{why.message}</span>, againOrChat);
+    case "chat_deleted":
+      return say(
+        "The chat was deleted. Try again starts a new one, which is told everything anew.",
+        retry(),
+      );
+    case "limit": {
+      const at = moment(why.until, now);
+      return say(
+        run.paused
+          ? `The usage limit is reached until ${at}, and the pipeline is paused: it waits for Continue.`
+          : `The usage limit is reached. The step goes on by itself at ${at}.`,
+        <>
+          {retry("Try now")}
+          {chat()}
+        </>,
+      );
+    }
+    case "restarted":
+      return say(`jirmux was closed while ${who} worked.`, goOnOrChat);
+    case "stopped":
+      // One stopped in its chat, not here, is not what Continue is about.
+      return s.state === "needs_you"
+        ? say(`${who} was stopped in its chat.`, againOrChat)
+        : say(`You stopped ${who}.`, goOnOrChat);
+    default:
+      return say("The step waits for you.", againOrChat);
+  }
+}
+
+function Places({ run }: { run: Run }) {
+  if (run.places.length === 0) return null;
+  return (
+    <>
+      <h4>Worktrees</h4>
+      <ul>
+        {run.places.map((place) => (
+          <li key={place.repo}>
+            <b>{place.repo}</b>: <code>{place.path}</code>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+function Result({
+  view,
+  step,
+  s: { result },
+}: {
+  view: PipelineView;
+  step: PipeStep;
+  s: StepRun;
+}) {
+  switch (result?.kind) {
+    case "solution": {
+      const open = !view.run?.approved && result.questions.length > 0;
+      return (
+        <>
+          {view.run?.offered && <h4>The approved solution</h4>}
+          {open && <Questions all={result.questions} />}
+          {view.solution_html !== null && (
+            <JiraHtml html={view.solution_html} />
+          )}
+        </>
+      );
+    }
+    case "text":
+      return <JiraHtml html={view.text_html[step.id] ?? ""} />;
+    case "code":
+      return <Done repos={result.repos} />;
+    default:
+      return null;
+  }
+}
+
+function Done({ repos }: { repos: RepoDone[] }) {
+  const apart = repos.filter((r) => r.deviations.length > 0);
+  return (
+    <>
+      <h4>What was done</h4>
+      <ul>
+        {repos.map((r) => (
+          <li key={r.repo}>
+            <b>{r.repo}</b>: {r.done}
+          </li>
+        ))}
+      </ul>
+      {apart.length > 0 && (
+        <>
+          <h4>Different from the solution</h4>
+          <ul>
+            {apart.flatMap((r) =>
+              r.deviations.map((d) => (
+                <li key={`${r.repo} ${d}`}>
+                  <b>{r.repo}</b>: {d}
+                </li>
+              )),
+            )}
+          </ul>
+        </>
+      )}
+    </>
+  );
+}
+
+/** What decides whether to push. */
+function Summary({ run, view }: { run: Run; view: PipelineView }) {
+  const repos = run.scheme.steps.flatMap(({ id }) => {
+    const result = run.steps[id]?.result;
+    return result?.kind === "code" ? result.repos : [];
+  });
+  return (
+    <>
+      {repos.length > 0 && <Done repos={repos} />}
+      {view.solution_html !== null && (
+        <>
+          <h4>The solution</h4>
+          <JiraHtml html={view.solution_html} />
+        </>
+      )}
+    </>
+  );
+}

@@ -1,0 +1,262 @@
+import { type ReactNode, useId } from "react";
+import type { PlaceCard, PlaceChoice, PlaceTree } from "../api";
+import {
+  choose,
+  type Picks,
+  pickedBase,
+  pickedTree,
+  placesLine,
+} from "../pipeline";
+import { plural } from "../plural";
+import { useKept } from "../useKept";
+import JiraHtml from "./JiraHtml";
+
+interface Props {
+  /** Where the choices and the comment are kept while the user is elsewhere. */
+  id: string;
+  title: string;
+  meta?: string;
+  cards: PlaceCard[];
+  html?: string | null;
+  questions?: string[];
+  /** What follows once the worktrees are there: "starts Implementer". */
+  then: string;
+  busy: boolean;
+  approve: string;
+  onApprove: (choices: PlaceChoice[]) => void;
+  /** The other answer, in words. */
+  reply?: {
+    label: string;
+    hint: string;
+    needed: boolean;
+    /** `sent` is called once it has arrived: the text is not needed more. */
+    onSend: (text: string, sent: () => void) => void;
+  };
+  /** More buttons. */
+  children?: ReactNode;
+}
+
+/** Asks the user for worktrees: of a solution, an offered one, or a step that
+ * needs one more repository. */
+export default function ApprovalCard(p: Props) {
+  const { cards, busy, reply } = p;
+  const line = useId();
+  const [picks, setPicks] = useKept<Picks>(`${p.id}/places`, {});
+  const [writing, setWriting] = useKept(`${p.id}/writing`, false);
+  const [text, setText] = useKept(`${p.id}/reply`, "");
+
+  const answers = cards.map((c) => choose(c, picks));
+  const choices = answers.flatMap((a) => ("choice" in a ? [a.choice] : []));
+  const problem = answers.flatMap((a) =>
+    "problem" in a ? [a.problem] : [],
+  )[0];
+  const pick = (what: string, value: string) =>
+    setPicks((old) => ({ ...old, [what]: value }));
+
+  return (
+    <section className="pl-panel needs_you" aria-label={p.title}>
+      <div className="pl-top">
+        <h3>{p.title}</h3>
+        {p.meta && <span className="muted">{p.meta}</span>}
+      </div>
+      <div className="pl-acts">
+        <button
+          type="button"
+          className="primary"
+          aria-describedby={line}
+          disabled={busy || problem !== undefined}
+          onClick={() => p.onApprove(choices)}
+        >
+          {p.approve}
+        </button>
+        {reply && !writing && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => setWriting(true)}
+          >
+            {reply.label}…
+          </button>
+        )}
+        {p.children}
+        <span id={line} className={problem ? "pl-err" : "muted"}>
+          {problem ?? `${placesLine(cards)}, ${p.then}`}
+        </span>
+      </div>
+      {reply && writing && (
+        <form
+          className="pl-reply"
+          onSubmit={(e) => {
+            e.preventDefault();
+            reply.onSend(text.trim(), () => {
+              setText("");
+              setWriting(false);
+            });
+          }}
+        >
+          <textarea
+            aria-label={reply.hint}
+            placeholder={reply.hint}
+            autoFocus
+            value={text}
+            disabled={busy}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key !== "Escape" || e.nativeEvent.isComposing) return;
+              // Never leaves the task, nor drops what is written.
+              e.preventDefault();
+              setWriting(false);
+            }}
+          />
+          <div className="pl-acts">
+            <button
+              type="submit"
+              disabled={busy || (reply.needed && text.trim() === "")}
+            >
+              {reply.label}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setWriting(false)}
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
+      {!!p.questions?.length && <Questions all={p.questions} />}
+      {p.html && <JiraHtml html={p.html} />}
+      {cards.length > 0 && (
+        <>
+          <h4>Worktrees</h4>
+          <table className="pl-table">
+            <tbody>
+              {cards.map((c) => (
+                <PlaceRow
+                  key={c.repo}
+                  card={c}
+                  picks={picks}
+                  busy={busy}
+                  onPick={pick}
+                />
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+    </section>
+  );
+}
+
+export function Questions({ all }: { all: string[] }) {
+  return (
+    <>
+      <h4>Questions to answer first</h4>
+      <ul>
+        {all.map((q) => (
+          <li key={q}>{q}</li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+/** What keeps a worktree from being used, if anything. */
+const trouble = (t: PlaceTree) =>
+  t.branch === "detached"
+    ? "on no branch"
+    : t.uncommitted > 0
+      ? plural(t.uncommitted, "uncommitted file")
+      : "";
+
+function PlaceRow({
+  card: { repo, why, state },
+  picks,
+  busy,
+  onPick,
+}: {
+  card: PlaceCard;
+  picks: Picks;
+  busy: boolean;
+  onPick: (what: string, value: string) => void;
+}) {
+  const name = (
+    <td>
+      <b>{repo}</b>
+      {why && <div className="muted">{why}</div>}
+    </td>
+  );
+  if (state.kind === "problem")
+    return (
+      <tr>
+        {name}
+        <td colSpan={2} className="pl-err">
+          {state.message}
+        </td>
+      </tr>
+    );
+  if (state.kind === "there") {
+    const tree = pickedTree(repo, state.trees, picks);
+    return (
+      <tr>
+        {name}
+        <td>
+          {state.trees.length > 1 ? (
+            <select
+              aria-label={`Worktree of ${repo}`}
+              value={tree?.dir ?? ""}
+              disabled={busy}
+              onChange={(e) => onPick(`dir/${repo}`, e.target.value)}
+            >
+              <option value="" disabled>
+                Choose a worktree…
+              </option>
+              {state.trees.map((t) => (
+                <option key={t.dir} value={t.dir}>
+                  {[t.dir, t.branch, trouble(t)].filter(Boolean).join(" · ")}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <>
+              already there, branch <code>{tree?.branch}</code>
+            </>
+          )}
+        </td>
+        <td className="pl-err">{tree && trouble(tree)}</td>
+      </tr>
+    );
+  }
+  const { plan } = state;
+  return (
+    <tr>
+      {name}
+      <td>
+        {plan.kind === "AddExistingBranch" ? "new, of the" : "new,"} branch{" "}
+        <code>{"branch" in plan && plan.branch}</code>
+        {plan.kind === "AddExistingBranch" && " that is there"}
+      </td>
+      <td>
+        {plan.kind === "AddNewBranch" && (
+          <label>
+            from{" "}
+            <select
+              aria-label={`Branch to start from in ${repo}`}
+              value={pickedBase(repo, plan, picks) ?? ""}
+              disabled={busy}
+              onChange={(e) => onPick(`base/${repo}`, e.target.value)}
+            >
+              <option value="" disabled>
+                Choose a branch…
+              </option>
+              {plan.local_branches.map((b) => (
+                <option key={b}>{b}</option>
+              ))}
+            </select>
+          </label>
+        )}
+      </td>
+    </tr>
+  );
+}

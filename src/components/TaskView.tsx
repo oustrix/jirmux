@@ -10,6 +10,7 @@ import { openChatKey } from "../chats";
 import { showInDiff } from "../diffPlace";
 import { toApiError } from "../errors";
 import { keep } from "../useKept";
+import { usePipelineSummaries } from "../usePipelines";
 import { usePoll } from "../usePoll";
 import { useReview } from "../useReview";
 import AnalysisTab from "./AnalysisTab";
@@ -20,6 +21,7 @@ import DiffTab from "./DiffTab";
 import ErrorBanner from "./ErrorBanner";
 import ErrorDot from "./ErrorDot";
 import KindLabel from "./KindLabel";
+import PipelineTab from "./PipelineTab";
 import PropsStrip from "./PropsStrip";
 import PullsTab from "./PullsTab";
 
@@ -37,6 +39,7 @@ interface Props {
 const TABS = [
   { id: "description", label: "Description" },
   { id: "analysis", label: "Analysis" },
+  { id: "pipeline", label: "Pipeline" },
   { id: "chats", label: "Chats" },
   { id: "diff", label: "Diff" },
   { id: "pulls", label: "Pull requests" },
@@ -69,6 +72,10 @@ export default function TaskView({
     chats: chatCount,
     diff: comments.length,
   };
+
+  const needsYou = usePipelineSummaries().some(
+    (p) => p.issue.key === key && p.state === "needs_you",
+  );
 
   const openDiff = useCallback(
     (repo: TaskRepo, path: string) => {
@@ -141,6 +148,14 @@ export default function TaskView({
               {!!counts[t.id] && (
                 <span className="tab-count">{counts[t.id]}</span>
               )}
+              {t.id === "pipeline" && needsYou && (
+                <span
+                  className="chat-dot needs_you"
+                  role="img"
+                  aria-label="needs you"
+                  title="Needs you"
+                />
+              )}
             </button>
           ))}
         </div>
@@ -153,6 +168,15 @@ export default function TaskView({
             />
           )}
           {tab === "analysis" && <AnalysisTab issue={issue} />}
+          {tab === "pipeline" && (
+            <PipelineTab
+              issue={issue}
+              onOpenChat={openChat}
+              onOpenAnalysis={() => setTab("analysis")}
+              onOpenDiff={() => setTab("diff")}
+              onOpenPulls={() => setTab("pulls")}
+            />
+          )}
           {tab === "chats" && (
             <ChatsTab key={jump} issue={issue} onOpenDiff={openDiff} />
           )}

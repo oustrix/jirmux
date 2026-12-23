@@ -33,6 +33,9 @@ const api = vi.hoisted(() => ({
   getFileDiff: vi.fn(),
   newChat: vi.fn(),
   sendChatMessage: vi.fn(),
+  pipelines: vi.fn(),
+  getPipeline: vi.fn(),
+  onPipelineChanged: vi.fn(),
 }));
 vi.mock("../api", () => api);
 vi.mock("./ChatView", () => ({
@@ -90,6 +93,8 @@ beforeEach(() => {
   });
   api.onSessionsChanged.mockResolvedValue(() => {});
   api.getAnalysisState.mockResolvedValue(null);
+  api.pipelines.mockResolvedValue([]);
+  api.onPipelineChanged.mockResolvedValue(() => {});
   api.onAnalysisProgress.mockResolvedValue(() => {});
   localStorage.clear();
   forgetKept();
@@ -179,6 +184,35 @@ describe("TaskView", () => {
     show({});
     fireEvent.click(screen.getByRole("tab", { name: "Analysis" }));
     expect(await screen.findByText("Not analysed yet")).toBeTruthy();
+  });
+
+  it("marks the Pipeline tab when it needs the user, without opening it", async () => {
+    const waits = (key: string, state: string) => ({
+      issue: { ...issue, key },
+      state,
+    });
+    api.pipelines.mockResolvedValue([
+      waits("A-2", "needs_you"),
+      waits("A-1", "working"),
+    ]);
+    let changed = (_: string) => {};
+    api.onPipelineChanged.mockImplementation(async (cb) => {
+      changed = cb;
+      return () => {};
+    });
+    show({});
+    const tabs = screen.getAllByRole("tab").map((t) => t.textContent);
+    expect(tabs.slice(0, 3)).toEqual(["Description", "Analysis", "Pipeline"]);
+    await waitFor(() => expect(api.pipelines).toHaveBeenCalled());
+    expect(screen.queryByRole("img", { name: "needs you" })).toBeNull();
+    api.pipelines.mockResolvedValue([waits("A-1", "needs_you")]);
+    changed("A-1");
+    expect(await screen.findByRole("img", { name: "needs you" })).toBeTruthy();
+    expect(api.getPipeline).not.toHaveBeenCalled();
+
+    api.getPipeline.mockResolvedValue({ run: null, can_start: "Not yet" });
+    fireEvent.click(screen.getByRole("tab", { name: /Pipeline/ }));
+    expect(await screen.findByText("Not yet")).toBeTruthy();
   });
 
   it("switches to Chats", async () => {

@@ -95,6 +95,11 @@ pub struct StepRun {
     pub result: Option<StepResult>,
     pub silent: bool,
 
+    /// Since when the chat's turn runs: not in `worked` yet.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub turn_since: Option<i64>,
+
     // Only for the engine. A `run.json` of an earlier version may lack any.
     #[serde(default)]
     #[ts(skip)]
@@ -106,10 +111,6 @@ pub struct StepRun {
     #[serde(default)]
     #[ts(skip)]
     pub retried: bool,
-    /// Since when the chat's turn runs.
-    #[serde(default)]
-    #[ts(skip)]
-    pub turn_since: Option<i64>,
     /// jirmux sent a message, and no turn was reported since.
     #[serde(default)]
     #[ts(skip)]

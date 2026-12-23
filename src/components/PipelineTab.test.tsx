@@ -1,0 +1,578 @@
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { PipelineView, PlaceCard, StepRun } from "../api";
+import {
+  codeRun,
+  ISSUE,
+  newPlace,
+  pipeRun,
+  pipeView,
+  placeThere,
+  solution,
+} from "../pipeline.fixture";
+import { forgetKept } from "../useKept";
+
+const api = vi.hoisted(() => ({
+  getPipeline: vi.fn(),
+  startPipeline: vi.fn(),
+  approveSolution: vi.fn(),
+  sendBackSolution: vi.fn(),
+  dropOffer: vi.fn(),
+  addPipelineRepos: vi.fn(),
+  refusePipelineRepos: vi.fn(),
+  pausePipeline: vi.fn(),
+  continuePipeline: vi.fn(),
+  stopPipeline: vi.fn(),
+  retryStep: vi.fn(),
+  onPipelineChanged: vi.fn(),
+  pipelines: vi.fn(),
+  openUrl: vi.fn(),
+}));
+vi.mock("../api", () => api);
+
+import PipelineTab from "./PipelineTab";
+
+const go = {
+  onOpenChat: vi.fn(),
+  onOpenAnalysis: vi.fn(),
+  onOpenDiff: vi.fn(),
+  onOpenPulls: vi.fn(),
+};
+/** What the backend says changed. */
+let changed: (key: string) => void;
+const tab = (issue = ISSUE) => <PipelineTab issue={issue} {...go} />;
+const show = (view?: PipelineView) => {
+  if (view) api.getPipeline.mockResolvedValue(view);
+  return render(tab());
+};
+const button = (name: string | RegExp) =>
+  screen.getByRole<HTMLButtonElement>("button", { name });
+const found = (name: string | RegExp) =>
+  screen.findByRole<HTMLButtonElement>("button", { name });
+const click = (name: string | RegExp) => fireEvent.click(button(name));
+const settle = () => act(async () => {});
+const changes = async (view: PipelineView) => {
+  api.getPipeline.mockResolvedValue(view);
+  await act(async () => changed("K-1"));
+};
+const PLACES = [newPlace("api"), newPlace("web")];
+const planOf = (c: PlaceCard) => (c.state.kind === "new" ? c.state.plan : null);
+const chosen = (c: PlaceCard, base: string | null = null) => ({
+  repo: c.repo,
+  plan: planOf(c),
+  base,
+  dir: null,
+  branch: null,
+});
+const see = (state: "visible" | "hidden") => {
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value: state,
+  });
+  return act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+};
+
+beforeEach(() => {
+  for (const f of Object.values(api)) f.mockResolvedValue(undefined);
+  api.onPipelineChanged.mockImplementation(async (cb) => {
+    changed = cb;
+    return () => {};
+  });
+});
+afterEach(async () => {
+  cleanup();
+  await see("visible");
+  forgetKept();
+  vi.resetAllMocks();
+});
+
+describe("without a run", () => {
+  it("starts one", async () => {
+    show(pipeView(null));
+    const start = await found("Start");
+    api.getPipeline.mockResolvedValue(pipeView(pipeRun()));
+    fireEvent.click(start);
+    expect(api.startPipeline).toHaveBeenCalledWith(ISSUE, false);
+    expect(await found(/^Approval/)).toBeTruthy();
+  });
+
+  it("says why it cannot start", async () => {
+    show(pipeView(null, { can_start: "The task has to be analysed first" }));
+    expect((await found("Start")).disabled).toBe(true);
+    expect(screen.getByText("The task has to be analysed first")).toBeTruthy();
+  });
+
+  it("starts anew after one that cannot be read", async () => {
+    show(pipeView(null, { error: "run.json: bad" }));
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "run.json: bad",
+    );
+    expect(button("Start").disabled).toBe(false);
+  });
+
+  it("asks again after a failure to load", async () => {
+    api.getPipeline.mockRejectedValueOnce({ code: "error", message: "Oh" });
+    show();
+    expect((await screen.findByRole("alert")).textContent).toContain("Oh");
+    api.getPipeline.mockResolvedValue(pipeView(null));
+    click("Retry");
+    expect(await found("Start")).toBeTruthy();
+  });
+});
+
+it("shows a run that could not be saved, with the error", async () => {
+  show(pipeView(codeRun(), { error: "Cannot save the pipeline" }));
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "Cannot save",
+  );
+  expect(button(/^Code/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+});
+
+describe("the approval", () => {
+  const waits = (cards = PLACES) => pipeView(pipeRun(), { cards });
+
+  it("sends what was shown", async () => {
+    show(waits());
+    expect(await screen.findByText("The plan")).toBeTruthy();
+    expect(
+      screen.getByText("Creates worktrees in api and web, starts Implementer"),
+    ).toBeTruthy();
+    fireEvent.change(screen.getByRole("combobox", { name: /web/ }), {
+      target: { value: "release" },
+    });
+    api.getPipeline.mockResolvedValue(pipeView(codeRun()));
+    click("Approve and start");
+    click("Approve and start");
+    expect(api.approveSolution.mock.calls).toEqual([
+      ["K-1", 3, [chosen(PLACES[0]), chosen(PLACES[1], "release")]],
+    ]);
+    // It moves on to what works now.
+    await waitFor(() =>
+      expect(button(/^Code/).getAttribute("aria-pressed")).toBe("true"),
+    );
+  });
+
+  it("stays off until what follows the click is seen", async () => {
+    show(waits());
+    await found("Approve and start");
+    let answer = (_: PipelineView) => {};
+    api.getPipeline.mockReturnValue(
+      new Promise((r) => {
+        answer = r;
+      }),
+    );
+    click("Approve and start");
+    await settle();
+    expect(button("Approve and start").disabled).toBe(true);
+    click("Approve and start");
+    expect(api.approveSolution).toHaveBeenCalledTimes(1);
+    await act(async () => answer(waits()));
+    expect(button("Approve and start").disabled).toBe(false);
+  });
+
+  it("names the worktree that is there", async () => {
+    show(waits([placeThere("api", { dir: "api-fix", branch: "fix" })]));
+    await found("Approve and start");
+    expect(
+      screen.getByText("Works in the worktree of api, starts Implementer"),
+    ).toBeTruthy();
+    click("Approve and start");
+    expect(api.approveSolution).toHaveBeenCalledWith("K-1", 3, [
+      { repo: "api", plan: null, base: null, dir: "api-fix", branch: "fix" },
+    ]);
+    await settle();
+  });
+
+  it.each<[string, PlaceCard, RegExp]>([
+    [
+      "a problem",
+      {
+        repo: "api",
+        why: "",
+        state: { kind: "problem", message: "api: there is no such repository" },
+      },
+      /no such repository/,
+    ],
+    [
+      "uncommitted files",
+      placeThere("api", { dir: "api", uncommitted: 2 }),
+      /api has 2 uncommitted files/,
+    ],
+    [
+      "no branch",
+      placeThere("api", { dir: "api", branch: "detached" }),
+      /api is on no branch/,
+    ],
+    ["no base", newPlace("api", null), /Choose the branch to start from/],
+    [
+      "no choice",
+      placeThere("api", { dir: "a" }, { dir: "b" }),
+      /Choose a worktree of api/,
+    ],
+  ])("is off with %s", async (_, card, why) => {
+    show(waits([newPlace("web"), card]));
+    const approve = await found("Approve and start");
+    expect(approve.disabled).toBe(true);
+    const line = document.getElementById(
+      approve.getAttribute("aria-describedby") ?? "",
+    );
+    expect(line?.textContent).toMatch(why);
+    expect(line?.className).toContain("err");
+  });
+
+  it("takes a chosen worktree of several", async () => {
+    show(waits([placeThere("api", { dir: "a" }, { dir: "b" })]));
+    await found("Approve and start");
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "b" } });
+    click("Approve and start");
+    expect(api.approveSolution.mock.calls[0][2][0].dir).toBe("b");
+    await settle();
+  });
+
+  it("reads the plan again after an error, and keeps saying it", async () => {
+    show(waits());
+    await found("Approve and start");
+    api.approveSolution.mockRejectedValue({
+      code: "plan_changed",
+      message: "changed",
+    });
+    api.getPipeline.mockResolvedValue(
+      waits([placeThere("api", { dir: "api" })]),
+    );
+    click("Approve and start");
+    expect(
+      await screen.findByText(
+        "Works in the worktree of api, starts Implementer",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain(
+      "The plan has changed, please check again",
+    );
+    expect(button("Approve and start").disabled).toBe(false);
+
+    api.approveSolution.mockRejectedValue({ code: "error", message: "disk" });
+    const reads = api.getPipeline.mock.calls.length;
+    click("Approve and start");
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toContain("disk"),
+    );
+    expect(api.getPipeline.mock.calls.length).toBeGreaterThan(reads);
+    await changes(waits());
+    expect(screen.getByRole("alert").textContent).toContain("disk");
+  });
+
+  it("sends back only with a comment, which no reload loses", async () => {
+    const { unmount } = show(waits());
+    fireEvent.click(await found("Send back…"));
+    expect(button("Send back").disabled).toBe(true);
+    const field = () => screen.getByRole<HTMLTextAreaElement>("textbox");
+    fireEvent.change(field(), { target: { value: "  " } });
+    expect(button("Send back").disabled).toBe(true);
+    fireEvent.change(field(), { target: { value: "Shorter" } });
+    await changes(waits());
+    expect(field().value).toBe("Shorter");
+    unmount();
+    show(waits());
+    await found("Send back");
+    expect(field().value).toBe("Shorter");
+    api.sendBackSolution.mockRejectedValueOnce({
+      code: "error",
+      message: "No",
+    });
+    click("Send back");
+    expect(await screen.findByText("No")).toBeTruthy();
+    await waitFor(() => expect(button("Send back").disabled).toBe(false));
+    expect(field().value).toBe("Shorter");
+    click("Send back");
+    expect(api.sendBackSolution).toHaveBeenLastCalledWith("K-1", "Shorter");
+    await waitFor(() => expect(screen.queryByRole("textbox")).toBeNull());
+  });
+
+  it("Escape closes the comment and does not leave the task", async () => {
+    show(waits());
+    fireEvent.click(await found("Send back…"));
+    const field = screen.getByRole("textbox");
+    fireEvent.change(field, { target: { value: "Half" } });
+    expect(fireEvent.keyDown(field, { key: "Escape" })).toBe(false);
+    expect(screen.queryByRole("textbox")).toBeNull();
+    click("Send back…");
+    expect(screen.getByRole<HTMLTextAreaElement>("textbox").value).toBe("Half");
+  });
+
+  it("opens the Architect's chat, and can start over", async () => {
+    show(waits());
+    fireEvent.click(await found("Discuss in chat"));
+    expect(go.onOpenChat).toHaveBeenCalledWith("arch");
+    expect(
+      screen.getByText("with the current agents and pipeline"),
+    ).toBeTruthy();
+    click("Start over");
+    expect(api.startPipeline).toHaveBeenCalledWith(ISSUE, true);
+    await settle();
+  });
+
+  it("shows the questions of the solution", async () => {
+    const run = pipeRun({
+      solution: {
+        result: {
+          kind: "solution",
+          ...solution("api"),
+          questions: ["Which zone?"],
+        },
+      },
+    });
+    show(pipeView(run, { cards: [newPlace("api")] }));
+    expect(await screen.findByText("Which zone?")).toBeTruthy();
+  });
+});
+
+describe("the steps", () => {
+  it("shows a chosen one, and keeps it over a reload", async () => {
+    show(pipeView(pipeRun(), { cards: PLACES }));
+    fireEvent.click(await found(/^Solution/));
+    expect(screen.getByText("The plan")).toBeTruthy();
+    click("Open chat");
+    expect(go.onOpenChat).toHaveBeenCalledWith("arch");
+    await changes(pipeView(codeRun()));
+    expect(button(/^Solution/).getAttribute("aria-pressed")).toBe("true");
+    click(/^Analysis/);
+    click("Open Analysis");
+    expect(go.onOpenAnalysis).toHaveBeenCalled();
+  });
+
+  const needs = (why: StepRun["why"], state: StepRun["state"] = "needs_you") =>
+    pipeView(codeRun({ state, why }));
+
+  it.each<[string, PipelineView, RegExp, string]>([
+    ["a question", needs({ kind: "question" }), /reply there/, "Open chat"],
+    ["no result", needs({ kind: "no_block" }), /result/, "Try again"],
+    [
+      "a failure",
+      needs({ kind: "failed", message: "It broke" }),
+      /It broke/,
+      "Try again",
+    ],
+    ["a stop in the chat", needs({ kind: "stopped" }), /stopped/, "Try again"],
+    [
+      "a deleted chat",
+      needs({ kind: "chat_deleted" }),
+      /The chat was deleted/,
+      "Try again",
+    ],
+    [
+      "a limit",
+      needs({ kind: "limit", until: 1_800_000_000 }, "interrupted"),
+      /usage limit.*15 Jan 2027, 11:00/,
+      "Try now",
+    ],
+  ])("says the way out of %s", async (_, view, text, way) => {
+    show(view);
+    expect(await screen.findByText(text)).toBeTruthy();
+    click(way);
+    if (way === "Open chat") expect(go.onOpenChat).toHaveBeenCalledWith("impl");
+    else expect(api.retryStep).toHaveBeenCalledWith("K-1", "code");
+    await settle();
+  });
+
+  it("does not lead to a chat that was deleted", async () => {
+    show(needs({ kind: "chat_deleted" }));
+    await found("Try again");
+    expect(screen.queryByRole("button", { name: "Open chat" })).toBeNull();
+  });
+
+  it("continues what jirmux's end interrupted", async () => {
+    show(needs({ kind: "restarted" }, "interrupted"));
+    await screen.findByText(/jirmux was closed/);
+    fireEvent.click(screen.getAllByRole("button", { name: "Continue" })[0]);
+    expect(api.continuePipeline).toHaveBeenCalledWith("K-1");
+    await settle();
+  });
+
+  it("says what a waiting step waits for", async () => {
+    show(pipeView(codeRun({ state: "waiting", chat: null })));
+    expect(await screen.findByText(/other tasks/)).toBeTruthy();
+    click(/^Ready/);
+    expect(screen.getByText(/the steps before it are done/)).toBeTruthy();
+    await changes(
+      pipeView(codeRun({ state: "waiting", chat: null }, { paused: true })),
+    );
+    click(/^Code/);
+    expect(screen.getByText(/paused/, { selector: "p" })).toBeTruthy();
+  });
+
+  it("shows a silent agent", async () => {
+    show(pipeView(codeRun({ silent: true })));
+    expect(await screen.findByText(/for 10 minutes/)).toBeTruthy();
+  });
+
+  it("shows a text", async () => {
+    const run = codeRun({ result: { kind: "text", text: "raw" } });
+    show(pipeView(run, { text_html: { code: "<p>Rendered</p>" } }));
+    expect(await screen.findByText("Rendered")).toBeTruthy();
+  });
+});
+
+describe("after the approval", () => {
+  it("adds the repositories a step asks for, beside an offer", async () => {
+    const asks: Partial<StepRun> = {
+      state: "needs_you",
+      why: { kind: "repos", repos: [{ name: "web", why: "the form" }] },
+    };
+    const run = codeRun(asks, { offered: solution("api", "ui") });
+    const view = pipeView(run, { cards: [newPlace("ui"), newPlace("web")] });
+    show(view);
+    const add = await found("Add");
+    expect(screen.getByText("the form")).toBeTruthy();
+    expect(screen.queryByText("why ui")).toBeNull();
+    fireEvent.click(add);
+    expect(api.addPipelineRepos).toHaveBeenCalledWith("K-1", "code", [
+      chosen(newPlace("web")),
+    ]);
+    await waitFor(() => expect(button("Add").disabled).toBe(false));
+    click("Refuse…");
+    fireEvent.change(screen.getByRole("textbox"), {
+      target: { value: "Not there" },
+    });
+    click("Refuse");
+    expect(api.refusePipelineRepos).toHaveBeenCalledWith(
+      "K-1",
+      "code",
+      "Not there",
+    );
+    await waitFor(() => expect(button("Add").disabled).toBe(false));
+
+    click(/new solution/);
+    expect(screen.getByText("A better plan")).toBeTruthy();
+    expect(screen.queryByText("why web")).toBeNull();
+    click("Approve the new solution");
+    expect(api.approveSolution).toHaveBeenCalledWith("K-1", 3, [
+      chosen(newPlace("ui")),
+    ]);
+    await settle();
+  });
+
+  it("keeps the old solution, or takes one with no new worktree", async () => {
+    show(pipeView(codeRun({}, { offered: solution("api") })));
+    await found("Approve the new solution");
+    expect(screen.getByText(/^No new worktrees/)).toBeTruthy();
+    click("Keep the old one");
+    expect(api.dropOffer).toHaveBeenCalledWith("K-1");
+    await waitFor(() =>
+      expect(button("Approve the new solution").disabled).toBe(false),
+    );
+    click("Approve the new solution");
+    expect(api.approveSolution).toHaveBeenCalledWith("K-1", 3, []);
+    await settle();
+  });
+
+  it("says that the task has changed, and does not start over", async () => {
+    show(pipeView(codeRun({}, { task_changed: true })));
+    expect(
+      await screen.findByText(
+        /The task has changed since the solution was approved/,
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Start over" })).toBeNull();
+  });
+
+  it("pauses and stops", async () => {
+    show(pipeView(codeRun({ worked: 600, tokens: 1_000_000 })));
+    expect(await screen.findByText("14m · 1.3M tokens")).toBeTruthy();
+    click("Stop");
+    expect(api.stopPipeline).toHaveBeenCalledWith("K-1");
+    await waitFor(() => expect(button("Pause").disabled).toBe(false));
+    click("Pause");
+    expect(api.pausePipeline).toHaveBeenCalledWith("K-1");
+    await settle();
+  });
+
+  it("shows on the ready page what was done", async () => {
+    const result: StepRun["result"] = {
+      kind: "code",
+      repos: [
+        { repo: "api", done: "Fixed the check", deviations: ["No cache"] },
+      ],
+    };
+    show(
+      pipeView(
+        codeRun(
+          { state: "done", result },
+          {},
+          { state: "done", finished_at: 2000 },
+        ),
+      ),
+    );
+    expect(await screen.findByText("Ready for you")).toBeTruthy();
+    expect(screen.getByText(/Fixed the check/)).toBeTruthy();
+    expect(screen.getByText(/No cache/)).toBeTruthy();
+    expect(screen.getByText("The plan")).toBeTruthy();
+    click("Open Diff");
+    click("Open Pull requests");
+    expect(go.onOpenDiff).toHaveBeenCalledTimes(1);
+    expect(go.onOpenPulls).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("loading", () => {
+  it("asks only while it is on the screen, and anew when it is back", async () => {
+    await see("hidden");
+    const { unmount } = show(pipeView(codeRun()));
+    await changes(pipeView(codeRun()));
+    expect(api.getPipeline).not.toHaveBeenCalled();
+    await see("visible");
+    expect(api.getPipeline).toHaveBeenCalledTimes(1);
+    await see("hidden");
+    await changes(pipeView(pipeRun()));
+    expect(api.getPipeline).toHaveBeenCalledTimes(1);
+    await see("visible");
+    expect(api.getPipeline).toHaveBeenCalledTimes(2);
+
+    // Left while a click is answered.
+    let end = () => {};
+    api.pausePipeline.mockReturnValue(
+      new Promise<void>((r) => {
+        end = r;
+      }),
+    );
+    click("Pause");
+    unmount();
+    await act(async () => end());
+    expect(api.getPipeline).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores other tasks and answers that come late", async () => {
+    show(pipeView(codeRun()));
+    await found(/^Code/);
+    let late = (_: PipelineView) => {};
+    api.getPipeline.mockReturnValueOnce(
+      new Promise((r) => {
+        late = r;
+      }),
+    );
+    await act(async () => changed("K-2"));
+    expect(api.getPipeline).toHaveBeenCalledTimes(1);
+    await act(async () => changed("K-1"));
+    await changes(pipeView(null));
+    await act(async () => late(pipeView(codeRun())));
+    expect(await found("Start")).toBeTruthy();
+  });
+
+  it("does not show the view of another task", async () => {
+    const { rerender } = show(pipeView(codeRun()));
+    await found(/^Code/);
+    api.getPipeline.mockReturnValue(new Promise(() => {}));
+    rerender(tab({ ...ISSUE, key: "K-2" }));
+    expect(screen.queryByRole("button", { name: /^Code/ })).toBeNull();
+    expect(api.getPipeline).toHaveBeenLastCalledWith("K-2");
+  });
+});

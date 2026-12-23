@@ -4,6 +4,7 @@ use crate::config::lock;
 use crate::http::error_chain;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -69,10 +70,14 @@ impl Drop for Part {
 impl Model {
     /// The file is called as in `url`.
     pub fn new(dir: &Path, url: &str, size: u64, sha256: &str) -> Self {
-        // Left by a jirmux that quit during a download.
+        // Left by a jirmux that quit during a download; one that still loads
+        // holds a lock on its file.
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            if entry.path().extension().is_some_and(|e| e == "part") {
-                let _ = std::fs::remove_file(entry.path());
+            let part = entry.path();
+            if part.extension().is_some_and(|e| e == "part")
+                && File::open(&part).is_ok_and(|f| f.try_lock().is_ok())
+            {
+                let _ = std::fs::remove_file(part);
             }
         }
         Model {
@@ -162,8 +167,10 @@ impl Model {
         if let Some(dir) = self.file.parent() {
             std::fs::create_dir_all(dir).map_err(disk)?;
         }
-        let part = Part(self.file.with_extension(format!("{number}.part")));
-        let mut file = std::fs::File::create(&part.0).map_err(disk)?;
+        let name = format!("{}.part", uuid::Uuid::new_v4());
+        let part = Part(self.file.with_extension(name));
+        let mut file = File::create(&part.0).map_err(disk)?;
+        file.lock().map_err(disk)?;
         let mut hash = Sha256::new();
         let (mut done, mut told) = (0, 0);
         while let Some(bytes) = answer.chunk().await.map_err(failed)? {
@@ -296,5 +303,17 @@ mod tests {
         let model = Model::new(dir.path(), "http://x/m.bin", 1, GOOD);
         assert_eq!(files(dir.path()), 1);
         assert_eq!(model.status(), VoiceModel::Ready);
+    }
+
+    #[test]
+    fn the_download_of_another_jirmux_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = File::create(dir.path().join("m.x.part")).unwrap();
+        part.lock().unwrap();
+        Model::new(dir.path(), "http://x/m.bin", 1, GOOD);
+        assert_eq!(files(dir.path()), 1);
+        drop(part);
+        Model::new(dir.path(), "http://x/m.bin", 1, GOOD);
+        assert_eq!(files(dir.path()), 0);
     }
 }

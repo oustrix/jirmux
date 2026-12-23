@@ -378,8 +378,16 @@ fn hash_file(mut file: fs::File, hash: &mut impl Digest) -> std::io::Result<()> 
     }
 }
 
-/// The file on disk is the object `id` byte for byte. With a clean filter, as of
-/// Git LFS, it never is: such a file counts as changed.
+/// Files that git keeps as they are on disk, without a clean filter as of Git
+/// LFS. None when git cannot tell.
+fn unfiltered(repo: &Path) -> HashSet<String> {
+    let files = stdout(repo, &["ls-files", "-z", "--", ":(top,attr:!filter)"]);
+    let files = files.unwrap_or_default();
+    let name = |f| String::from_utf8_lossy(f).into_owned();
+    files.split(|b| *b == 0).map(name).collect()
+}
+
+/// The file on disk is the object `id` byte for byte.
 fn is_blob(path: &Path, id: &str) -> bool {
     fn hashed<D: Digest>(path: &Path) -> std::io::Result<String> {
         let file = fs::File::open(path)?;
@@ -610,10 +618,12 @@ pub fn changes(repo: &Path, scope: &Scope, base: Option<&str>) -> Result<Changes
     let mut new = new?.unwrap_or_default();
     let (mut files, unsure) = parse_files(&diff?, &unmerged?.unwrap_or_default());
     if on_disk {
-        files.retain(|f| {
-            let id = unsure.get(&f.path);
-            id.is_none_or(|id| !is_blob(&repo.join(&f.path), id))
-        });
+        let mut touched = unsure;
+        touched.retain(|p, id| is_blob(&repo.join(p), id));
+        if !touched.is_empty() {
+            let unfiltered = unfiltered(repo);
+            files.retain(|f| !(touched.contains_key(&f.path) && unfiltered.contains(&f.path)));
+        }
         // Taken out of the index but still on disk: it is there, not deleted.
         let there: HashSet<&String> = new.iter().collect();
         files.retain(|f| !there.contains(&f.path));
@@ -1249,6 +1259,24 @@ mod tests {
         let mode = fs::Permissions::from_mode(0o755);
         fs::set_permissions(d.join("same.png"), mode).unwrap();
         assert_eq!(modified(), 1);
+    }
+
+    #[test]
+    fn a_binary_file_given_a_filter_is_listed() {
+        let t = fixture();
+        let d = t.path();
+        write(d, "a.png", "a\0b");
+        commit(d, "image");
+        run(d, &["config", "filter.f.clean", "printf 'p\\0q'"]);
+        write(d, ".gitattributes", "*.png filter=f\n");
+        let f = fs::File::options().write(true).open(d.join("a.png"));
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+        f.unwrap().set_modified(later).unwrap();
+        let listed = |scope| paths(&changes(d, &scope, None).unwrap()).contains(&"a.png");
+        // The same bytes on disk, but git would keep others.
+        assert!(listed(Scope::Uncommitted));
+        fs::remove_file(d.join(".gitattributes")).unwrap();
+        assert!(!listed(Scope::Uncommitted));
     }
 
     #[test]

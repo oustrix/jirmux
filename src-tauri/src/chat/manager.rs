@@ -1534,7 +1534,7 @@ impl Manager {
         c.pending.remove(at);
         c.stopping |= denied;
         if in_chat {
-            for rule in process::settings_rules(&rules) {
+            for rule in process::settings_rules(&rules, &c.cwd) {
                 if !c.rules.contains(&rule) {
                     c.rules.push(rule);
                 }

@@ -301,7 +301,7 @@ pub fn chat_rules(suggestions: Option<&Value>) -> Vec<Value> {
         .filter_map(|s| {
             let mut s = s.clone();
             let rules = s.get_mut("rules")?.as_array_mut()?;
-            rules.retain(|r| rule_text(r, str::to_string).is_some());
+            rules.retain(|r| rule_text(r, as_is).is_some());
             if rules.is_empty() {
                 return None;
             }
@@ -311,45 +311,53 @@ pub fn chat_rules(suggestions: Option<&Value>) -> Vec<Value> {
         .collect()
 }
 
+fn as_is(_tool: &str, content: &str) -> String {
+    content.to_string()
+}
+
 /// `Bash(npm test)`, its content as `write` puts it; `None` for a rule that does
 /// not say its tool, or says what it allows in a way that cannot be shown.
-fn rule_text(rule: &Value, write: fn(&str) -> String) -> Option<String> {
+fn rule_text(rule: &Value, write: impl Fn(&str, &str) -> String) -> Option<String> {
     let tool = str_of(rule, "toolName")?;
     match rule.get("ruleContent") {
         None | Some(Value::Null) => Some(tool.to_string()),
-        Some(content) => Some(format!("{tool}({})", write(content.as_str()?))),
+        Some(content) => Some(format!("{tool}({})", write(tool, content.as_str()?))),
     }
 }
 
 /// One per rule of `chat_rules`.
-fn each_rule(rules: &[Value], write: fn(&str) -> String) -> Vec<String> {
+fn each_rule(rules: &[Value], write: impl Fn(&str, &str) -> String) -> Vec<String> {
     rules
         .iter()
         .flat_map(|s| s["rules"].as_array().into_iter().flatten())
-        .filter_map(|r| rule_text(r, write))
+        .filter_map(|r| rule_text(r, &write))
         .collect()
 }
 
 /// As the user sees them.
 pub fn rule_texts(rules: &[Value]) -> Vec<String> {
-    each_rule(rules, str::to_string)
+    each_rule(rules, as_is)
 }
 
 /// As Claude Code's settings have them: brackets of a command are told from
-/// those of the rule. A path such as `Edit(/src/**)` is left out: in settings it
-/// starts at another folder than in the chat, so it would allow something else.
-pub fn settings_rules(rules: &[Value]) -> Vec<String> {
-    let mut all = each_rule(rules, |content| {
+/// those of the rule. In a chat the path of `Edit(/src/**)` starts at its folder
+/// `cwd`, in settings elsewhere: it is written in full.
+pub fn settings_rules(rules: &[Value], cwd: &Path) -> Vec<String> {
+    let escape = |content: &str| {
         content
             .replace('\\', r"\\")
             .replace('(', r"\(")
             .replace(')', r"\)")
-    });
-    all.retain(|r| match r.split_once('(') {
-        Some((tool, path)) => tool == "Bash" || !path.starts_with('/') || path.starts_with("//"),
-        None => true,
-    });
-    all
+    };
+    each_rule(rules, |tool, content| {
+        let has_path = matches!(
+            tool,
+            "Read" | "Edit" | "Write" | "NotebookEdit" | "Glob" | "Grep"
+        );
+        let of_chat = has_path && content.starts_with('/') && !content.starts_with("//");
+        let from = of_chat.then(|| format!("/{}", cwd.display()));
+        escape(&(from.unwrap_or_default() + content))
+    })
 }
 
 /// The answer to a request of a kind jirmux does not know.
@@ -527,11 +535,12 @@ read -r line; printf '{"got":%s}\n' "$line""#,
             {"toolName": "Edit", "ruleContent": "//tmp/x/**"},
         ]}]);
         assert_eq!(
-            settings_rules(rules.as_array().unwrap()),
+            settings_rules(rules.as_array().unwrap(), Path::new("/wt/K-1")),
             [
                 "Read",
                 r"Bash(echo 'a\\b \(c\)')",
                 "Bash(/bin/ls)",
+                "Edit(//wt/K-1/src/**)",
                 "Edit(//tmp/x/**)"
             ]
         );

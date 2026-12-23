@@ -540,26 +540,34 @@ fn fill(
 
 impl Reader<'_> {
     /// The name a branch gets on `origin`, and whether the user may change it.
-    fn remote_name(&self, local: &Local) -> (String, bool) {
+    fn remote_name(&self, local: &Local) -> Result<(String, bool), String> {
         let name = &local.name;
-        if let Some(up) = local.upstream.as_ref().filter(|u| self.is_own(name, u)) {
-            return (up.clone(), false);
+        if let Some(up) = &local.upstream
+            && self.is_own(name, up)?
+        {
+            return Ok((up.clone(), false));
         }
         let known = self.all.origin.contains(name);
         if known || name.contains('/') {
-            return (name.clone(), !known);
+            return Ok((name.clone(), !known));
         }
-        (format!("feature/{name}"), true)
+        Ok((format!("feature/{name}"), true))
     }
 
     /// Whether the upstream is where the branch goes. After `git checkout -b X
     /// origin/Y` it is where the branch came from: a push there would land on
     /// somebody else's branch. When the reflog does not tell, it is not trusted.
-    fn is_own(&self, name: &str, upstream: &str) -> bool {
-        !self.route.is_base(upstream)
-            && (upstream == name
-                || upstream.strip_prefix("feature/") == Some(name)
-                || created_from(self.repo, name).is_some_and(|from| from != upstream))
+    fn is_own(&self, name: &str, upstream: &str) -> Result<bool, String> {
+        // `K-1`, `feature/K-1` and `bugfix/K-1` are one branch.
+        let last = |name: &str| name.rsplit('/').next().map(String::from);
+        if self.route.is_base(upstream) {
+            return Ok(false);
+        }
+        if last(name) == last(upstream) {
+            return Ok(true);
+        }
+        let from = created_from(self.repo, name)?;
+        Ok(from.is_some_and(|from| last(&from) != last(upstream)))
     }
 
     fn branch(
@@ -568,7 +576,7 @@ impl Reader<'_> {
         tree: Option<&TaskRepo>,
         targets: &HashMap<String, String>,
     ) -> Result<TaskBranch, String> {
-        let (remote, renamable) = self.remote_name(local);
+        let (remote, renamable) = self.remote_name(local)?;
         let published = self.all.origin.contains(&remote);
         let tip = local.tip.as_str();
         let (to_push, behind) = if published {

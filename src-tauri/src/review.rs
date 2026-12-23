@@ -172,16 +172,18 @@ impl Branches {
     }
 }
 
-/// `refs/heads/x`, `refs/remotes/origin/x` and `origin/x` are all `x`.
+/// `refs/heads/x`, `refs/remotes/origin/x`, `remotes/origin/x` and `origin/x`
+/// are all `x`.
 fn short_name(name: &str) -> &str {
     let name = name.strip_prefix("refs/heads/").unwrap_or(name);
-    let name = name.strip_prefix("refs/remotes/").unwrap_or(name);
+    let name = name.strip_prefix("refs/").unwrap_or(name);
+    let name = name.strip_prefix("remotes/").unwrap_or(name);
     name.strip_prefix("origin/").unwrap_or(name)
 }
 
 /// What the reflog of `branch` says it was created from, while it remembers.
-pub(crate) fn created_from(repo: &Path, branch: &str) -> Option<String> {
-    let reflog = line(
+pub(crate) fn created_from(repo: &Path, branch: &str) -> Result<Option<String>, String> {
+    let reflog = stdout(
         repo,
         &[
             "reflog",
@@ -191,10 +193,11 @@ pub(crate) fn created_from(repo: &Path, branch: &str) -> Option<String> {
             &format!("refs/heads/{branch}"),
             "--",
         ],
-    );
-    let reflog = reflog?;
-    let (_, from) = reflog.lines().last()?.split_once("Created from ")?;
-    Some(short_name(from.trim()).to_string())
+    )?;
+    let reflog = String::from_utf8_lossy(&reflog);
+    let created = reflog.trim().lines().last();
+    let from = created.and_then(|l| l.split_once("Created from "));
+    Ok(from.map(|(_, from)| short_name(from.trim()).to_string()))
 }
 
 /// The branch `branch` was made from: what its reflog says, else the default
@@ -202,6 +205,8 @@ pub(crate) fn created_from(repo: &Path, branch: &str) -> Option<String> {
 pub(crate) fn find_base(repo: &Path, branch: &str, all: &Branches) -> Option<String> {
     let fits = |name: &str| name != branch && all.has(name);
     created_from(repo, branch)
+        .ok()
+        .flatten()
         .filter(|n| fits(n))
         .or_else(|| worktree::default_branch_of(repo, fits))
 }

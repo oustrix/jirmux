@@ -591,3 +591,46 @@ fn a_merge_of_the_local_branch_counts() {
     assert_eq!(way(&b)[1].2, Ready);
     assert_eq!(b.steps[1].brings.as_ref().unwrap().own, 1);
 }
+
+#[test]
+fn whose_an_upstream_is() {
+    let f = Fx::new();
+    for name in ["master-prod", "bugfix/K-1", "feature/K-0"] {
+        let to = format!("master:{name}");
+        run(&f.others, &["push", "-q", "origin", &to]);
+    }
+    run(&f.repo, &["fetch", "-q"]);
+    let made = |args: &[&str]| {
+        run(&f.repo, &["checkout", "-q", "--detach", "origin/master"]);
+        for b in ["K-1", "K-0"] {
+            let _ = git(&f.repo, &["branch", "-q", "-D", b]);
+        }
+        run(&f.repo, &["branch", "-q", "K-0", "origin/feature/K-0"]);
+        run(&f.repo, &[&["checkout", "-q", "-b", "K-1"], args].concat());
+        let b = f.only(&[]);
+        (b.remote, b.renamable)
+    };
+    // The task's branch, only named otherwise here.
+    assert_eq!(made(&["origin/bugfix/K-1"]), ("bugfix/K-1".into(), false));
+    // As `git branch -a` spells it.
+    assert_eq!(made(&["remotes/origin/master-prod"]), (F.into(), true));
+    assert_eq!(made(&["refs/remotes/origin/master-prod"]), (F.into(), true));
+    // Inherited from the local branch it was made from.
+    run(&f.repo, &["config", "branch.autoSetupMerge", "inherit"]);
+    assert_eq!(made(&["K-0"]), (F.into(), true));
+}
+
+#[test]
+fn a_promotion_counts_commits_only_origin_has() {
+    let f = Fx::new();
+    f.through_test();
+    run(&f.others, &["push", "-q", "origin", "master:feature/K-1"]);
+    f.elsewhere(F, "theirs");
+    f.merge(10, F, "test");
+    f.branch("K-1", "master");
+    let b = f.only(&[]);
+    assert_eq!((b.to_push, b.behind), (0, 1));
+    assert_eq!(way(&b)[0], (F, "test", Done, Some(10)));
+    assert_eq!(way(&b)[1].2, Ready);
+    assert_eq!(b.steps[1].brings.as_ref().unwrap().own, 1);
+}

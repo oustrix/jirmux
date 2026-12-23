@@ -3,6 +3,7 @@ import type { WorktreePlan } from "./WorktreePlan";
 
 /**
  * What the user agreed to for one repository: the `plan` that was shown, with
- * another `base` if one was chosen, or the `dir` of a worktree that is there.
+ * another `base` if one was chosen, or the `dir` of a worktree that is there
+ * and the `branch` it was shown on.
  */
-export type PlaceChoice = { repo: string, plan: WorktreePlan | null, base: string | null, dir: string | null, };
+export type PlaceChoice = { repo: string, plan: WorktreePlan | null, base: string | null, dir: string | null, branch: string | null, };

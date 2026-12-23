@@ -13,7 +13,7 @@ use super::engine::Place;
 use super::result::WantedRepo;
 use crate::commands::{CmdError, safe_component};
 use crate::pulls;
-use crate::worktree::{self, Repo, TaskRepo, WorktreePlan};
+use crate::worktree::{self, Repo, WorktreePlan};
 
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -48,7 +48,8 @@ pub struct PlaceCard {
 }
 
 /// What the user agreed to for one repository: the `plan` that was shown, with
-/// another `base` if one was chosen, or the `dir` of a worktree that is there.
+/// another `base` if one was chosen, or the `dir` of a worktree that is there
+/// and the `branch` it was shown on.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
 pub struct PlaceChoice {
@@ -56,6 +57,7 @@ pub struct PlaceChoice {
     pub plan: Option<WorktreePlan>,
     pub base: Option<String>,
     pub dir: Option<String>,
+    pub branch: Option<String>,
 }
 
 /// Those the run has no worktree of yet. The others keep theirs and are not
@@ -112,13 +114,22 @@ pub fn make(
     }
     let mut places = Vec::new();
     for (name, way) in ways {
-        let path = match way {
-            Way::There(path) => path,
+        let (path, start) = match way {
+            Way::There(tree) => {
+                // Looked at again: the others may have taken git a while.
+                let (branch, start) = head(&tree.path).map_err(|e| of(name, &e))?;
+                if branch != tree.branch {
+                    return Err(CmdError::plan_changed());
+                }
+                (tree.path, start)
+            }
             Way::New { repo, plan, base } => {
-                worktree::create(repo, &plan, base).map_err(|e| of(name, e.trim()))?
+                let path = worktree::create(repo, &plan, base);
+                let path = path.map_err(|e| of(name, e.trim()))?;
+                let start = head(&path).map_err(|e| of(name, &e))?.1;
+                (path, start)
             }
         };
-        let start = head(&path).map_err(|e| of(name, &e))?.1;
         places.push(Place {
             repo: name.clone(),
             path,
@@ -134,7 +145,7 @@ fn of(repo: &str, e: &str) -> CmdError {
 
 /// Where the worktree of a repository comes from, checked.
 enum Way<'a> {
-    There(PathBuf),
+    There(PlaceTree),
     New {
         repo: &'a Repo,
         plan: WorktreePlan,
@@ -175,7 +186,7 @@ impl<'a> Ground<'a> {
         let repo = self.repo(name)?;
         let trees = self.trees(repo)?;
         if !trees.is_empty() {
-            let trees: Result<_, _> = trees.into_iter().map(tree).collect();
+            let trees: Result<_, _> = trees.iter().map(|path| tree(path)).collect();
             return Ok(PlaceState::There { trees: trees? });
         }
         match worktree::plan(repo, self.key, self.worktrees_root)? {
@@ -191,13 +202,16 @@ impl<'a> Ground<'a> {
 
     /// The task's worktrees of the repository. A folder that cannot be read may
     /// be one of them, and passing it over would make another beside it.
-    fn trees(&self, repo: &Repo) -> Result<Vec<TaskRepo>, String> {
+    fn trees(&self, repo: &Repo) -> Result<Vec<PathBuf>, String> {
         let task = self.worktrees_root.join(self.key);
         let entries = match fs::read_dir(&task) {
             Ok(entries) => entries,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(format!("{}: {e}", task.display())),
         };
+        // Of the folders with git's data: a repository's `.git` may be a link.
+        let own = worktree::canon(&repo.path.join(".git"));
+        let mut trees = Vec::new();
         for entry in entries {
             let path = entry
                 .map_err(|e| format!("{}: {e}", task.display()))?
@@ -214,13 +228,15 @@ impl<'a> Ground<'a> {
             let text = fs::read_to_string(&git).map_err(|_| unreadable(&path))?;
             // Its entry in the repository, gone when that was moved.
             let entry = text.trim().strip_prefix("gitdir:");
-            if !entry.is_some_and(|e| path.join(e.trim()).is_dir()) {
-                return Err(unreadable(&path));
+            let entry = entry.and_then(|e| fs::canonicalize(path.join(e.trim())).ok());
+            let entry = entry.ok_or_else(|| unreadable(&path))?;
+            // `<git folder>/worktrees/<name>`
+            let entries = entry.parent().filter(|e| e.ends_with("worktrees"));
+            if entries.and_then(Path::parent) == Some(&own) {
+                trees.push(path);
             }
         }
-        let own = worktree::canon(&repo.path);
-        let mut trees = worktree::task_repos(&task);
-        trees.retain(|t| worktree::canon(&t.repo) == own);
+        trees.sort();
         Ok(trees)
     }
 
@@ -228,36 +244,73 @@ impl<'a> Ground<'a> {
         let name = &choice.repo;
         let state = self.state(name).map_err(|e| of(name, &e))?;
         match (state, &choice.plan, &choice.dir) {
-            (PlaceState::New { plan }, Some(agreed), None) if plan == *agreed => Ok(Way::New {
-                repo: self.repo(name)?,
-                plan,
-                base: choice.base.as_deref(),
-            }),
+            (PlaceState::New { plan }, Some(agreed), None) if plan == *agreed => {
+                let base = choice.base.as_deref();
+                possible(&plan, base).map_err(|e| of(name, &e))?;
+                let repo = self.repo(name)?;
+                Ok(Way::New { repo, plan, base })
+            }
             (_, Some(_), None) => Err(CmdError::plan_changed()),
-            (PlaceState::There { trees }, None, Some(dir)) => {
-                let Some(tree) = trees.into_iter().find(|t| t.dir == *dir) else {
-                    return Err(of(name, &not_its_worktree(dir)));
+            (state, None, Some(dir)) => {
+                let trees = match state {
+                    PlaceState::There { trees } => trees,
+                    _ => Vec::new(),
                 };
+                let Some(tree) = trees.into_iter().find(|t| t.dir == *dir) else {
+                    return Err(self.not_its_worktree(name, dir));
+                };
+                // The agent will commit to the branch the user saw, no other.
+                if choice.branch.as_ref() != Some(&tree.branch) {
+                    return Err(CmdError::plan_changed());
+                }
                 if tree.uncommitted > 0 {
                     let e = format!("there are uncommitted changes in {}", tree.path.display());
                     return Err(of(name, &e));
                 }
-                Ok(Way::There(tree.path))
+                Ok(Way::There(tree))
             }
-            (_, None, Some(dir)) => Err(of(name, &not_its_worktree(dir))),
             (_, None, None) => Err(of(name, "nothing is chosen for it")),
             (_, Some(_), Some(_)) => Err(of(name, "it is chosen twice")),
         }
     }
+
+    /// One that has gone since it was shown is a stale card.
+    fn not_its_worktree(&self, name: &str, dir: &str) -> CmdError {
+        let task = self.worktrees_root.join(self.key);
+        if safe_component(dir).is_ok() && fs::symlink_metadata(task.join(dir)).is_err() {
+            return CmdError::plan_changed();
+        }
+        of(name, &format!("`{dir}` is not a worktree of it"))
+    }
 }
 
-fn tree(tree: TaskRepo) -> Result<PlaceTree, String> {
-    let uncommitted = pulls::uncommitted(&tree.path);
-    let uncommitted = uncommitted.map_err(|e| format!("{}: {e}", tree.path.display()))?;
+/// Whether the branch a new one is to start from is there.
+fn possible(plan: &WorktreePlan, chosen: Option<&str>) -> Result<(), String> {
+    let WorktreePlan::AddNewBranch {
+        base,
+        local_branches,
+        ..
+    } = plan
+    else {
+        return Ok(());
+    };
+    match chosen.or(base.as_deref()) {
+        None => Err("choose the branch to start from".into()),
+        Some(base) if !local_branches.iter().any(|b| b == base) => {
+            Err(format!("there is no branch `{base}` to start from"))
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+fn tree(path: &Path) -> Result<PlaceTree, String> {
+    let uncommitted = pulls::uncommitted(path);
+    let uncommitted = uncommitted.map_err(|e| format!("{}: {e}", path.display()))?;
+    let dir = path.file_name().unwrap_or_default().to_string_lossy();
     Ok(PlaceTree {
-        branch: head(&tree.path)?.0,
-        dir: tree.dir,
-        path: tree.path,
+        dir: dir.into_owned(),
+        path: path.into(),
+        branch: head(path)?.0,
         uncommitted,
     })
 }
@@ -275,17 +328,13 @@ fn unreadable(path: &Path) -> String {
     format!("the worktree {} cannot be read", path.display())
 }
 
-fn not_its_worktree(dir: &str) -> String {
-    format!("`{dir}` is not a worktree of it")
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
-    use crate::testing::git;
+    use crate::testing::{git, script};
 
     struct Fixture {
         tmp: tempfile::TempDir,
@@ -375,12 +424,14 @@ mod tests {
             plan: None,
             base: None,
             dir: None,
+            branch: None,
         }
     }
 
-    fn dir(repo: &str, dir: &str) -> PlaceChoice {
+    fn dir(repo: &str, dir: &str, branch: &str) -> PlaceChoice {
         PlaceChoice {
             dir: Some(dir.into()),
+            branch: Some(branch.into()),
             ..none(repo)
         }
     }
@@ -404,7 +455,7 @@ mod tests {
         assert_eq!(base.as_deref(), Some("master"));
         assert_eq!(f.cards(&["web"]), [there]);
         let places = f
-            .make(&["api", "web"], &[dir("web", "other"), plan])
+            .make(&["api", "web"], &[dir("web", "other", "feature/K-1"), plan])
             .unwrap();
         let place = |repo: &str, path: PathBuf| Place {
             repo: repo.into(),
@@ -455,7 +506,7 @@ mod tests {
             panic!();
         };
         assert_eq!(trees[0].uncommitted, 1);
-        let choices = [f.plan("api"), dir("web", "web")];
+        let choices = [f.plan("api"), dir("web", "web", "K-1")];
         f.refused(&["api", "web"], &choices, "web: ");
         assert!(!f.task().join("api").exists());
     }
@@ -495,7 +546,7 @@ mod tests {
         let dirs: Vec<_> = trees.iter().map(|t| t.dir.as_str()).collect();
         assert_eq!(dirs, ["api", "fix"]);
         f.refused(&["api"], &[none("api")], "api: ");
-        let places = f.make(&["api"], &[dir("api", "fix")]).unwrap();
+        let places = f.make(&["api"], &[dir("api", "fix", "K-1-fix")]).unwrap();
         assert_eq!(places[0].path, fix);
     }
 
@@ -504,17 +555,16 @@ mod tests {
         let f = Fixture::new();
         f.tree("web", "web", "K-1");
         let api = f.plan("api");
-        let web = dir("web", "web");
+        let web = dir("web", "web", "K-1");
         let both = ["api", "web"];
         f.refused(&both, std::slice::from_ref(&api), "web: ");
         f.refused(&both, &[api.clone(), web.clone(), web.clone()], "web: ");
         f.refused(&both, &[api.clone(), web.clone(), none("ghost")], "ghost: ");
         f.refused(&both, &[none("api"), web.clone()], "api: ");
         // A worktree, but of another repository; and a way out of the folder.
-        for name in ["web", "../../root/api", "nothing"] {
-            f.refused(&both, &[dir("api", name), web.clone()], "api: ");
+        for name in ["web", "../../root/api"] {
+            f.refused(&both, &[dir("api", name, "K-1"), web.clone()], "api: ");
         }
-        f.refused(&both, &[api.clone(), dir("web", "api")], "web: ");
         assert!(!f.task().join("api").exists());
         f.make(&both, &[api, web]).unwrap();
     }
@@ -536,16 +586,104 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_halfway_can_be_repeated() {
+    fn an_impossible_base_makes_nothing() {
         let f = Fixture::new();
-        let web = PlaceChoice {
-            base: Some("nope".into()),
+        let web = |base: &str| PlaceChoice {
+            base: Some(base.into()),
             ..f.plan("web")
         };
-        f.refused(&["api", "web"], &[f.plan("api"), web], "web: ");
+        f.refused(&["api", "web"], &[f.plan("api"), web("nope")], "web: ");
+        // Without a branch to start from by default, one has to be chosen.
+        git(&f.repo("web"), &["branch", "-m", "master", "trunk"]);
+        f.refused(&["api", "web"], &[f.plan("api"), f.plan("web")], "web: ");
+        assert!(!f.task().exists());
+        f.make(&["api", "web"], &[f.plan("api"), web("trunk")])
+            .unwrap();
+    }
+
+    #[test]
+    fn a_worktree_on_another_branch_is_not_the_one_agreed_to() {
+        let f = Fixture::new();
+        let web = f.tree("web", "web", "K-1");
+        let agreed = dir("web", "web", "K-1");
+        let changed = |choices: &[PlaceChoice]| {
+            let e = f.make(&["api", "web"], choices).unwrap_err();
+            assert_eq!(e, CmdError::plan_changed());
+        };
+        let api = f.plan("api");
+        let unsaid = PlaceChoice {
+            branch: None,
+            ..agreed.clone()
+        };
+        changed(&[api.clone(), unsaid]);
+        git(&web, &["checkout", "-q", "-b", "other"]);
+        changed(&[api.clone(), agreed.clone()]);
+        git(&web, &["checkout", "-q", "--detach"]);
+        changed(&[api.clone(), agreed.clone()]);
+        assert!(!f.task().join("api").exists());
+
+        // While the other worktree is made.
+        git(&web, &["checkout", "-q", "K-1"]);
+        let hooks = f.tmp.path().join("hooks");
+        fs::create_dir(&hooks).unwrap();
+        let head = f.repo("web").join(".git/worktrees/web/HEAD");
+        let body = format!("echo 'ref: refs/heads/other' > '{}'", head.display());
+        script(&hooks.join("post-checkout"), &body);
+        let args = ["config", "core.hooksPath", hooks.to_str().unwrap()];
+        git(&f.repo("api"), &args);
+        changed(&[api, agreed]);
+        assert!(f.task().join("api").exists());
+    }
+
+    #[test]
+    fn a_worktree_that_has_gone_is_a_stale_card() {
+        let f = Fixture::new();
+        f.tree("api", "api", "K-1");
+        let fix = f.tree("api", "fix", "K-1-fix");
+        let changed = || {
+            let choice = dir("api", "fix", "K-1-fix");
+            let e = f.make(&["api"], &[choice]).unwrap_err();
+            assert_eq!(e, CmdError::plan_changed());
+        };
+        let remove = |path: &Path| {
+            let args = ["worktree", "remove", path.to_str().unwrap()];
+            git(&f.repo("api"), &args);
+        };
+        remove(&fix);
+        changed();
+        // With none left, one would be made.
+        remove(&f.task().join("api"));
+        git(&f.repo("api"), &["branch", "-D", "K-1"]);
+        changed();
+        assert!(!f.task().join("api").exists());
+    }
+
+    #[test]
+    fn a_repository_whose_git_folder_is_a_link_has_its_worktrees() {
+        for store in ["store/api.git", "store/api/.git"] {
+            let f = Fixture::new();
+            let store = f.tmp.path().join(store);
+            fs::create_dir_all(store.parent().unwrap()).unwrap();
+            fs::rename(f.repo("api").join(".git"), &store).unwrap();
+            std::os::unix::fs::symlink(&store, f.repo("api").join(".git")).unwrap();
+            f.tree("api", "other", "feature/K-1");
+            let state = f.cards(&["api"]).remove(0);
+            assert!(matches!(state, PlaceState::There { .. }), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn a_failure_halfway_can_be_repeated() {
+        let f = Fixture::new();
+        // Git finds no room for the entry of the worktree.
+        let entries = f.repo("web").join(".git/worktrees");
+        fs::write(&entries, "").unwrap();
+        let choices = [f.plan("api"), f.plan("web")];
+        f.refused(&["api", "web"], &choices, "web: ");
+        fs::remove_file(&entries).unwrap();
         let api = f.task().join("api");
         assert!(api.is_dir());
-        let again = [dir("api", "api"), f.plan("web")];
+        let again = [dir("api", "api", "K-1"), f.plan("web")];
         let places = f.make(&["api", "web"], &again).unwrap();
         assert_eq!(places[0].path, api);
         assert!(places[1].path.is_dir());
@@ -556,7 +694,7 @@ mod tests {
         let f = Fixture::new();
         let api = f.tree("api", "api", "K-1");
         git(&api, &["commit", "-q", "--allow-empty", "-m", "the user's"]);
-        let places = f.make(&["api"], &[dir("api", "api")]).unwrap();
+        let places = f.make(&["api"], &[dir("api", "api", "K-1")]).unwrap();
         assert_eq!(places[0].start, git(&api, &["rev-parse", "HEAD"]));
         assert_ne!(
             places[0].start,

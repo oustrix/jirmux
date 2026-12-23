@@ -1954,16 +1954,17 @@ mod tests {
             let wanted: Vec<_> = repos.iter().map(|r| wanted(r)).collect();
             let cards = places::cards(&wanted, Some(&self.root()), key, &self.trees());
             let choice = |card: places::PlaceCard| {
-                let (plan, dir) = match card.state {
+                let (plan, tree) = match card.state {
                     PlaceState::New { plan } => (Some(plan), None),
-                    PlaceState::There { trees } => (None, Some(trees[0].dir.clone())),
+                    PlaceState::There { mut trees } => (None, Some(trees.remove(0))),
                     PlaceState::Problem { message } => panic!("{message}"),
                 };
                 PlaceChoice {
                     repo: card.repo,
                     plan,
                     base: None,
-                    dir,
+                    dir: tree.as_ref().map(|t| t.dir.clone()),
+                    branch: tree.map(|t| t.branch),
                 }
             };
             cards.into_iter().map(choice).collect()

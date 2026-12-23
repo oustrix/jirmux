@@ -85,8 +85,12 @@ pub struct TaskRepo {
 /// `<repo>` of a worktree's `.git` file (`gitdir: <repo>/.git/worktrees/<id>`).
 fn parent_repo(worktree: &Path) -> Option<PathBuf> {
     let text = fs::read_to_string(worktree.join(".git")).ok()?;
-    // With `worktree.useRelativePaths` it is relative to the worktree.
-    let gitdir = worktree.join(text.trim().strip_prefix("gitdir:")?.trim());
+    let mut gitdir = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+    if gitdir.is_relative() {
+        // From the worktree (`worktree.useRelativePaths`). Canonical, since the
+        // repositories of worktrees are compared.
+        gitdir = canon(&worktree.join(gitdir));
+    }
     let git = gitdir.parent()?.parent()?;
     (git.file_name()? == ".git").then(|| git.parent().map(Path::to_path_buf))?
 }
@@ -576,5 +580,22 @@ mod tests {
         let keys = ["A-1".to_string(), "A-2".to_string()];
         assert_eq!(branches_present(&repo.path, &keys), vec!["A-2"]);
         assert!(branches_present(&repo.path, &[]).is_empty());
+    }
+
+    /// Git writes such paths with `worktree.useRelativePaths`.
+    #[test]
+    fn worktrees_with_relative_paths_have_one_repository() {
+        let t = TempDir::new().unwrap();
+        let repo = init_repo(t.path(), "a", "master");
+        let task = t.path().join("wt/K-1");
+        for name in ["one", "two"] {
+            let path = task.join(name);
+            let args = ["worktree", "add", "-b", name, path.to_str().unwrap()];
+            git(&repo.path, &args);
+            let relative = format!("gitdir: ../../../a/.git/worktrees/{name}");
+            fs::write(path.join(".git"), relative).unwrap();
+        }
+        let repos: Vec<_> = task_repos(&task).into_iter().map(|r| r.repo).collect();
+        assert_eq!(repos, [canon(&repo.path), canon(&repo.path)]);
     }
 }

@@ -16,6 +16,7 @@ import type {
   Elsewhere,
 } from "../api";
 import { action, issue, snapshot, update, user } from "../chat.fixture";
+import { DiffLink } from "../diffLink";
 import { forgetKept } from "../useKept";
 
 const api = vi.hoisted(() => ({
@@ -234,6 +235,27 @@ describe("feed", () => {
     fireEvent.click(screen.getAllByText("Edited")[0]);
     expect(await screen.findByText("<i>out</i>")).toBeTruthy();
     expect(api.chatActionOutput).toHaveBeenCalledWith("c1", "t1");
+  });
+
+  it("links an edited file to the diff without unfolding it", async () => {
+    const openDiff = vi.fn();
+    const link = vi.fn((file: string) => (file === "a.go" ? openDiff : null));
+    const edit = { tool: "Edit", file: "a.go", added: 1 };
+    const items = [
+      action("t1", edit),
+      action("t2", { ...edit, file: "/elsewhere.go" }),
+      action("t3", { ...edit, status: "failed" }),
+    ];
+    api.getChat.mockResolvedValue(snapshot({ items }));
+    render(
+      <DiffLink value={link}>
+        <ChatView id="c1" issue={issue} title="Fix it" elsewhere={undefined} />
+      </DiffLink>,
+    );
+    fireEvent.click(await screen.findByText(/3 actions/));
+    fireEvent.click(button("Open in Diff"));
+    expect(openDiff).toHaveBeenCalledOnce();
+    expect(document.querySelector(".chat-action[open]")).toBeNull();
   });
 
   it("shows an edit's diff with line numbers", async () => {

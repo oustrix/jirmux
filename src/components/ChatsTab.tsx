@@ -19,6 +19,7 @@ import {
 } from "../api";
 import { atWork, openChatKey } from "../chats";
 import { confirmDeleteChat, showChatMenu } from "../dialog";
+import { DiffLink, fileOf } from "../diffLink";
 import { toApiError } from "../errors";
 import { plural } from "../plural";
 import { pushRecent } from "../recentRepos";
@@ -37,8 +38,14 @@ const ELSEWHERE_POLL_MS = 5_000;
 
 const titleOf = (c: ChatSummary) => c.title ?? "New chat";
 
+interface Props {
+  issue: Issue;
+  /** `path` is inside the repository. */
+  onOpenDiff: (repo: TaskRepo, path: string) => void;
+}
+
 /** The task's chats beside the open one, and the repositories they work in. */
-export default function ChatsTab({ issue }: { issue: Issue }) {
+export default function ChatsTab({ issue, onOpenDiff }: Props) {
   const key = issue.key;
   const [chats, setChats] = useState<ChatSummary[] | null>(null);
   const [repos, setRepos] = useState<TaskRepo[]>([]);
@@ -206,6 +213,15 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
     () => repos.map((r) => r.repo.split("/").at(-1) ?? r.dir),
     [repos],
   );
+  const openDiff = useRef(onOpenDiff);
+  openDiff.current = onOpenDiff;
+  const diffLink = useCallback(
+    (file: string) => {
+      const at = fileOf(file, repos);
+      return at && (() => openDiff.current(at.repo, at.path));
+    },
+    [repos],
+  );
   const current = chats?.find((c) => c.id === open);
 
   return (
@@ -305,13 +321,15 @@ export default function ChatsTab({ issue }: { issue: Issue }) {
             onError={setError}
           />
         ) : open ? (
-          <ChatView
-            key={open}
-            id={open}
-            issue={issue}
-            title={current ? titleOf(current) : "New chat"}
-            elsewhere={elsewhere?.[open]}
-          />
+          <DiffLink value={diffLink}>
+            <ChatView
+              key={open}
+              id={open}
+              issue={issue}
+              title={current ? titleOf(current) : "New chat"}
+              elsewhere={elsewhere?.[open]}
+            />
+          </DiffLink>
         ) : (
           <div className="placeholder">Pick a chat or start a new one</div>
         )}

@@ -6,9 +6,11 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { useContext } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatSummary, ChatUpdate, WorktreePlan } from "../api";
 import { issue, update } from "../chat.fixture";
+import { DiffLink } from "../diffLink";
 import { forgetKept } from "../useKept";
 
 const api = vi.hoisted(() => ({
@@ -31,10 +33,22 @@ const dialog = vi.hoisted(() => ({
   confirmDeleteChat: vi.fn(),
 }));
 vi.mock("../dialog", () => dialog);
+function FileLink({ file }: { file: string }) {
+  const open = useContext(DiffLink)(file);
+  return (
+    open && (
+      <button type="button" onClick={open}>
+        diff {file}
+      </button>
+    )
+  );
+}
 vi.mock("./ChatView", () => ({
   default: ({ id, elsewhere }: { id: string; elsewhere?: string }) => (
     <div>
       chat {id} {elsewhere}
+      <FileLink file="etcd-test/a/b.go" />
+      <FileLink file="notes.md" />
       <textarea aria-label="Message" />
     </div>
   ),
@@ -55,6 +69,7 @@ const planned: WorktreePlan = {
   path: "/wt/A-1/repo",
   branch: "A-1",
 };
+const onOpenDiff = vi.fn();
 let emit: (u: ChatUpdate) => void;
 let sessionsChanged: () => void;
 
@@ -108,7 +123,7 @@ const esc = () => {
 
 describe("list", () => {
   it("shows chats with their state and where else they are open", async () => {
-    render(<ChatsTab issue={issue} />);
+    render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
     await waitFor(() =>
       expect(rows()).toEqual([
         "Title c1just now · 2 msg",
@@ -123,16 +138,18 @@ describe("list", () => {
   });
 
   it("opens a chat and reopens it after leaving", async () => {
-    const { unmount } = render(<ChatsTab issue={issue} />);
+    const { unmount } = render(
+      <ChatsTab issue={issue} onOpenDiff={onOpenDiff} />,
+    );
     await click(/Title c2/);
     expect(screen.getByText(/chat c2 rex/)).toBeTruthy();
     unmount();
-    render(<ChatsTab issue={issue} />);
+    render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
     expect(await screen.findByText(/chat c2/)).toBeTruthy();
   });
 
   it("New chat opens at once, without a repository", async () => {
-    render(<ChatsTab issue={issue} />);
+    render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
     await screen.findByText("Title c1");
     api.listChats.mockResolvedValue([
       chat("c9", { title: null, last_activity: null, user_messages: 0 }),
@@ -146,7 +163,7 @@ describe("list", () => {
 
   it("says why it cannot load", async () => {
     api.listChats.mockRejectedValue({ code: "error", message: "nope" });
-    render(<ChatsTab issue={issue} />);
+    render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
     expect((await screen.findByRole("alert")).textContent).toContain("nope");
   });
 });
@@ -156,7 +173,7 @@ describe("deleting", () => {
     fireEvent.contextMenu(await screen.findByRole("button", { name }));
 
   it("deletes the open chat after asking", async () => {
-    render(<ChatsTab issue={issue} />);
+    render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
     await click(/Title c1/);
     api.listChats.mockResolvedValue([chat("c2")]);
     await rightClick(/Title c1/);
@@ -167,7 +184,7 @@ describe("deleting", () => {
   });
 
   it("closes the open chat once the list no longer has it", async () => {
-    render(<ChatsTab issue={issue} />);
+    render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
     await click(/Title c1/);
     api.listChats.mockResolvedValue([chat("c2")]);
     act(() => sessionsChanged());
@@ -183,14 +200,16 @@ describe("deleting", () => {
         done = r;
       }),
     );
-    const { unmount } = render(<ChatsTab issue={issue} />);
+    const { unmount } = render(
+      <ChatsTab issue={issue} onOpenDiff={onOpenDiff} />,
+    );
     await click(/Title c1/);
     await rightClick(/Title c1/);
     await waitFor(() => expect(api.deleteChat).toHaveBeenCalled());
     unmount();
     await act(async () => done());
     api.listChats.mockResolvedValue([chat("c2")]);
-    render(<ChatsTab issue={issue} />);
+    render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
     expect(
       await screen.findByText("Pick a chat or start a new one"),
     ).toBeTruthy();
@@ -198,7 +217,7 @@ describe("deleting", () => {
 
   it("says a running chat is stopped", async () => {
     api.listChats.mockResolvedValue([chat("c1", { state: "finished" })]);
-    render(<ChatsTab issue={issue} />);
+    render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
     await rightClick(/Title c1/);
     await waitFor(() =>
       expect(dialog.confirmDeleteChat).toHaveBeenCalledWith("Title c1", true),
@@ -207,7 +226,7 @@ describe("deleting", () => {
 
   it("keeps the chat when the user says no", async () => {
     dialog.confirmDeleteChat.mockResolvedValue(false);
-    render(<ChatsTab issue={issue} />);
+    render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
     await click(/Title c1/);
     await rightClick(/Title c2/);
     await waitFor(() => expect(dialog.confirmDeleteChat).toHaveBeenCalled());
@@ -218,7 +237,7 @@ describe("deleting", () => {
 
   it("asks to stop a working chat first", async () => {
     api.listChats.mockResolvedValue([chat("c1", { state: "working" })]);
-    render(<ChatsTab issue={issue} />);
+    render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
     await rightClick(/Title c1/);
     expect((await screen.findByRole("alert")).textContent).toContain(
       "Stop the chat",
@@ -229,7 +248,7 @@ describe("deleting", () => {
 
   it("says why it could not delete", async () => {
     api.deleteChat.mockRejectedValue({ code: "busy", message: "Stop it" });
-    render(<ChatsTab issue={issue} />);
+    render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
     await rightClick(/Title c2/);
     expect((await screen.findByRole("alert")).textContent).toContain("Stop it");
     expect(rows()).toHaveLength(2);
@@ -238,7 +257,7 @@ describe("deleting", () => {
 
 describe("repositories", () => {
   const pick = async () => {
-    render(<ChatsTab issue={issue} />);
+    render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
     fireEvent.click(await screen.findByText("1 repository"));
     await click("+ Add…");
     await click("repo");
@@ -289,7 +308,7 @@ describe("repositories", () => {
       progress = cb;
       return () => {};
     });
-    render(<ChatsTab issue={issue} />);
+    render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
     fireEvent.click(await screen.findByText("1 repository"));
     await click("+ Add…");
     await screen.findByRole("button", { name: "repo" });
@@ -304,7 +323,7 @@ describe("repositories", () => {
 
 describe("Escape", () => {
   it("closes the confirmation, then the picker, and never leaves the task", async () => {
-    render(<ChatsTab issue={issue} />);
+    render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
     fireEvent.click(await screen.findByText("1 repository"));
     await click("+ Add…");
     await click("repo");
@@ -320,7 +339,7 @@ describe("Escape", () => {
   });
 
   it("is left to a dialog on top", async () => {
-    render(<ChatsTab issue={issue} />);
+    render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
     fireEvent.click(await screen.findByText("1 repository"));
     await click("+ Add…");
     const dialog = document.createElement("dialog");
@@ -332,7 +351,7 @@ describe("Escape", () => {
   });
 
   it("is left to what takes it inside the chat", async () => {
-    render(<ChatsTab issue={issue} />);
+    render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
     await click(/Title c1/);
     const box = screen.getByRole("textbox", { name: "Message" });
     box.focus();
@@ -344,10 +363,21 @@ describe("Escape", () => {
   });
 
   it("moves the focus from the chat to its row", async () => {
-    render(<ChatsTab issue={issue} />);
+    render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
     await click(/Title c1/);
     screen.getByRole("textbox", { name: "Message" }).focus();
     expect(esc().defaultPrevented).toBe(true);
     expect(document.activeElement?.textContent).toContain("Title c1");
   });
+});
+
+it("links files of the task's repositories to the diff", async () => {
+  render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
+  await click(/Title c1/);
+  await click("diff etcd-test/a/b.go");
+  expect(onOpenDiff).toHaveBeenCalledWith(
+    { dir: "etcd-test", path: "/wt/A-1/etcd-test", repo: "/src/etcd" },
+    "a/b.go",
+  );
+  expect(screen.queryByText("diff notes.md")).toBeNull();
 });

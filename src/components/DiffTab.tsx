@@ -13,22 +13,45 @@ import {
   type FileStatus,
   getChanges,
   getFileDiff,
+  type Issue,
   listTaskRepos,
   type Scope,
   type TaskRepo,
 } from "../api";
+import {
+  noteKey,
+  openedKey,
+  pickedKey,
+  readBase,
+  repoKey,
+  scopeKey,
+  wantedKey,
+  writeBase,
+} from "../diffPlace";
 import { byFolder, type Folder, splitPath } from "../diffRows";
 import { type ApiError, toApiError } from "../errors";
 import { plural } from "../plural";
+import {
+  type Anchor,
+  type Comment,
+  closeEditor,
+  inScope,
+  placeOf,
+  type Review,
+} from "../review";
 import { readText, writeText } from "../storedText";
 import { useKept } from "../useKept";
 import { useKeys } from "../useKeys";
 import { usePoll } from "../usePoll";
+import { useReview } from "../useReview";
+import { useViewed } from "../useViewed";
 import { useVisible } from "../useVisible";
 import ErrorBanner from "./ErrorBanner";
 import ErrorDot from "./ErrorDot";
 import FileDiffView, { type Place } from "./FileDiffView";
 import LineCounts from "./LineCounts";
+import ReviewBar from "./ReviewBar";
+import ReviewNote, { type FileReview } from "./ReviewNote";
 
 const POLL_MS = 3_000;
 /** A diff with more changed lines waits for a click. */
@@ -53,15 +76,22 @@ const isLarge = (f: ChangedFile) =>
 /** Where the reader was in each file; lives as long as the app. */
 const places = new Map<string, Place>();
 
-/** The task's changes, one repository at a time. */
-export default function DiffTab({ taskKey }: { taskKey: string }) {
+interface TabProps {
+  issue: Issue;
+  onOpenChat: (id: string) => void;
+}
+
+/** The task's changes, one repository at a time, and the comments on them. */
+export default function DiffTab({ issue, onOpenChat }: TabProps) {
+  const taskKey = issue.key;
   const visible = useVisible();
   const { data: repos, error } = usePoll(
     useCallback(() => listTaskRepos(taskKey), [taskKey]),
     POLL_MS,
     { active: visible },
   );
-  const [dir, setDir] = useKept<string | null>(`diff-repo:${taskKey}`, null);
+  const [dir, setDir] = useKept<string | null>(repoKey(taskKey), null);
+  const [review, setReview] = useReview(taskKey);
   if (!repos)
     return error ? (
       <ErrorBanner message={error.message} />
@@ -76,7 +106,23 @@ export default function DiffTab({ taskKey }: { taskKey: string }) {
       </div>
     );
   return (
-    <RepoDiff key={repo.path} taskKey={taskKey} repo={repo} visible={visible}>
+    <RepoDiff
+      key={repo.path}
+      taskKey={taskKey}
+      repo={repo}
+      visible={visible}
+      review={review}
+      onReview={setReview}
+      footer={
+        <ReviewBar
+          issue={issue}
+          repos={repos}
+          review={review}
+          onChange={setReview}
+          onOpenChat={onOpenChat}
+        />
+      }
+    >
       <select
         aria-label="Repository"
         value={repo.dir}
@@ -113,17 +159,28 @@ interface RepoProps {
   taskKey: string;
   repo: TaskRepo;
   visible: boolean;
+  review: Review;
+  onReview: (change: (r: Review) => Review) => void;
+  footer: ReactNode;
   children: ReactNode;
 }
 
-function RepoDiff({ taskKey, repo, visible, children }: RepoProps) {
-  const [scope, setScope] = useKept<Scope>(`diff-scope:${repo.path}`, BRANCH);
-  const baseKey = `jirmux.diff.base:${repo.path}`;
-  const [base, setBase] = useState(() => readText(baseKey));
+const without = (r: Review, id: string) =>
+  r.comments.filter((c) => c.id !== id);
+
+function RepoDiff(p: RepoProps) {
+  const { taskKey, repo, visible, review, onReview } = p;
+  const [scope, setScope] = useKept<Scope>(scopeKey(repo.path), BRANCH);
+  const [base, setBase] = useState(() => readBase(repo.path));
   const [picked, setPicked] = useKept<string | null>(
-    `diff-file:${repo.path}`,
+    pickedKey(repo.path),
     null,
   );
+  const [wanted, setWanted] = useKept<string | null>(
+    wantedKey(repo.path),
+    null,
+  );
+  const [goTo, setGoTo] = useKept<string | null>(noteKey(taskKey), null);
   const [unfolded, setUnfolded] = useKept<string[]>(
     `diff-folders:${repo.path}`,
     [],
@@ -152,29 +209,104 @@ function RepoDiff({ taskKey, repo, visible, children }: RepoProps) {
   const known = poll.data?.changes;
   const changes = poll.data?.asked === asked ? poll.data.changes : null;
   const folders = useMemo(() => byFolder(changes?.files ?? []), [changes]);
+  const wantedFolder = folders.find((f) =>
+    f.files.some((x) => x.path === wanted),
+  );
   const shown = folders
-    .filter((f) => !f.foreign || unfolded.includes(f.dir))
+    .filter((f) => !f.foreign || f === wantedFolder || unfolded.includes(f.dir))
     .flatMap((f) => f.files);
   // The open file stays open when one that sorts before it appears, or when
   // the user's earlier pick is back. In another scope the pick is tried first.
   const [last, setLast] = useKept<{ asked: string; path: string } | null>(
-    `diff-opened:${repo.path}`,
+    openedKey(repo.path),
     null,
   );
+  const missing =
+    wanted !== null && !wantedFolder && (changes || poll.error) ? wanted : null;
   const file =
-    (last?.asked === asked && shown.find((f) => f.path === last.path)) ||
-    shown.find((f) => f.path === picked) ||
-    shown[0];
+    missing !== null
+      ? undefined
+      : shown.find((f) => f.path === wanted) ||
+        (last?.asked === asked && shown.find((f) => f.path === last.path)) ||
+        shown.find((f) => f.path === picked) ||
+        shown[0];
   const opened = file?.path;
   useEffect(() => {
     if (opened === undefined) return;
     if (last?.asked !== asked || last.path !== opened)
-      setLast({ asked, path: opened });
+      // Unless another one was picked since this was drawn.
+      setLast((now) => (now === last ? { asked, path: opened } : now));
   }, [opened, asked, last, setLast]);
+  // Opened: from here on it is a file like any other.
+  useEffect(() => {
+    if (!wantedFolder) return;
+    const { dir, foreign } = wantedFolder;
+    if (foreign)
+      setUnfolded((all) => (all.includes(dir) ? all : [...all, dir]));
+    setPicked(wanted);
+    setWanted(null);
+  }, [wantedFolder, wanted, setPicked, setUnfolded, setWanted]);
   const open = (path: string) => {
     setPicked(path);
     setLast({ asked, path });
+    setWanted(null);
+    setGoTo(null);
   };
+  const pickScope = (s: Scope) => {
+    setScope(s);
+    setWanted(null);
+    setGoTo(null);
+  };
+
+  const viewScope =
+    scope.kind === "branch" ? `branch:${changes?.base ?? ""}` : scopeId(scope);
+  const viewed = useViewed({
+    taskKey,
+    dir: repo.dir,
+    scope: viewScope,
+    changes,
+    marks: review.viewed,
+    onReview,
+  });
+
+  const commit = scope.kind === "commit" ? scope.sha : null;
+  const { comments, draft } = review;
+  const own = useMemo(
+    () => comments.filter((c) => inScope(c, repo.dir, commit)),
+    [comments, repo.dir, commit],
+  );
+  const path = missing ?? file?.path;
+  const ofFile = useMemo(() => own.filter((c) => c.path === path), [own, path]);
+  const onArrived = useCallback(() => setGoTo(null), [setGoTo]);
+  /** What the open editor holds is saved first. */
+  const edit = (c: Comment) => {
+    onReview((r) => ({ ...closeEditor(r), draft: c }));
+    setGoTo(c.id);
+  };
+  const fileReview: FileReview = {
+    comments: ofFile,
+    draft:
+      draft && draft.path === path && inScope(draft, repo.dir, commit)
+        ? draft
+        : null,
+    goTo,
+    onArrived,
+    onEdit: edit,
+    onDelete: (c) => onReview((r) => ({ ...r, comments: without(r, c.id) })),
+    onType: (text) =>
+      onReview((r) => (r.draft ? { ...r, draft: { ...r.draft, text } } : r)),
+    onSave: () => onReview(closeEditor),
+    onCancel: () => onReview((r) => ({ ...r, draft: null })),
+  };
+  const addComment = (path: string, anchor: Anchor) =>
+    edit({
+      ...anchor,
+      id: crypto.randomUUID(),
+      dir: repo.dir,
+      commit,
+      path,
+      text: "",
+    });
 
   const step = (by: 1 | -1) => {
     const next = shown[file ? shown.indexOf(file) + by : 0];
@@ -185,12 +317,13 @@ function RepoDiff({ taskKey, repo, visible, children }: RepoProps) {
     KeyK: () => step(-1),
     KeyS: toggleSplit,
     KeyC: toggleFolded,
+    KeyV: () => file && viewed.toggle(file),
   });
 
   const place = `${repo.path} ${asked} ${file?.path}`;
 
   const pickBase = (name: string) => {
-    writeText(baseKey, name);
+    writeBase(repo.path, name);
     setBase(name);
   };
   const total = (side: "added" | "removed") =>
@@ -199,8 +332,8 @@ function RepoDiff({ taskKey, repo, visible, children }: RepoProps) {
   return (
     <div className="review">
       <div className="review-bar">
-        {children}
-        <ScopeSelect scope={scope} known={known} onPick={setScope} />
+        {p.children}
+        <ScopeSelect scope={scope} known={known} onPick={pickScope} />
         {scope.kind === "branch" && known && (
           <label>
             from{" "}
@@ -220,6 +353,12 @@ function RepoDiff({ taskKey, repo, visible, children }: RepoProps) {
         )}
         <span className="review-space" />
         {changes && poll.error && <ErrorDot message={poll.error.message} />}
+        {changes && changes.files.length > 0 && (
+          <span className="review-total">
+            {changes.files.filter(viewed.has).length}/{changes.files.length}{" "}
+            viewed
+          </span>
+        )}
         {changes && (
           <span className="review-total">
             {plural(changes.files.length, "file")}
@@ -259,12 +398,15 @@ function RepoDiff({ taskKey, repo, visible, children }: RepoProps) {
       {changes?.files.length === 0 && (
         <div className="review-note">No changes</div>
       )}
+      {missing !== null && <MissingFile path={missing} review={fileReview} />}
       {changes && changes.files.length > 0 && (
         <div className="review-body">
           <FileList
             folders={folders}
             unfolded={unfolded}
             current={file?.path}
+            comments={own}
+            isViewed={viewed.has}
             onPick={open}
             onFold={(dir) =>
               setUnfolded((all) =>
@@ -286,11 +428,36 @@ function RepoDiff({ taskKey, repo, visible, children }: RepoProps) {
                 file={file}
                 split={split}
                 folded={folded}
+                review={fileReview}
+                onComment={(anchor) => addComment(file.path, anchor)}
+                viewed={viewed.has(file)}
+                onViewed={() => viewed.toggle(file)}
               />
             )}
           </div>
         </div>
       )}
+      <div className="review-foot">{p.footer}</div>
+    </div>
+  );
+}
+
+/** A file asked for from a chat or a comment that has no changes here. */
+function MissingFile({ path, review }: { path: string; review: FileReview }) {
+  const { comments, draft } = review;
+  const isNew = draft && !comments.some((c) => c.id === draft.id);
+  return (
+    <div className="review-missing">
+      <div className="review-note">{path} has no changes in this view</div>
+      {(isNew ? [...comments, draft] : comments).map((c) => (
+        <ReviewNote
+          key={c.id}
+          comment={c}
+          place={placeOf(c, null, [])}
+          gone
+          review={review}
+        />
+      ))}
     </div>
   );
 }
@@ -367,11 +534,14 @@ interface ListProps {
   folders: Folder[];
   unfolded: string[];
   current: string | undefined;
+  comments: Comment[];
+  isViewed: (f: ChangedFile) => boolean;
   onPick: (path: string) => void;
   onFold: (dir: string) => void;
 }
 
-function FileList({ folders, unfolded, current, onPick, onFold }: ListProps) {
+function FileList(p: ListProps) {
+  const { folders, unfolded, current, onPick, onFold } = p;
   const list = useRef<HTMLElement>(null);
   // biome-ignore lint/correctness/useExhaustiveDependencies: when another file is opened with a key
   useEffect(() => {
@@ -402,11 +572,13 @@ function FileList({ folders, unfolded, current, onPick, onFold }: ListProps) {
             {open &&
               files.map((f) => {
                 const [letter, title] = STATUS[f.status];
+                const notes = p.comments.filter((c) => c.path === f.path);
+                const viewed = p.isViewed(f);
                 return (
                   <button
                     type="button"
                     key={f.path}
-                    className="review-row"
+                    className={`review-row ${viewed ? "viewed" : ""}`}
                     aria-current={f.path === current}
                     title={f.path}
                     onClick={() => onPick(f.path)}
@@ -419,7 +591,18 @@ function FileList({ folders, unfolded, current, onPick, onFold }: ListProps) {
                         ? f.path.slice(dir.length)
                         : splitPath(f.path)[1]}
                     </span>
+                    {notes.length > 0 && (
+                      <span
+                        className="notes-count"
+                        title={plural(notes.length, "comment")}
+                      >
+                        💬{notes.length}
+                      </span>
+                    )}
                     <LineCounts added={f.added} removed={f.removed} />
+                    <span className="seen" title={viewed ? "Viewed" : ""}>
+                      {viewed && "✓"}
+                    </span>
                   </button>
                 );
               })}
@@ -438,6 +621,10 @@ interface OpenProps {
   file: ChangedFile;
   split: boolean;
   folded: boolean;
+  review: FileReview;
+  onComment: (a: Anchor) => void;
+  viewed: boolean;
+  onViewed: () => void;
 }
 
 function OpenFile(p: OpenProps) {
@@ -490,8 +677,14 @@ function OpenFile(p: OpenProps) {
   return (
     <>
       <header className="review-path">
-        {file.old_path && <span className="muted">{file.old_path} → </span>}
-        {file.path}
+        <span>
+          {file.old_path && <span className="muted">{file.old_path} → </span>}
+          {file.path}
+        </span>
+        <label>
+          <input type="checkbox" checked={p.viewed} onChange={p.onViewed} />{" "}
+          Viewed
+        </label>
       </header>
       {error && <ErrorBanner message={error.message} />}
       {wait ? (
@@ -517,6 +710,8 @@ function OpenFile(p: OpenProps) {
           fold={p.folded || (long && !whole)}
           place={places.get(p.place) ?? null}
           onPlace={(at) => void places.set(p.place, at)}
+          review={p.review}
+          onComment={p.onComment}
         >
           <LineCounts added={file.added} removed={file.removed} />
           {long && !p.folded && (

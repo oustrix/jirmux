@@ -62,10 +62,15 @@ export const countChanges = (lines: Line[]) =>
     0,
   );
 
-/** Leaves `context` unchanged lines around each change. */
-export function foldLines(lines: Line[], context = 5): Line[] {
+/** Leaves `context` unchanged lines around each change, and those in `keep`. */
+export function foldLines(
+  lines: Line[],
+  context = 5,
+  keep: ReadonlySet<number> = new Set(),
+): Line[] {
   const near = new Array<boolean>(lines.length).fill(false);
   lines.forEach((l, i) => {
+    if (keep.has(i)) near[i] = true;
     if (isGap(l) || l.change === null) return;
     near.fill(true, Math.max(0, i - context), i + context + 1);
   });

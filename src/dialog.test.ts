@@ -15,7 +15,13 @@ vi.mock("@tauri-apps/api/menu", () => ({
   },
 }));
 
-import { confirmDeleteChat, pickFolder, showChatMenu, tildify } from "./dialog";
+import {
+  confirmDeleteChat,
+  confirmDeleteComments,
+  pickFolder,
+  showChatMenu,
+  tildify,
+} from "./dialog";
 
 describe("pickFolder", () => {
   beforeEach(() => open.mockReset());
@@ -72,5 +78,15 @@ describe("confirmDeleteChat", () => {
     expect(opts).toMatchObject({ okLabel: "Delete", kind: "warning" });
     await confirmDeleteChat("Fix it", true);
     expect(ask.mock.calls[1][0]).toContain("Claude Code is stopped here");
+  });
+});
+
+describe("confirmDeleteComments", () => {
+  it("says how many are lost", async () => {
+    ask.mockReset().mockResolvedValue(false);
+    expect(await confirmDeleteComments(3)).toBe(false);
+    expect(ask.mock.calls[0][1].title).toBe("Delete 3 comments?");
+    await confirmDeleteComments(1);
+    expect(ask.mock.calls[1][1].title).toBe("Delete the comment?");
   });
 });

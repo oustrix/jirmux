@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useContext, useEffect, useState } from "react";
 import {
   type ActionOutput,
   type ChatItem,
@@ -6,6 +6,7 @@ import {
   chatActionOutput,
 } from "../api";
 import { atWork } from "../chats";
+import { DiffLink } from "../diffLink";
 import { toApiError } from "../errors";
 import { plural } from "../plural";
 import ChatRequest from "./ChatRequest";
@@ -62,6 +63,8 @@ const ActionRow = memo(function ActionRow({
   const [open, setOpen] = useState(false);
   const [output, setOutput] = useState<ActionOutput | null>(null);
   const doing = live && a.status === "running";
+  const link = useContext(DiffLink);
+  const openDiff = a.file !== null && a.status === "done" && link(a.file);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the output is complete once the status changes
   useEffect(() => {
@@ -84,6 +87,19 @@ const ActionRow = memo(function ActionRow({
       onToggle={(e) => setOpen(e.currentTarget.open)}
     >
       <summary>
+        {openDiff && (
+          <button
+            type="button"
+            className="link"
+            onClick={(e) => {
+              // It would unfold the action too.
+              e.preventDefault();
+              openDiff();
+            }}
+          >
+            Open in Diff
+          </button>
+        )}
         <span>{verb(a, doing)}</span> <code>{a.detail}</code>
         <LineCounts added={a.added} removed={a.removed} />
         {BAD[a.status] && <span className="action-bad">{BAD[a.status]}</span>}

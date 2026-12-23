@@ -58,3 +58,12 @@ export function confirmDeleteChat(
     },
   );
 }
+
+/** Asks before the comments of a review are deleted. */
+export const confirmDeleteComments = (count: number): Promise<boolean> =>
+  ask("They were not sent to a chat and cannot be brought back.", {
+    title: count === 1 ? "Delete the comment?" : `Delete ${count} comments?`,
+    kind: "warning",
+    okLabel: "Delete",
+    cancelLabel: "Cancel",
+  });

@@ -5,8 +5,12 @@ import {
   openInJira,
   refreshSessions,
 } from "../api";
+import { openChatKey } from "../chats";
+import { showInDiff } from "../diffPlace";
 import { toApiError } from "../errors";
+import { keep } from "../useKept";
 import { usePoll } from "../usePoll";
+import { useReview } from "../useReview";
 import AnalysisTab from "./AnalysisTab";
 import ChatSwitcher from "./ChatSwitcher";
 import ChatsTab from "./ChatsTab";
@@ -54,6 +58,12 @@ export default function TaskView({
     useCallback(() => getIssueDetails(key), [key]),
     DETAILS_POLL_MS,
   );
+
+  const [{ comments }] = useReview(key);
+  const counts: Partial<Record<TabId, number>> = {
+    chats: chatCount,
+    diff: comments.length,
+  };
 
   // Rescan once per opened task (not per switch to Chats); the watcher
   // keeps the index fresh afterwards.
@@ -107,8 +117,8 @@ export default function TaskView({
               onClick={() => setTab(t.id)}
             >
               <span>{t.label}</span>
-              {t.id === "chats" && chatCount > 0 && (
-                <span className="tab-count">{chatCount}</span>
+              {!!counts[t.id] && (
+                <span className="tab-count">{counts[t.id]}</span>
               )}
             </button>
           ))}
@@ -122,8 +132,25 @@ export default function TaskView({
             />
           )}
           {tab === "analysis" && <AnalysisTab issue={issue} />}
-          {tab === "chats" && <ChatsTab key={jump} issue={issue} />}
-          {tab === "diff" && <DiffTab taskKey={key} />}
+          {tab === "chats" && (
+            <ChatsTab
+              key={jump}
+              issue={issue}
+              onOpenDiff={(repo, path) => {
+                showInDiff(key, repo, { kind: "branch" }, path);
+                setTab("diff");
+              }}
+            />
+          )}
+          {tab === "diff" && (
+            <DiffTab
+              issue={issue}
+              onOpenChat={(id) => {
+                keep(openChatKey(key), id);
+                setTab("chats");
+              }}
+            />
+          )}
         </div>
       </div>
     </div>

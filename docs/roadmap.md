@@ -249,13 +249,13 @@ The stage ships in two parts.
 - [x] The diff refreshes as the agent edits. Known gap: a tracked binary file
       whose time alone changed is listed as modified
 
-### Part 3b: review
+### Part 3b: review (done)
 
-- [ ] Comments on lines and ranges; they are collected and sent to a chat as one
+- [x] Comments on lines and ranges; they are collected and sent to a chat as one
       message with file and line references
-- [ ] Unsent comments are not lost when the diff refreshes
-- [ ] Files can be marked as viewed; a changed file loses the mark
-- [ ] A link from an edit in the chat to the file in the diff
+- [x] Unsent comments are not lost when the diff refreshes
+- [x] Files can be marked as viewed; a changed file loses the mark
+- [x] A link from an edit in the chat to the file in the diff
 
 ### Decisions
 
@@ -264,6 +264,10 @@ The stage ships in two parts.
 - The diff starts at the merge base with the local or the `origin` base branch,
   whichever is closer to HEAD: after a merge of a fresh `origin/master` a local
   `master` left behind would bring other people's changes in.
+- Comments leave the diff once they are sent: the chat has them, and closing
+  each one by hand would be work for nothing.
+- A comment is found again by the exact text of its lines, never by a guess;
+  when they are gone it says so and shows the old text.
 
 Done when: a branch can be reviewed and its comments fixed without revdiff.
 

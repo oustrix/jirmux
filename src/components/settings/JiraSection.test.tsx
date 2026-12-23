@@ -135,7 +135,7 @@ describe("JiraSection", () => {
     await changeUrl("https://new");
     expect(
       await screen.findByText(
-        "This server rejected the saved token. Enter a token for it.",
+        "The saved token is for another server. Enter a token for this one.",
       ),
     ).toBeTruthy();
     const token = screen.getByLabelText("Token") as HTMLInputElement;
@@ -596,7 +596,7 @@ describe("JiraSection", () => {
       await act(async () => job.reject({ code: "auth", message: "HTTP 401" }));
       expect(
         screen.getByText(
-          "This server rejected the saved token. Enter a token for it.",
+          "The saved token is for another server. Enter a token for this one.",
         ),
       ).toBeTruthy();
       const token = screen.getByLabelText("Token") as HTMLInputElement;
@@ -640,7 +640,8 @@ describe("JiraSection", () => {
   });
 
   describe("a finished check's outcome lasts one visit", () => {
-    const AUTH = "This server rejected the saved token. Enter a token for it.";
+    const AUTH =
+      "The saved token is for another server. Enter a token for this one.";
     const TLS = /Insecure: the connection to Jira/;
     type Outcome = {
       settle: (job: ReturnType<typeof pendingConnect>) => void;

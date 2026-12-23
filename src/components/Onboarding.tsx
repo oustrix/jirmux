@@ -147,7 +147,7 @@ function ConnectStep({
       )}
       {d.authRejected && !error && (
         <div className="ob-error err-text">
-          Jira rejected the token. Enter a valid token.
+          The saved token is for another server. Enter a token for this one.
         </div>
       )}
       {error && <div className="ob-error err-text">{error}</div>}

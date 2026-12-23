@@ -106,6 +106,21 @@ describe("locate", () => {
     ).toBeNull();
   });
 
+  it("does not take the next step of flat code for an edited one", () => {
+    const step = (what: string, count: number) => [
+      ` click("${what}")`,
+      ` expect(notes()).toHaveLength(${count})`,
+    ];
+    const last = step("Delete", 0);
+    for (const rest of [last, [...last, ...step("Save", 1)]]) {
+      const a = at(lines(...step("Save all", 1), ...rest), 1);
+      const now = [...step("Save all", 2), ...step("Undo", 1), ...rest];
+      expect(on(a, lines(...now))).toBeNull();
+      now[0] = ' click("Save it")';
+      expect(on(a, lines(...now))).toBeNull();
+    }
+  });
+
   it("follows a unique last line when much is added after it", () => {
     const more = Array.from({ length: 30 }, (_, i) => `+more${i}()`);
     const a = at(lines(...code), 6);
@@ -180,16 +195,16 @@ describe("locate", () => {
     const all = lines(...file(block));
     const returns = names.map((_, i) => 3 + 4 * i);
 
-    it("finds each one, also when lines come beside it", () => {
+    it("finds each one, also when lines come after it", () => {
       for (const [i, line] of returns.entries()) {
         expect(locate(at(all, line), all)).toEqual({ from: line, to: line });
         const name = names[i];
         const more = lines(
           ...file((n) =>
-            n === name ? block(n).toSpliced(2, 0, "   log(err)") : block(n),
+            n === name ? block(n).toSpliced(3, 0, "   log(err)") : block(n),
           ),
         );
-        expect(locate(at(all, line), more)?.from).toBe(line + 1);
+        expect(locate(at(all, line), more)?.from).toBe(line);
       }
     });
 

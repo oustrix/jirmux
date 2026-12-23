@@ -59,8 +59,6 @@ type Side = Place["side"];
 
 /** Lines around a comment that are remembered at most. */
 const CONTEXT = 40;
-/** So many new lines may come between a comment and what stood beside it. */
-const NEAR = 8;
 /** A comment quotes no more lines than this. */
 const QUOTE_MAX = 20;
 
@@ -71,9 +69,6 @@ const telling = (text: string) => /[\p{L}\p{N}_]{3}/u.test(text);
 /** The commented lines that stand in the file of the comment's side. */
 const wanted = (a: Anchor) =>
   a.lines.filter((l) => a.side === "old" || l.mark !== "-").map((l) => l.text);
-
-const indent = (text: string) =>
-  text.trim() ? text.search(/\S/) : Number.POSITIVE_INFINITY;
 
 /** One side of the diff; gaps stay, as lines are missing there. */
 const sideLines = (all: Line[], side: Side) =>
@@ -161,47 +156,33 @@ export function anchorAt(
   };
 }
 
-/** Where the commented lines begin in a file that changed since. */
+/**
+ * Where the commented lines begin in a file that changed since: right after
+ * what stood before them. New lines may come only below. With some between, it
+ * may as well be a copy that was added after the commented lines were edited.
+ */
 function placeIn(file: Text[], a: Anchor): number | null {
+  if (!a.above) return null;
+  const above = matches(file, a.above);
+  if (above.length !== 1) return null;
   const texts = wanted(a);
+  const at = above[0] + a.above.length;
   const found = matches(file, texts);
-  const stands = (part: string[] | null) => (part ? matches(file, part) : []);
-  const [above, below] = [stands(a.above), stands(a.below)];
+  if (!found.includes(at)) return null;
+
+  const end = at + texts.length;
+  const below = a.below ? matches(file, a.below) : [];
+  // Below was edited: enough for lines like no other in the file.
+  if (below.length === 0) return a.once && found.length === 1 ? at : null;
+  if (below.length > 1 || below[0] < end) return null;
+  // Not what is there already: then a similar place came between, or the
+  // commented one went.
   const known = new Set([
-    ...[...(a.above ?? []), ...(a.below ?? [])].filter(telling),
+    ...[...a.above, ...(a.below ?? [])].filter(telling),
     ...texts.filter((t) => t.trim()),
   ]);
-  const depth = Math.min(...texts.map(indent));
-  // Lines that came between. Not a copy of what is there already: then it is
-  // a similar place that came, or the commented one that went.
-  const between = (from: number, to: number) =>
-    from <= to && !file.slice(from, to).some((t) => t === null || known.has(t))
-      ? to - from
-      : Number.POSITIVE_INFINITY;
-  // A line that closes the block above leads out of it, to another one.
-  const leaves = (from: number, to: number) =>
-    file.slice(from, to).some((t) => t !== null && indent(t) < depth);
-  const once = a.once && found.length === 1;
-
-  const places = found.filter((at) => {
-    const begin = above.length === 1 && above[0] + (a.above?.length ?? 0);
-    if (begin !== false && leaves(begin, at)) return false;
-    const before = begin === false ? null : between(begin, at);
-    const after =
-      below.length === 1 ? between(at + texts.length, below[0]) : null;
-    if (before !== null && after !== null)
-      return (
-        (before <= NEAR && after <= NEAR) ||
-        (once && Number.isFinite(before + after) && (!before || !after))
-      );
-    // One side was edited: enough for lines like no other in the file.
-    return (
-      once &&
-      ((before === 0 && below.length === 0) ||
-        (after === 0 && above.length === 0))
-    );
-  });
-  return places.length === 1 ? places[0] : null;
+  const between = file.slice(end, below[0]);
+  return between.some((t) => t === null || known.has(t)) ? null : at;
 }
 
 /**

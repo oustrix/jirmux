@@ -196,6 +196,12 @@ pub enum Event {
     ChatGone {
         chat: String,
     },
+    /// The chat's process was dying when it was sent a message, which is lost.
+    /// The turn it was in, if any, still ends by itself.
+    NotTaken {
+        chat: String,
+        error: ChatError,
+    },
     /// The answers to `Action::CheckClean`, with its `check`.
     Dirty {
         step: String,
@@ -507,6 +513,7 @@ impl Run {
             Event::TurnStarted { chat } => self.turn_started(&chat, now, actions),
             Event::TurnEnded(end) => self.turn_ended(end, now, actions),
             Event::ChatGone { chat } => self.chat_gone(&chat, now),
+            Event::NotTaken { chat, error } => self.not_taken(&chat, error, now, actions),
             Event::Clean { step, check } => {
                 let s = self.step_mut(&step)?;
                 if s.awaits(check) {
@@ -946,6 +953,31 @@ impl Run {
         s.cut = false;
         if s.state != PipeState::Done {
             s.set(PipeState::NeedsYou, Some(Why::ChatDeleted));
+        }
+    }
+
+    /// No turn has read the message, however the one that runs ends: what is
+    /// owed stays owed.
+    fn not_taken(&mut self, chat: &str, e: ChatError, now: i64, actions: &mut Vec<Action>) {
+        let Some((id, s)) = self.step_of(chat) else {
+            return;
+        };
+        s.sent = false;
+        s.told = false;
+        if s.turn_since.is_some() {
+            // Its end is still to come, and leads on from there.
+            return;
+        }
+        // No end will come.
+        let cut = std::mem::take(&mut s.cut);
+        if s.state != PipeState::Working {
+            return;
+        }
+        if cut {
+            // Stopped, and Continue has come since.
+            self.resume(&id, actions);
+        } else {
+            self.failed(&id, e, now, actions);
         }
     }
 
@@ -2507,6 +2539,124 @@ mod tests {
             "code2",
             &["could not be taken"],
         );
+    }
+
+    fn not_taken(chat: &str) -> Event {
+        Event::NotTaken {
+            chat: chat.into(),
+            error: ChatError::new("died", "it died"),
+        }
+    }
+
+    #[test]
+    fn a_message_lost_in_a_turn_is_told_after_its_end() {
+        let ends: [(Event, &str); 2] = [
+            (end("code", CODE), "well"),
+            (fail("code", "died", None), "badly"),
+        ];
+        for (ended, how) in ends {
+            let mut run = told_two(in_code());
+            assert_eq!(ok(&mut run, not_taken("code")), [], "{how}");
+            is(&run, "code", Working, None);
+            says(&ok(&mut run, ended), "code", &["Two"]);
+            is(&run, "code", Working, None);
+        }
+        // A question is still the user's to read first.
+        let mut run = told_two(in_code());
+        ok(&mut run, not_taken("code"));
+        ok(&mut run, end("code", QUESTION));
+        is(&run, "code", NeedsYou, Some(Why::Question));
+        says(&ok(&mut run, Event::Continue), "code", &["Two"]);
+    }
+
+    #[test]
+    fn a_message_lost_outside_a_turn_is_a_failure() {
+        let mut run = in_code();
+        ok(&mut run, end("code", BAD));
+        let again = ok(&mut run, not_taken("code"));
+        says(&again, "code", &["could not be taken"]);
+        is(&run, "code", Working, None);
+        assert_eq!(ok(&mut run, not_taken("code")), [Notify(News::NeedsYou)]);
+        is(&run, "code", NeedsYou, failed("it died"));
+        says(
+            &ok(&mut run, retry("code")),
+            "code",
+            &["could not be taken"],
+        );
+
+        // The first message is the runner's to send again.
+        let mut run = new_run();
+        begin(&mut run, "solution");
+        assert_eq!(ok(&mut run, not_taken("solution")), []);
+        is(&run, "solution", Waiting, None);
+        begin(&mut run, "solution");
+        assert_eq!(
+            ok(&mut run, not_taken("solution")),
+            [Notify(News::NeedsYou)]
+        );
+        is(&run, "solution", NeedsYou, failed("it died"));
+    }
+
+    #[test]
+    fn a_message_lost_in_a_discussion_holds_nothing_up() {
+        // Nothing runs any more, so there is nothing to stop.
+        let mut run = at_approval();
+        says(
+            &turn(&mut run, "solution", BAD),
+            "solution",
+            &["could not be taken"],
+        );
+        assert_eq!(ok(&mut run, not_taken("solution")), []);
+        is(&run, "solution", Done, None);
+        assert_eq!(ok(&mut run, Event::Stop), []);
+        ok(&mut run, Event::Continue);
+        // What the step itself is told is not lost.
+        says(&ok(&mut run, sent_back()), "solution", &["Smaller, please"]);
+        says(
+            &ok(&mut run, not_taken("solution")),
+            "solution",
+            &["Smaller, please"],
+        );
+
+        // The same, sent while the discussion runs.
+        let mut run = at_approval();
+        ok(&mut run, started("solution"));
+        ok(&mut run, sent_back());
+        assert_eq!(ok(&mut run, not_taken("solution")), []);
+        let actions = ok(&mut run, end("solution", &proposal("One")));
+        says(&actions, "solution", &["Smaller, please"]);
+    }
+
+    #[test]
+    fn a_message_lost_to_a_stopped_step_is_told_when_it_goes_on() {
+        // No turn, so no end will come to wait for.
+        let sent = || {
+            let mut run = in_code();
+            ok(&mut run, end("code", BAD));
+            assert_eq!(ok(&mut run, Event::Stop), [stop("code")]);
+            run
+        };
+        let mut run = sent();
+        assert_eq!(ok(&mut run, not_taken("code")), []);
+        is(&run, "code", Interrupted, Some(Why::Stopped));
+        says(
+            &ok(&mut run, Event::Continue),
+            "code",
+            &["could not be taken"],
+        );
+        let mut run = sent();
+        assert_eq!(ok(&mut run, Event::Continue), []);
+        says(
+            &ok(&mut run, not_taken("code")),
+            "code",
+            &["could not be taken"],
+        );
+        // In a turn its end is waited for.
+        let mut run = told_two(in_code());
+        ok(&mut run, Event::Stop);
+        ok(&mut run, not_taken("code"));
+        assert_eq!(ok(&mut run, Event::Continue), []);
+        says(&ok(&mut run, stopped("code")), "code", &["Two"]);
     }
 
     #[test]

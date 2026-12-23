@@ -51,9 +51,10 @@ pub trait World: Send + Sync + 'static {
     fn start_chat(&self, issue: &Issue, step: &PipeStep, agent: &Agent) -> Result<String, String>;
     /// Once it is `Ok`, a turn that has the message begins or goes on, and its
     /// end comes as an event, also when the process cannot be started. An error
-    /// means that the message was not taken: with `died` it was for a turn whose
-    /// process has just died, and the end of that turn is still to come; with
-    /// `gone` there is no such chat; with any other code no event follows.
+    /// means that the message was not taken, and no event follows from it. With
+    /// `died` the chat was at work and its process is dying: a turn that runs
+    /// still ends by itself, well or not, but there may be none (an agent in the
+    /// background is work too). With `gone` there is no such chat.
     fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<(), ChatError>;
     fn stop_chat(&self, chat: &str);
     /// For how long nothing has come from a turn that waits for nobody.
@@ -489,9 +490,8 @@ impl Worker {
             .unwrap_or_else(|e| Err(ChatError::new("error", e)))
             .err()?;
         match error.code.as_str() {
-            // The end of its turn follows: a second one would count as another
-            // failure. What is owed is told again after it.
-            "died" => None,
+            // Not an end: the turn it was sent in, if any, has its own.
+            "died" => Some(Event::NotTaken { chat, error }),
             "gone" => Some(Event::ChatGone { chat }),
             _ => Some(Event::TurnEnded(TurnEnd {
                 chat,
@@ -834,6 +834,9 @@ mod tests {
         quiet: Mutex<HashMap<String, Duration>>,
         /// How `send` to a chat of this task fails.
         fails: Mutex<HashMap<String, &'static str>>,
+        /// How many messages from now on find a process that is dying: an error,
+        /// and nothing about a turn.
+        lost: AtomicI64,
         no_chats: AtomicBool,
         /// A whole turn comes before `start_chat` returns.
         eager: AtomicBool,
@@ -926,6 +929,9 @@ mod tests {
         fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<(), ChatError> {
             lock(&self.sends).push((chat.into(), text.into()));
             self.wait(&self.hold);
+            if self.lost.fetch_sub(1, SeqCst) > 0 {
+                return Err(ChatError::new("died", "it died"));
+            }
             match lock(&self.fails).get(&issue.key) {
                 Some(&"panic") => panic!("send"),
                 // Only in a turn, whose end the chat tells by itself.
@@ -1457,6 +1463,42 @@ mod tests {
         assert_eq!(sent.len(), 2);
         assert!(sent[1].1.contains(&prompts::analysis_redone()));
         assert_eq!(f.news(), []);
+    }
+
+    /// A turn has ended, but its chat is at work for an agent in the background.
+    #[test]
+    fn a_message_lost_after_a_turn_does_not_hang_the_step() {
+        for (lost, state, why) in [(1, Working, None), (2, NeedsYou, failed("it died"))] {
+            let f = Fixture::started();
+            let chat = f.start("K-1");
+            f.sent();
+            f.world.lost.store(lost, SeqCst);
+            f.end(&chat, "```jirmux-result\n{\n```");
+            f.is("K-1", "solution", state, why);
+            let sent = f.sent();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[0], sent[1]);
+        }
+    }
+
+    /// The process has stopped reading, but its answer still arrives.
+    #[test]
+    fn a_message_lost_before_a_good_end_is_told_after_it() {
+        let f = Fixture::started();
+        let chat = f.start("K-1");
+        f.end(&chat, QUESTION);
+        f.world.begin_turn(&chat);
+        f.settle();
+        f.sent();
+        f.world.lost.store(1, SeqCst);
+        lock(&f.world.analyses).insert("K-1".into(), 6);
+        f.pipes.analysis_done("K-1");
+        f.settle();
+        let told = (chat.clone(), prompts::analysis_redone());
+        assert_eq!(f.sent(), std::slice::from_ref(&told));
+        f.end(&chat, SOLUTION);
+        assert_eq!(f.sent(), [told]);
+        f.is("K-1", "solution", Working, None);
     }
 
     #[test]

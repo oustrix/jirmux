@@ -378,10 +378,21 @@ fn hash_file(mut file: fs::File, hash: &mut impl Digest) -> std::io::Result<()> 
     }
 }
 
-/// Files that git keeps as they are on disk, without a clean filter as of Git
-/// LFS. None when git cannot tell.
+/// Binary files that git keeps as they are on disk: no attribute has it convert
+/// them, such as the filter of Git LFS. With `text=auto` it leaves binary files
+/// alone. Text files may be among them. None when git cannot tell.
 fn unfiltered(repo: &Path) -> HashSet<String> {
-    let files = stdout(repo, &["ls-files", "-z", "--", ":(top,attr:!filter)"]);
+    let args = [
+        "ls-files",
+        "-z",
+        "--",
+        ":(top,attr:!filter !working-tree-encoding)",
+        ":(top,exclude,attr:text)",
+        ":(top,exclude,attr:eol=lf)",
+        ":(top,exclude,attr:eol=crlf)",
+        ":(top,exclude,attr:ident)",
+    ];
+    let files = stdout(repo, &args);
     let files = files.unwrap_or_default();
     let name = |f| String::from_utf8_lossy(f).into_owned();
     files.split(|b| *b == 0).map(name).collect()
@@ -1262,21 +1273,27 @@ mod tests {
     }
 
     #[test]
-    fn a_binary_file_given_a_filter_is_listed() {
+    fn a_binary_file_git_converts_is_listed() {
         let t = fixture();
         let d = t.path();
-        write(d, "a.png", "a\0b");
+        write(d, "a.png", "a\r\n\0b");
         commit(d, "image");
         run(d, &["config", "filter.f.clean", "printf 'p\\0q'"]);
-        write(d, ".gitattributes", "*.png filter=f\n");
-        let f = fs::File::options().write(true).open(d.join("a.png"));
-        let later = std::time::SystemTime::now() + Duration::from_secs(60);
-        f.unwrap().set_modified(later).unwrap();
-        let listed = |scope| paths(&changes(d, &scope, None).unwrap()).contains(&"a.png");
+        let listed = |attributes: &str| {
+            write(d, ".gitattributes", &format!("*.png {attributes}\n"));
+            let f = fs::File::options().write(true).open(d.join("a.png"));
+            let later = std::time::SystemTime::now() + Duration::from_secs(60);
+            f.unwrap().set_modified(later).unwrap();
+            paths(&changes(d, &Scope::Uncommitted, None).unwrap()).contains(&"a.png")
+        };
         // The same bytes on disk, but git would keep others.
-        assert!(listed(Scope::Uncommitted));
-        fs::remove_file(d.join(".gitattributes")).unwrap();
-        assert!(!listed(Scope::Uncommitted));
+        for converts in ["filter=f", "text", "text eol=lf", "eol=crlf", "ident"] {
+            assert!(listed(converts), "{converts}");
+        }
+        assert!(listed("working-tree-encoding=UTF-16LE"));
+        for leaves in ["diff", "binary", "text=auto"] {
+            assert!(!listed(leaves), "{leaves}");
+        }
     }
 
     #[test]

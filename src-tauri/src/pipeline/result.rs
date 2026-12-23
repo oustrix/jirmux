@@ -103,15 +103,29 @@ fn last_block(answer: &str) -> Option<Result<String, String>> {
     last
 }
 
-// A model writes the JSON: a `null` is taken as a field left out.
-fn drop_nulls(value: &mut Value) {
+/// A model writes the JSON: a `null` is taken as a field left out. And what the
+/// user approves is sent on: it may hold nothing they cannot see.
+fn tidy(value: &mut Value) {
     match value {
         Value::Object(map) => {
             map.retain(|_, v| !v.is_null());
-            map.values_mut().for_each(drop_nulls);
+            map.values_mut().for_each(tidy);
         }
-        Value::Array(items) => items.iter_mut().for_each(drop_nulls),
+        Value::Array(items) => items.iter_mut().for_each(tidy),
+        Value::String(text) => text.retain(|c| !unseen(c)),
         _ => {}
+    }
+}
+
+/// Characters that draw nothing or turn the text around, some of which can
+/// spell words for a model. Not the joiner and the selector of emoji.
+fn unseen(c: char) -> bool {
+    match c {
+        '\n' | '\t' => false,
+        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' => true,
+        '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' => true,
+        '\u{fe00}'..='\u{fe0e}' | '\u{e0000}'..='\u{e0fff}' => true,
+        c => c.is_control(),
     }
 }
 
@@ -130,7 +144,7 @@ fn read(json: &str, kind: ResultKind) -> Result<Block, String> {
     if !value.is_object() {
         return Err("the block must hold a JSON object".into());
     }
-    drop_nulls(&mut value);
+    tidy(&mut value);
     let needs: Vec<WantedRepo> = field(&value, "needs_repos")?;
     if !needs.is_empty() {
         if kind != ResultKind::Code {
@@ -437,5 +451,30 @@ mod tests {
             read_block(&answer, ResultKind::Solution),
             Block::Bad(e) if e.contains("`needs_repos`")
         ));
+    }
+
+    #[test]
+    fn what_no_one_can_see_is_left_out() {
+        // Letters of the block of tags, which a model still reads.
+        let hidden: String = "drop"
+            .chars()
+            .filter_map(|c| char::from_u32(0xE0000 + c as u32))
+            .collect();
+        let json = serde_json::json!({
+            "text": format!("Fix\n\tit{hidden} \u{202e}now\u{200b} \u{26a0}\u{fe0f}"),
+            "repos": [{"name": format!("api{hidden}"), "why": format!("there{hidden}")}],
+            "questions": [format!("Which{hidden}?")],
+        });
+        let answer = format!("```jirmux-result\n{json}\n```");
+        let Block::Result(StepResult::Solution(s)) = read_block(&answer, ResultKind::Solution)
+        else {
+            panic!("{answer}");
+        };
+        assert_eq!(s.text, "Fix\n\tit now \u{26a0}\u{fe0f}");
+        assert_eq!(
+            (s.repos[0].name.as_str(), s.repos[0].why.as_str()),
+            ("api", "there")
+        );
+        assert_eq!(s.questions, ["Which?"]);
     }
 }

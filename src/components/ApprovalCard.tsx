@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useId, useRef } from "react";
-import type { PlaceCard, PlaceChoice, PlaceTree } from "../api";
+import type { PlaceCard, PlaceChoice, PlaceTree, WantedRepo } from "../api";
 import {
   choose,
   type Picks,
@@ -29,6 +29,8 @@ interface Props {
   title: string;
   meta?: string;
   cards: PlaceCard[];
+  /** Those that need no worktree any more: the agent is sent them all. */
+  kept?: WantedRepo[];
   html?: string | null;
   questions?: string[];
   /** What follows once the worktrees are there: "starts Implementer". */
@@ -54,7 +56,7 @@ interface Props {
 /** Asks the user for worktrees: of a solution, an offered one, or a step that
  * needs one more repository. */
 export default function ApprovalCard(p: Props) {
-  const { cards, busy, reply } = p;
+  const { cards, kept = [], busy, reply } = p;
   const line = useId();
   const [draft, setDraft] = useKept<Draft>(p.id, EMPTY);
   // While an answer is on its way, what was sent stays on the screen.
@@ -154,7 +156,7 @@ export default function ApprovalCard(p: Props) {
       )}
       {!!p.questions?.length && <Questions all={p.questions} />}
       {p.html && <JiraHtml html={p.html} />}
-      {cards.length > 0 && (
+      {cards.length + kept.length > 0 && (
         <>
           <h4>Worktrees</h4>
           <table className="pl-table">
@@ -167,6 +169,14 @@ export default function ApprovalCard(p: Props) {
                   busy={busy}
                   onPick={pick}
                 />
+              ))}
+              {kept.map(({ name, why }) => (
+                <tr key={name}>
+                  <RepoCell name={name} why={why} />
+                  <td colSpan={2} className="muted">
+                    the pipeline works there already
+                  </td>
+                </tr>
               ))}
             </tbody>
           </table>
@@ -198,6 +208,13 @@ const trouble = (t: PlaceTree) =>
       ? plural(t.uncommitted, "uncommitted file")
       : "";
 
+const RepoCell = ({ name, why }: WantedRepo) => (
+  <td>
+    <b>{name}</b>
+    {why && <div className="muted">{why}</div>}
+  </td>
+);
+
 function PlaceRow({
   card: { repo, why, state },
   picks,
@@ -209,12 +226,7 @@ function PlaceRow({
   busy: boolean;
   onPick: (what: string, value: string) => void;
 }) {
-  const name = (
-    <td>
-      <b>{repo}</b>
-      {why && <div className="muted">{why}</div>}
-    </td>
-  );
+  const name = <RepoCell name={repo} why={why} />;
   if (state.kind === "problem")
     return (
       <tr>

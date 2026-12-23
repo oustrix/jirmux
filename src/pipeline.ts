@@ -211,6 +211,18 @@ export const cardsFor = (
     return [{ repo: name, why, state: { kind: "problem", message } }];
   });
 
+/** Those of `wanted` without a card, as the run has their worktrees. */
+export const keptOf = (
+  cards: PlaceCard[],
+  wanted: WantedRepo[],
+  places: Place[],
+): WantedRepo[] =>
+  wanted.filter(
+    ({ name }) =>
+      !cards.some((c) => c.repo === name) &&
+      places.some((p) => p.repo === name),
+  );
+
 /** What the user chose: a branch by `base/<repo>`, a worktree by
  * `dir/<repo>`. */
 export type Picks = Record<string, string>;

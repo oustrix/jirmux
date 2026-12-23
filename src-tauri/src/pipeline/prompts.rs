@@ -247,13 +247,19 @@ fn repo_reason(r: &WantedRepo) -> String {
     }
 }
 
+/// The user has seen all of it on the card, see `to_full_html`.
 fn solution_text(s: &Solution) -> String {
     let repos: Vec<_> = s.repos.iter().map(repo_reason).collect();
-    format!(
+    let mut text = format!(
         "{}\n\nRepositories to change:\n{}",
         s.text,
         repos.join("\n")
-    )
+    );
+    if !s.questions.is_empty() {
+        let questions = s.questions.join("\n- ");
+        text.push_str(&format!("\n\nQuestions still open:\n- {questions}"));
+    }
+    text
 }
 
 pub fn new_solution(s: &Solution, places: &[PlaceNote]) -> String {
@@ -344,7 +350,16 @@ mod tests {
             }],
             questions: Vec::new(),
         };
+        assert!(!new_solution(&solution, &places).contains("open"));
+        let solution = Solution {
+            questions: vec!["Which limit?".into(), "Since when?".into()],
+            ..solution
+        };
         let told = new_solution(&solution, &places);
+        assert!(
+            told.contains("still open:\n- Which limit?\n- Since when?"),
+            "{told}"
+        );
         for part in ["Do X", "- api: there", "- api: /w/K-1/api"] {
             assert!(told.contains(part), "{told}");
         }

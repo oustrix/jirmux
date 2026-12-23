@@ -18,7 +18,7 @@ use super::prompts;
 use super::result::{StepResult, WantedRepo};
 use super::runner::{Pipelines, World};
 use super::scheme::{PipeKind, PipeStep, ResultKind, Scheme, SchemeError};
-use crate::analysis::render::to_html;
+use crate::analysis::render::to_full_html;
 use crate::analysis::store::Store;
 use crate::chat::agent::AgentChat;
 use crate::chat::commands::{Chats, check_start};
@@ -256,11 +256,11 @@ fn view(
         _ => None,
     });
     let solution = run.approved.as_ref().or(proposed);
-    view.solution_html = solution.map(|s| to_html(&s.text));
-    view.offered_html = run.offered.as_ref().map(|s| to_html(&s.text));
+    view.solution_html = solution.map(|s| to_full_html(&s.text));
+    view.offered_html = run.offered.as_ref().map(|s| to_full_html(&s.text));
     for (id, step) in &run.steps {
         if let Some(StepResult::Text { text }) = &step.result {
-            view.text_html.insert(id.clone(), to_html(text));
+            view.text_html.insert(id.clone(), to_full_html(text));
         }
     }
     let asked = asked(&run);
@@ -1043,11 +1043,14 @@ pub(crate) mod tests {
             step.result = Some(StepResult::Solution(s));
         };
         let mut run = run_at("solution", PipeState::Working, None);
-        proposed(&mut run, solution("One <script>x</script>", &["api"]));
+        let text = "One <script>x</script> <!-- and more -->";
+        proposed(&mut run, solution(text, &["api"]));
         let (view, names) = show(&run);
         assert!(names.is_empty());
         let html = view.solution_html.unwrap();
-        assert!(html.contains("One") && !html.contains("script"), "{html}");
+        assert!(html.contains("One") && !html.contains("<script"), "{html}");
+        // The approved text is sent as it is: all of it has to be seen.
+        assert!(html.contains("&lt;!-- and more --&gt;"), "{html}");
 
         let mut run = run_at("approval", PipeState::NeedsYou, Some(Why::Approval));
         proposed(&mut run, solution("One", &["api", "web"]));
@@ -1066,18 +1069,19 @@ pub(crate) mod tests {
         let (view, names) = show(&run);
         assert!(names.is_empty());
         assert!(view.solution_html.unwrap().contains("One"));
-        run.offered = Some(solution("Two", &["api", "web"]));
+        run.offered = Some(solution("Two Vec<Order>", &["api", "web"]));
         let repos = solution("", &["web", "docs"]).repos;
         let code = run.steps.get_mut("code").unwrap();
         (code.state, code.why) = (PipeState::NeedsYou, Some(Why::Repos { repos }));
         let (view, names) = show(&run);
         assert_eq!(names, ["web", "docs"]);
-        assert!(view.offered_html.unwrap().contains("Two"));
+        assert!(view.offered_html.unwrap().contains("Vec&lt;Order&gt;"));
 
-        let text = "**Fine**".into();
+        let text = "**Fine** <!-- not -->".into();
         run.steps.get_mut("code").unwrap().result = Some(StepResult::Text { text });
         let html = show(&run).0.text_html;
         assert!(html["code"].contains("<strong>Fine</strong>"));
+        assert!(html["code"].contains("&lt;!-- not --&gt;"));
     }
 
     #[test]

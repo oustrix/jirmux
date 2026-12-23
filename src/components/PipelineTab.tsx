@@ -24,6 +24,7 @@ import {
   controls,
   defaultStep,
   joined,
+  keptOf,
   ledTo,
   moment,
   type Standing,
@@ -376,6 +377,7 @@ function StepPanel(p: StepProps) {
           {...seen(offer)}
           title={`${agentName(run, architect)} offers a new solution`}
           cards={cardsFor(view.cards, offered.repos, run.places)}
+          kept={keptOf(view.cards, offered.repos, run.places)}
           html={view.offered_html}
           questions={offered.questions}
           then={`${next} gets it in place of the approved one`}

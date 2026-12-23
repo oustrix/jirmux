@@ -600,6 +600,8 @@ describe("after the approval", () => {
     show(pipeView(codeRun({}, { offered: solution("api") })));
     await found("Approve the new solution");
     expect(screen.getByText(/^No new worktrees/)).toBeTruthy();
+    // The Implementer is sent this too.
+    expect(screen.getByText("why api")).toBeTruthy();
     click("Keep the old one");
     expect(api.dropOffer).toHaveBeenCalledWith("K-1");
     await waitFor(() =>

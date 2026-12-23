@@ -32,7 +32,7 @@
 - Polling Jira every 10 s (user's explicit choice).
 - Only one sprint shown: the latest-started open sprint.
 - Sessions outside `~/.jirmux/worktrees` are intentionally not shown.
-- New chats start in the Auto permission mode; a finished chat keeps its `claude` process until jirmux quits (stopping idle ones is a later stage).
+- New chats start in the Auto permission mode; the `claude` process of a finished chat is stopped after 15 idle minutes, unless something would be lost with it (`Chat::rests`).
 - New branch is based on the local default branch without fetch.
 - Branch name is exactly the Jira key; no `feature/` prefix.
 - macOS only; UI copy is English.

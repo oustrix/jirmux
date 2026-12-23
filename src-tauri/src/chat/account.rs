@@ -313,10 +313,13 @@ impl Account {
     ) {
         let me = self.clone();
         std::thread::spawn(move || {
-            if let Ok(_one) = me.asking.try_lock() {
-                let _ = me.ask_now(fetch);
-                changed();
-            }
+            let Ok(one) = me.asking.try_lock() else {
+                return;
+            };
+            let _ = me.ask_now(fetch);
+            // Whoever hears of the change may ask again at once.
+            drop(one);
+            changed();
         });
     }
 

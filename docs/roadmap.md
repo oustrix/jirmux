@@ -82,8 +82,7 @@ The stage ships in two parts, each with its own design doc, review and merge.
 - [x] Stop interrupts the turn
 - [x] The agent keeps working when the user goes to the board or another task
 - [x] Quitting while an agent works asks for confirmation; an interrupted chat
-      can be continued. Known gap: Quit in the Dock's menu does not ask (it
-      goes past the app's menu); the chat is still stopped properly. After a
+      can be continued. Known gap: after a
       crash a mode picked during a turn may be lost. A command left running
       in the background whose shell has exited (`cmd &`) outlives the chat
 - [x] A chat that is still open elsewhere (Rex) is marked as such; continuing it
@@ -114,33 +113,30 @@ Small fixes left from the review of part 1a:
 
 - [x] Leaving a chat while Send is in flight and coming back keeps the sent
       text in the composer: the draft is cleared only by the composer that sent it
-- [ ] A Send made while Open in Rex is starting can start a second process on
+- [ ] (goes away with Open in Rex in stage 4) A Send made while Open in Rex is starting can start a second process on
       the same chat: only the Open in Rex button is disabled meanwhile
-- [ ] Open in Rex on a failed chat whose process is dead asks "Stop here and
+- [ ] (goes away with Open in Rex in stage 4) Open in Rex on a failed chat whose process is dead asks "Stop here and
       open in Rex", as if it were running (`running` counts every `failed`)
-- [ ] Ending a process a second time returns once `claude` exits, before the
+- [x] Ending a process a second time returns once `claude` exits, before the
       groups of its commands are killed
-- [ ] Quit from the Dock's menu should ask too (`applicationShouldTerminate:`)
+- [x] Quit from the Dock's menu asks too (`applicationShouldTerminate:`), and so
+      does logging out
 
 Left from the review of the message queue:
 
-- [ ] Two ways to send again what did not reach Claude: "Try again" for the
-      message that started the turn, "Not sent" for the waiting ones. One
-      (put it back as "Not sent") would do; when several messages are read
-      together, only the last one is checked now
-- [ ] The Jira tests fail now and then (about 1 run of the suite in 10, before
-      the queue too): the local mock server resets a connection
-- [ ] The chat tests fail now and then when many run at once (18 threads):
-      each starts login shells, and some miss their timeouts. With
-      `RUST_TEST_THREADS=8` it is rarer, but still happens on a busy machine
+- [x] One way to send again what did not reach Claude: every such message goes
+      back to "Not sent", also when several were read together. An error is
+      only dismissed
+- [x] The Jira tests failed now and then: with `http_proxy` set, requests to the
+      local mock server went through the proxy, which dropped some
+- [x] The chat tests failed now and then when many ran at once: macOS checks
+      every new executable when it first runs, one at a time and for about
+      0.3 s, and each test wrote its own `claude`
 
 Left from the review of "Allow in this chat":
 
-- [ ] A suggested rule without a `toolName` is sent with the answer but not
-      shown under the buttons, and an `addRules` without rules is accepted by
-      the backend though the button is hidden: `chat_rules` should keep only
-      what `rule_texts` can show. Claude Code's format requires `toolName`, so
-      this needs a malformed suggestion
+- [x] Only suggested rules that can be shown under the buttons are sent with the
+      answer
 
 ### Decisions
 
@@ -208,17 +204,23 @@ It is always clear which task needs attention.
       the chat
 - [x] Quick switching between active chats: `Chats ▾` in every header, Cmd+J
 - [x] An app update does not restart jirmux while an agent works: it asks first
-- [ ] Idle `claude` processes are stopped and started again on the next message
-- [ ] The end of a turn is told also after a background agent's request was denied
-      in it: the denial marks the whole turn as stopped. First find out whether
-      Claude Code goes on with the turn then
+- [x] Idle `claude` processes are stopped after 15 minutes and started again on
+      the next message
+- [x] The end of a turn is told also after an agent's request was denied in it,
+      and the waiting messages stay in the queue
 - [ ] `%` in a chat's title is shown in the notification: Apple documents `%%` for
       it, check on a real one
-- [ ] A click on a notification after jirmux has quit opens the chat, not only
+- [x] A click on a notification after jirmux has quit opens the chat, not only
       jirmux
 
 Done when: two tasks can be developed side by side without checking each one by
 hand.
+
+### Decisions
+
+- An idle process is one of a finished turn with nothing waiting, nothing running
+  in the background, no rules allowed for the chat and no schedule: all of these
+  would end with it. The chat on screen keeps its process too.
 
 ## Stage 3: Diff
 
@@ -348,6 +350,12 @@ updates.
   denial was taken for a tool error and ignored. Both of these worked: the
   wording "The user doesn't want to proceed with this tool use. … the user
   said:", and a denial with `interrupt` followed by an ordinary message.
+- Denying an agent's request (it has an `agent_id`), even with `interrupt`, stops
+  that agent only: the turn goes on, whether the agent ran in the background or
+  the turn waited for it (2.1.357).
+- `background_tasks_changed` lists the commands and agents that go on in the
+  background each time one starts or ends (2.1.357). MCP servers run in the
+  process group of `claude`; background commands lead groups of their own.
 - "Allow for this session" is `updatedPermissions`. The suggested rules default
   to `localSettings`, which is a file in the worktree: send them with the
   destination `session`. Apply only the `addRules` ones: the same list also

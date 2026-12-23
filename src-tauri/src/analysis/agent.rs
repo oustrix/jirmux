@@ -722,10 +722,7 @@ mod tests {
             Self { dir, log }
         }
         fn script(&self, body: &str) -> PathBuf {
-            let path = self.dir.path().join("fake claude.sh");
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            path
+            crate::testing::script(&self.dir.path().join("fake claude.sh"), body)
         }
         fn log(&self) -> PathBuf {
             self.log.clone()

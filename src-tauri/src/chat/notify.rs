@@ -1,5 +1,6 @@
 //! macOS notifications about chats that need the user.
 
+use super::commands::Chats;
 use super::manager::{ActiveChat, Ask, ChatState};
 use crate::jira::Issue;
 use crate::menu;
@@ -14,10 +15,11 @@ use objc2_user_notifications::{
     UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use std::sync::Arc;
+use tauri::{AppHandle, Manager};
 use ts_rs::TS;
 
-/// Sent as `open-chat` when a notification is clicked.
+/// What a clicked notification opens.
 #[derive(Serialize, Deserialize, Clone, Debug, TS)]
 #[ts(export)]
 pub struct OpenChat {
@@ -78,7 +80,7 @@ define_class!(
                 .and_then(|chat| serde_json::from_str::<OpenChat>(&chat.to_string()).ok());
             menu::raise_window(self.ivars());
             if let Some(open) = open {
-                let _ = self.ivars().emit("open-chat", open);
+                self.ivars().state::<Arc<Chats>>().clicked(open);
             }
             done.call(());
         }

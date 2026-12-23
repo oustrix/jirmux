@@ -217,8 +217,8 @@ export const onClaudeInfoChanged = (cb: () => void): Promise<UnlistenFn> =>
 
 export const stopChat = (id: string) => call<void>("stop_chat", { id });
 
-export const retryChat = (id: string, anyway: boolean) =>
-  call<void>("retry_chat", { id, anyway });
+export const dismissChatError = (id: string) =>
+  call<void>("dismiss_chat_error", { id });
 
 export const chatActionOutput = (id: string, actionId: string) =>
   call<ActionOutput>("chat_action_output", { id, actionId });
@@ -239,9 +239,21 @@ export const activeChats = () => call<ActiveChat[]>("active_chats");
 export const watchChat = (id: string | null) =>
   call<void>("watch_chat", { id });
 
-/** The user clicked a notification about a chat. */
-export const onOpenChat = (cb: (c: OpenChat) => void): Promise<UnlistenFn> =>
-  listen<OpenChat>("open-chat", (e) => cb(e.payload));
+/**
+ * The user clicked a notification about a chat, now or to start jirmux. Each
+ * click is told once.
+ */
+export const onOpenChat = async (
+  cb: (c: OpenChat) => void,
+): Promise<UnlistenFn> => {
+  const take = async () => {
+    const chat = await call<OpenChat | null>("take_open_chat");
+    if (chat) cb(chat);
+  };
+  const unlisten = await listen("open-chat", () => void take().catch(() => {}));
+  void take().catch(() => {});
+  return unlisten;
+};
 
 /** How many chats a quit would interrupt, or lose messages of. */
 export const busyChats = () => call<number>("busy_chats");

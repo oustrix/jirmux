@@ -312,7 +312,6 @@ fn run(bin: &Path, args: &[&str], timeout: Option<Duration>) -> Result<Output, S
 pub(crate) mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
     const USER_SETTINGS: &str = r#"{
       "hooks": {
@@ -482,8 +481,7 @@ pub(crate) mod tests {
         let bin = home.join(".local/bin").join(BIN);
         fs::create_dir_all(bin.parent().unwrap()).unwrap();
         let script = format!(
-            r#"#!/bin/sh
-H='{home}'
+            r#"H='{home}'
 case "$1" in
   --version) echo "codebase-memory-mcp 0.13.0"; exit 0;;
   daemon) echo "daemon: not running"; exit 1;;
@@ -499,9 +497,7 @@ esac
 "#,
             home = home.display()
         );
-        fs::write(&bin, script).unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-        bin
+        crate::testing::script(&bin, &script)
     }
 
     #[test]

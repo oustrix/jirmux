@@ -311,6 +311,81 @@ The stage ships in two parts.
 
 Done when: a task gets from the board to a pull request with Rex not installed.
 
+## Stage 5: The agent pipeline
+
+Agents with roles take a task from its analysis to a reviewed branch; the user
+decides at a few points. Today the user leads one chat through design, code, tests
+and review by hand.
+
+```
+analysis → solution → approval ─┬→ unit test plan ┄(while it works)┄► code
+           Architect  the user  ├→ code and tests ─┬→ check the plan ─┬→ fix loop → ready
+                                │  Implementer     │  Unit QA         │  3 rounds
+                                │                  └→ review (revmux) ┘
+                                └→ stand test plan ─────────────────────────────► ready
+                                   Manual QA
+```
+
+The design and the mockups were approved on 2026-12-23. They are not in git:
+`docs/superpowers/specs/2026-12-23-agent-pipeline-design.md`, the plan of part 5a
+`docs/superpowers/plans/2026-12-23-agent-pipeline-part1.md` and the mockups in
+`.superpowers/brainstorm/`, all in the worktree `agent-factory`. Copy them out before
+that worktree is removed.
+
+### Part 5a: architect, approval, implementer (next)
+
+- [ ] After a successful analysis the Architect starts by itself and proposes a
+      short solution; nothing goes on until the user approves it
+- [ ] Approve, send back with a comment, or discuss in the Architect's chat; the
+      approval also confirms the worktrees the solution needs
+- [ ] The Implementer writes the code in an ordinary chat of the task
+- [ ] A Pipeline tab in the task with the live diagram; the state on the board's
+      cards, in `Chats ▾` and in notifications
+- [ ] Settings → Agents: prompt, model, access, skills and MCP servers of each;
+      Settings → Pipeline: start by itself, limits
+- [ ] A restart of jirmux loses no finished step
+
+### Part 5b: checks
+
+- [ ] Unit QA writes what the unit tests must check, hands it to the Implementer
+      while it works, and afterwards checks every point by running the tests
+- [ ] Manual QA writes a test plan for the stand
+- [ ] revmux reviews the Implementer's commits
+- [ ] The fix loop: findings go back, three rounds at most, then the user decides
+- [ ] Steps that run a command, such as a linter
+
+### Part 5c: the editor
+
+- [ ] The pipeline is built on a free canvas in Settings; until then its file is
+      edited by hand
+
+### Later, each with its own design
+
+- [ ] Tilt: Manual QA brings the stand up and checks by itself. Tilt was never set
+      up on this machine; its configuration is in the repository `iaas-v2-tilt`
+- [ ] The team lead: watches deadlines, priorities and the load of the agents over
+      all tasks of the sprint. It needs the forecast of the Planning tab in the
+      backend; now it is computed in the frontend (`planning.ts`)
+- [ ] A spending cap, once the numbers of real tasks are known
+
+### Decisions
+
+- jirmux's code runs the steps, not a model: a prompt may skip a check or declare it
+  passed. Not one coordinator chat with subagents (the same reason), not a Claude Code
+  workflow (it takes no input from the user in the middle), not agent teams (they
+  are experimental and do not start teammates with `-p`).
+- Each role is a process of its own with its own permissions. The Architect cannot
+  write; nobody pushes or writes to Jira.
+- The first review round sends everything back, later ones only critical and major
+  findings: by revmux's own record minor ones never run out.
+- The Implementer may dispute a review finding; it does not block and is shown to
+  the user. A failed test cannot be disputed.
+- Uncommitted changes in a task's worktree block the approval: an agent would commit
+  them as its own.
+
+Done when: a task gets from its analysis to a reviewed branch, and the user has only
+approved the solution and looked at the result.
+
 ## Project rules to revisit
 
 `AGENTS.md` describes today's app. Change each rule with the stage that needs it:
@@ -321,6 +396,8 @@ Done when: a task gets from the board to a pull request with Rex not installed.
   [Findings](#findings); more read-only git commands in production code (done:
   `diff`, `log`, `reflog`, `merge-base`, `ls-files`)
 - Stage 4: `git push`, only on the user's click (done, `git fetch` too)
+- Stage 5: a third way to run `claude`, agents with an access level each; an approved
+  solution confirms the worktrees it lists; revmux is run by jirmux
 
 ## Findings
 
@@ -410,6 +487,23 @@ worktrees. Tried with throwaway repositories:
 - The system prompt is recorded once per conversation: another
   `--append-system-prompt` on `--resume` is ignored unless
   `--system-prompt-snapshot off` is passed.
+
+### Agents with fixed permissions (stage 5)
+
+Tried on 2026-12-23 with 2.1.357, Haiku and Sonnet, in a throwaway repository with a
+local remote.
+
+- A `stream-json` chat with `--permission-mode dontAsk`, a whitelist and no user
+  settings refuses what is not listed, after `--resume` too, without asking jirmux.
+- `AskUserQuestion` is refused in it as well: the Architect asks in its text.
+- `--disallowedTools` holds in Auto mode with the user's settings. `Bash(git push*)`
+  with `Bash(git -C * push*)` stopped `git push`, `cd repo && git push`,
+  `git -C repo push` and `git -C repo --no-pager push`.
+- Haiku ended its answers with the fenced block it was asked for, after a resume too;
+  only a few were tried.
+- `--json-schema` works in a chat, but makes every turn end with an object, a mere
+  answer to a question too.
+- `usage` in a `result` is of that turn; `total_cost_usd` is of the whole process.
 
 ### Hooks (stage 1)
 

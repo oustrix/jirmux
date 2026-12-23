@@ -656,8 +656,8 @@ describe("opening a chat from a notification", () => {
     api.getBoard.mockResolvedValue({ issues, columns: [] });
     render(<App />);
     await screen.findByText("board");
-    return (id: string, key: string) =>
-      act(() => click({ id, issue: { ...active(id).issue, key } }));
+    return (id: string | null, key: string) =>
+      act(() => click({ id, issue: { ...active(key).issue, key } }));
   };
 
   it("goes from one task to another, and back to the first view", async () => {
@@ -675,6 +675,14 @@ describe("opening a chat from a notification", () => {
     const click = await start([]);
     click("c1", "A-9");
     expect(onScreen()).toBe("Back A-9 chat c1");
+  });
+
+  it("opens the task when it is about no chat", async () => {
+    const click = await start([{ key: "A-1" }]);
+    click("c1", "A-1");
+    click(null, "A-1");
+    // The chat that was open there stays.
+    expect(onScreen()).toBe("Back A-1 chat c1");
   });
 
   it("closes settings", async () => {

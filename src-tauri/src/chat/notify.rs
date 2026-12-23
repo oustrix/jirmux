@@ -4,6 +4,7 @@ use super::commands::Chats;
 use super::manager::{ActiveChat, Ask, ChatState};
 use crate::jira::Issue;
 use crate::menu;
+use crate::pipeline::engine::News;
 use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
@@ -23,7 +24,8 @@ use ts_rs::TS;
 #[derive(Serialize, Deserialize, Clone, Debug, TS)]
 #[ts(export)]
 pub struct OpenChat {
-    pub id: String,
+    /// `None`: the task's Pipeline tab.
+    pub id: Option<String>,
     pub issue: Issue,
 }
 
@@ -38,6 +40,17 @@ fn text(chat: &ActiveChat) -> (String, String) {
     };
     let title = chat.title.clone().unwrap_or_else(|| "New chat".into());
     (format!("{} · {what}", chat.issue.key), title)
+}
+
+/// `label`: what the pipeline waits for, with `NeedsYou`.
+fn pipeline_text(issue: &Issue, news: News, label: &str) -> (String, String) {
+    let what = match news {
+        News::Approval => "Approve the solution".into(),
+        News::NeedsYou => format!("Needs you: {label}"),
+        News::Ready => "Ready".into(),
+        News::Silent => "Silent for 10 minutes".to_string(),
+    };
+    (format!("{} · {what}", issue.key), issue.summary.clone())
 }
 
 define_class!(
@@ -114,11 +127,21 @@ pub fn init(app: &AppHandle) {
 /// Best effort: the board shows the same. Replaces what was shown about the
 /// chat before.
 pub fn show(chat: &ActiveChat) {
+    post(&chat.id, text(chat), Some(chat.id.clone()), &chat.issue);
+}
+
+/// The same about a task's pipeline.
+pub fn show_pipeline(issue: &Issue, news: News, label: &str) {
+    let id = format!("pipeline:{}", issue.key);
+    post(&id, pipeline_text(issue, news, label), None, issue);
+}
+
+/// `id`: whose notification it takes the place of.
+fn post(id: &str, (title, body): (String, String), chat: Option<String>, issue: &Issue) {
     let Some(center) = center() else { return };
-    let (title, body) = text(chat);
     let open = OpenChat {
-        id: chat.id.clone(),
-        issue: chat.issue.clone(),
+        id: chat,
+        issue: issue.clone(),
     };
     let open = serde_json::to_string(&open).unwrap_or_default();
     let content = UNMutableNotificationContent::new();
@@ -128,7 +151,7 @@ pub fn show(chat: &ActiveChat) {
     // SAFETY: strings are property list objects, as `userInfo` requires.
     unsafe { content.setUserInfo(info.cast_unchecked()) };
     let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
-        &NSString::from_str(&chat.id),
+        &NSString::from_str(id),
         &content,
         None,
     );
@@ -138,6 +161,34 @@ pub fn show(chat: &ActiveChat) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_of_pipeline_news() {
+        let issue = Issue {
+            key: "K-1".into(),
+            summary: "Add a field".into(),
+            ..Default::default()
+        };
+        for (news, title) in [
+            (News::Approval, "K-1 · Approve the solution"),
+            (News::NeedsYou, "K-1 · Needs you: question"),
+            (News::Ready, "K-1 · Ready"),
+            (News::Silent, "K-1 · Silent for 10 minutes"),
+        ] {
+            let text = pipeline_text(&issue, news, "question");
+            assert_eq!(text, (title.into(), "Add a field".into()));
+        }
+    }
+
+    #[test]
+    fn an_old_notification_still_opens_its_chat() {
+        let old = r#"{"id":"c1","issue":{"key":"K-1"}}"#;
+        let open: OpenChat = serde_json::from_str(old).unwrap();
+        assert_eq!(open.id.as_deref(), Some("c1"));
+        let new = r#"{"id":null,"issue":{"key":"K-1"}}"#;
+        let open: OpenChat = serde_json::from_str(new).unwrap();
+        assert_eq!((open.id, open.issue.key.as_str()), (None, "K-1"));
+    }
 
     #[test]
     fn says_which_task_and_what_happened() {

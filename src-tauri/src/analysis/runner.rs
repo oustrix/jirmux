@@ -51,6 +51,8 @@ pub trait Env: Send + Sync {
     fn emit(&self, state: &AnalysisState);
     /// The queue changed: queued tasks may have moved.
     fn queue_changed(&self);
+    /// A run has ended `Done`, and its state and result are saved.
+    fn finished(&self, key: &str);
     fn run_claude(
         &self,
         call: &ClaudeCall,
@@ -596,7 +598,7 @@ impl Runner {
             })
             .unwrap_or_else(|| AnalysisState::new(&key));
         let outcome = self.analyse(env, &mut st, &cancel);
-        self.update(env, &key, |slot| {
+        let ended = self.update(env, &key, |slot| {
             let requeued = {
                 let mut inner = lock(&self.inner);
                 inner.running.remove(&key);
@@ -606,6 +608,9 @@ impl Runner {
             *slot = Some(st);
             true
         });
+        if ended.is_some_and(|st| st.status == Status::Done) {
+            env.finished(&key);
+        }
         self.pump(deps);
     }
 
@@ -831,6 +836,7 @@ mod tests {
         calls: Mutex<Vec<(Vec<String>, PathBuf)>>,
         events: Mutex<Vec<AnalysisState>>,
         queue_events: AtomicUsize,
+        finished: Mutex<Vec<String>>,
     }
 
     impl Fake {
@@ -863,6 +869,7 @@ mod tests {
                 calls: Mutex::new(Vec::new()),
                 events: Mutex::new(Vec::new()),
                 queue_events: AtomicUsize::new(0),
+                finished: Mutex::default(),
             })
         }
 
@@ -905,6 +912,10 @@ mod tests {
 
         fn queue_changed(&self) {
             self.queue_events.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn finished(&self, key: &str) {
+            lock(&self.finished).push(key.into());
         }
 
         fn run_claude(
@@ -1108,6 +1119,33 @@ mod tests {
             .collect();
         assert_eq!(stages.first(), Some(&Stage::Context));
         assert!(stages.contains(&Stage::Select) && stages.contains(&Stage::Deep));
+    }
+
+    #[test]
+    fn finished_is_told_once_per_successful_run() {
+        let w = world(true);
+        let run = |key: &str, status: Status| {
+            w.start(key);
+            wait_until("the end", || w.status(key) == Some(status) && w.idle());
+        };
+        run("K-1", Status::Done);
+        // A later save of the state is not a run.
+        let st = w.state("K-1").unwrap();
+        w.runner.save_run(w.fake.as_ref(), &st);
+        run("K-1", Status::Done);
+        w.fake.select_ok.store(false, Ordering::SeqCst);
+        run("K-2", Status::Failed);
+        w.fake.blocked.store(true, Ordering::SeqCst);
+        w.start("K-3");
+        wait_until("a run", || w.fake.in_flight.load(Ordering::SeqCst) == 1);
+        w.runner.cancel(w.fake.as_ref(), "K-3").unwrap();
+        wait_until("the cancel", || {
+            w.status("K-3") == Some(Status::Cancelled) && w.idle()
+        });
+        // It is told right after the run has left the queue.
+        wait_until("both", || lock(&w.fake.finished).len() == 2);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(*lock(&w.fake.finished), ["K-1", "K-1"]);
     }
 
     #[test]

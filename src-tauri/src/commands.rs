@@ -11,6 +11,9 @@ use crate::config::{self, Config, lock};
 use crate::jira::{
     Board, Issue, IssueDetails, JiraClient, JiraError, PlanIssue, Sprint, TaskContext,
 };
+use crate::pipeline::commands::PipelineSettings;
+use crate::pipeline::runner::Pipelines;
+use crate::pipeline::store::RunStore;
 use crate::pulls::{self, RepoPulls, draft::Draft};
 use crate::review::{self, Changes, FileDiff, FileId, Scope};
 use crate::sessions::{self, SessionIndex, SessionMeta, WorktreeRoot};
@@ -45,6 +48,9 @@ pub struct AppState {
     pub refresh: Mutex<()>,
     pub worktrees: WorktreeRoot,
     pub analysis: Arc<Runner>,
+    pub pipelines: Arc<Pipelines>,
+    /// The issues of the last board.
+    pub board: Mutex<Vec<Issue>>,
     /// Chats the user deleted: jirmux no longer shows them, Claude Code
     /// keeps their transcripts. Only read through `chats_of` and `find_chat`.
     pub hidden_chats: JsonMap<()>,
@@ -70,6 +76,8 @@ impl AppState {
                 Store::new(config::analysis_root()),
                 config::worktrees_root(),
             )),
+            pipelines: Pipelines::new(RunStore::new(config::home_dir().join(".jirmux/pipeline"))),
+            board: Mutex::default(),
             hidden_chats: JsonMap::new(config::home_dir().join(".jirmux/hidden-chats.json")),
             failed_lookups: FailedLookups::default(),
             bitbucket: tokio::sync::Mutex::default(),
@@ -93,6 +101,10 @@ impl AppState {
                 ),
                 worktrees.clone(),
             )),
+            pipelines: Pipelines::new(RunStore::new(
+                std::env::temp_dir().join(format!("jirmux-test-pipeline-{}", uuid::Uuid::new_v4())),
+            )),
+            board: Mutex::default(),
             worktrees: WorktreeRoot::new(worktrees),
             hidden_chats: JsonMap::new(
                 std::env::temp_dir()
@@ -230,6 +242,7 @@ pub struct SettingsDto {
     pub status_order: Vec<String>,
     /// What "Reset to default" in Settings puts back.
     pub default_status_order: Vec<String>,
+    pub pipeline: PipelineSettings,
 }
 
 /// Sent as `code-index-progress` after each repository `code_index_repos`
@@ -281,6 +294,7 @@ fn settings_dto(cfg: &Config, has_token: bool) -> SettingsDto {
             .collect(),
         status_order: cfg.status_order.clone(),
         default_status_order: config::default_status_order(),
+        pipeline: (&cfg.pipeline).into(),
     }
 }
 
@@ -675,7 +689,7 @@ where
 }
 
 /// Runs `update_config` on the shared config and stores the result.
-async fn update_shared(
+pub(crate) async fn update_shared(
     st: Arc<AppState>,
     f: impl FnOnce(&mut Config) -> Result<(), CmdError> + Send + 'static,
 ) -> Result<(), CmdError> {
@@ -984,6 +998,8 @@ pub async fn get_board(app: AppHandle, state: Shared<'_>) -> Result<Board, CmdEr
     let mut board = client.fetch_board().await?;
     board.status_order = lock(&state.config).status_order.clone();
     let tasks: Vec<BoardTask> = board.issues.iter().map(BoardTask::from).collect();
+    lock(&state.board).clone_from(&board.issues);
+    state.pipelines.observe(&board.issues);
     let st = state.inner().clone();
     // In the background: the board answers without waiting for Jira lookups.
     tauri::async_runtime::spawn_blocking(move || {
@@ -1430,6 +1446,10 @@ impl Env for AppEnv {
 
     fn queue_changed(&self) {
         let _ = self.app.emit("analysis-queue", ());
+    }
+
+    fn finished(&self, key: &str) {
+        self.state.pipelines.analysis_done(key);
     }
 
     fn run_claude(

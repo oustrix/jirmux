@@ -16,14 +16,20 @@ pub struct PlaceNote {
 
 /// What is added to the note of an agent's chat.
 pub fn note(agent: &Agent, skills: &[Skill], kind: ResultKind) -> String {
-    let mut parts = vec![agent.prompt.trim_end().to_string()];
+    let added = added(agent, skills, Some(kind));
+    format!("{}\n\n{added}", agent.prompt.trim_end())
+}
+
+/// What of it is not the agent's prompt.
+pub fn added(agent: &Agent, skills: &[Skill], kind: Option<ResultKind>) -> String {
+    let mut parts = Vec::new();
     for name in &agent.skills {
         parts.push(match skills.iter().find(|s| &s.name == name) {
             Some(s) => format!("Before you start, read {} and follow it.", s.path.display()),
             None => format!("Use the skill {name}."),
         });
     }
-    parts.push(fixed_text(agent.access, Some(kind)));
+    parts.push(fixed_text(agent.access, kind));
     parts.join("\n\n")
 }
 

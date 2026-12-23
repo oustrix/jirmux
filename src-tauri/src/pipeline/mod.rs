@@ -2,6 +2,7 @@
 //! branch.
 
 pub mod agents;
+pub mod commands;
 pub mod engine;
 pub mod places;
 pub mod prompts;

@@ -18,6 +18,8 @@ use crate::commands::{
 };
 use crate::config::{self, lock};
 use crate::jira::Issue;
+use crate::pipeline::engine::Event;
+use crate::pipeline::runner::Pipelines;
 use crate::worktree::{self, WorktreePlan};
 use crate::{code_index, launch, menu, sessions};
 use std::collections::HashMap;
@@ -185,10 +187,18 @@ impl Host for AppHost {
         })
     }
 
-    // The pipeline is not connected yet.
-    fn turn_started(&self, _chat: &str) {}
+    // `chat_event` only queues.
+    fn turn_started(&self, chat: &str) {
+        let started = Event::TurnStarted { chat: chat.into() };
+        self.state.pipelines.chat_event(chat, started);
+    }
 
-    fn turn_ended(&self, _end: TurnEnd) {}
+    fn turn_ended(&self, end: TurnEnd) {
+        let chat = end.chat.clone();
+        self.state
+            .pipelines
+            .chat_event(&chat, Event::TurnEnded(end));
+    }
 
     fn saved_mode(&self, id: &str) -> Option<SavedMode> {
         self.modes.get(id)
@@ -325,7 +335,7 @@ fn elsewhere(m: &Manager) -> HashMap<String, Elsewhere> {
 
 /// Before anything that may start a process for the chat. `anyway`: the user
 /// agreed to write to a chat that is open elsewhere.
-fn check_start(m: &Manager, id: &str, anyway: bool) -> Result<(), CmdError> {
+pub(crate) fn check_start(m: &Manager, id: &str, anyway: bool) -> Result<(), CmdError> {
     if anyway || m.is_running(id) {
         return Ok(());
     }
@@ -507,16 +517,24 @@ pub async fn stop_chat(chats: SharedChats<'_>, id: String) -> Result<(), CmdErro
     blocking(move || Ok(m.stop(&id)?)).await
 }
 
+/// The step of a pipeline the chat may belong to is told, once it is gone.
+fn delete(m: &Manager, pipelines: &Pipelines, id: String) -> Result<(), ChatError> {
+    m.delete(&id)?;
+    pipelines.chat_event(&id, Event::ChatGone { chat: id.clone() });
+    Ok(())
+}
+
 /// Hides the chat from jirmux for good; Claude Code keeps its transcript.
 #[tauri::command]
 pub async fn delete_chat(
     app: AppHandle,
+    state: Shared<'_>,
     chats: SharedChats<'_>,
     id: String,
 ) -> Result<(), CmdError> {
-    let m = chats.manager.clone();
+    let (st, m) = (state.inner().clone(), chats.manager.clone());
     blocking(move || {
-        m.delete(&id)?;
+        delete(&m, &st.pipelines, id)?;
         // The board's chat counts.
         let _ = app.emit("sessions-changed", ());
         Ok(())
@@ -597,6 +615,7 @@ pub fn quit(app: AppHandle, chats: SharedChats<'_>) {
 mod tests {
     use super::*;
     use crate::analysis::store::AnalysisState;
+    use crate::chat::store::JsonMap;
     use crate::pipeline::agents::{Access, McpServer};
 
     #[test]
@@ -731,5 +750,55 @@ mod tests {
         let e = host.agent("c1").unwrap_err();
         assert!(e.message.contains("agent-chats.json"), "{e:?}");
         assert!(host.save_agent("c1", &architect()).is_err());
+    }
+
+    #[test]
+    fn a_pipeline_hears_of_its_chats() {
+        use crate::pipeline::commands::tests::{Quiet, is, until};
+        use crate::pipeline::engine::{PipeState, Why};
+
+        let dir = tempfile::tempdir().unwrap();
+        // The deleted chats cannot be written down: a file is in the way.
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, "").unwrap();
+        let mut host = host(dir.path());
+        let mut state = AppState::for_tests(dir.path().join("wt"));
+        state.hidden_chats = JsonMap::new(blocked.join("hidden.json"));
+        host.state = Arc::new(state);
+        let st = host.state.clone();
+        st.pipelines.startup(Arc::new(Quiet));
+        st.pipelines.start(&issue(), false).unwrap();
+        // Its chat is called `solution`.
+        until(&st, "the Architect", |run| {
+            is(run, "solution", PipeState::Working)
+        });
+        host.turn_started("solution");
+        until(&st, "a turn", |run| {
+            run.steps["solution"].turn_since.is_some()
+        });
+        host.turn_ended(TurnEnd {
+            chat: "solution".into(),
+            text: "Which of the two?".into(),
+            error: None,
+            stopped: false,
+            tokens: 7,
+        });
+        until(&st, "a question", |run| {
+            run.steps["solution"].why == Some(Why::Question)
+        });
+
+        let m = Manager::new(Arc::new(host));
+        assert!(delete(&m, &st.pipelines, "solution".into()).is_err());
+        // Answered after all that was told before.
+        st.pipelines.ask("K-1", Event::Pause).unwrap();
+        let run = st.pipelines.run("K-1").unwrap();
+        assert_eq!(run.steps["solution"].why, Some(Why::Question));
+        std::fs::remove_file(&blocked).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+        delete(&m, &st.pipelines, "solution".into()).unwrap();
+        until(&st, "the deletion", |run| {
+            run.steps["solution"].why == Some(Why::ChatDeleted)
+        });
+        st.pipelines.shutdown();
     }
 }

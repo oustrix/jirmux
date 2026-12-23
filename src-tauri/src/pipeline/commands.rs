@@ -1,0 +1,1124 @@
+//! The pipelines in the app: what the UI is shown of them, its commands, and
+//! the `World` the worker acts on.
+
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter};
+use ts_rs::TS;
+
+use super::agents::{self, Access, Agent, AgentEntry, AgentStore, Skill};
+use super::engine::{Event, News, PipeState, Run, StepRun, Why};
+use super::places::{self, PlaceCard, PlaceChoice};
+use super::prompts;
+use super::result::{StepResult, WantedRepo};
+use super::runner::World;
+use super::scheme::{PipeKind, PipeStep, ResultKind, Scheme, SchemeError};
+use crate::analysis::render::to_html;
+use crate::analysis::store::Store;
+use crate::chat::agent::AgentChat;
+use crate::chat::commands::{Chats, check_start};
+use crate::chat::manager::{ChatError, ChatState, Manager};
+use crate::chat::model::ModelChoice;
+use crate::chat::notify;
+use crate::commands::{AppState, CmdError, Shared, blocking, safe_component, update_shared};
+use crate::config::{self, PipelineConfig, lock};
+use crate::jira::Issue;
+
+/// At most so many tasks or architects at once.
+const MOST_AT_ONCE: u32 = 9;
+
+/// What the Pipeline tab shows of a task.
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct PipelineView {
+    pub run: Option<Run>,
+    /// The approved solution, or else the last one proposed.
+    pub solution_html: Option<String>,
+    pub offered_html: Option<String>,
+    /// The results that are text, by step.
+    pub text_html: BTreeMap<String, String>,
+    /// The repositories the user is asked about and the run has no worktree of:
+    /// those of the solution to approve or offered, and those a step asks for.
+    /// Both may wait at once; which are whose is told by the names there.
+    pub cards: Vec<PlaceCard>,
+    pub error: Option<String>,
+    /// Why it cannot be started, or started over; `None` when it can.
+    pub can_start: Option<String>,
+}
+
+/// A pipeline among those of all tasks.
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct PipelineSummary {
+    pub issue: Issue,
+    /// The name of the step it is about.
+    pub step: String,
+    pub state: ChatState,
+    pub label: String,
+    /// Of the step; the Architect's when a solution waits for the user.
+    pub chat: Option<String>,
+    /// When the turn that runs began, else when the step ended or began.
+    #[ts(type = "number | null")]
+    pub since: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct PipelineSettings {
+    pub auto: bool,
+    pub tasks: u32,
+    pub architects: u32,
+}
+
+impl From<&PipelineConfig> for PipelineSettings {
+    fn from(c: &PipelineConfig) -> Self {
+        PipelineSettings {
+            auto: c.auto,
+            tasks: c.tasks,
+            architects: c.architects,
+        }
+    }
+}
+
+/// The scheme new pipelines start with.
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct PipelineScheme {
+    /// `None` when the file cannot be read as one.
+    pub scheme: Option<Scheme>,
+    /// Why it cannot be run.
+    pub error: Option<SchemeError>,
+}
+
+// ---- plain, Tauri-free logic ----
+
+/// What a run does or waits for.
+struct Standing<'a> {
+    step: &'a PipeStep,
+    run: &'a StepRun,
+    state: ChatState,
+    label: String,
+    /// Before the others of the same state.
+    first: bool,
+}
+
+/// What the user has to do about a step that does not go on by itself.
+fn word(why: Option<&Why>) -> &'static str {
+    match why {
+        Some(Why::Approval) => "approve the solution",
+        Some(Why::Question) => "question",
+        Some(Why::Repos { .. }) => "another repository",
+        Some(Why::NewSolution) => "new solution",
+        Some(Why::Stopped | Why::Restarted | Why::Limit { .. }) => "interrupted",
+        Some(Why::Failed { .. } | Why::NoBlock | Why::ChatDeleted) | None => "failed",
+    }
+}
+
+fn standing_of<'a>(run: &Run, step: &'a PipeStep, s: &'a StepRun) -> Option<Standing<'a>> {
+    let named = || format!("pipeline: {}", step.name.to_lowercase());
+    let (state, label, first) = match s.state {
+        PipeState::NeedsYou => (ChatState::NeedsYou, word(s.why.as_ref()).into(), false),
+        // It waits for Continue; what the user stopped, and a limit, do not
+        // call them.
+        PipeState::Interrupted if s.why == Some(Why::Restarted) && !run.paused => {
+            (ChatState::NeedsYou, word(s.why.as_ref()).into(), false)
+        }
+        PipeState::Interrupted => (ChatState::NotRunning, word(s.why.as_ref()).into(), true),
+        PipeState::Working if s.silent => (ChatState::Working, "silent".into(), true),
+        PipeState::Working => (ChatState::Working, named(), false),
+        PipeState::Waiting => (ChatState::NotRunning, named(), false),
+        PipeState::Done if step.kind == PipeKind::Ready => {
+            (ChatState::Finished, "ready".into(), false)
+        }
+        PipeState::Done => return None,
+    };
+    Some(Standing {
+        step,
+        run: s,
+        state,
+        label,
+        first,
+    })
+}
+
+/// The step that proposes the solution.
+fn solution_step(run: &Run) -> Option<(&PipeStep, &StepRun)> {
+    let step = run.scheme.steps.iter().find(|s| {
+        matches!(
+            s.kind,
+            PipeKind::Agent {
+                result: ResultKind::Solution,
+                ..
+            }
+        )
+    })?;
+    Some((step, run.steps.get(&step.id)?))
+}
+
+/// The most urgent of its steps, the first of equal ones.
+fn standing(run: &Run) -> Option<Standing<'_>> {
+    let steps = run.scheme.steps.iter();
+    let steps = steps.filter_map(|step| standing_of(run, step, run.steps.get(&step.id)?));
+    let offer = run.offered.as_ref().and_then(|_| solution_step(run));
+    let offer = offer.map(|(step, s)| Standing {
+        step,
+        run: s,
+        state: ChatState::NeedsYou,
+        label: word(Some(&Why::NewSolution)).into(),
+        first: false,
+    });
+    steps
+        .chain(offer)
+        .min_by_key(|s| Reverse((s.state, s.first)))
+}
+
+/// `None`: ready and looked at, with nothing left to say.
+fn summary(run: &Run) -> Option<(bool, PipelineSummary)> {
+    if run.is_ready() && run.seen && run.offered.is_none() {
+        return None;
+    }
+    let now = standing(run)?;
+    let chat = match now.step.kind {
+        PipeKind::Approval => solution_step(run)?.1.chat.clone(),
+        _ => now.run.chat.clone(),
+    };
+    let s = now.run;
+    let summary = PipelineSummary {
+        issue: run.issue.clone(),
+        step: now.step.name.clone(),
+        state: now.state,
+        label: now.label,
+        chat,
+        since: s.turn_since.or(s.finished_at).or(s.started_at),
+    };
+    Some((now.first, summary))
+}
+
+/// The most urgent first; of equal ones, by key.
+fn summaries(runs: &[Run]) -> Vec<PipelineSummary> {
+    let mut all: Vec<_> = runs.iter().filter_map(summary).collect();
+    all.sort_by_cached_key(|(first, s)| (Reverse((s.state, *first)), s.issue.key.clone()));
+    all.into_iter().map(|(_, s)| s).collect()
+}
+
+/// What the news `NeedsYou` about a step is called.
+fn news_label(run: &Run, step: &str) -> &'static str {
+    match run.steps.get(step) {
+        Some(s) if s.state == PipeState::NeedsYou => word(s.why.as_ref()),
+        _ if run.offered.is_some() => word(Some(&Why::NewSolution)),
+        s => word(s.and_then(|s| s.why.as_ref())),
+    }
+}
+
+/// The repositories the user is asked about, once each, without those the run
+/// has.
+fn asked(run: &Run) -> Vec<WantedRepo> {
+    let solution = run.to_approve(run.solution_version);
+    let solution = solution.map(|s| s.repos.as_slice()).unwrap_or_default();
+    let steps = run.scheme.steps.iter();
+    let steps = steps.flat_map(|s| run.asked_for_repos(&s.id).unwrap_or_default());
+    let mut all: Vec<WantedRepo> = Vec::new();
+    for repo in solution.iter().chain(steps) {
+        if !all.iter().any(|r| r.name == repo.name) {
+            all.push(repo.clone());
+        }
+    }
+    places::missing(&all, &run.places)
+}
+
+/// `cards` runs git, so it is called only when the user is asked about
+/// repositories.
+fn view(
+    run: Option<Run>,
+    error: Option<String>,
+    can_start: Option<String>,
+    cards: impl FnOnce(&[WantedRepo]) -> Vec<PlaceCard>,
+) -> PipelineView {
+    let mut view = PipelineView {
+        run: None,
+        solution_html: None,
+        offered_html: None,
+        text_html: BTreeMap::new(),
+        cards: Vec::new(),
+        error,
+        can_start,
+    };
+    let Some(run) = run else {
+        return view;
+    };
+    let proposed = solution_step(&run).and_then(|(_, s)| match &s.result {
+        Some(StepResult::Solution(solution)) => Some(solution),
+        _ => None,
+    });
+    let solution = run.approved.as_ref().or(proposed);
+    view.solution_html = solution.map(|s| to_html(&s.text));
+    view.offered_html = run.offered.as_ref().map(|s| to_html(&s.text));
+    for (id, step) in &run.steps {
+        if let Some(StepResult::Text { text }) = &step.result {
+            view.text_html.insert(id.clone(), to_html(text));
+        }
+    }
+    let asked = asked(&run);
+    if !asked.is_empty() {
+        view.cards = cards(&asked);
+    }
+    view.run = Some(run);
+    view
+}
+
+fn done_in_jira(issue: &Issue) -> bool {
+    issue.status_category == "done"
+}
+
+const DONE: &str = "The task is done in Jira";
+
+/// Why the task's pipeline cannot be started, or started over.
+fn why_not(st: &AppState, agents: &AgentStore, scheme: &Path, key: &str) -> Option<String> {
+    let run = st.pipelines.run(key);
+    if run.as_ref().is_some_and(|run| run.approved.is_some()) {
+        return Some("The solution is already approved".into());
+    }
+    let board = lock(&st.board);
+    let issue = board.iter().find(|i| i.key == key);
+    if issue
+        .or(run.as_ref().map(|r| &r.issue))
+        .is_some_and(done_in_jira)
+    {
+        return Some(DONE.into());
+    }
+    drop(board);
+    if last_analysis(st.analysis.store(), key).is_none() {
+        return Some("The task has to be analysed first".into());
+    }
+    plan(agents, scheme).err()
+}
+
+fn repo_root(st: &AppState) -> Option<PathBuf> {
+    let root = lock(&st.config).repo_root.clone();
+    root.map(|root| config::expand_tilde(&root))
+}
+
+/// What the tab shows; a ready pipeline counts as looked at from here on.
+fn look(
+    st: &AppState,
+    agents: &AgentStore,
+    scheme: &Path,
+    key: &str,
+) -> Result<PipelineView, CmdError> {
+    safe_component(key)?;
+    let run = st.pipelines.run(key);
+    if run.as_ref().is_some_and(|run| run.is_ready() && !run.seen) {
+        st.pipelines.seen(key);
+    }
+    let error = st.pipelines.error(key);
+    let can_start = why_not(st, agents, scheme, key);
+    Ok(view(run, error, can_start, |asked| {
+        places::cards(asked, repo_root(st).as_deref(), key, &st.worktrees.path)
+    }))
+}
+
+/// The last analysis that was finished, and when. By its file, which only a
+/// run that succeeds replaces: the state forgets the time as soon as the
+/// analysis is made again.
+fn last_analysis(store: &Store, key: &str) -> Option<(i64, PathBuf)> {
+    let path = store.result_path(key);
+    let meta = path.metadata().ok().filter(|m| m.is_file())?;
+    let at = chrono::DateTime::<chrono::Utc>::from(meta.modified().ok()?);
+    Some((at.timestamp(), path))
+}
+
+/// The scheme of the file `scheme` with the agents its steps use, if it can be
+/// run.
+fn read_plan(agents: &AgentStore, scheme: &Path) -> Result<(Scheme, Vec<Agent>), PipelineScheme> {
+    let scheme = Scheme::load(scheme).map_err(|message| PipelineScheme {
+        scheme: None,
+        error: Some(SchemeError {
+            step: None,
+            message,
+        }),
+    })?;
+    let mut used: Vec<Agent> = Vec::new();
+    let mut error = None;
+    for step in &scheme.steps {
+        let PipeKind::Agent { agent: id, .. } = &step.kind else {
+            continue;
+        };
+        if used.iter().any(|a| a.id == *id) {
+            continue;
+        }
+        match agents.get(id) {
+            Ok(agent) => used.push(agent),
+            Err(message) => {
+                let step = Some(step.id.clone());
+                error.get_or_insert(SchemeError { step, message });
+            }
+        }
+    }
+    match error.or_else(|| scheme.check(&used).err()) {
+        None => Ok((scheme, used)),
+        error => Err(PipelineScheme {
+            scheme: Some(scheme),
+            error,
+        }),
+    }
+}
+
+fn plan(agents: &AgentStore, scheme: &Path) -> Result<(Scheme, Vec<Agent>), String> {
+    read_plan(agents, scheme).map_err(|bad| match bad.error {
+        Some(SchemeError {
+            step: Some(step),
+            message,
+        }) => format!("The pipeline's step `{step}`: {message}"),
+        Some(e) => format!("The pipeline cannot be run: {}", e.message),
+        None => "The pipeline cannot be run".into(),
+    })
+}
+
+/// What the chat of a step is started with. `agent` has the access of the step.
+fn agent_chat(
+    issue: &Issue,
+    step: &PipeStep,
+    agent: &Agent,
+    skills: &[Skill],
+) -> Result<AgentChat, String> {
+    let PipeKind::Agent { result, .. } = &step.kind else {
+        return Err(format!("The step `{}` has no agent", step.id));
+    };
+    Ok(AgentChat {
+        key: issue.key.clone(),
+        step: step.id.clone(),
+        title: step.name.clone(),
+        access: agent.access,
+        note: prompts::note(agent, skills, *result),
+        mcp: agent.mcp.clone(),
+    })
+}
+
+fn new_agent(agents: &AgentStore, name: &str) -> Result<Agent, String> {
+    let name = name.trim();
+    let agent = Agent {
+        id: agents.new_id(name),
+        name: name.into(),
+        // One that is empty cannot be saved.
+        prompt: "Do the task of the step.".into(),
+        model: ModelChoice::default(),
+        access: Access::Read,
+        skills: Vec::new(),
+        mcp: Vec::new(),
+    };
+    agents.save(&agent)?;
+    Ok(agent)
+}
+
+/// Refuses an agent the scheme uses, and any while that cannot be told.
+fn delete_unused(agents: &AgentStore, scheme: &Path, id: &str) -> Result<(), String> {
+    let scheme = Scheme::load(scheme)
+        .map_err(|e| format!("Cannot tell whether the pipeline uses this agent: {e}"))?;
+    let uses = |s: &&PipeStep| matches!(&s.kind, PipeKind::Agent { agent, .. } if agent == id);
+    if let Some(step) = scheme.steps.iter().find(uses) {
+        return Err(format!(
+            "The pipeline's step `{}` uses this agent",
+            step.name
+        ));
+    }
+    agents.delete(id)
+}
+
+fn agent_store() -> AgentStore {
+    AgentStore::new(config::home_dir().join(".jirmux/agents"))
+}
+
+fn scheme_path() -> PathBuf {
+    config::home_dir().join(".jirmux/pipeline.toml")
+}
+
+/// The skills of this machine, if the agent names any.
+fn skills_for(agent: &Agent) -> Vec<Skill> {
+    match agent.skills.is_empty() {
+        true => Vec::new(),
+        false => agents::skills(&config::home_dir()),
+    }
+}
+
+// ---- the app as the worker sees it ----
+
+struct AppWorld {
+    app: AppHandle,
+    state: Arc<AppState>,
+    chats: Arc<Manager>,
+}
+
+/// Loads the pipelines and sets them to work.
+pub fn startup(app: &AppHandle, state: &Arc<AppState>, chats: &Chats) {
+    state.pipelines.startup(Arc::new(AppWorld {
+        app: app.clone(),
+        state: state.clone(),
+        chats: chats.manager.clone(),
+    }));
+    // The UI may have asked before they were there.
+    for run in state.pipelines.all() {
+        let _ = app.emit("pipeline-changed", &run.issue.key);
+    }
+}
+
+impl World for AppWorld {
+    fn config(&self) -> PipelineConfig {
+        lock(&self.state.config).pipeline.clone()
+    }
+
+    fn plan(&self) -> Result<(Scheme, Vec<Agent>), String> {
+        plan(&agent_store(), &scheme_path())
+    }
+
+    fn analysis(&self, key: &str) -> Option<(i64, PathBuf)> {
+        last_analysis(self.state.analysis.store(), key)
+    }
+
+    fn start_chat(&self, issue: &Issue, step: &PipeStep, agent: &Agent) -> Result<String, String> {
+        let chat = agent_chat(issue, step, agent, &skills_for(agent))?;
+        let id = self.chats.create_agent(chat, agent.model.clone());
+        id.map_err(|e| e.message)
+    }
+
+    fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<(), ChatError> {
+        // The user may have it open in a terminal: two would write to it.
+        check_start(&self.chats, chat, false).map_err(|e| ChatError::new(&e.code, e.message))?;
+        self.chats.send(chat, issue, text)
+    }
+
+    fn stop_chat(&self, chat: &str) {
+        // One that is gone does not work either.
+        let _ = self.chats.stop(chat);
+    }
+
+    fn quiet_for(&self, chat: &str) -> Option<Duration> {
+        self.chats.quiet_for(chat)
+    }
+
+    fn changed(&self, key: &str) {
+        let _ = self.app.emit("pipeline-changed", key);
+    }
+
+    fn notify(&self, issue: &Issue, news: News, step: &str) {
+        let run = self.state.pipelines.run(&issue.key);
+        let label = run.map_or("", |run| news_label(&run, step));
+        notify::show_pipeline(issue, news, label);
+    }
+
+    fn now(&self) -> i64 {
+        chrono::Utc::now().timestamp()
+    }
+}
+
+// ---- Tauri commands ----
+
+/// Waits until the worker has applied the event.
+async fn ask(state: Shared<'_>, key: String, event: Event) -> Result<(), CmdError> {
+    let st = state.inner().clone();
+    blocking(move || Ok(st.pipelines.ask(&key, event)?)).await
+}
+
+#[tauri::command]
+pub async fn get_pipeline(state: Shared<'_>, key: String) -> Result<PipelineView, CmdError> {
+    let st = state.inner().clone();
+    blocking(move || look(&st, &agent_store(), &scheme_path(), &key)).await
+}
+
+/// Those that are not finished, and those ready and not looked at yet.
+#[tauri::command]
+pub async fn pipelines(state: Shared<'_>) -> Result<Vec<PipelineSummary>, CmdError> {
+    let st = state.inner().clone();
+    blocking(move || Ok(summaries(&st.pipelines.all()))).await
+}
+
+/// `again`: anew, while no solution is approved.
+#[tauri::command]
+pub async fn start_pipeline(state: Shared<'_>, issue: Issue, again: bool) -> Result<(), CmdError> {
+    let st = state.inner().clone();
+    blocking(move || {
+        if done_in_jira(&issue) {
+            return Err(DONE.to_string().into());
+        }
+        Ok(st.pipelines.start(&issue, again)?)
+    })
+    .await
+}
+
+/// Only behind the user's click, with what stood on the card: makes the
+/// worktrees and lets the code be written. The first solution or an offered one.
+#[tauri::command]
+pub async fn approve_solution(
+    state: Shared<'_>,
+    key: String,
+    version: u32,
+    choices: Vec<PlaceChoice>,
+) -> Result<(), CmdError> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let root = repo_root(&st);
+        let trees = &st.worktrees.path;
+        st.pipelines
+            .approve(&key, version, &choices, root.as_deref(), trees)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn send_back_solution(
+    state: Shared<'_>,
+    key: String,
+    comment: String,
+) -> Result<(), CmdError> {
+    ask(state, key, Event::SentBack { comment }).await
+}
+
+/// The approved solution stays.
+#[tauri::command]
+pub async fn drop_offer(state: Shared<'_>, key: String) -> Result<(), CmdError> {
+    ask(state, key, Event::OfferDropped).await
+}
+
+/// As `approve_solution`, for the repositories a step asks for.
+#[tauri::command]
+pub async fn add_pipeline_repos(
+    state: Shared<'_>,
+    key: String,
+    step: String,
+    choices: Vec<PlaceChoice>,
+) -> Result<(), CmdError> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let root = repo_root(&st);
+        let trees = &st.worktrees.path;
+        st.pipelines
+            .add_repos(&key, &step, &choices, root.as_deref(), trees)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn refuse_pipeline_repos(
+    state: Shared<'_>,
+    key: String,
+    step: String,
+    comment: String,
+) -> Result<(), CmdError> {
+    ask(state, key, Event::ReposRefused { step, comment }).await
+}
+
+/// Nothing new starts; what works ends its turn.
+#[tauri::command]
+pub async fn pause_pipeline(state: Shared<'_>, key: String) -> Result<(), CmdError> {
+    ask(state, key, Event::Pause).await
+}
+
+#[tauri::command]
+pub async fn continue_pipeline(state: Shared<'_>, key: String) -> Result<(), CmdError> {
+    ask(state, key, Event::Continue).await
+}
+
+/// Interrupts the chats.
+#[tauri::command]
+pub async fn stop_pipeline(state: Shared<'_>, key: String) -> Result<(), CmdError> {
+    ask(state, key, Event::Stop).await
+}
+
+#[tauri::command]
+pub async fn retry_step(state: Shared<'_>, key: String, step: String) -> Result<(), CmdError> {
+    ask(state, key, Event::Retry { step }).await
+}
+
+#[tauri::command]
+pub async fn list_agents() -> Result<Vec<AgentEntry>, CmdError> {
+    blocking(|| Ok(agent_store().list())).await
+}
+
+#[tauri::command]
+pub async fn save_agent(agent: Agent) -> Result<(), CmdError> {
+    blocking(move || Ok(agent_store().save(&agent)?)).await
+}
+
+#[tauri::command]
+pub async fn create_agent(name: String) -> Result<Agent, CmdError> {
+    blocking(move || Ok(new_agent(&agent_store(), &name)?)).await
+}
+
+/// A built-in one, back to what it was.
+#[tauri::command]
+pub async fn reset_agent(id: String) -> Result<(), CmdError> {
+    blocking(move || Ok(agent_store().reset(&id)?)).await
+}
+
+#[tauri::command]
+pub async fn delete_agent(id: String) -> Result<(), CmdError> {
+    blocking(move || Ok(delete_unused(&agent_store(), &scheme_path(), &id)?)).await
+}
+
+#[tauri::command]
+pub async fn list_skills() -> Result<Vec<Skill>, CmdError> {
+    blocking(|| Ok(agents::skills(&config::home_dir()))).await
+}
+
+/// What jirmux adds to the agent's prompt in any step.
+#[tauri::command]
+pub async fn agent_fixed_text(agent: Agent) -> Result<String, CmdError> {
+    blocking(move || Ok(prompts::added(&agent, &skills_for(&agent), None))).await
+}
+
+#[tauri::command]
+pub async fn set_pipeline_settings(
+    state: Shared<'_>,
+    settings: PipelineSettings,
+) -> Result<(), CmdError> {
+    update_shared(state.inner().clone(), move |c| {
+        c.pipeline = PipelineConfig {
+            auto: settings.auto,
+            tasks: settings.tasks.clamp(1, MOST_AT_ONCE),
+            architects: settings.architects.clamp(1, MOST_AT_ONCE),
+        };
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn pipeline_scheme() -> Result<PipelineScheme, CmdError> {
+    blocking(|| {
+        let read = read_plan(&agent_store(), &scheme_path());
+        Ok(read.map_or_else(
+            |bad| bad,
+            |(scheme, _)| PipelineScheme {
+                scheme: Some(scheme),
+                error: None,
+            },
+        ))
+    })
+    .await
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::analysis::store::AnalysisState;
+    use crate::chat::manager::TurnEnd;
+    use crate::pipeline::engine::Place;
+    use crate::pipeline::places::PlaceState;
+    use crate::pipeline::result::Solution;
+
+    const SOLUTION: &str =
+        "```jirmux-result\n{\"text\": \"**One**\", \"repos\": [{\"name\": \"api\"}]}\n```";
+    const CODE: &str =
+        "```jirmux-result\n{\"repos\": [{\"repo\": \"api\", \"done\": \"All\"}]}\n```";
+
+    /// Its chats are called as their steps, and take every message in silence.
+    pub(crate) struct Quiet;
+
+    impl World for Quiet {
+        fn config(&self) -> PipelineConfig {
+            PipelineConfig::default()
+        }
+        fn plan(&self) -> Result<(Scheme, Vec<Agent>), String> {
+            plan(&nowhere(), Path::new("/nowhere/pipeline.toml"))
+        }
+        fn analysis(&self, _key: &str) -> Option<(i64, PathBuf)> {
+            Some((1, "/a.md".into()))
+        }
+        fn start_chat(&self, _: &Issue, step: &PipeStep, _: &Agent) -> Result<String, String> {
+            Ok(step.id.clone())
+        }
+        fn send(&self, _: &str, _: &Issue, _: &str) -> Result<(), ChatError> {
+            Ok(())
+        }
+        fn stop_chat(&self, _: &str) {}
+        fn quiet_for(&self, _: &str) -> Option<Duration> {
+            None
+        }
+        fn changed(&self, _: &str) {}
+        fn notify(&self, _: &Issue, _: News, _: &str) {}
+        fn now(&self) -> i64 {
+            10
+        }
+    }
+
+    /// Waits until the run is as wanted.
+    pub(crate) fn until(st: &AppState, what: &str, wanted: impl Fn(&Run) -> bool) {
+        for _ in 0..500 {
+            if st.pipelines.run("K-1").is_some_and(|run| wanted(&run)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{what}: {:?}", st.pipelines.run("K-1"));
+    }
+
+    pub(crate) fn is(run: &Run, step: &str, state: PipeState) -> bool {
+        run.steps[step].state == state
+    }
+
+    pub(crate) fn issue(key: &str) -> Issue {
+        Issue {
+            key: key.into(),
+            summary: "Add a field".into(),
+            ..Issue::default()
+        }
+    }
+
+    fn nowhere() -> AgentStore {
+        AgentStore::new("/nowhere".into())
+    }
+
+    fn run_of(key: &str) -> Run {
+        let (scheme, agents) = Quiet.plan().unwrap();
+        Run::new(issue(key), scheme, agents, 5, 10)
+    }
+
+    /// The default scheme with one step as told, those before it done.
+    fn run_at(step: &str, state: PipeState, why: Option<Why>) -> Run {
+        let mut run = run_of("K-1");
+        for id in run.scheme.ancestors(step) {
+            run.steps.get_mut(&id).unwrap().state = PipeState::Done;
+        }
+        let s = run.steps.get_mut(step).unwrap();
+        (s.state, s.why) = (state, why);
+        for id in ["solution", "code"] {
+            run.steps.get_mut(id).unwrap().chat = Some(id.into());
+        }
+        run
+    }
+
+    fn solution(text: &str, repos: &[&str]) -> Solution {
+        let repo = |name: &&str| WantedRepo {
+            name: name.to_string(),
+            why: String::new(),
+        };
+        Solution {
+            text: text.into(),
+            repos: repos.iter().map(repo).collect(),
+            questions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn labels_of_every_state() {
+        use ChatState as C;
+        use PipeState::{Done, Interrupted, NeedsYou, Waiting, Working};
+        let failed = Why::Failed {
+            message: "x".into(),
+        };
+        let repos = Why::Repos { repos: Vec::new() };
+        let limit = Why::Limit { until: 5 };
+        #[rustfmt::skip]
+        let table = [
+            ("approval", NeedsYou, Some(Why::Approval), C::NeedsYou, "approve the solution", Some("solution")),
+            ("solution", NeedsYou, Some(Why::Question), C::NeedsYou, "question", Some("solution")),
+            ("code", NeedsYou, Some(Why::NoBlock), C::NeedsYou, "failed", Some("code")),
+            ("code", NeedsYou, Some(failed), C::NeedsYou, "failed", Some("code")),
+            ("code", NeedsYou, Some(Why::ChatDeleted), C::NeedsYou, "failed", Some("code")),
+            ("code", NeedsYou, Some(Why::Stopped), C::NeedsYou, "interrupted", Some("code")),
+            ("code", NeedsYou, Some(repos), C::NeedsYou, "another repository", Some("code")),
+            ("code", NeedsYou, Some(Why::NewSolution), C::NeedsYou, "new solution", Some("code")),
+            ("code", Interrupted, Some(Why::Restarted), C::NeedsYou, "interrupted", Some("code")),
+            ("code", Interrupted, Some(Why::Stopped), C::NotRunning, "interrupted", Some("code")),
+            ("code", Interrupted, Some(limit), C::NotRunning, "interrupted", Some("code")),
+            ("solution", Working, None, C::Working, "pipeline: solution", Some("solution")),
+            ("code", Waiting, None, C::NotRunning, "pipeline: code", Some("code")),
+            ("ready", Done, None, C::Finished, "ready", None),
+        ];
+        for (step, state, why, shown, label, chat) in table {
+            let run = run_at(step, state, why.clone());
+            let s = summary(&run).unwrap().1;
+            assert_eq!(
+                (s.state, s.label.as_str()),
+                (shown, label),
+                "{step} {why:?}"
+            );
+            assert_eq!(s.step.to_lowercase(), step);
+            assert_eq!(s.chat.as_deref(), chat, "{step}");
+            if state == NeedsYou {
+                assert_eq!(news_label(&run, step), label);
+            }
+        }
+
+        let mut run = run_at("code", Working, None);
+        run.steps.get_mut("code").unwrap().silent = true;
+        assert_eq!(summary(&run).unwrap().1.label, "silent");
+        // More urgent than the work that goes on.
+        run.offered = Some(solution("Two", &[]));
+        let s = summary(&run).unwrap().1;
+        assert_eq!((s.state, s.label.as_str()), (C::NeedsYou, "new solution"));
+        assert_eq!(s.chat.as_deref(), Some("solution"));
+        assert_eq!(news_label(&run, "solution"), "new solution");
+
+        let mut run = run_at("code", Interrupted, Some(Why::Restarted));
+        run.paused = true;
+        assert_eq!(summary(&run).unwrap().1.state, C::NotRunning);
+    }
+
+    #[test]
+    fn the_most_urgent_comes_first() {
+        use PipeState::{Done, NeedsYou, Waiting, Working};
+        let mut silent = run_at("code", Working, None);
+        silent.steps.get_mut("code").unwrap().silent = true;
+        let runs = [
+            run_at("code", Waiting, None),
+            run_at("code", Working, None),
+            run_at("code", Working, None),
+            silent,
+            run_at("ready", Done, None),
+            run_at("approval", NeedsYou, Some(Why::Approval)),
+        ];
+        let mut runs = runs.to_vec();
+        for (i, run) in runs.iter_mut().enumerate() {
+            run.issue.key = format!("K-{i}");
+        }
+        let all = summaries(&runs);
+        let keys: Vec<_> = all.iter().map(|s| s.issue.key.as_str()).collect();
+        assert_eq!(keys, ["K-5", "K-4", "K-3", "K-1", "K-2", "K-0"]);
+    }
+
+    fn turn(st: &AppState, chat: &str, text: &str) {
+        let started = Event::TurnStarted { chat: chat.into() };
+        st.pipelines.chat_event(chat, started);
+        let end = TurnEnd {
+            chat: chat.into(),
+            text: text.into(),
+            error: None,
+            stopped: false,
+            tokens: 1,
+        };
+        st.pipelines.chat_event(chat, Event::TurnEnded(end));
+    }
+
+    fn state(dir: &Path) -> Arc<AppState> {
+        let st = Arc::new(AppState::for_tests(dir.join("wt")));
+        st.pipelines.startup(Arc::new(Quiet));
+        st.pipelines.start(&issue("K-1"), false).unwrap();
+        until(&st, "the Architect", |run| {
+            is(run, "solution", PipeState::Working)
+        });
+        st
+    }
+
+    #[test]
+    fn ready_is_listed_until_it_is_looked_at() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = state(tmp.path());
+        let listed = || {
+            let all = summaries(&st.pipelines.all());
+            all.into_iter().map(|s| s.label).collect::<Vec<_>>()
+        };
+        let look = || look(&st, &nowhere(), &tmp.path().join("no.toml"), "K-1").unwrap();
+        turn(&st, "solution", SOLUTION);
+        until(&st, "the approval", |run| {
+            is(run, "approval", PipeState::NeedsYou)
+        });
+        look();
+        let approved = Event::Approved {
+            version: 1,
+            places: Vec::new(),
+        };
+        st.pipelines.ask("K-1", approved).unwrap();
+        until(&st, "the code", |run| is(run, "code", PipeState::Working));
+        turn(&st, "code", CODE);
+        until(&st, "ready", Run::is_ready);
+        assert_eq!(listed(), ["ready"]);
+        assert!(look().run.is_some());
+        until(&st, "a look", |run| run.seen);
+        assert!(listed().is_empty());
+        st.pipelines.shutdown();
+    }
+
+    #[test]
+    fn a_task_is_told_why_it_cannot_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = AppState::for_tests(tmp.path().join("wt"));
+        let agents = AgentStore::new(tmp.path().join("agents"));
+        let scheme = tmp.path().join("pipeline.toml");
+        let why = || {
+            let view = look(&st, &agents, &scheme, "K-1").unwrap();
+            view.can_start.unwrap_or_default()
+        };
+        assert!(why().contains("analysed first"));
+        st.analysis.store().write_result("K-1", "# x").unwrap();
+        assert_eq!(why(), "");
+        std::fs::create_dir(tmp.path().join("agents")).unwrap();
+        std::fs::write(tmp.path().join("agents/architect.md"), "x").unwrap();
+        assert!(why().contains("`solution`") && why().contains("architect.md"));
+        agents.reset("architect").unwrap();
+        std::fs::write(&scheme, "steps = 1").unwrap();
+        assert!(why().contains("pipeline.toml"), "{}", why());
+        std::fs::remove_file(&scheme).unwrap();
+        let mut done = issue("K-1");
+        done.status_category = "done".into();
+        *lock(&st.board) = vec![done];
+        assert_eq!(why(), DONE);
+        assert!(look(&st, &agents, &scheme, "../K-1").is_err());
+    }
+
+    #[test]
+    fn an_approved_solution_is_not_started_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = state(tmp.path());
+        turn(&st, "solution", SOLUTION);
+        until(&st, "the approval", |run| {
+            is(run, "approval", PipeState::NeedsYou)
+        });
+        let approved = Event::Approved {
+            version: 1,
+            places: Vec::new(),
+        };
+        st.pipelines.ask("K-1", approved).unwrap();
+        let why = why_not(&st, &nowhere(), Path::new("/no.toml"), "K-1");
+        assert_eq!(why.unwrap(), "The solution is already approved");
+        st.pipelines.shutdown();
+    }
+
+    #[test]
+    fn cards_are_made_only_when_the_user_is_asked() {
+        let show = |run: &Run| {
+            let mut names = Vec::new();
+            let view = view(Some(run.clone()), None, None, |wanted| {
+                names = wanted.iter().map(|w| w.name.clone()).collect();
+                let card = PlaceCard {
+                    repo: "x".into(),
+                    why: String::new(),
+                    state: PlaceState::There { trees: Vec::new() },
+                };
+                vec![card]
+            });
+            assert_eq!(view.cards.is_empty(), names.is_empty());
+            (view, names)
+        };
+        let proposed = |run: &mut Run, s: Solution| {
+            let step = run.steps.get_mut("solution").unwrap();
+            step.result = Some(StepResult::Solution(s));
+        };
+        let mut run = run_at("solution", PipeState::Working, None);
+        proposed(&mut run, solution("One <script>x</script>", &["api"]));
+        let (view, names) = show(&run);
+        assert!(names.is_empty());
+        let html = view.solution_html.unwrap();
+        assert!(html.contains("One") && !html.contains("script"), "{html}");
+
+        let mut run = run_at("approval", PipeState::NeedsYou, Some(Why::Approval));
+        proposed(&mut run, solution("One", &["api", "web"]));
+        assert_eq!(show(&run).1, ["api", "web"]);
+
+        // While the code is written nobody is asked, then for one more
+        // repository and about a new solution at once.
+        let mut run = run_at("code", PipeState::Working, None);
+        run.approved = Some(solution("One", &["api"]));
+        proposed(&mut run, solution("Two", &["api", "web"]));
+        run.places = vec![Place {
+            repo: "api".into(),
+            path: "/w/api".into(),
+            start: "c".into(),
+        }];
+        let (view, names) = show(&run);
+        assert!(names.is_empty());
+        assert!(view.solution_html.unwrap().contains("One"));
+        run.offered = Some(solution("Two", &["api", "web"]));
+        let repos = solution("", &["web", "docs"]).repos;
+        let code = run.steps.get_mut("code").unwrap();
+        (code.state, code.why) = (PipeState::NeedsYou, Some(Why::Repos { repos }));
+        let (view, names) = show(&run);
+        assert_eq!(names, ["web", "docs"]);
+        assert!(view.offered_html.unwrap().contains("Two"));
+
+        let text = "**Fine**".into();
+        run.steps.get_mut("code").unwrap().result = Some(StepResult::Text { text });
+        let html = show(&run).0.text_html;
+        assert!(html["code"].contains("<strong>Fine</strong>"));
+    }
+
+    #[test]
+    fn the_last_analysis_stays_while_a_new_one_is_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path().into());
+        let mut analysis = AnalysisState::new("K-1");
+        store.save(&analysis).unwrap();
+        assert_eq!(last_analysis(&store, "K-1"), None);
+        store.write_result("K-1", "# x").unwrap();
+        let (at, path) = last_analysis(&store, "K-1").unwrap();
+        assert!((chrono::Utc::now().timestamp() - at).abs() < 60);
+        assert_eq!(path, store.result_path("K-1"));
+        analysis.begin_run(at + 5);
+        store.save(&analysis).unwrap();
+        assert_eq!(last_analysis(&store, "K-1"), Some((at, path.clone())));
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(last_analysis(&store, "K-1"), None);
+    }
+
+    #[test]
+    fn a_chat_is_told_the_access_of_its_step() {
+        let (scheme, mut agents) = Quiet.plan().unwrap();
+        let step = scheme.step("code").unwrap();
+        let agent = agents.iter_mut().find(|a| a.id == "implementer").unwrap();
+        let edits = agent_chat(&issue("K-1"), step, agent, &[]).unwrap();
+        assert_eq!((edits.key.as_str(), edits.title.as_str()), ("K-1", "Code"));
+        assert_eq!((edits.step.as_str(), edits.access), ("code", Access::Edit));
+        // The worker gives it the lowered one.
+        agent.access = Access::Read;
+        let reads = agent_chat(&issue("K-1"), step, agent, &[]).unwrap();
+        assert_eq!(reads.access, Access::Read);
+        assert_eq!(reads.note, prompts::note(agent, &[], ResultKind::Code));
+        assert_ne!(reads.note, edits.note);
+        let approval = scheme.step("approval").unwrap();
+        assert!(agent_chat(&issue("K-1"), approval, agent, &[]).is_err());
+    }
+
+    #[test]
+    fn an_agent_in_use_is_not_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agents = AgentStore::new(tmp.path().join("agents"));
+        let path = tmp.path().join("pipeline.toml");
+        let agent = new_agent(&agents, " My helper ").unwrap();
+        assert_eq!(
+            (agent.id.as_str(), agent.name.as_str()),
+            ("my-helper", "My helper")
+        );
+        assert_eq!(agents.get("my-helper").unwrap(), agent);
+        assert!(new_agent(&agents, " ").is_err());
+
+        let mut scheme = Scheme::default_scheme();
+        for step in &mut scheme.steps {
+            if let PipeKind::Agent { agent, result, .. } = &mut step.kind
+                && *result == ResultKind::Solution
+            {
+                *agent = "my-helper".into();
+            }
+        }
+        std::fs::write(&path, toml::to_string(&scheme).unwrap()).unwrap();
+        assert!(plan(&agents, &path).is_ok());
+        let e = delete_unused(&agents, &path, "my-helper").unwrap_err();
+        assert!(e.contains("Solution"), "{e}");
+        std::fs::write(&path, "steps = 1").unwrap();
+        let e = delete_unused(&agents, &path, "my-helper").unwrap_err();
+        assert!(e.contains("pipeline.toml"), "{e}");
+        assert!(agents.get("my-helper").is_ok());
+        std::fs::remove_file(&path).unwrap();
+        delete_unused(&agents, &path, "my-helper").unwrap();
+        assert!(agents.get("my-helper").is_err());
+        assert!(delete_unused(&agents, &path, "../x").is_err());
+    }
+
+    #[test]
+    fn a_scheme_is_shown_with_what_is_wrong() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agents = AgentStore::new(tmp.path().join("agents"));
+        let path = tmp.path().join("pipeline.toml");
+        let mut scheme = Scheme::default_scheme();
+        scheme.steps.retain(|s| s.id != "ready");
+        std::fs::write(&path, toml::to_string(&scheme).unwrap()).unwrap();
+        let bad = read_plan(&agents, &path).unwrap_err();
+        assert_eq!(bad.scheme, Some(scheme));
+        assert!(bad.error.unwrap().message.contains("no Ready"));
+        std::fs::write(&path, "nonsense").unwrap();
+        assert_eq!(read_plan(&agents, &path).unwrap_err().scheme, None);
+    }
+}

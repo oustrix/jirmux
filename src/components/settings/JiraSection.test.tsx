@@ -30,6 +30,7 @@ const saved: Settings = {
   agent_env: [],
   status_order: [],
   default_status_order: [],
+  pipeline: { auto: true, tasks: 2, architects: 2 },
 };
 
 const onChanged = vi.fn();

@@ -22,7 +22,7 @@ pub mod worktree;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let state = std::sync::Arc::new(commands::AppState::load());
-    let runner = state.analysis.clone();
+    let (runner, pipelines) = (state.analysis.clone(), state.pipelines.clone());
     let chats = std::sync::Arc::new(chat::commands::Chats::new(state.clone()));
     let (chats_setup, chats_window) = (chats.clone(), chats.clone());
     tauri::Builder::default()
@@ -39,10 +39,11 @@ pub fn run() {
             let handle = app.handle().clone();
             menu::ask_before_terminate(&handle);
             chats_setup.set_app(handle.clone());
-            let st = state.clone();
+            let (st, chats) = (state.clone(), chats_setup.clone());
             std::thread::spawn(move || {
                 st.analysis
                     .startup(commands::analysis_deps(handle.clone(), st.clone()));
+                pipeline::commands::startup(&handle, &st, &chats);
                 commands::refresh_index(&handle, &st);
                 commands::start_watcher(handle, st);
             });
@@ -124,6 +125,27 @@ pub fn run() {
             chat::commands::watch_chat,
             chat::commands::busy_chats,
             chat::commands::quit,
+            pipeline::commands::get_pipeline,
+            pipeline::commands::pipelines,
+            pipeline::commands::start_pipeline,
+            pipeline::commands::approve_solution,
+            pipeline::commands::send_back_solution,
+            pipeline::commands::drop_offer,
+            pipeline::commands::add_pipeline_repos,
+            pipeline::commands::refuse_pipeline_repos,
+            pipeline::commands::pause_pipeline,
+            pipeline::commands::continue_pipeline,
+            pipeline::commands::stop_pipeline,
+            pipeline::commands::retry_step,
+            pipeline::commands::list_agents,
+            pipeline::commands::save_agent,
+            pipeline::commands::create_agent,
+            pipeline::commands::reset_agent,
+            pipeline::commands::delete_agent,
+            pipeline::commands::list_skills,
+            pipeline::commands::agent_fixed_text,
+            pipeline::commands::set_pipeline_settings,
+            pipeline::commands::pipeline_scheme,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -131,7 +153,12 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 std::thread::scope(|s| {
                     s.spawn(|| runner.shutdown());
-                    s.spawn(|| chats.shutdown());
+                    s.spawn(|| {
+                        // First: chats that a quit stops would pass for stopped
+                        // by the user, and nothing may be sent to closed ones.
+                        pipelines.shutdown();
+                        chats.shutdown();
+                    });
                 });
             }
         });

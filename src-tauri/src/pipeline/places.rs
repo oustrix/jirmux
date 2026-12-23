@@ -2,6 +2,7 @@
 //! the user has agreed. The names of the repositories come from an agent, so a
 //! name is only looked up among the repositories, never made part of a path.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,9 @@ use super::result::WantedRepo;
 use crate::commands::{CmdError, safe_component};
 use crate::pulls;
 use crate::worktree::{self, Repo, WorktreePlan};
+
+/// What `worktree::head_info` calls no branch.
+const DETACHED: &str = "detached";
 
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -32,7 +36,7 @@ pub enum PlaceState {
 pub struct PlaceTree {
     pub dir: String,
     pub path: PathBuf,
-    /// `detached` when it is on none.
+    /// `detached` when it is on none: then it cannot be chosen.
     pub branch: String,
     /// How many files. With any, it cannot be chosen.
     #[ts(type = "number")]
@@ -112,31 +116,32 @@ pub fn make(
         };
         ways.push((&w.name, ground.way(choice)?));
     }
-    let mut places = Vec::new();
-    for (name, way) in ways {
-        let (path, start) = match way {
-            Way::There(tree) => {
-                // Looked at again: the others may have taken git a while.
-                let (branch, start) = head(&tree.path).map_err(|e| of(name, &e))?;
-                if branch != tree.branch {
-                    return Err(CmdError::plan_changed());
-                }
-                (tree.path, start)
-            }
-            Way::New { repo, plan, base } => {
-                let path = worktree::create(repo, &plan, base);
-                let path = path.map_err(|e| of(name, e.trim()))?;
-                let start = head(&path).map_err(|e| of(name, &e))?.1;
-                (path, start)
-            }
-        };
-        places.push(Place {
-            repo: name.clone(),
-            path,
-            start,
-        });
+    // By the place in `wanted`.
+    let mut places = BTreeMap::new();
+    let place = |name: &String, path: &Path, start| Place {
+        repo: name.clone(),
+        path: path.into(),
+        start,
+    };
+    for (i, (name, way)) in ways.iter().enumerate() {
+        if let Way::New { repo, plan, base } = way {
+            let path = worktree::create(repo, plan, *base);
+            let path = path.map_err(|e| of(name, e.trim()))?;
+            let start = head(&path).map_err(|e| of(name, &e))?.1;
+            places.insert(i, place(name, &path, start));
+        }
     }
-    Ok(places)
+    // Looked at again, and last: the new ones may have taken git a while.
+    for (i, (name, way)) in ways.iter().enumerate() {
+        if let Way::There(tree) = way {
+            let (branch, start) = head(&tree.path).map_err(|e| of(name, &e))?;
+            if branch != tree.branch {
+                return Err(CmdError::plan_changed());
+            }
+            places.insert(i, place(name, &tree.path, start));
+        }
+    }
+    Ok(places.into_values().collect())
 }
 
 fn of(repo: &str, e: &str) -> CmdError {
@@ -262,6 +267,13 @@ impl<'a> Ground<'a> {
                 // The agent will commit to the branch the user saw, no other.
                 if choice.branch.as_ref() != Some(&tree.branch) {
                     return Err(CmdError::plan_changed());
+                }
+                if tree.branch == DETACHED {
+                    let e = format!(
+                        "{} is on no branch: check one out there first",
+                        tree.path.display()
+                    );
+                    return Err(of(name, &e));
                 }
                 if tree.uncommitted > 0 {
                     let e = format!("there are uncommitted changes in {}", tree.path.display());
@@ -621,9 +633,35 @@ mod tests {
         git(&web, &["checkout", "-q", "--detach"]);
         changed(&[api.clone(), agreed.clone()]);
         assert!(!f.task().join("api").exists());
+    }
 
-        // While the other worktree is made.
-        git(&web, &["checkout", "-q", "K-1"]);
+    #[test]
+    fn a_worktree_on_no_branch_is_refused() {
+        let f = Fixture::new();
+        let web = f.tree("web", "web", "K-1");
+        git(&web, &["checkout", "-q", "--detach"]);
+        let PlaceState::There { trees } = f.cards(&["web"]).remove(0) else {
+            panic!();
+        };
+        assert_eq!(trees[0].branch, "detached");
+        let choices = [f.plan("api"), dir("web", "web", "detached")];
+        f.refused(&["api", "web"], &choices, "web: ");
+        f.refused(&["api", "web"], &choices, "is on no branch");
+        assert!(!f.task().join("api").exists());
+    }
+
+    #[test]
+    fn a_branch_switched_while_another_worktree_is_made() {
+        for order in [["api", "web"], ["web", "api"]] {
+            switched_meanwhile(&order);
+        }
+    }
+
+    fn switched_meanwhile(order: &[&str]) {
+        let f = Fixture::new();
+        f.tree("web", "web", "K-1");
+        git(&f.repo("web"), &["branch", "other"]);
+        let (api, agreed) = (f.plan("api"), dir("web", "web", "K-1"));
         let hooks = f.tmp.path().join("hooks");
         fs::create_dir(&hooks).unwrap();
         let head = f.repo("web").join(".git/worktrees/web/HEAD");
@@ -631,7 +669,8 @@ mod tests {
         script(&hooks.join("post-checkout"), &body);
         let args = ["config", "core.hooksPath", hooks.to_str().unwrap()];
         git(&f.repo("api"), &args);
-        changed(&[api, agreed]);
+        let e = f.make(order, &[api, agreed]).unwrap_err();
+        assert_eq!(e, CmdError::plan_changed());
         assert!(f.task().join("api").exists());
     }
 

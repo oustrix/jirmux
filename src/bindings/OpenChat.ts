@@ -4,4 +4,8 @@ import type { Issue } from "./Issue";
 /**
  * What a clicked notification opens.
  */
-export type OpenChat = { id: string, issue: Issue, };
+export type OpenChat = { 
+/**
+ * `None`: the task's Pipeline tab.
+ */
+id: string | null, issue: Issue, };

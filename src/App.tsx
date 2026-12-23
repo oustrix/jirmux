@@ -10,6 +10,7 @@ import {
   busyChats,
   getBoard,
   type Issue,
+  type OpenChat,
   onOpenChat,
   onOpenSettings,
   onQuitRequested,
@@ -190,10 +191,10 @@ export default function App() {
       ) === at,
   );
 
-  const openChat = ({ id, issue }: { id: string; issue: Issue }) => {
+  const openChat = ({ id, issue }: OpenChat) => {
     // What was saved there is not known here: the board asks again.
     if (showSettings) closeSettings(true);
-    keep(openChatKey(issue.key), id);
+    if (id !== null) keep(openChatKey(issue.key), id);
     setTask((t) => ({
       key: issue.key,
       // An open task leaves `view` as it was.

@@ -2,7 +2,7 @@
 
 export type PlaceTree = { dir: string, path: string, 
 /**
- * `detached` when it is on none.
+ * `detached` when it is on none: then it cannot be chosen.
  */
 branch: string, 
 /**

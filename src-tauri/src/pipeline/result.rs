@@ -20,12 +20,9 @@ pub struct WantedRepo {
 #[ts(export)]
 pub struct Solution {
     /// Markdown.
-    #[serde(default)]
     pub text: String,
-    #[serde(default)]
     pub repos: Vec<WantedRepo>,
     /// What has to be answered before the solution is approved.
-    #[serde(default)]
     pub questions: Vec<String>,
 }
 
@@ -94,7 +91,7 @@ fn last_block(answer: &str) -> Option<Result<String, String>> {
             }
             // Backticks after the fence make the line inline code.
             None if fence && !(mark == '`' && info.contains('`')) => {
-                let result = mark == '`' && info == "jirmux-result";
+                let result = mark == '`' && info.starts_with("jirmux-result");
                 open = Some((mark, len, result.then(Vec::new)));
             }
             None => {}
@@ -104,24 +101,6 @@ fn last_block(answer: &str) -> Option<Result<String, String>> {
         return Some(Err("the last `jirmux-result` block is not closed".into()));
     }
     last
-}
-
-#[derive(Deserialize)]
-struct Needs {
-    #[serde(default)]
-    needs_repos: Vec<WantedRepo>,
-}
-
-#[derive(Deserialize)]
-struct Code {
-    #[serde(default)]
-    repos: Vec<RepoDone>,
-}
-
-#[derive(Deserialize)]
-struct Text {
-    #[serde(default)]
-    text: String,
 }
 
 // A model writes the JSON: a `null` is taken as a field left out.
@@ -136,8 +115,13 @@ fn drop_nulls(value: &mut Value) {
     }
 }
 
-fn fields<T: DeserializeOwned>(value: &Value) -> Result<T, String> {
-    T::deserialize(value).map_err(|e| format!("the block does not fit: {e}"))
+/// One top-level field, empty when left out. Read by itself so that an error
+/// names it: the agent has few tries.
+fn field<T: DeserializeOwned + Default>(value: &Value, name: &str) -> Result<T, String> {
+    value.get(name).map_or_else(
+        || Ok(T::default()),
+        |v| T::deserialize(v).map_err(|e| format!("`{name}` does not fit: {e}")),
+    )
 }
 
 fn read(json: &str, kind: ResultKind) -> Result<Block, String> {
@@ -147,7 +131,7 @@ fn read(json: &str, kind: ResultKind) -> Result<Block, String> {
         return Err("the block must hold a JSON object".into());
     }
     drop_nulls(&mut value);
-    let needs = fields::<Needs>(&value)?.needs_repos;
+    let needs: Vec<WantedRepo> = field(&value, "needs_repos")?;
     if !needs.is_empty() {
         if kind != ResultKind::Code {
             return Err("`needs_repos` is only for a step that writes code".into());
@@ -156,19 +140,35 @@ fn read(json: &str, kind: ResultKind) -> Result<Block, String> {
     }
     let result = match kind {
         ResultKind::Solution => {
-            let mut solution: Solution = fields(&value)?;
+            let solution = Solution {
+                text: field(&value, "text")?,
+                repos: field(&value, "repos")?,
+                questions: field(&value, "questions")?,
+            };
             filled(&solution.text)?;
             if solution.repos.is_empty() {
                 return Err("`repos` is empty: name each repository that has to change".into());
             }
-            solution.repos = wanted(solution.repos, "repos")?;
-            StepResult::Solution(solution)
+            StepResult::Solution(Solution {
+                repos: wanted(solution.repos, "repos")?,
+                ..solution
+            })
         }
-        ResultKind::Code => StepResult::Code {
-            repos: done(fields::<Code>(&value)?.repos)?,
-        },
+        ResultKind::Code => {
+            let repos: Vec<RepoDone> = field(&value, "repos")?;
+            if repos.is_empty() {
+                return Err(
+                    "`repos` is empty: say what was done in each repository, or ask for \
+                     one with `needs_repos`"
+                        .into(),
+                );
+            }
+            StepResult::Code {
+                repos: done(repos)?,
+            }
+        }
         ResultKind::Text => {
-            let text = fields::<Text>(&value)?.text;
+            let text: String = field(&value, "text")?;
             filled(&text)?;
             StepResult::Text { text }
         }
@@ -268,6 +268,23 @@ mod tests {
     }
 
     #[test]
+    fn reads_a_block_however_it_is_laid_out() {
+        for answer in [
+            "```jirmux-result\r\n{\"text\": \"x\"}\r\n```\r\n",
+            "1. Done:\n\n      ```jirmux-result\n      {\"text\": \"x\"}\n      ```",
+            "```jirmux-result   \n{\"text\": \"x\"}\n```  ",
+            "```jirmux-result json\n{\"text\": \"x\"}\n```",
+            "```jirmux-result\n{\"text\": \"x\"}\n```\n\nTell me if anything is off.",
+        ] {
+            assert_eq!(
+                read_block(answer, ResultKind::Text),
+                text("x"),
+                "{answer:?}"
+            );
+        }
+    }
+
+    #[test]
     fn keeps_fences_inside_the_text() {
         let answer = block(r#"{"text": "Do:\n```rust\nfn a() {}\n```"}"#);
         assert_eq!(
@@ -309,9 +326,33 @@ mod tests {
                 r#"{"text": "x", "repos": [{"name": " "}]}"#.into(),
                 "`repos` has an empty repository name",
             ),
-            (Solution, r#"{"text": "x", "repos": "api"}"#.into(), "fit"),
+            (
+                Solution,
+                r#"{"text": "x", "repos": "api"}"#.into(),
+                "`repos`",
+            ),
             (Code, r#"{"repos": [{"done": "x"}]}"#.into(), "`repo`"),
             (Code, r#"{"needs_repos": [{}]}"#.into(), "`needs_repos`"),
+            (Code, "{}".into(), "`repos`"),
+            (Code, r#"{"needs_repos": []}"#.into(), "`repos`"),
+            (
+                Code,
+                r#"{"repositories": [{"repo": "api"}]}"#.into(),
+                "`repos`",
+            ),
+            // A wrong type is told with its field: the agent has two tries.
+            (
+                Solution,
+                format!(r#"{{"text": "x", {repos}, "questions": "none"}}"#),
+                "`questions`",
+            ),
+            (
+                Solution,
+                r#"{"text": "x", "repos": ["api"]}"#.into(),
+                "`repos`",
+            ),
+            (Solution, format!(r#"{{"text": 1, {repos}}}"#), "`text`"),
+            (Code, r#"{"needs_repos": "web"}"#.into(), "`needs_repos`"),
         ];
         for (kind, json, part) in cases {
             match read_block(&block(&json), kind) {

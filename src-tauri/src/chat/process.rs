@@ -336,14 +336,20 @@ pub fn rule_texts(rules: &[Value]) -> Vec<String> {
 }
 
 /// As Claude Code's settings have them: brackets of a command are told from
-/// those of the rule.
+/// those of the rule. A path such as `Edit(/src/**)` is left out: in settings it
+/// starts at another folder than in the chat, so it would allow something else.
 pub fn settings_rules(rules: &[Value]) -> Vec<String> {
-    each_rule(rules, |content| {
+    let mut all = each_rule(rules, |content| {
         content
             .replace('\\', r"\\")
             .replace('(', r"\(")
             .replace(')', r"\)")
-    })
+    });
+    all.retain(|r| match r.split_once('(') {
+        Some((tool, path)) => tool == "Bash" || !path.starts_with('/') || path.starts_with("//"),
+        None => true,
+    });
+    all
 }
 
 /// The answer to a request of a kind jirmux does not know.
@@ -516,10 +522,18 @@ read -r line; printf '{"got":%s}\n' "$line""#,
         let rules = json!([{"type": "addRules", "rules": [
             {"toolName": "Read"},
             {"toolName": "Bash", "ruleContent": r"echo 'a\b (c)'"},
+            {"toolName": "Bash", "ruleContent": "/bin/ls"},
+            {"toolName": "Edit", "ruleContent": "/src/**"},
+            {"toolName": "Edit", "ruleContent": "//tmp/x/**"},
         ]}]);
         assert_eq!(
             settings_rules(rules.as_array().unwrap()),
-            ["Read", r"Bash(echo 'a\\b \(c\)')"]
+            [
+                "Read",
+                r"Bash(echo 'a\\b \(c\)')",
+                "Bash(/bin/ls)",
+                "Edit(//tmp/x/**)"
+            ]
         );
         let args = |settings: Option<Value>, rules: &[&str]| {
             let mut s = spec("claude".into(), Path::new("/"));

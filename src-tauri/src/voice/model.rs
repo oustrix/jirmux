@@ -312,7 +312,8 @@ mod tests {
         part.lock().unwrap();
         Model::new(dir.path(), "http://x/m.bin", 1, GOOD);
         assert_eq!(files(dir.path()), 1);
-        drop(part);
+        // Not by closing it: a program another test starts right now has it too.
+        part.unlock().unwrap();
         Model::new(dir.path(), "http://x/m.bin", 1, GOOD);
         assert_eq!(files(dir.path()), 0);
     }

@@ -162,7 +162,7 @@ pub struct VoiceTake {
 }
 
 /// The folder of one running jirmux in `voice`; there may be another one, such
-/// as `tauri dev`. Locked for as long as the process lives.
+/// as `tauri dev`. Locked, if that worked, for as long as the process lives.
 struct Folder {
     path: PathBuf,
     _lock: Option<File>,
@@ -190,7 +190,7 @@ impl Folder {
             own.lock()?;
             Ok::<_, std::io::Error>(own)
         };
-        // Without one, starting a recording tells what is wrong.
+        // Without a lock recordings work, but another jirmux may delete them.
         let _lock = make().ok();
         Folder { path, _lock }
     }
@@ -361,8 +361,9 @@ mod tests {
         assert_eq!((said.exists(), old.exists()), (true, false));
         second.shutdown();
         assert!(said.exists());
-        // It died: nobody holds its folder.
-        drop(first);
+        // It died: nobody holds its folder. Not by closing it: a program
+        // another test starts right now has it too.
+        first.dir._lock.as_ref().unwrap().unlock().unwrap();
         Voice::in_home(home.path());
         assert!(!said.exists());
     }

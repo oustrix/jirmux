@@ -342,6 +342,7 @@ pub fn deny(request_id: &str, message: &str, interrupt: bool) -> Value {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::testing::gone;
     use std::sync::mpsc;
 
     /// An executable `claude` made of a shell script.
@@ -486,12 +487,7 @@ read -r line; printf '{"got":%s}\n' "$line""#,
         let child = lines.recv_timeout(WAIT).unwrap()["child"].as_i64().unwrap() as i32;
         p.end().join().unwrap();
         exit.recv_timeout(WAIT).unwrap();
-        let gone = (0..100).any(|_| {
-            std::thread::sleep(Duration::from_millis(20));
-            // SAFETY: signal 0 only asks whether the process exists.
-            unsafe { libc::kill(child, 0) != 0 }
-        });
-        assert!(gone);
+        assert!(gone(child));
         assert!(p.send(&json!({})).is_err());
     }
 
@@ -587,12 +583,7 @@ read -r line; printf '{"got":%s}\n' "$line""#,
             p.end();
             p.end().join().unwrap();
             assert!(p.ended.load(Ordering::SeqCst));
-            // SAFETY: signal 0 only asks whether the process exists.
-            let gone = (0..50).any(|_| {
-                std::thread::sleep(Duration::from_millis(10));
-                unsafe { libc::kill(child, 0) != 0 }
-            });
-            assert!(gone);
+            assert!(gone(child));
         }
     }
 }

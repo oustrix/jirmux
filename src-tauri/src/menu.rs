@@ -1,5 +1,5 @@
-//! The app menu: Tauri's default one with "Settings…" added and a Quit of
-//! our own.
+//! The app menu: Tauri's default one with "Settings…" added; and what happens
+//! before the app quits.
 
 use crate::chat::commands::Chats;
 use objc2::ffi::class_addMethod;
@@ -12,19 +12,12 @@ use tauri::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tauri::{AppHandle, Emitter, Manager, Wry};
 
 const SETTINGS_ID: &str = "settings";
-const QUIT_ID: &str = "quit";
 const SETTINGS_TITLE: &str = "Settings…";
 
-/// The default menu with "Settings…" (Cmd+,) below "About" in the app submenu,
-/// and its Quit replaced: the predefined one ends the app at once, and chats at
-/// work could not be asked about.
+/// The default menu with "Settings…" (Cmd+,) below "About" in the app submenu.
 pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let menu = Menu::default(app)?;
     if let Some(app_menu) = menu.items()?.first().and_then(|i| i.as_submenu()) {
-        let last = app_menu.items()?.len().saturating_sub(1);
-        app_menu.remove_at(last)?;
-        let quit = MenuItem::with_id(app, QUIT_ID, "Quit jirmux", true, Some("CmdOrCtrl+Q"))?;
-        app_menu.append(&quit)?;
         let settings =
             MenuItem::with_id(app, SETTINGS_ID, SETTINGS_TITLE, true, Some("CmdOrCtrl+,"))?;
         // After "About" and its separator.
@@ -68,8 +61,9 @@ extern "C-unwind" fn should_terminate(_: *mut AnyObject, _: Sel, _: *mut AnyObje
         .into()
 }
 
-/// Quit in the Dock's menu, and logging out, go past the app's menu: macOS asks
-/// the app delegate, and Tauri's does not answer. Gives it the missing method.
+/// Quitting, from the app's menu, the Dock's or by logging out, would end the
+/// app at once: macOS asks the app delegate first, but Tauri's does not answer.
+/// Gives it the missing method, which refuses while chats work.
 /// Call on the main thread, once the app runs (`setup`).
 pub fn ask_before_terminate(app: &AppHandle) {
     let Some(mtm) = MainThreadMarker::new() else {
@@ -89,12 +83,13 @@ pub fn ask_before_terminate(app: &AppHandle) {
             extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize,
             Imp,
         >(should_terminate);
-        class_addMethod(
+        let added = class_addMethod(
             class.cast_mut(),
             sel!(applicationShouldTerminate:),
             imp,
             c"Q@:@".as_ptr(),
         );
+        debug_assert!(added.as_bool());
     }
 }
 
@@ -106,15 +101,8 @@ pub fn raise_window(app: &AppHandle) {
     }
 }
 
-/// Quits unless chats at work or unsent messages make it ask first. Asks the frontend to open
-/// settings, bringing a minimized window back first.
+/// Asks the frontend to open settings, bringing a minimized window back first.
 pub fn on_event(app: &AppHandle, event: MenuEvent) {
-    if event.id() == QUIT_ID {
-        if app.state::<Arc<Chats>>().may_quit() {
-            app.exit(0);
-        }
-        return;
-    }
     if event.id() != SETTINGS_ID {
         return;
     }

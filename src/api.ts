@@ -217,7 +217,6 @@ export const onClaudeInfoChanged = (cb: () => void): Promise<UnlistenFn> =>
 
 export const stopChat = (id: string) => call<void>("stop_chat", { id });
 
-/** A chat that failed goes on with a new process. */
 export const dismissChatError = (id: string) =>
   call<void>("dismiss_chat_error", { id });
 

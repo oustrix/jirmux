@@ -16,3 +16,12 @@ pub fn script(path: &Path, body: &str) -> PathBuf {
     }
     path.to_path_buf()
 }
+
+/// Whether the process ends within three seconds.
+pub fn gone(pid: i32) -> bool {
+    (0..150).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // SAFETY: signal 0 only asks whether the process exists.
+        unsafe { libc::kill(pid, 0) != 0 }
+    })
+}

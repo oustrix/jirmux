@@ -4,7 +4,7 @@
 
 use super::account::{self, Limits};
 use super::context::ChatContext;
-use super::feed::{self, ActionOutput, Feed, Item, Request};
+use super::feed::{self, ActionOutput, Feed, Item, Request, str_of};
 use super::model::{ContextUse, ModelChoice, ModelState, SavedModel};
 use super::modes::SavedMode;
 use super::process::{self, ChatProcess, ChatSpec};
@@ -315,6 +315,8 @@ struct Chat {
     /// Something of the chat lives only in its process: rules allowed for the
     /// chat, a schedule.
     tied: bool,
+    /// The process does not know that the user has logged in since.
+    stale: bool,
     /// When something last happened.
     active: Instant,
     /// How the last turn ended, until the user looks at the chat.
@@ -366,6 +368,7 @@ impl Chat {
             earlier: Vec::new(),
             background: false,
             tied: false,
+            stale: false,
             active: Instant::now(),
             unseen: None,
             told: false,
@@ -450,9 +453,8 @@ impl Chat {
     /// Claude Code no longer has the message: the user decides what to do
     /// with it, unless they were just taking it back.
     fn give_back(&mut self, id: &str) {
-        if self.last.as_ref().is_some_and(|l| l.uuid == id) {
-            let unread = self.last.take_if(|l| !l.read);
-            self.requeue(unread.into_iter().collect(), true);
+        if let Some(l) = self.last.take_if(|l| l.uuid == id && !l.read) {
+            self.requeue(vec![l], true);
             return;
         }
         if let Some(asked) = self.taking_back.remove(id) {
@@ -579,6 +581,7 @@ impl Chat {
         self.interrupting = false;
         self.background = false;
         self.tied = false;
+        self.stale = false;
         let ending = self.process.take().map(|p| p.end());
         let waiting: Vec<_> = self.queue.iter().map(|q| q.id.clone()).collect();
         for id in waiting {
@@ -589,8 +592,7 @@ impl Chat {
 
     /// The last message is in Claude Code's queue.
     fn last_waits(&self) -> bool {
-        let waits = self.last.as_ref().is_some_and(|l| l.queued && !l.read);
-        waits && self.process.is_some()
+        self.last.as_ref().is_some_and(|l| l.queued && !l.read)
     }
 
     /// A waiting message starts the next turn at once.
@@ -601,28 +603,29 @@ impl Chat {
     /// Whether the chat loses nothing with its process: it is started again
     /// with the next message.
     fn rests(&self) -> bool {
-        self.process.is_some()
-            && self.phase == Phase::Finished
+        let Some(p) = &self.process else { return false };
+        self.phase == Phase::Finished
             && !self.at_work()
             && !self.goes_on()
             && !self.background
             && !self.tied
+            // Commands left running that Claude Code does not tell about.
+            && proc::descendant_groups(p.pid() as i32).is_empty()
     }
 
     /// Takes note of what ends with the process.
     fn note_ties(&mut self, v: &Value) {
-        let text = |k: &str| v.get(k).and_then(Value::as_str);
-        match (text("type"), text("subtype")) {
+        match (str_of(v, "type"), str_of(v, "subtype")) {
             (Some("system"), Some("background_tasks_changed")) => {
                 let tasks = v.get("tasks").and_then(Value::as_array);
                 self.background = tasks.is_some_and(|t| !t.is_empty());
             }
             (Some("assistant"), _) => {
                 let blocks = v.pointer("/message/content").and_then(Value::as_array);
-                self.tied |= blocks.into_iter().flatten().any(|b| {
-                    let name = b.get("name").and_then(Value::as_str);
-                    name.is_some_and(|n| SCHEDULING.contains(&n))
-                });
+                self.tied |= blocks
+                    .into_iter()
+                    .flatten()
+                    .any(|b| str_of(b, "name").is_some_and(|n| SCHEDULING.contains(&n)));
             }
             _ => {}
         }
@@ -841,34 +844,38 @@ impl Manager {
         }
     }
 
-    /// Waits for the chat's process; what Claude read while it was ending does
-    /// not wait any more.
-    fn wait_for(&self, c: &mut Chat, ending: Option<JoinHandle<()>>) {
+    /// Ends the chat's process, if there is one, and waits for it. Returns the
+    /// requests this closed.
+    fn end_process(&self, c: &mut Chat) -> Vec<Item> {
+        let (closed, ending) = c.drop_process();
+        let had = ending.is_some();
         wait(ending);
-        if c.queue.is_empty() {
+        self.sort_messages(c);
+        if had {
+            self.settle(c);
+        }
+        closed
+    }
+
+    /// For a chat whose process is gone: what Claude Code wrote down does not
+    /// wait any more, and the messages of the turn that it did not write down
+    /// wait for the user.
+    fn sort_messages(&self, c: &mut Chat) {
+        let mut sent = std::mem::take(&mut c.earlier);
+        sent.extend(c.last.take());
+        if sent.is_empty() && c.queue.is_empty() {
             return;
         }
         let text = self.transcript_text(c);
         c.queue.retain(|q| !mentions(&text, &q.id));
+        sent.retain(|m| !mentions(&text, &m.uuid));
+        c.requeue(sent, true);
     }
 
     fn transcript_text(&self, c: &Chat) -> String {
         let path = self.host.transcript(&c.id, &c.cwd);
         let bytes = path.and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
         String::from_utf8_lossy(&bytes).into_owned()
-    }
-
-    /// For a chat whose process is gone: the messages of its turn that Claude
-    /// Code never wrote down wait for the user.
-    fn take_back_lost(&self, c: &mut Chat) {
-        let mut sent = std::mem::take(&mut c.earlier);
-        sent.extend(c.last.take());
-        if sent.is_empty() {
-            return;
-        }
-        let text = self.transcript_text(c);
-        sent.retain(|m| !mentions(&text, &m.uuid));
-        c.requeue(sent, true);
     }
 
     /// Reads the transcript again if it changed. Not while there is a process:
@@ -1117,11 +1124,8 @@ impl Manager {
             self.push(c, Vec::new());
             return Ok(());
         }
-        if c.error.as_ref().is_some_and(|e| e.code == "auth") {
-            // The user has logged in since: only a new process knows.
-            let (_, ending) = c.drop_process();
-            self.wait_for(c, ending);
-            self.settle(c);
+        if c.stale {
+            self.end_process(c);
         }
         self.reload(c);
         // From here on the feed is ahead of the transcript.
@@ -1131,7 +1135,6 @@ impl Manager {
             id: uuid.clone(),
             text: text.into(),
         });
-        c.earlier.clear();
         c.last = Some(Sent {
             uuid,
             text: text.into(),
@@ -1172,8 +1175,9 @@ impl Manager {
                 return Ok(());
             }
             // It died between turns.
-            let (_, ending) = c.drop_process();
-            self.wait_for(c, ending);
+            let message = c.last.take();
+            self.end_process(c);
+            c.last = message;
         }
         let issue = c.issue.clone().unwrap_or_default();
         if c.cwd == self.host.task_dir(&c.key) {
@@ -1229,9 +1233,7 @@ impl Manager {
     fn fail(&self, c: &mut Chat, e: ChatError) {
         c.error = Some(e);
         c.end_turn(Phase::Failed);
-        let (items, ending) = c.drop_process();
-        self.wait_for(c, ending);
-        self.take_back_lost(c);
+        let items = self.end_process(c);
         self.push(c, items);
     }
 
@@ -1400,6 +1402,7 @@ impl Manager {
         );
         if text("api_error") == Some("no_credential") {
             e.code = "auth".into();
+            c.stale = true;
         } else if let Some(resets_at) = c.limit {
             e.code = "limit".into();
             e.resets_at = resets_at;
@@ -1412,9 +1415,7 @@ impl Manager {
     fn on_exit(&self, c: &mut Chat, stderr: Option<String>) {
         // The next turn was to bring the news; now it will not come.
         let untold = c.how_ended().filter(|_| c.goes_on());
-        let (items, _) = c.drop_process();
-        self.wait_for(c, None);
-        self.take_back_lost(c);
+        let items = self.end_process(c);
         if c.phase == Phase::Turn && !c.stopping {
             let why = stderr.unwrap_or_else(|| "claude exited".into());
             c.error = Some(ChatError::new("died", why));
@@ -1586,34 +1587,22 @@ impl Manager {
         Ok(())
     }
 
-    /// The user has read the error. A chat that failed goes on with a new
-    /// process.
+    /// The user has read the error.
     pub fn dismiss_error(&self, id: &str) -> Result<(), ChatError> {
         let chat = self.get(id)?;
         let mut c = lock(&chat);
         c.check_alive()?;
         c.error = None;
-        let failed = c.phase == Phase::Failed && c.pending.is_empty();
-        let closed = if failed {
-            self.rest(&mut c)
-        } else {
-            Vec::new()
-        };
-        self.push(&mut c, closed);
-        Ok(())
-    }
-
-    /// Ends the process of a chat between turns, if it has one, and waits for
-    /// it. Returns the requests this closed.
-    fn rest(&self, c: &mut Chat) -> Vec<Item> {
-        let (closed, ending) = c.drop_process();
-        c.end_turn(Phase::Idle);
-        if ending.is_some() {
-            self.wait_for(c, ending);
-            self.settle(c);
+        if c.phase == Phase::Failed {
+            c.unseen = None;
+            c.phase = if c.process.is_some() {
+                Phase::Finished
+            } else {
+                Phase::Idle
+            };
         }
-        self.take_back_lost(c);
-        closed
+        self.push(&mut c, Vec::new());
+        Ok(())
     }
 
     /// Ends the processes of chats nothing has happened in for `idle`; the next
@@ -1622,18 +1611,12 @@ impl Manager {
     pub fn stop_idle(&self, idle: Duration) {
         for chat in self.all() {
             let Ok(mut c) = chat.try_lock() else { continue };
-            if !c.rests() || c.active.elapsed() < idle {
+            let watched = lock(&self.watched).as_ref() == Some(&c.id);
+            if watched || c.active.elapsed() < idle || !c.rests() {
                 continue;
             }
-            if lock(&self.watched).as_ref() == Some(&c.id) {
-                continue;
-            }
-            // Commands left running that Claude Code does not tell about.
-            let pid = c.process.as_ref().map(|p| p.pid() as i32);
-            if pid.is_some_and(|pid| !proc::descendant_groups(pid).is_empty()) {
-                continue;
-            }
-            let closed = self.rest(&mut c);
+            let closed = self.end_process(&mut c);
+            c.end_turn(Phase::Idle);
             self.push(&mut c, closed);
         }
     }
@@ -1646,14 +1629,13 @@ impl Manager {
         if self.host.transcript(&c.id, &c.cwd).is_none() {
             return Err(ChatError::new("empty", "Send a message first"));
         }
-        let (closed, ending) = c.drop_process();
+        let closed = self.end_process(&mut c);
         // Whatever happened here, the transcript is the truth from now on.
         c.error = None;
         c.read = None;
         c.unseen = None;
         c.end_turn(Phase::Idle);
-        self.wait_for(&mut c, ending);
-        self.take_back_lost(&mut c);
+        // Also what was chosen during the turn.
         self.settle(&mut c);
         self.push(&mut c, closed);
         Ok(c.cwd.clone())
@@ -1776,6 +1758,7 @@ mod tests {
     use super::*;
     use crate::chat::model::Window;
     use crate::chat::process::tests::fake_claude;
+    use crate::testing::gone;
 
     struct Fake {
         dir: PathBuf,
@@ -3101,14 +3084,6 @@ sleep 0.2; ok; read -r l"#);
     }
 
     /// Whether the process ends within a while.
-    fn gone(pid: i32) -> bool {
-        (0..150).any(|_| {
-            std::thread::sleep(Duration::from_millis(20));
-            // SAFETY: signal 0 only asks whether the process exists.
-            unsafe { libc::kill(pid, 0) != 0 }
-        })
-    }
-
     fn append(f: &Fx, id: &str, line: &str) {
         use std::io::Write;
         let path = f.host.dir.join(format!("{id}.jsonl"));
@@ -3780,5 +3755,39 @@ until [ -f "$OUT/go" ]; do sleep 0.02; done; rec "$w"; uuid_of "$w" uuid; life $
         std::fs::write(f.host.dir.join("go"), "").unwrap();
         assert!(f.until(ChatState::Finished).meta.unseen);
         assert_eq!(told(&f).last(), Some(&(ChatState::Finished, None)));
+    }
+
+    #[test]
+    fn dismissing_an_error_leaves_the_process_alone() {
+        let f = fx(r#"while read -r l; do rec "$l"
+case "$l" in *bad*) echo '{"type":"result","subtype":"success","is_error":true,"result":"Limit"}';; *) ok;; esac; done"#);
+        let id = f.chat();
+        f.send(&id, "bad").unwrap();
+        f.until(ChatState::Failed);
+        f.m.dismiss_error(&id).unwrap();
+        let meta = f.snap(&id).meta;
+        assert_eq!(
+            (meta.state, meta.error, meta.unseen),
+            (ChatState::Finished, None, false)
+        );
+        f.send(&id, "go on").unwrap();
+        f.until(ChatState::Finished);
+        assert_eq!(f.file("starts").lines().count(), 1);
+    }
+
+    #[test]
+    fn a_chat_that_was_not_logged_in_goes_on_in_a_new_process() {
+        let f = fx(r#"[ $(wc -l < "$OUT/starts") = 1 ] || ok2=1
+while read -r l; do rec "$l"
+[ "$ok2" ] && ok || echo '{"type":"result","subtype":"success","is_error":true,"api_error":"no_credential"}'; done"#);
+        let id = f.chat();
+        f.send(&id, "a").unwrap();
+        f.until(ChatState::Failed);
+        f.m.dismiss_error(&id).unwrap();
+        f.send(&id, "b").unwrap();
+        f.until(ChatState::Working);
+        f.until(ChatState::Finished);
+        assert_eq!(f.file("starts").lines().count(), 2);
+        assert_eq!(f.sent(&id), ["a", "b"]);
     }
 }

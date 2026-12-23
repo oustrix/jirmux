@@ -242,6 +242,10 @@ pub enum Event {
     Silent {
         step: String,
     },
+    /// The chat that was silent is not any more.
+    Heard {
+        step: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -596,6 +600,7 @@ impl Run {
             }
             Event::Restarted => self.restarted(actions),
             Event::AnalysisRedone { at } => self.analysis_redone(at, actions),
+            Event::Heard { step } => self.step_mut(&step)?.silent = false,
             Event::Silent { step } => {
                 let s = self.step_mut(&step)?;
                 if s.state == PipeState::Working && s.turn_since.is_some() && !s.silent {
@@ -755,7 +760,9 @@ impl Run {
         if s.owed == [Owed::GoOn] {
             s.owed.clear();
         }
-        if !s.owed.is_empty() {
+        // Else it stays owed: what it says would set the step to work beside
+        // the one before it.
+        if led_to && !s.owed.is_empty() {
             self.tell(&id, actions);
         }
     }
@@ -2488,6 +2495,30 @@ mod tests {
         let actions = turn(&mut run, "code2", QUESTION);
         assert_eq!(actions, [Notify(News::NeedsYou)]);
         is(&run, "code2", NeedsYou, Some(Why::Question));
+        // Written to again, it is still not told to work beside the first.
+        assert_eq!(ok(&mut run, started("code2")), []);
+        assert!(!run.steps["code2"].owed.is_empty());
+        ok(&mut run, end("code2", QUESTION));
+        is(&run, "code2", NeedsYou, Some(Why::Question));
+        ok(&mut run, end("code", CODE));
+        clean(&mut run, "code");
+        says(
+            &ok(&mut run, Event::Continue),
+            "code2",
+            &["could not be taken"],
+        );
+    }
+
+    #[test]
+    fn a_silent_chat_is_heard_again() {
+        let mut run = in_first_code();
+        let step = || "code".to_string();
+        let silent = || Event::Silent { step: step() };
+        assert_eq!(ok(&mut run, silent()), [Notify(News::Silent)]);
+        ignored(&mut run, silent());
+        assert_eq!(ok(&mut run, Event::Heard { step: step() }), []);
+        assert!(!run.steps["code"].silent);
+        assert_eq!(ok(&mut run, silent()), [Notify(News::Silent)]);
     }
 
     #[test]

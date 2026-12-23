@@ -1,0 +1,1680 @@
+//! One worker thread owns every run: it takes what happened from a channel,
+//! lets the engine decide, saves, and only then does what follows from it. So
+//! the events of a chat are applied in their order, and one that comes while
+//! its step is being started waits until the step knows its chat.
+//!
+//! No lock is held while the worker calls the `World`, and nothing but `ask`
+//! and `start` waits for the worker: the chat manager calls `chat_event` with
+//! a chat locked.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use super::agents::Agent;
+use super::engine::{Action, Event, News, PipeState, Place, Run, StepRun, Why};
+use super::prompts;
+use super::scheme::{PipeKind, PipeStep, Scheme};
+use super::store::RunStore;
+use crate::chat::manager::{ChatError, TurnEnd};
+use crate::commands::safe_component;
+use crate::config::{PipelineConfig, lock};
+use crate::git;
+use crate::jira::Issue;
+
+const TICK: Duration = Duration::from_secs(30);
+/// After how long without a word a working chat is called silent.
+const SILENT: Duration = Duration::from_secs(600);
+/// How long `shutdown` waits for what is being done.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
+/// How often a call that waits for the worker looks whether jirmux quits.
+const ANSWER_POLL: Duration = Duration::from_millis(100);
+
+const NOT_STARTED: &str = "The pipelines are not loaded yet";
+const QUITTING: &str = "jirmux is quitting";
+const WORKER_FAILED: &str = "The pipeline could not do this: see its state and try again";
+
+/// The rest of the app, as the pipelines see it. Called on the worker's thread
+/// with nothing locked. The calls may be slow and may lead to `chat_event` or
+/// `post`, but not to `ask` or `start`, which wait for that same thread.
+pub trait World: Send + Sync + 'static {
+    fn config(&self) -> PipelineConfig;
+    /// The scheme, checked, and the agents it uses, all readable.
+    fn plan(&self) -> Result<(Scheme, Vec<Agent>), String>;
+    /// When the task's analysis was finished, and its file. The last one that
+    /// was, also while it is made again: a step may start meanwhile.
+    fn analysis(&self, key: &str) -> Option<(i64, PathBuf)>;
+    /// Makes a chat, without a message. `agent` has the access of the step.
+    fn start_chat(&self, issue: &Issue, step: &PipeStep, agent: &Agent) -> Result<String, String>;
+    fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<(), ChatError>;
+    fn stop_chat(&self, chat: &str);
+    /// For how long nothing has come from a turn that waits for nobody.
+    fn quiet_for(&self, chat: &str) -> Option<Duration>;
+    /// The task's run or error is another one now.
+    fn changed(&self, key: &str);
+    /// `step`: the id of the step the news is about.
+    fn notify(&self, issue: &Issue, news: News, step: &str);
+    fn now(&self) -> i64;
+}
+
+type Answer = Sender<Result<(), String>>;
+
+enum Message {
+    Event {
+        key: String,
+        event: Event,
+        answer: Option<Answer>,
+    },
+    Chat {
+        chat: String,
+        event: Event,
+    },
+    Start {
+        issue: Box<Issue>,
+        again: bool,
+        answer: Answer,
+    },
+    AnalysisDone(String),
+    Observe(Vec<Issue>),
+    Seen(String),
+    Tick,
+    /// Only wakes the worker.
+    Quit,
+}
+
+/// What is told by `error`.
+enum Trouble {
+    /// `run.json` cannot be used, and there is no run.
+    Broken(String),
+    /// The run is ahead of its file.
+    Unsaved(String),
+    /// A bug: an event was lost.
+    Crashed(String),
+}
+
+#[derive(Default)]
+struct Gate {
+    started: bool,
+    stopped: bool,
+    /// The worker applies an event or performs an action.
+    busy: bool,
+}
+
+pub struct Pipelines {
+    store: RunStore,
+    outbox: Sender<Message>,
+    /// Until `startup` gives it to the worker.
+    inbox: Mutex<Option<Receiver<Message>>>,
+    /// Written by the worker alone.
+    runs: Mutex<BTreeMap<String, Run>>,
+    troubles: Mutex<HashMap<String, Trouble>>,
+    gate: Mutex<Gate>,
+    idle: Condvar,
+}
+
+/// While it lives, `shutdown` waits.
+struct Busy<'a>(&'a Pipelines);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.gate).busy = false;
+        self.0.idle.notify_all();
+    }
+}
+
+impl Pipelines {
+    pub fn new(store: RunStore) -> Arc<Self> {
+        let (outbox, inbox) = mpsc::channel();
+        Arc::new(Pipelines {
+            store,
+            outbox,
+            inbox: Mutex::new(Some(inbox)),
+            runs: Mutex::default(),
+            troubles: Mutex::default(),
+            gate: Mutex::default(),
+            idle: Condvar::new(),
+        })
+    }
+
+    /// Loads the runs and starts the worker, which first tells each of them
+    /// that jirmux was restarted. What was posted before comes after that.
+    pub fn startup(self: &Arc<Self>, world: Arc<dyn World>) {
+        let Some(inbox) = lock(&self.inbox).take() else {
+            return;
+        };
+        for (key, run) in self.store.load_all() {
+            match run {
+                Ok(run) => {
+                    lock(&self.runs).insert(key, run);
+                }
+                Err(e) => {
+                    lock(&self.troubles).insert(key, Trouble::Broken(e));
+                }
+            }
+        }
+        lock(&self.gate).started = true;
+        let worker = Worker {
+            pipes: self.clone(),
+            world,
+            board: None,
+        };
+        std::thread::spawn(move || worker.run(inbox));
+    }
+
+    /// Does not wait. An event for a task without a run is dropped.
+    pub fn post(&self, key: &str, event: Event) {
+        self.tell(Message::Event {
+            key: key.into(),
+            event,
+            answer: None,
+        });
+    }
+
+    /// Waits until the event is applied, not for what follows from it.
+    pub fn ask(&self, key: &str, event: Event) -> Result<(), String> {
+        self.wait_for(|answer| Message::Event {
+            key: key.into(),
+            event,
+            answer: Some(answer),
+        })
+    }
+
+    /// Does not wait. Events of chats that belong to no step are dropped.
+    pub fn chat_event(&self, chat: &str, event: Event) {
+        self.tell(Message::Chat {
+            chat: chat.into(),
+            event,
+        });
+    }
+
+    /// `again` replaces a run whose solution is not approved yet.
+    pub fn start(&self, issue: &Issue, again: bool) -> Result<(), String> {
+        self.wait_for(|answer| Message::Start {
+            issue: Box::new(issue.clone()),
+            again,
+            answer,
+        })
+    }
+
+    pub fn analysis_done(&self, key: &str) {
+        self.tell(Message::AnalysisDone(key.into()));
+    }
+
+    pub fn observe(&self, board: &[Issue]) {
+        self.tell(Message::Observe(board.to_vec()));
+    }
+
+    pub fn run(&self, key: &str) -> Option<Run> {
+        lock(&self.runs).get(key).cloned()
+    }
+
+    pub fn error(&self, key: &str) -> Option<String> {
+        lock(&self.troubles).get(key).map(|t| match t {
+            Trouble::Broken(e) | Trouble::Unsaved(e) | Trouble::Crashed(e) => e.clone(),
+        })
+    }
+
+    /// By key.
+    pub fn all(&self) -> Vec<Run> {
+        lock(&self.runs).values().cloned().collect()
+    }
+
+    /// A ready run was looked at.
+    pub fn seen(&self, key: &str) {
+        self.tell(Message::Seen(key.into()));
+    }
+
+    /// From here on no event is taken, nothing is saved and nothing is sent:
+    /// the chats a quit stops would pass for stopped by the user. Returns when
+    /// what is being done is over, or after a short wait.
+    pub fn shutdown(&self) {
+        let mut gate = lock(&self.gate);
+        gate.stopped = true;
+        self.tell(Message::Quit);
+        let _ = self
+            .idle
+            .wait_timeout_while(gate, SHUTDOWN_WAIT, |gate| gate.busy);
+    }
+
+    /// Whoever asks learns of a lost message by the answer that never comes.
+    fn tell(&self, message: Message) {
+        let _ = self.outbox.send(message);
+    }
+
+    fn wait_for(&self, message: impl FnOnce(Answer) -> Message) -> Result<(), String> {
+        {
+            let gate = lock(&self.gate);
+            if gate.stopped {
+                return Err(QUITTING.into());
+            }
+            if !gate.started {
+                return Err(NOT_STARTED.into());
+            }
+        }
+        let (answer, answered) = mpsc::channel();
+        self.tell(message(answer));
+        loop {
+            match answered.recv_timeout(ANSWER_POLL) {
+                Ok(answer) => return answer,
+                Err(RecvTimeoutError::Timeout) if !self.stopped() => {}
+                // It may have come just before the end.
+                Err(_) => {
+                    let why = if self.stopped() {
+                        QUITTING
+                    } else {
+                        WORKER_FAILED
+                    };
+                    return answered.try_recv().unwrap_or_else(|_| Err(why.into()));
+                }
+            }
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        lock(&self.gate).stopped
+    }
+
+    /// Asked before each thing the worker does; `None` once jirmux quits. Not
+    /// to be asked again while the answer lives.
+    fn enter(&self) -> Option<Busy<'_>> {
+        let mut gate = lock(&self.gate);
+        if gate.stopped {
+            return None;
+        }
+        gate.busy = true;
+        Some(Busy(self))
+    }
+}
+
+struct Worker {
+    pipes: Arc<Pipelines>,
+    world: Arc<dyn World>,
+    /// The last one observed.
+    board: Option<Vec<Issue>>,
+}
+
+impl Worker {
+    fn run(mut self, inbox: Receiver<Message>) {
+        for run in self.pipes.all() {
+            self.handle(&run.issue.key, Event::Restarted, None);
+        }
+        let mut tick = Instant::now() + TICK;
+        // One step is started at a time, so that a Pause is not kept waiting.
+        let mut more = true;
+        while !self.pipes.stopped() {
+            let wait = match more {
+                true => Duration::ZERO,
+                false => tick.saturating_duration_since(Instant::now()),
+            };
+            let message = match inbox.recv_timeout(wait) {
+                Ok(message) => Some(message),
+                Err(RecvTimeoutError::Timeout) if Instant::now() >= tick => Some(Message::Tick),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
+            if matches!(message, Some(Message::Tick)) {
+                tick = Instant::now() + TICK;
+            }
+            // What may fail for one task is caught where it is done; this is
+            // for the rest.
+            if let Some(message) = message {
+                let _ = caught(|| self.take(message));
+            }
+            more = caught(|| self.start_next()).unwrap_or(false);
+        }
+    }
+
+    fn take(&mut self, message: Message) {
+        match message {
+            Message::Event { key, event, answer } => {
+                self.handle(&key, event, answer);
+            }
+            Message::Chat { chat, event } => {
+                let key = lock(&self.pipes.runs)
+                    .iter()
+                    .find(|(_, run)| run.chat_step(&chat).is_some())
+                    .map(|(key, _)| key.clone());
+                if let Some(key) = key {
+                    self.handle(&key, event, None);
+                }
+            }
+            Message::Start {
+                issue,
+                again,
+                answer,
+            } => {
+                let _ = answer.send(self.start(*issue, again));
+            }
+            Message::AnalysisDone(key) => self.analysis_done(&key),
+            Message::Observe(board) => self.observe(board),
+            Message::Seen(key) => self.edit(&key, |run| run.seen |= run.is_ready()),
+            Message::Tick => self.tick(),
+            Message::Quit => {}
+        }
+    }
+
+    /// Applies the event, does what follows from it, and applies what that
+    /// leads to. Whether the event itself was taken.
+    fn handle(&self, key: &str, event: Event, mut answer: Option<Answer>) -> bool {
+        let mut taken = None;
+        let mut events = VecDeque::from([event]);
+        while let Some(event) = events.pop_front() {
+            let applied = self.apply(key, event);
+            taken.get_or_insert(applied.is_ok());
+            let (told, actions) = match applied {
+                Ok(actions) => (Ok(()), actions),
+                Err(e) => (Err(e), Vec::new()),
+            };
+            if let Some(answer) = answer.take() {
+                let _ = answer.send(told);
+            }
+            let follows = actions.into_iter().filter_map(|a| self.perform(key, a));
+            events.extend(follows);
+        }
+        taken == Some(true)
+    }
+
+    fn apply(&self, key: &str, event: Event) -> Result<Vec<Todo>, String> {
+        let _busy = self.pipes.enter().ok_or(QUITTING)?;
+        let before = self.pipes.run(key);
+        let before = before.ok_or_else(|| format!("{key} has no pipeline"))?;
+        let mut run = before.clone();
+        let applied = caught(|| run.apply(event, self.world.now())).unwrap_or_else(|e| {
+            // Not in place of `Unsaved`, which has the run saved again.
+            let mut troubles = lock(&self.pipes.troubles);
+            let new = || Trouble::Crashed(e.clone());
+            troubles.entry(key.into()).or_insert_with(new);
+            drop(troubles);
+            self.changed(key);
+            Err(e)
+        });
+        let todo = applied?
+            .into_iter()
+            .map(|action| match action {
+                Action::Notify(news) => Todo::Notify(news, subject(&before, &run, news)),
+                action => Todo::Act(action),
+            })
+            .collect();
+        let changed = run != before;
+        self.keep(run, changed);
+        Ok(todo)
+    }
+
+    /// A change that needs no decision of the engine.
+    fn edit(&self, key: &str, change: impl FnOnce(&mut Run)) {
+        let Some(_busy) = self.pipes.enter() else {
+            return;
+        };
+        let Some(before) = self.pipes.run(key) else {
+            return;
+        };
+        let mut run = before.clone();
+        change(&mut run);
+        let changed = run != before;
+        self.keep(run, changed);
+    }
+
+    /// Saves the run and shows it. One that cannot be saved goes on all the
+    /// same, and is saved with the next event, changed by it or not.
+    fn keep(&self, run: Run, changed: bool) {
+        let key = run.issue.key.clone();
+        let unsaved = matches!(
+            lock(&self.pipes.troubles).get(&key),
+            Some(Trouble::Unsaved(_))
+        );
+        if !changed && !unsaved {
+            return;
+        }
+        let saved = self.pipes.store.save(&run);
+        lock(&self.pipes.runs).insert(key.clone(), run);
+        match saved {
+            Ok(()) => lock(&self.pipes.troubles).remove(&key),
+            Err(e) => {
+                let e = format!("Cannot save the pipeline: {e}");
+                lock(&self.pipes.troubles).insert(key.clone(), Trouble::Unsaved(e))
+            }
+        };
+        self.changed(&key);
+    }
+
+    fn changed(&self, key: &str) {
+        let _ = caught(|| self.world.changed(key));
+    }
+
+    /// What it leads to, if anything: every message that was not taken and
+    /// every check has to be told to the engine, or the step would hang.
+    fn perform(&self, key: &str, todo: Todo) -> Option<Event> {
+        let _busy = self.pipes.enter()?;
+        let run = self.pipes.run(key)?;
+        match todo {
+            Todo::Act(Action::Send { chat, text }) => self.send(&run, chat, || text),
+            Todo::Act(Action::StopChat { chat }) => {
+                let _ = caught(|| self.world.stop_chat(&chat));
+                None
+            }
+            Todo::Act(Action::CheckClean { step, check }) => Some(match uncommitted(&run.places) {
+                Ok(repos) if repos.is_empty() => Event::Clean { step, check },
+                Ok(repos) => Event::Dirty { step, check, repos },
+                Err(message) => Event::CheckFailed {
+                    step,
+                    check,
+                    message,
+                },
+            }),
+            Todo::Act(Action::Notify(_)) => None,
+            Todo::Notify(news, step) => {
+                let _ = caught(|| self.world.notify(&run.issue, news, &step));
+                None
+            }
+        }
+    }
+
+    fn send(&self, run: &Run, chat: String, text: impl FnOnce() -> String) -> Option<Event> {
+        let sent = caught(|| self.world.send(&chat, &run.issue, &text()));
+        let error = sent
+            .unwrap_or_else(|e| Err(ChatError::new("error", e)))
+            .err()?;
+        Some(match error.code.as_str() {
+            "gone" => Event::ChatGone { chat },
+            _ => Event::TurnEnded(TurnEnd {
+                chat,
+                text: String::new(),
+                error: Some(error),
+                stopped: false,
+                tokens: 0,
+            }),
+        })
+    }
+
+    /// Starts the most urgent step that may start now. Whether another may be
+    /// tried at once.
+    fn start_next(&self) -> bool {
+        let Some((run, step)) = self.next() else {
+            return false;
+        };
+        let key = &run.issue.key;
+        let (chat, analysis) = match self.chat_for(&run, &step) {
+            Some(Ok(found)) => found,
+            Some(Err(message)) => {
+                let step = step.id;
+                return self.handle(key, Event::StartFailed { step, message }, None);
+            }
+            None => return false,
+        };
+        let began = Event::Began {
+            step: step.id.clone(),
+            chat: chat.clone(),
+        };
+        // Refused when the step may not start any more: then it is not told to.
+        let Ok(todo) = self.apply(key, began) else {
+            return false;
+        };
+        let failed = self.pipes.enter().and_then(|_busy| {
+            let run = self.pipes.run(key)?;
+            self.send(&run, chat, || {
+                prompts::first_message(&run, &step, &analysis)
+            })
+        });
+        let follows: Vec<_> = todo
+            .into_iter()
+            .filter_map(|todo| self.perform(key, todo))
+            .collect();
+        for event in failed.into_iter().chain(follows) {
+            self.handle(key, event, None);
+        }
+        true
+    }
+
+    /// The limits count what works now, whatever set it to work: a step that
+    /// goes on is never refused, and may exceed them.
+    fn next(&self) -> Option<(Run, PipeStep)> {
+        let runs = self.pipes.all();
+        let now = self.world.now();
+        // A usage limit is of the account, not of the task that met it.
+        let limited = |s: &StepRun| matches!(s.why, Some(Why::Limit { until }) if until > now);
+        if runs.iter().any(|run| run.steps.values().any(limited)) {
+            return None;
+        }
+        let mut architects = 0;
+        let mut tasks = BTreeSet::new();
+        for run in &runs {
+            let working = run.steps.iter();
+            for (id, _) in working.filter(|(_, s)| s.state == PipeState::Working) {
+                match run.scheme.past_approval(id) {
+                    true => _ = tasks.insert(&run.issue.key),
+                    false => architects += 1,
+                }
+            }
+        }
+        let config = self.world.config();
+        let has_place = |run: &Run, id: &str| match run.scheme.past_approval(id) {
+            true => tasks.contains(&run.issue.key) || tasks.len() < config.tasks.max(1) as usize,
+            false => architects < config.architects.max(1),
+        };
+        let (_, run, id) = runs
+            .iter()
+            .flat_map(|run| run.startable().into_iter().map(move |id| (run, id)))
+            .filter(|(run, id)| has_place(run, id))
+            .map(|(run, id)| {
+                let rank = priority_rank(run.issue.priority.as_deref());
+                ((rank, run.started_at), run, id)
+            })
+            .min_by_key(|(order, ..)| *order)?;
+        Some((run.clone(), run.scheme.step(&id)?.clone()))
+    }
+
+    /// The chat the step has, or a new one, and the analysis it is to read;
+    /// `None` when jirmux quits.
+    fn chat_for(&self, run: &Run, step: &PipeStep) -> Option<Result<(String, PathBuf), String>> {
+        let _busy = self.pipes.enter()?;
+        let found = || {
+            let analysis = self.world.analysis(&run.issue.key);
+            let (_, analysis) = analysis.ok_or("The task has no analysis")?;
+            let there = run.steps.get(&step.id).and_then(|s| s.chat.clone());
+            let chat = match there {
+                Some(chat) => chat,
+                None => {
+                    let agent = agent_of(run, step)?;
+                    self.world.start_chat(&run.issue, step, &agent)?
+                }
+            };
+            Ok((chat, analysis))
+        };
+        Some(caught(found).unwrap_or_else(Err))
+    }
+
+    fn start(&self, issue: Issue, again: bool) -> Result<(), String> {
+        let key = issue.key.clone();
+        safe_component(&key)?;
+        let old = self.pipes.run(&key);
+        if let Some(run) = &old {
+            if !again {
+                return Err(format!("The pipeline of {key} is already started"));
+            }
+            if run.approved.is_some() {
+                return Err("The solution is already approved".into());
+            }
+        }
+        {
+            let _busy = self.pipes.enter().ok_or(QUITTING)?;
+            let run = caught(|| {
+                let analysis = self.world.analysis(&key);
+                let (at, _) = analysis.ok_or("The task has to be analysed first")?;
+                let (scheme, agents) = self.world.plan()?;
+                Ok::<_, String>(Run::new(issue, scheme, agents, at, self.world.now()))
+            })??;
+            let broken = matches!(
+                lock(&self.pipes.troubles).get(&key),
+                Some(Trouble::Broken(_))
+            );
+            if broken {
+                let aside = self.pipes.store.set_aside(&key);
+                aside.map_err(|e| format!("Cannot set the broken run.json aside: {e}"))?;
+            }
+            self.keep(run, true);
+        }
+        // From here on its chats belong to nobody: what they do is not heard.
+        if let Some(mut old) = old {
+            let stops = old.apply(Event::Stop, 0).unwrap_or_default();
+            for stop in stops {
+                self.perform(&key, Todo::Act(stop));
+            }
+        }
+        Ok(())
+    }
+
+    fn analysis_done(&self, key: &str) {
+        if self.pipes.run(key).is_some() {
+            if let Ok(Some((at, _))) = caught(|| self.world.analysis(key)) {
+                self.handle(key, Event::AnalysisRedone { at }, None);
+            }
+            return;
+        }
+        // What to do with a broken run is for the user to say.
+        if self.pipes.error(key).is_some() || !self.world.config().auto {
+            return;
+        }
+        let board = self.board.iter().flatten();
+        let issue = board.into_iter().find(|i| i.key == key);
+        if let Some(issue) = issue.filter(|i| i.status_category != "done") {
+            // Nobody asked: why it cannot start is told where the user would
+            // start it.
+            let _ = self.start(issue.clone(), false);
+        }
+    }
+
+    fn observe(&mut self, board: Vec<Issue>) {
+        let last = self.board.replace(board);
+        let on = |board: &[Issue], key: &str| board.iter().any(|i| i.key == key);
+        for run in self.pipes.all() {
+            let key = &run.issue.key;
+            let board = self.board.iter().flatten();
+            if let Some(issue) = board.into_iter().find(|i| i.key == *key) {
+                self.edit(key, |run| run.issue = issue.clone());
+            } else if !run.is_ready() && last.as_ref().is_none_or(|l| on(l, key)) {
+                // Only when it leaves: the user may let it go on after that.
+                self.handle(key, Event::Pause, None);
+            }
+        }
+    }
+
+    fn tick(&self) {
+        for run in self.pipes.all() {
+            self.handle(&run.issue.key, Event::Tick, None);
+        }
+        for run in self.pipes.all() {
+            for (id, s) in &run.steps {
+                let Some(chat) = s.chat.as_ref().filter(|_| s.state == PipeState::Working) else {
+                    continue;
+                };
+                let quiet = {
+                    let Some(_busy) = self.pipes.enter() else {
+                        return;
+                    };
+                    caught(|| self.world.quiet_for(chat)).ok().flatten()
+                };
+                let step = id.clone();
+                let event = match quiet.is_some_and(|quiet| quiet >= SILENT) {
+                    true if !s.silent => Event::Silent { step },
+                    false if s.silent => Event::Heard { step },
+                    _ => continue,
+                };
+                self.handle(&run.issue.key, event, None);
+            }
+        }
+    }
+}
+
+/// An action, with the step the news is about.
+enum Todo {
+    Act(Action),
+    Notify(News, String),
+}
+
+/// The step that made the news.
+fn subject(before: &Run, after: &Run, news: News) -> String {
+    let made = |step: &&PipeStep| {
+        let (Some(was), Some(is)) = (before.steps.get(&step.id), after.steps.get(&step.id)) else {
+            return false;
+        };
+        match news {
+            News::Approval => step.kind == PipeKind::Approval,
+            News::Ready => step.kind == PipeKind::Ready,
+            News::Silent => is.silent && !was.silent,
+            News::NeedsYou => {
+                step.kind != PipeKind::Approval
+                    && is.state == PipeState::NeedsYou
+                    && (was.state != is.state || was.why != is.why)
+            }
+        }
+    };
+    let steps = &after.scheme.steps;
+    // Else a new solution is offered.
+    let step = steps.iter().find(made).or_else(|| {
+        steps.iter().find(|s| {
+            before.steps.get(&s.id).map(|s| &s.result) != after.steps.get(&s.id).map(|s| &s.result)
+        })
+    });
+    step.map(|s| s.id.clone()).unwrap_or_default()
+}
+
+/// The agent of a step, with no more access than the step gives it.
+fn agent_of(run: &Run, step: &PipeStep) -> Result<Agent, String> {
+    let PipeKind::Agent { agent: id, .. } = &step.kind else {
+        return Err(format!("The step `{}` has no agent", step.id));
+    };
+    let agent = run.agents.iter().find(|a| &a.id == id);
+    let access = run.scheme.access_of(&step.id, &run.agents);
+    match (agent, access) {
+        (Some(agent), Some(access)) => Ok(Agent {
+            access,
+            ..agent.clone()
+        }),
+        _ => Err(format!("There is no agent `{id}`")),
+    }
+}
+
+/// The repositories with uncommitted changes. One that cannot be read is an
+/// error, never clean.
+fn uncommitted(places: &[Place]) -> Result<Vec<String>, String> {
+    let mut dirty = Vec::new();
+    for place in places {
+        let files = git::stdout(&place.path, &["status", "--porcelain"])
+            .map_err(|e| format!("{}: {e}", place.repo))?;
+        if !files.is_empty() {
+            dirty.push(place.repo.clone());
+        }
+    }
+    Ok(dirty)
+}
+
+/// The smaller, the sooner.
+fn priority_rank(priority: Option<&str>) -> u8 {
+    match priority.unwrap_or_default().to_lowercase().as_str() {
+        "blocker" => 0,
+        "highest" | "critical" => 1,
+        "high" | "major" => 2,
+        "low" | "minor" => 4,
+        "lowest" | "trivial" => 5,
+        _ => 3,
+    }
+}
+
+/// A panic becomes an error, so that it stays with the task it is about. Not in
+/// a release build, where it ends the app (`panic = "abort"`).
+fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(f)).map_err(|panic| {
+        let said = panic.downcast_ref::<String>().map(String::as_str);
+        let said = said.or_else(|| panic.downcast_ref::<&str>().copied());
+        format!("Internal error: {}", said.unwrap_or("unknown"))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::path::Path;
+    use std::sync::Weak;
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::SeqCst};
+
+    use super::*;
+    use crate::pipeline::agents::{Access, AgentStore};
+    use crate::pipeline::engine::PipeState::{Done, Interrupted, NeedsYou, Waiting, Working};
+    use crate::pipeline::scheme::ResultKind;
+    use crate::testing::git;
+
+    const QUESTION: &str = "Which of the two?";
+    const SOLUTION: &str =
+        "```jirmux-result\n{\"text\": \"One\", \"repos\": [{\"name\": \"api\"}]}\n```";
+    const CODE: &str =
+        "```jirmux-result\n{\"repos\": [{\"repo\": \"api\", \"done\": \"All\"}]}\n```";
+    const NEEDS: &str =
+        "```jirmux-result\n{\"needs_repos\": [{\"name\": \"web\", \"why\": \"the form\"}]}\n```";
+
+    /// Chats are called `<KEY>-<step>-<number>`. Like the real one, it tells of
+    /// a turn from within `send` and `stop_chat`.
+    #[derive(Default)]
+    struct Fake {
+        pipes: Mutex<Weak<Pipelines>>,
+        config: Mutex<PipelineConfig>,
+        plan: Mutex<Option<String>>,
+        /// Else the default one.
+        scheme: Mutex<Option<Scheme>>,
+        analyses: Mutex<HashMap<String, i64>>,
+        clock: AtomicI64,
+        starts: Mutex<Vec<(String, Access)>>,
+        sends: Mutex<Vec<(String, String)>>,
+        stops: Mutex<Vec<String>>,
+        news: Mutex<Vec<(String, News, String)>>,
+        turns: Mutex<HashSet<String>>,
+        quiet: Mutex<HashMap<String, Duration>>,
+        /// How `send` to a chat of this task fails.
+        fails: Mutex<HashMap<String, &'static str>>,
+        no_chats: AtomicBool,
+        /// A whole turn comes before `start_chat` returns.
+        eager: AtomicBool,
+        crash: AtomicBool,
+        /// `send` says that it began, and waits.
+        hold: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+        let_go: AtomicBool,
+    }
+
+    impl Fake {
+        fn tell(&self, chat: &str, event: Event) {
+            if let Some(pipes) = lock(&self.pipes).upgrade() {
+                pipes.chat_event(chat, event);
+            }
+        }
+
+        fn begin_turn(&self, chat: &str) {
+            if lock(&self.turns).insert(chat.into()) {
+                self.tell(chat, Event::TurnStarted { chat: chat.into() });
+            }
+        }
+
+        fn end_turn(&self, chat: &str, text: &str, stopped: bool) {
+            assert!(lock(&self.turns).remove(chat), "{chat} is in no turn");
+            let end = TurnEnd {
+                chat: chat.into(),
+                text: text.into(),
+                error: None,
+                stopped,
+                tokens: 10,
+            };
+            self.tell(chat, Event::TurnEnded(end));
+        }
+    }
+
+    impl World for Fake {
+        fn config(&self) -> PipelineConfig {
+            lock(&self.config).clone()
+        }
+
+        fn plan(&self) -> Result<(Scheme, Vec<Agent>), String> {
+            if let Some(e) = lock(&self.plan).clone() {
+                return Err(e);
+            }
+            let agents = AgentStore::new("/nowhere".into()).list();
+            let scheme = lock(&self.scheme).clone();
+            let scheme = scheme.unwrap_or_else(Scheme::default_scheme);
+            Ok((scheme, agents.into_iter().map(|e| e.agent).collect()))
+        }
+
+        fn analysis(&self, key: &str) -> Option<(i64, PathBuf)> {
+            let at = *lock(&self.analyses).get(key)?;
+            Some((at, format!("/a/{key}.md").into()))
+        }
+
+        fn start_chat(
+            &self,
+            issue: &Issue,
+            step: &PipeStep,
+            agent: &Agent,
+        ) -> Result<String, String> {
+            if self.no_chats.load(SeqCst) {
+                return Err("No chats today".into());
+            }
+            let mut starts = lock(&self.starts);
+            let chat = format!("{}-{}-{}", issue.key, step.id, starts.len());
+            starts.push((chat.clone(), agent.access));
+            if self.eager.load(SeqCst) {
+                self.begin_turn(&chat);
+                self.end_turn(&chat, SOLUTION, false);
+            }
+            Ok(chat)
+        }
+
+        fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<(), ChatError> {
+            lock(&self.sends).push((chat.into(), text.into()));
+            if let Some((began, go)) = lock(&self.hold).take() {
+                began.send(()).unwrap();
+                go.recv().unwrap();
+                self.let_go.store(true, SeqCst);
+            }
+            match lock(&self.fails).get(&issue.key) {
+                Some(&"panic") => panic!("send"),
+                Some(code) => return Err(ChatError::new(code, format!("it {code}"))),
+                None => {}
+            }
+            if !self.eager.load(SeqCst) {
+                self.begin_turn(chat);
+            }
+            Ok(())
+        }
+
+        fn stop_chat(&self, chat: &str) {
+            lock(&self.stops).push(chat.into());
+            if lock(&self.turns).contains(chat) {
+                self.end_turn(chat, "", true);
+            }
+        }
+
+        fn quiet_for(&self, chat: &str) -> Option<Duration> {
+            lock(&self.quiet).get(chat).copied()
+        }
+
+        fn changed(&self, _key: &str) {}
+
+        fn notify(&self, issue: &Issue, news: News, step: &str) {
+            lock(&self.news).push((issue.key.clone(), news, step.into()));
+        }
+
+        fn now(&self) -> i64 {
+            assert!(!self.crash.load(SeqCst), "the clock broke");
+            self.clock.load(SeqCst)
+        }
+    }
+
+    struct Fixture {
+        tmp: tempfile::TempDir,
+        world: Arc<Fake>,
+        pipes: Arc<Pipelines>,
+    }
+
+    fn issue(key: &str, priority: Option<&str>) -> Issue {
+        Issue {
+            key: key.into(),
+            summary: format!("Do {key}"),
+            status_category: "new".into(),
+            priority: priority.map(String::from),
+            ..Issue::default()
+        }
+    }
+
+    impl Fixture {
+        /// Not started up yet.
+        fn new() -> Fixture {
+            let tmp = tempfile::tempdir().unwrap();
+            let pipes = Pipelines::new(RunStore::new(tmp.path().join("pipeline")));
+            let world = Arc::new(Fake::default());
+            *lock(&world.pipes) = Arc::downgrade(&pipes);
+            world.clock.store(1000, SeqCst);
+            Fixture { tmp, world, pipes }
+        }
+
+        fn started() -> Fixture {
+            let f = Fixture::new();
+            f.pipes.startup(f.world.clone());
+            f
+        }
+
+        /// Quits, and starts over the same files.
+        fn restart(&mut self) {
+            self.pipes.shutdown();
+            lock(&self.world.turns).clear();
+            self.pipes = Pipelines::new(RunStore::new(self.tmp.path().join("pipeline")));
+            *lock(&self.world.pipes) = Arc::downgrade(&self.pipes);
+            self.pipes.startup(self.world.clone());
+            self.settle();
+        }
+
+        /// Until all that was posted, and what it led to, is done. The worker
+        /// takes one message at a time and starts at most one step after each,
+        /// so every answer here means that one more was started.
+        fn settle(&self) {
+            for _ in 0..12 {
+                self.pipes.ask("nobody", Event::Tick).unwrap_err();
+            }
+        }
+
+        fn analysed(&self, key: &str) {
+            lock(&self.world.analyses).insert(key.into(), 5);
+        }
+
+        /// Its first message is sent.
+        fn start(&self, key: &str) -> String {
+            self.analysed(key);
+            self.pipes.start(&issue(key, None), false).unwrap();
+            self.settle();
+            self.chat(key, "solution")
+        }
+
+        fn start_waiting(&self, key: &str) {
+            self.analysed(key);
+            self.pipes.start(&issue(key, None), false).unwrap();
+            self.settle();
+            self.is(key, "solution", Waiting, None);
+        }
+
+        /// Its Implementer is in the first turn.
+        fn code(&self, key: &str, place: &Path) -> String {
+            let chat = self.start(key);
+            self.end(&chat, SOLUTION);
+            self.approve(key, place);
+            self.chat(key, "code")
+        }
+
+        fn approve(&self, key: &str, place: &Path) {
+            let places = vec![Place {
+                repo: "api".into(),
+                path: place.into(),
+                start: "abc".into(),
+            }];
+            let version = 1;
+            let approved = Event::Approved { version, places };
+            self.pipes.ask(key, approved).unwrap();
+            self.settle();
+        }
+
+        fn end(&self, chat: &str, text: &str) {
+            self.world.end_turn(chat, text, false);
+            self.settle();
+        }
+
+        fn step(&self, key: &str, step: &str) -> StepRun {
+            self.pipes.run(key).unwrap().steps[step].clone()
+        }
+
+        fn chat(&self, key: &str, step: &str) -> String {
+            self.step(key, step).chat.unwrap()
+        }
+
+        #[track_caller]
+        fn is(&self, key: &str, step: &str, state: PipeState, why: Option<Why>) {
+            let s = self.step(key, step);
+            assert_eq!((s.state, s.why), (state, why), "{key} {step}");
+        }
+
+        fn tick(&self) {
+            self.pipes.tell(Message::Tick);
+            self.settle();
+        }
+
+        fn sent(&self) -> Vec<(String, String)> {
+            std::mem::take(&mut *lock(&self.world.sends))
+        }
+
+        fn news(&self) -> Vec<(String, News, String)> {
+            std::mem::take(&mut *lock(&self.world.news))
+        }
+
+        fn started_chats(&self) -> Vec<String> {
+            let starts = lock(&self.world.starts);
+            starts.iter().map(|(chat, _)| chat.clone()).collect()
+        }
+
+        fn saved(&self, key: &str) -> Run {
+            let store = RunStore::new(self.tmp.path().join("pipeline"));
+            let mut runs = store.load_all().into_iter();
+            runs.find(|(k, _)| k == key).unwrap().1.unwrap()
+        }
+
+        /// The next `send` waits: what tells that it began, and lets it go on.
+        fn hold_send(&self) -> (Receiver<()>, Sender<()>) {
+            let (began, has_begun) = mpsc::channel();
+            let (go, may_go) = mpsc::channel();
+            *lock(&self.world.hold) = Some((began, may_go));
+            (has_begun, go)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.pipes.shutdown();
+        }
+    }
+
+    fn repo(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-q"]);
+        git(dir, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    }
+
+    fn told(key: &str, news: News, step: &str) -> (String, News, String) {
+        (key.into(), news, step.into())
+    }
+
+    fn failed(message: &str) -> Option<Why> {
+        let message = message.into();
+        Some(Why::Failed { message })
+    }
+
+    #[test]
+    fn from_analysis_to_ready() {
+        let f = Fixture::started();
+        let api = f.tmp.path().join("api");
+        repo(&api);
+        f.analysed("K-1");
+        f.pipes.observe(&[issue("K-1", None)]);
+        f.pipes.analysis_done("K-1");
+        f.settle();
+        let chat = f.chat("K-1", "solution");
+        assert_eq!(*lock(&f.world.starts), [(chat.clone(), Access::Read)]);
+        let sent = f.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, chat);
+        for part in ["K-1: Do K-1", "Propose a solution.", "/a/K-1.md"] {
+            assert!(sent[0].1.contains(part), "{}", sent[0].1);
+        }
+        f.end(&chat, SOLUTION);
+        assert_eq!(f.news(), [told("K-1", News::Approval, "approval")]);
+        f.approve("K-1", &api);
+        let code = f.chat("K-1", "code");
+        assert_ne!(code, chat);
+        assert_eq!(lock(&f.world.starts)[1], (code.clone(), Access::Edit));
+        let sent = f.sent();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].1.contains(&api.display().to_string()));
+        f.end(&code, CODE);
+        assert_eq!(f.news(), [told("K-1", News::Ready, "ready")]);
+        let run = f.pipes.run("K-1").unwrap();
+        assert!(run.is_ready() && !run.seen);
+        f.pipes.seen("K-1");
+        f.settle();
+        assert!(f.pipes.run("K-1").unwrap().seen);
+        assert_eq!(f.saved("K-1"), f.pipes.run("K-1").unwrap());
+        assert_eq!(f.sent(), []);
+    }
+
+    #[test]
+    fn nothing_starts_by_itself_when_off_done_or_unknown() {
+        let f = Fixture::started();
+        let done = Issue {
+            status_category: "done".into(),
+            ..issue("K-2", None)
+        };
+        for key in ["K-1", "K-2", "K-3"] {
+            f.analysed(key);
+        }
+        // No board was seen yet.
+        f.pipes.analysis_done("K-1");
+        f.settle();
+        f.pipes.observe(&[issue("K-1", None), done]);
+        lock(&f.world.config).auto = false;
+        f.pipes.analysis_done("K-1");
+        f.settle();
+        lock(&f.world.config).auto = true;
+        for key in ["K-2", "K-3"] {
+            f.pipes.analysis_done(key);
+        }
+        f.settle();
+        assert_eq!(f.pipes.all(), []);
+        f.pipes.analysis_done("K-1");
+        f.settle();
+        f.is("K-1", "solution", Working, None);
+    }
+
+    #[test]
+    fn limits_and_priority() {
+        let f = Fixture::started();
+        lock(&f.world.config).architects = 1;
+        let first = f.start("K-0");
+        for (key, priority) in [("K-1", Some("Low")), ("K-2", Some("High")), ("K-3", None)] {
+            f.analysed(key);
+            f.pipes.start(&issue(key, priority), false).unwrap();
+        }
+        f.settle();
+        assert_eq!(f.started_chats(), ["K-0-solution-0"]);
+        // One that waits for the user takes no place, whatever it waits for.
+        f.end(&first, SOLUTION);
+        f.end("K-2-solution-1", QUESTION);
+        f.end("K-3-solution-2", SOLUTION);
+        let order = ["K-0", "K-2", "K-3", "K-1"].into_iter().enumerate();
+        let order: Vec<_> = order.map(|(i, k)| format!("{k}-solution-{i}")).collect();
+        assert_eq!(f.started_chats(), order);
+        // The user's answer is never refused, but takes the place.
+        f.world.begin_turn("K-2-solution-1");
+        f.settle();
+        f.is("K-2", "solution", Working, None);
+        f.end("K-1-solution-3", SOLUTION);
+        f.start_waiting("K-4");
+        f.end("K-2-solution-1", SOLUTION);
+        f.is("K-4", "solution", Working, None);
+    }
+
+    #[test]
+    fn those_past_the_approval_have_their_own_limit() {
+        let f = Fixture::started();
+        *lock(&f.world.config) = PipelineConfig {
+            tasks: 1,
+            architects: 1,
+            ..PipelineConfig::default()
+        };
+        let place = f.tmp.path();
+        let code = f.code("K-1", place);
+        let second = f.start("K-2");
+        f.end(&second, SOLUTION);
+        f.approve("K-2", place);
+        f.is("K-2", "code", Waiting, None);
+        f.end(&code, NEEDS);
+        f.is("K-2", "code", Working, None);
+    }
+
+    #[test]
+    fn a_task_takes_one_place_for_all_its_steps() {
+        let f = Fixture::started();
+        lock(&f.world.config).tasks = 1;
+        let mut scheme = Scheme::default_scheme();
+        for id in ["check", "check2"] {
+            let mut step = scheme.step("solution").unwrap().clone();
+            (step.id, step.after) = (id.into(), vec!["code".into()]);
+            if let PipeKind::Agent { result, .. } = &mut step.kind {
+                *result = ResultKind::Text;
+            }
+            scheme.steps.push(step);
+        }
+        let ready = scheme.steps.iter_mut().find(|s| s.id == "ready").unwrap();
+        ready.after = vec!["check".into(), "check2".into()];
+        *lock(&f.world.scheme) = Some(scheme);
+        let api = f.tmp.path().join("api");
+        repo(&api);
+        let code = f.code("K-1", &api);
+        f.end(&code, CODE);
+        f.is("K-1", "check", Working, None);
+        f.is("K-1", "check2", Working, None);
+        f.news();
+        // The news is about the step that made it.
+        for id in ["check", "check2"] {
+            f.end(&f.chat("K-1", id), QUESTION);
+            assert_eq!(f.news(), [told("K-1", News::NeedsYou, id)]);
+        }
+    }
+
+    #[test]
+    fn of_equal_ones_the_first_goes_first() {
+        let f = Fixture::started();
+        lock(&f.world.config).architects = 1;
+        let first = f.start("K-0");
+        for (key, at) in [("K-2", 2000), ("K-1", 3000)] {
+            f.world.clock.store(at, SeqCst);
+            f.start_waiting(key);
+        }
+        f.end(&first, SOLUTION);
+        f.is("K-2", "solution", Working, None);
+        f.is("K-1", "solution", Waiting, None);
+    }
+
+    #[test]
+    fn a_usage_limit_holds_everyone_until_it_resets() {
+        let f = Fixture::started();
+        lock(&f.world.fails).insert("K-1".into(), "limit");
+        f.start("K-1");
+        let until = 1000 + 1800;
+        let why = Some(Why::Limit { until });
+        f.is("K-1", "solution", Interrupted, why.clone());
+        f.start_waiting("K-2");
+        lock(&f.world.fails).clear();
+        f.world.clock.store(until - 1, SeqCst);
+        f.tick();
+        f.is("K-1", "solution", Interrupted, why);
+        f.is("K-2", "solution", Waiting, None);
+        f.world.clock.store(until, SeqCst);
+        f.tick();
+        f.is("K-1", "solution", Working, None);
+        f.is("K-2", "solution", Working, None);
+    }
+
+    #[test]
+    fn uncommitted_changes_are_sent_back() {
+        let f = Fixture::started();
+        let api = f.tmp.path().join("api");
+        repo(&api);
+        let code = f.code("K-1", &api);
+        f.sent();
+        std::fs::write(api.join("new.txt"), "x").unwrap();
+        f.end(&code, CODE);
+        let sent = f.sent();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].1.contains("uncommitted changes in: api"));
+        f.is("K-1", "code", Working, None);
+        // What cannot be read is not clean.
+        std::fs::remove_dir_all(api.join(".git")).unwrap();
+        f.end(&code, CODE);
+        let s = f.step("K-1", "code");
+        assert_eq!(s.state, NeedsYou);
+        let Some(Why::Failed { message }) = s.why else {
+            panic!("{:?}", s.why);
+        };
+        assert!(message.starts_with("api: "), "{message}");
+    }
+
+    #[test]
+    fn a_restart_resumes() {
+        let mut f = Fixture::started();
+        f.code("K-1", &f.tmp.path().join("api"));
+        let chat = f.start("K-2");
+        f.end(&chat, QUESTION);
+        f.world.begin_turn(&chat);
+        f.settle();
+        let first = f.start("K-3");
+        f.sent();
+        let started = f.started_chats();
+        f.restart();
+        f.is("K-1", "solution", Done, None);
+        f.is("K-1", "code", Interrupted, Some(Why::Restarted));
+        let mut sent = f.sent();
+        sent.sort();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], (chat, prompts::go_on()));
+        // Its task may not have been read.
+        assert_eq!(sent[1].0, first);
+        assert!(sent[1].1.contains("Propose a solution."));
+        assert_eq!(f.started_chats(), started);
+    }
+
+    #[test]
+    fn a_deleted_chat_can_be_replaced() {
+        let f = Fixture::started();
+        let chat = f.start("K-1");
+        f.end(&chat, QUESTION);
+        f.sent();
+        let retry = || Event::Retry {
+            step: "solution".into(),
+        };
+        lock(&f.world.fails).insert("K-1".into(), "gone");
+        f.pipes.ask("K-1", retry()).unwrap();
+        f.settle();
+        f.is("K-1", "solution", NeedsYou, Some(Why::ChatDeleted));
+        lock(&f.world.fails).clear();
+        f.sent();
+        f.pipes.ask("K-1", retry()).unwrap();
+        f.settle();
+        let new = f.chat("K-1", "solution");
+        assert_ne!(new, chat);
+        let sent = f.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, new);
+        assert!(sent[0].1.contains("Propose a solution."));
+    }
+
+    #[test]
+    fn a_message_that_cannot_be_sent_does_not_hang_the_step() {
+        for code in ["died", "panic"] {
+            let f = Fixture::started();
+            lock(&f.world.fails).insert("K-1".into(), code);
+            f.start("K-1");
+            f.start("K-2");
+            // Tried twice, in the same chat.
+            assert_eq!(f.started_chats(), ["K-1-solution-0", "K-2-solution-1"]);
+            let why = match code {
+                "panic" => "Internal error: send",
+                _ => "it died",
+            };
+            f.is("K-1", "solution", NeedsYou, failed(why));
+            f.is("K-2", "solution", Working, None);
+            assert_eq!(f.news(), [told("K-1", News::NeedsYou, "solution")]);
+        }
+    }
+
+    #[test]
+    fn a_chat_that_cannot_be_made_is_told() {
+        let f = Fixture::started();
+        f.world.no_chats.store(true, SeqCst);
+        f.analysed("K-1");
+        f.pipes.start(&issue("K-1", None), false).unwrap();
+        f.settle();
+        f.is("K-1", "solution", NeedsYou, failed("No chats today"));
+        assert_eq!(f.sent(), []);
+    }
+
+    #[test]
+    fn what_a_chat_does_while_it_is_made_is_not_lost() {
+        let f = Fixture::started();
+        f.world.eager.store(true, SeqCst);
+        f.start("K-1");
+        f.is("K-1", "approval", NeedsYou, Some(Why::Approval));
+    }
+
+    #[test]
+    fn a_step_gets_no_more_access_than_the_run_gives_it() {
+        let f = Fixture::started();
+        let mut scheme = Scheme::default_scheme();
+        let step = scheme.steps.iter_mut().find(|s| s.id == "solution");
+        if let PipeKind::Agent { agent, access, .. } = &mut step.unwrap().kind {
+            *agent = "implementer".into();
+            *access = Some(Access::Read);
+        }
+        *lock(&f.world.scheme) = Some(scheme);
+        f.start("K-1");
+        assert_eq!(lock(&f.world.starts)[0].1, Access::Read);
+    }
+
+    #[test]
+    fn a_broken_run_is_told_and_the_rest_goes_on() {
+        let mut f = Fixture::started();
+        f.start("K-1");
+        f.start("K-2");
+        f.pipes.shutdown();
+        let dir = f.tmp.path().join("pipeline/K-1");
+        std::fs::write(dir.join("run.json"), "{").unwrap();
+        f.restart();
+        assert!(f.pipes.error("K-1").unwrap().contains("run.json"));
+        assert_eq!(f.pipes.error("K-2"), None);
+        f.is("K-2", "solution", Working, None);
+        // Not by itself: the user may want to repair it.
+        f.pipes.observe(&[issue("K-1", None), issue("K-2", None)]);
+        f.pipes.analysis_done("K-1");
+        f.settle();
+        assert_eq!(f.pipes.run("K-1"), None);
+        f.start("K-1");
+        assert_eq!(f.pipes.error("K-1"), None);
+        let bad = std::fs::read_to_string(dir.join("run.bad")).unwrap();
+        assert_eq!(bad, "{");
+        assert_eq!(f.saved("K-1"), f.pipes.run("K-1").unwrap());
+    }
+
+    #[test]
+    fn silence_is_told_once() {
+        let f = Fixture::started();
+        let chat = f.start("K-1");
+        let quiet = |min: u64| {
+            lock(&f.world.quiet).insert(chat.clone(), Duration::from_secs(min * 60));
+            f.tick();
+            f.step("K-1", "solution").silent
+        };
+        let silent = [told("K-1", News::Silent, "solution")];
+        assert!(!quiet(9));
+        assert!(quiet(11));
+        assert_eq!(f.news(), silent);
+        assert!(quiet(12));
+        assert_eq!(f.news(), []);
+        // It spoke, and is silent again.
+        assert!(!quiet(0));
+        assert!(quiet(11));
+        assert_eq!(f.news(), silent);
+        f.end(&chat, QUESTION);
+        assert!(!f.step("K-1", "solution").silent);
+        assert!(!quiet(13));
+    }
+
+    #[test]
+    fn leaving_the_board_pauses() {
+        let f = Fixture::started();
+        f.start("K-1");
+        f.start("K-2");
+        let newer = Issue {
+            summary: "Renamed".into(),
+            ..issue("K-1", Some("High"))
+        };
+        let board = [newer.clone(), issue("K-2", None)];
+        f.pipes.observe(&board);
+        f.settle();
+        assert_eq!(f.pipes.run("K-1").unwrap().issue, newer);
+        assert_eq!(f.saved("K-1").issue, newer);
+        let paused = |key: &str| f.pipes.run(key).unwrap().paused;
+        assert!(!paused("K-1") && !paused("K-2"));
+        f.pipes.observe(&board[..1]);
+        f.settle();
+        assert!(!paused("K-1") && paused("K-2"));
+        // The user lets it go on: the next board does not pause it again.
+        f.pipes.ask("K-2", Event::Continue).unwrap();
+        f.pipes.observe(&board[..1]);
+        f.settle();
+        assert!(!paused("K-2"));
+    }
+
+    #[test]
+    fn a_quit_is_not_a_stop() {
+        let mut f = Fixture::started();
+        let code = f.code("K-1", &f.tmp.path().join("api"));
+        let before = f.saved("K-1");
+        f.pipes.shutdown();
+        f.sent();
+        f.world.end_turn(&code, "", true);
+        assert_eq!(f.pipes.ask("K-1", Event::Stop), Err(QUITTING.into()));
+        assert_eq!(f.saved("K-1"), before);
+        assert_eq!(before.steps["code"].state, Working);
+        assert_eq!(f.sent(), []);
+        lock(&f.world.turns).insert(code);
+        f.restart();
+        f.is("K-1", "code", Interrupted, Some(Why::Restarted));
+    }
+
+    #[test]
+    fn a_quit_waits_for_what_is_being_done() {
+        let f = Fixture::started();
+        let (began, go) = f.hold_send();
+        // It fails, and would be tried again.
+        lock(&f.world.fails).insert("K-1".into(), "died");
+        f.analysed("K-1");
+        f.analysed("K-2");
+        f.pipes.start(&issue("K-1", None), false).unwrap();
+        began.recv().unwrap();
+        // The worker is busy: these wait behind the message.
+        let pipes = f.pipes.clone();
+        let asks = std::thread::spawn(move || pipes.start(&issue("K-2", None), false));
+        f.pipes.post("K-1", Event::Pause);
+        let (pipes, world) = (f.pipes.clone(), f.world.clone());
+        let quits = std::thread::spawn(move || {
+            pipes.shutdown();
+            world.let_go.load(SeqCst)
+        });
+        while !f.pipes.stopped() {
+            std::thread::yield_now();
+        }
+        assert_eq!(asks.join().unwrap(), Err(QUITTING.into()));
+        let before = f.saved("K-1");
+        go.send(()).unwrap();
+        assert!(quits.join().unwrap());
+        // Until the worker is gone too.
+        while Arc::strong_count(&f.pipes) > 1 {
+            std::thread::yield_now();
+        }
+        assert_eq!(f.sent().len(), 1);
+        assert_eq!(f.pipes.run("K-2"), None);
+        assert_eq!(f.saved("K-1"), before);
+        assert_eq!(before.steps["solution"].state, Working);
+    }
+
+    #[test]
+    fn who_asks_never_hangs() {
+        let f = Fixture::new();
+        f.analysed("K-1");
+        let start = || f.pipes.start(&issue("K-1", None), false);
+        assert_eq!(start(), Err(NOT_STARTED.into()));
+        let ask = |event| f.pipes.ask("K-1", event);
+        assert_eq!(ask(Event::Pause), Err(NOT_STARTED.into()));
+        // What needs no answer waits for the start.
+        f.pipes.observe(&[issue("K-1", None)]);
+        f.pipes.analysis_done("K-1");
+        f.pipes.startup(f.world.clone());
+        f.settle();
+        f.is("K-1", "solution", Working, None);
+        f.pipes.shutdown();
+        assert_eq!(start(), Err(QUITTING.into()));
+        assert_eq!(ask(Event::Pause), Err(QUITTING.into()));
+
+        // The worker has died.
+        let f = Fixture::new();
+        lock(&f.pipes.gate).started = true;
+        drop(lock(&f.pipes.inbox).take());
+        let asked = f.pipes.ask("K-1", Event::Pause);
+        assert_eq!(asked, Err(WORKER_FAILED.into()));
+    }
+
+    #[test]
+    fn a_panic_stays_with_its_task() {
+        let f = Fixture::started();
+        f.start("K-1");
+        f.start("K-2");
+        let before = f.pipes.run("K-1");
+        f.world.crash.store(true, SeqCst);
+        let error = f.pipes.ask("K-1", Event::Pause).unwrap_err();
+        f.world.crash.store(false, SeqCst);
+        assert!(error.contains("the clock broke"), "{error}");
+        assert_eq!(f.pipes.error("K-1"), Some(error));
+        assert_eq!(f.pipes.run("K-1"), before);
+        f.pipes.ask("K-2", Event::Pause).unwrap();
+        assert_eq!(f.pipes.error("K-2"), None);
+        f.pipes.ask("K-1", Event::Pause).unwrap();
+        assert_eq!(f.pipes.error("K-1"), None);
+    }
+
+    #[test]
+    fn a_run_that_cannot_be_saved_goes_on() {
+        let f = Fixture::started();
+        let chat = f.start("K-1");
+        let dir = f.tmp.path().join("pipeline/K-1");
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, "in the way").unwrap();
+        f.end(&chat, SOLUTION);
+        f.is("K-1", "approval", NeedsYou, Some(Why::Approval));
+        let error = f.pipes.error("K-1").unwrap();
+        assert!(error.starts_with("Cannot save the pipeline: "), "{error}");
+        std::fs::remove_file(&dir).unwrap();
+        // An event that changes nothing.
+        f.tick();
+        assert_eq!(f.pipes.error("K-1"), None);
+        assert_eq!(f.saved("K-1"), f.pipes.run("K-1").unwrap());
+    }
+
+    #[test]
+    fn an_invalid_scheme_starts_nothing() {
+        let f = Fixture::started();
+        let chat = f.start("K-1");
+        f.analysed("K-2");
+        *lock(&f.world.plan) = Some("no Ready step".into());
+        let start = |key, again| f.pipes.start(&issue(key, None), again);
+        assert_eq!(start("K-2", false), Err("no Ready step".into()));
+        let before = f.pipes.run("K-1");
+        assert_eq!(start("K-1", true), Err("no Ready step".into()));
+        assert_eq!(f.pipes.run("K-1"), before);
+        assert_eq!(f.pipes.run("K-2"), None);
+        assert_eq!(*lock(&f.world.stops), Vec::<String>::new());
+        f.end(&chat, SOLUTION);
+        f.is("K-1", "approval", NeedsYou, Some(Why::Approval));
+    }
+
+    #[test]
+    fn a_run_is_replaced_only_before_its_approval() {
+        let f = Fixture::started();
+        let old = f.start("K-1");
+        let start = |key, again| f.pipes.start(&issue(key, None), again);
+        assert!(start("K-1", false).unwrap_err().contains("already started"));
+        assert!(start("K-2", false).unwrap_err().contains("analysed first"));
+        assert!(start("../K-1", false).unwrap_err().contains("invalid name"));
+        start("K-1", true).unwrap();
+        f.settle();
+        // The old chat is stopped, and what it does is not heard.
+        assert_eq!(*lock(&f.world.stops), std::slice::from_ref(&old));
+        let new = f.chat("K-1", "solution");
+        assert_ne!(new, old);
+        f.is("K-1", "solution", Working, None);
+        f.end(&new, SOLUTION);
+        f.approve("K-1", f.tmp.path());
+        assert!(start("K-1", true).unwrap_err().contains("already approved"));
+    }
+
+    #[test]
+    fn a_new_analysis_is_told_to_the_architect() {
+        let f = Fixture::started();
+        let chat = f.start("K-1");
+        f.end(&chat, SOLUTION);
+        f.sent();
+        // Not newer.
+        f.pipes.analysis_done("K-1");
+        f.settle();
+        assert_eq!(f.sent(), []);
+        lock(&f.world.analyses).insert("K-1".into(), 6);
+        f.pipes.analysis_done("K-1");
+        f.settle();
+        assert_eq!(f.sent(), [(chat, prompts::analysis_redone())]);
+    }
+
+    #[test]
+    fn go_on_waits_for_the_end_of_the_stopped_turn() {
+        let f = Fixture::started();
+        let chat = f.start("K-1");
+        f.end(&chat, QUESTION);
+        f.world.begin_turn(&chat);
+        f.settle();
+        f.sent();
+        // The chat takes its time to stop.
+        lock(&f.world.turns).clear();
+        f.pipes.ask("K-1", Event::Stop).unwrap();
+        f.pipes.ask("K-1", Event::Continue).unwrap();
+        f.settle();
+        assert_eq!(*lock(&f.world.stops), std::slice::from_ref(&chat));
+        assert_eq!(f.sent(), []);
+        lock(&f.world.turns).insert(chat.clone());
+        f.world.end_turn(&chat, "", true);
+        f.settle();
+        assert_eq!(f.sent(), [(chat, prompts::go_on())]);
+    }
+
+    #[test]
+    fn priorities() {
+        let rank = |p| priority_rank(Some(p));
+        let ranks = [
+            ("Blocker", 0),
+            ("highest", 1),
+            ("CRITICAL", 1),
+            ("High", 2),
+            ("Major", 2),
+            ("Medium", 3),
+            ("Normal", 3),
+            ("Whatever", 3),
+            ("Low", 4),
+            ("Minor", 4),
+            ("Lowest", 5),
+            ("Trivial", 5),
+        ];
+        for (name, expected) in ranks {
+            assert_eq!(rank(name), expected, "{name}");
+        }
+        assert_eq!(priority_rank(None), 3);
+    }
+}

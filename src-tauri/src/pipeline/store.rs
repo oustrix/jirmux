@@ -1,0 +1,156 @@
+//! The runs on disk: `<KEY>/run.json` in `~/.jirmux/pipeline`.
+
+use std::fs::{DirBuilder, Permissions};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use super::engine::Run;
+use crate::analysis::store::write_atomic;
+use crate::commands::safe_component;
+
+pub struct RunStore {
+    root: PathBuf,
+}
+
+impl RunStore {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    /// The task's own folder: its key may not lead anywhere else.
+    fn dir(&self, key: &str) -> io::Result<PathBuf> {
+        safe_component(key).map_err(io::Error::other)?;
+        Ok(self.root.join(key))
+    }
+
+    /// Every task that has a run, by key; an error for one that cannot be used.
+    pub fn load_all(&self) -> Vec<(String, Result<Run, String>)> {
+        let dirs = std::fs::read_dir(&self.root).into_iter().flatten();
+        let mut found: Vec<_> = dirs
+            .flatten()
+            .filter_map(|e| {
+                let key = e.file_name().to_string_lossy().into_owned();
+                let path = e.path().join("run.json");
+                // One that is there but cannot be read is told, not skipped.
+                path.symlink_metadata().ok()?;
+                let run = read(&path, &key).map_err(|e| format!("{}: {e}", path.display()));
+                Some((key, run))
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found
+    }
+
+    pub fn save(&self, run: &Run) -> io::Result<()> {
+        let dir = self.dir(&run.issue.key)?;
+        // Both quote the task and the code.
+        for dir in [&self.root, &dir] {
+            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+            std::fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+        }
+        let bytes = serde_json::to_vec(run).map_err(io::Error::other)?;
+        write_atomic(&dir.join("run.json"), &bytes)
+    }
+
+    /// Puts a file that cannot be used out of the way of a new run, as
+    /// `run.bad`.
+    pub fn set_aside(&self, key: &str) -> io::Result<()> {
+        let dir = self.dir(key)?;
+        match std::fs::rename(dir.join("run.json"), dir.join("run.bad")) {
+            // The user has removed it.
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            done => done,
+        }
+    }
+}
+
+fn read(path: &Path, key: &str) -> Result<Run, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let run: Run = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    if run.issue.key != key {
+        return Err(format!("it is the run of {}", run.issue.key));
+    }
+    // An edit by hand must not let an agent change files before the approval.
+    run.scheme.check(&run.agents).map_err(|e| e.message)?;
+    Ok(run)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jira::Issue;
+    use crate::pipeline::agents::{Access, AgentStore};
+    use crate::pipeline::scheme::{PipeKind, Scheme};
+
+    fn run(key: &str) -> Run {
+        let agents = AgentStore::new("/nowhere".into()).list();
+        let agents = agents.into_iter().map(|e| e.agent).collect();
+        let issue = Issue {
+            key: key.into(),
+            ..Issue::default()
+        };
+        Run::new(issue, Scheme::default_scheme(), agents, 5, 10)
+    }
+
+    #[test]
+    fn a_run_is_kept_privately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("pipeline");
+        let store = RunStore::new(root.clone());
+        assert!(store.load_all().is_empty());
+        for key in ["K-2", "K-1"] {
+            store.save(&run(key)).unwrap();
+        }
+        let expected = ["K-1", "K-2"].map(|key| (key.to_string(), Ok(run(key))));
+        assert_eq!(store.load_all(), expected);
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&root), 0o700);
+        assert_eq!(mode(&root.join("K-1")), 0o700);
+        assert_eq!(mode(&root.join("K-1/run.json")), 0o600);
+    }
+
+    #[test]
+    fn what_cannot_be_used_is_told_and_set_aside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RunStore::new(tmp.path().to_path_buf());
+        let mut before_approval = run("K-3");
+        for step in &mut before_approval.scheme.steps {
+            if let PipeKind::Agent { access, .. } = &mut step.kind {
+                *access = Some(Access::Edit);
+            }
+        }
+        store.save(&before_approval).unwrap();
+        for key in ["K-1", "K-2", "K-4", "K-5"] {
+            std::fs::create_dir(tmp.path().join(key)).unwrap();
+        }
+        let file = |key: &str| tmp.path().join(key).join("run.json");
+        std::fs::write(file("K-1"), "{").unwrap();
+        std::fs::write(file("K-2"), serde_json::to_vec(&run("K-9")).unwrap()).unwrap();
+        std::fs::create_dir(file("K-4")).unwrap();
+        // K-5 has no run, only an empty folder.
+        let found = store.load_all();
+        let keys: Vec<_> = found.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(keys, ["K-1", "K-2", "K-3", "K-4"]);
+        for (key, run) in &found {
+            let error = run.as_ref().unwrap_err();
+            assert!(error.contains(&format!("{key}/run.json: ")), "{error}");
+        }
+        store.set_aside("K-1").unwrap();
+        store.set_aside("K-1").unwrap();
+        assert!(!file("K-1").exists());
+        let bad = std::fs::read_to_string(tmp.path().join("K-1/run.bad")).unwrap();
+        assert_eq!(bad, "{");
+    }
+
+    #[test]
+    fn a_key_leads_nowhere_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("pipeline"));
+        for key in ["", "..", "../K-1", "a/b"] {
+            assert!(store.save(&run(key)).is_err(), "{key}");
+            assert!(store.set_aside(key).is_err(), "{key}");
+        }
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+}

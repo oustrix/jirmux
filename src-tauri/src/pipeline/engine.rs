@@ -245,6 +245,7 @@ pub enum Event {
     Sent {
         chat: String,
         taken: Taken,
+        what: Vec<Owed>,
     },
     /// The answer to `Action::StopChat`: the turn whose end is still to come.
     Stopping {
@@ -324,10 +325,23 @@ pub enum Event {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
-    Send { chat: String, text: String },
-    StopChat { chat: String },
-    CheckClean { step: String, check: u32 },
-    Notify { news: News, step: String },
+    /// `what`: what of `StepRun::owed` the text says.
+    Send {
+        chat: String,
+        text: String,
+        what: Vec<Owed>,
+    },
+    StopChat {
+        chat: String,
+    },
+    CheckClean {
+        step: String,
+        check: u32,
+    },
+    Notify {
+        news: News,
+        step: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, TS)]
@@ -427,11 +441,12 @@ impl StepRun {
         }
     }
 
-    fn message(&mut self, text: String, actions: &mut Vec<Action>) {
+    fn message(&mut self, text: String, what: Vec<Owed>, actions: &mut Vec<Action>) {
         if let Some(chat) = &self.chat {
             actions.push(Action::Send {
                 chat: chat.clone(),
                 text,
+                what,
             });
         }
     }
@@ -629,9 +644,8 @@ impl Run {
                     s.need(&step, Why::Failed { message }, actions);
                 }
             }
-            Event::Sent { chat, taken } => {
+            Event::Sent { chat, taken, what } => {
                 if let Some((_, s)) = self.step_of(&chat) {
-                    let what = s.untold();
                     let Taken { message: id, turn } = taken;
                     s.letters.push(Letter { id, turn, what });
                 }
@@ -860,16 +874,16 @@ impl Run {
             return;
         }
         let untold = s.untold();
-        let text = match prompts::owed(self, &untold) {
-            // The turn that reads it is still to come.
-            _ if untold.is_empty() && !s.owed.is_empty() => None,
-            text if text.is_empty() => Some(prompts::go_on()),
-            text => Some(text),
-        };
+        // The turn that reads it is still to come.
+        let on_its_way = untold.is_empty() && !s.owed.is_empty();
+        let mut text = prompts::owed(self, &untold);
+        if text.is_empty() {
+            text = prompts::go_on();
+        }
         if let Some(s) = self.steps.get_mut(id) {
             s.set(PipeState::Working, None);
-            if let Some(text) = text {
-                s.message(text, actions);
+            if !on_its_way {
+                s.message(text, untold, actions);
             }
         }
     }
@@ -977,6 +991,7 @@ impl Run {
         let Some(kind) = self.result_kind(&id) else {
             return;
         };
+        let block = block_of(&end.answers, kind, &news);
         match state {
             PipeState::Working if end.stopped => {
                 if let Some(s) = self.steps.get_mut(&id) {
@@ -985,10 +1000,10 @@ impl Run {
             }
             PipeState::Working => match end.error {
                 Some(e) => self.failed(&id, e, now, actions),
-                None => self.answered(&id, block_of(&end.answers, kind, &news), now, actions),
+                None => self.answered(&id, block, now, actions),
             },
             _ if end.stopped => {}
-            PipeState::Done => match block_of(&end.answers, kind, &news) {
+            PipeState::Done => match block {
                 // Nobody sends the step anything again: what was said before the
                 // failure counts, as if the user had written after its end.
                 Block::Bad(_) if end.error.is_some() => {}
@@ -997,7 +1012,7 @@ impl Run {
             _ if end.error.is_some() => {}
             // The user wrote to a step that a step before it holds up.
             PipeState::Waiting => {
-                if block_of(&end.answers, kind, &news) == Block::None
+                if block == Block::None
                     && let Some(s) = self.steps.get_mut(&id)
                 {
                     s.need(&id, Why::Question, actions);
@@ -1097,7 +1112,8 @@ impl Run {
         match block {
             Block::Bad(e) if s.bad_blocks < SEND_BACK => {
                 s.bad_blocks += 1;
-                s.message(prompts::bad_block(&e), actions);
+                // Not owed: nothing is told again to a step that is done.
+                s.message(prompts::bad_block(&e), Vec::new(), actions);
             }
             Block::Result(result) => {
                 s.bad_blocks = 0;
@@ -1459,9 +1475,13 @@ mod tests {
     }
 
     fn said(text: &str) -> TurnAnswer {
+        read_by(text, &[])
+    }
+
+    fn read_by(text: &str, read: &[&str]) -> TurnAnswer {
         TurnAnswer {
             text: text.into(),
-            read: Vec::new(),
+            read: read.iter().map(|id| id.to_string()).collect(),
         }
     }
 
@@ -1473,13 +1493,17 @@ mod tests {
             Event::Began { chat, .. } => Some(chat.clone()),
             _ => None,
         };
-        let actions = untaken(run, event);
+        let mut actions = untaken(run, event);
         if let Some(chat) = began {
             taken(run, &chat, 1);
         }
-        for action in &actions {
+        for action in &mut actions {
             match action {
-                Send { chat, .. } => taken(run, chat, 1),
+                Send { chat, what, .. } => {
+                    // Taken out: the tests compare the texts.
+                    let what = std::mem::take(what);
+                    take(run, chat, 1, what);
+                }
                 StopChat { chat } => {
                     let s = &run.steps[run.chat_step(chat).unwrap()];
                     let runs = s.turn_since.is_some() || s.background || !s.letters.is_empty();
@@ -1506,16 +1530,18 @@ mod tests {
         run.apply(event, 100).unwrap()
     }
 
-    /// The chat has taken the last message, for this turn.
+    /// The chat has taken all that is owed, for this turn.
     fn taken(run: &mut Run, chat: &str, turn: u64) {
-        assert_eq!(run.apply(sent(run, chat, turn), 100), Ok(vec![]));
+        let what = run.steps[run.chat_step(chat).unwrap()].untold();
+        take(run, chat, turn, what);
     }
 
-    fn sent(run: &Run, chat: &str, turn: u64) -> Event {
+    fn take(run: &mut Run, chat: &str, turn: u64, what: Vec<Owed>) {
         let letters = &run.steps[run.chat_step(chat).unwrap()].letters;
         let message = format!("{chat}-{turn}-{}", letters.len());
         let (chat, taken) = (chat.to_string(), Taken { message, turn });
-        Event::Sent { chat, taken }
+        let sent = Event::Sent { chat, taken, what };
+        assert_eq!(run.apply(sent, 100), Ok(vec![]));
     }
 
     fn stops(run: &mut Run, chat: &str, turn: Option<u64>) {
@@ -1592,7 +1618,7 @@ mod tests {
 
     /// The one message to `chat` has all the parts.
     fn says(actions: &[Action], to: &str, parts: &[&str]) {
-        let [Send { chat, text }] = actions else {
+        let [Send { chat, text, .. }] = actions else {
             panic!("{actions:?}");
         };
         assert_eq!(chat, to);
@@ -1652,6 +1678,7 @@ mod tests {
         Send {
             chat: chat.into(),
             text,
+            what: Vec::new(),
         }
     }
 
@@ -1745,7 +1772,7 @@ mod tests {
         begin(&mut run, "solution");
         for _ in 0..2 {
             let actions = turn(&mut run, "solution", BAD);
-            let [Send { chat, text }] = &actions[..] else {
+            let [Send { chat, text, .. }] = &actions[..] else {
                 panic!("{actions:?}");
             };
             assert_eq!(chat, "solution");
@@ -2076,7 +2103,7 @@ mod tests {
         let mut wrote = run.clone();
         assert_eq!(ok(&mut wrote, started("code")), [told(&run)]);
         is(&wrote, "code", Working, None);
-        assert_eq!(run.apply(Event::Tick, 500), Ok(vec![told(&run)]));
+        says(&run.apply(Event::Tick, 500).unwrap(), "code", &["Two"]);
 
         // The stopped turn has yet to end.
         let mut run = in_code();
@@ -2163,7 +2190,7 @@ mod tests {
         ok(&mut run, fail("code", "limit", Some(500)));
         ok(&mut run, Event::Pause);
         assert_eq!(run.apply(Event::Tick, 600), Ok(vec![]));
-        assert_eq!(run.apply(Event::Continue, 600), Ok(vec![go_on("code")]));
+        assert_eq!(ok(&mut run, Event::Continue), [go_on("code")]);
     }
 
     #[test]
@@ -3198,13 +3225,6 @@ mod tests {
             turn,
             answers: vec![read_by(text, read)],
             ..TurnEnd::saying(chat, text)
-        }
-    }
-
-    fn read_by(text: &str, read: &[&str]) -> TurnAnswer {
-        TurnAnswer {
-            text: text.into(),
-            read: read.iter().map(|id| id.to_string()).collect(),
         }
     }
 

@@ -1394,11 +1394,8 @@ pub(crate) mod tests {
             fn start_chat(&self, i: &Issue, s: &PipeStep, a: &Agent) -> Result<String, String> {
                 Quiet.start_chat(i, s, a)
             }
-            fn send(&self, _: &str, _: &Issue, _: &str) -> Result<Taken, ChatError> {
-                Ok(Taken {
-                    message: "m".into(),
-                    turn: 1,
-                })
+            fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<Taken, ChatError> {
+                Quiet.send(chat, issue, text)
             }
             fn stop_chat(&self, _: &str) -> Option<u64> {
                 None

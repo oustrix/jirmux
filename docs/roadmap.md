@@ -381,6 +381,10 @@ First, what makes the engine simpler before more steps come:
       turn, a turn's end carries its number and the ids each answer has read. A turn
       that ends in the moment jirmux tells its agent a new solution or analysis is
       no longer taken for the turn that read it
+- [ ] The rest of the older signals goes: a good end becomes an error when a message
+      after it is lost (`lose_waiting`, `lost_after_good`), though the ids tell it,
+      and `NotTaken` guesses from the code `died` whether an end is to come. First to
+      decide: whether a lost message of the user's own is a failure of the step
 - [ ] The fields that belong to a running process leave the saved run
 - [ ] The backend alone tells a pipeline's standing and why a step waits, in place
       of the rules repeated in `src/pipeline.ts`

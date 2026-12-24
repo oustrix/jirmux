@@ -773,7 +773,7 @@ impl Chat {
 
     /// A waiting message starts the next turn at once.
     fn goes_on(&self) -> bool {
-        self.queue.iter().any(|q| !q.held) || self.last_waits()
+        !self.waiting().is_empty()
     }
 
     /// The process is gone. An end that waited for a message is not a good one
@@ -858,12 +858,8 @@ impl Chat {
         if self.agent.is_some() && self.phase == Phase::Turn {
             let mut read = std::mem::take(&mut self.heard);
             // Claude has answered it, whether it said so or not.
-            let first = self.last.as_ref().filter(|l| !l.read && !l.queued);
-            read.extend(
-                first
-                    .filter(|_| phase == Phase::Finished)
-                    .map(|l| l.uuid.clone()),
-            );
+            let answered = |l: &&Sent| phase == Phase::Finished && !l.read && !l.queued;
+            read.extend(self.last.iter().filter(answered).map(|l| l.uuid.clone()));
             let (mut answers, mut before, mut lost) = (Vec::new(), 0, None);
             if let Some(joined) = self.ended.take() {
                 answers = joined.answers;
@@ -3540,7 +3536,7 @@ echo '{{"type":"result","subtype":"success","is_error":true,"result":"limit"}}';
             let id = f.agent(Access::Read);
             f.send(&id, "go").unwrap();
             assert_eq!(f.until_turns(2), ["start", "limit"]);
-            let error = lock(&f.host.turns)[1].1.clone().unwrap().error.unwrap();
+            let error = f.end(1).error.unwrap();
             assert_eq!((error.resets_at, error.limit.as_deref()), (Some(9), told));
         }
     }
@@ -4510,6 +4506,10 @@ echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'; echo x
             };
             turns.iter().map(|(_, end)| line(end)).collect()
         }
+        /// The end the host was told at `at`.
+        fn end(&self, at: usize) -> TurnEnd {
+            lock(&self.host.turns)[at].1.clone().unwrap()
+        }
         fn until_turns(&self, n: usize) -> Vec<String> {
             self.eventually("turns", || self.turns().len() >= n);
             self.turns()
@@ -4676,7 +4676,7 @@ say_ second; life $u started; say_ third; read -r l"#,
             f.send(&id, text).unwrap();
         }
         f.until_turns(2);
-        let end = lock(&f.host.turns)[1].1.clone().unwrap();
+        let end = f.end(1);
         let texts: Vec<_> = end.answers.iter().map(|a| &a.text).collect();
         assert_eq!(texts, ["first", "second", "third"]);
         assert!(end.answers.iter().all(|a| a.read.len() == 1));
@@ -4685,7 +4685,6 @@ say_ second; life $u started; say_ third; read -r l"#,
     #[test]
     fn an_end_names_what_was_read_and_what_waits() {
         let tell = |f: &Fx, id: &str, text: &str| f.m.send_to_agent(id, &issue("K-1"), text);
-        let end = |f: &Fx, at: usize| lock(&f.host.turns)[at].1.clone().unwrap();
         // The first turn fails, and the second one reads the waiting message.
         let f = fx(&format!(
             r#"{}
@@ -4698,7 +4697,7 @@ stopped; life $u started; ok; read -r l; ok; read -r l"#,
         let two = tell(&f, &id, "two").unwrap();
         assert_eq!((one.turn, two.turn), (1, 1));
         f.until_turns(4);
-        let (first, second) = (end(&f, 1), end(&f, 3));
+        let (first, second) = (f.end(1), f.end(3));
         assert_eq!((first.turn, second.turn), (1, 2));
         assert_eq!(first.answers[0].read, [one.message]);
         assert_eq!(first.waiting, std::slice::from_ref(&two.message));
@@ -4708,12 +4707,12 @@ stopped; life $u started; ok; read -r l; ok; read -r l"#,
         let three = tell(&f, &id, "three").unwrap();
         assert_eq!(three.turn, 3);
         f.until_turns(6);
-        assert_eq!(end(&f, 5).answers[0].read, [three.message]);
+        assert_eq!(f.end(5).answers[0].read, [three.message]);
 
         // Given back with the process: neither read nor waiting.
         let (f, id) = waits("exit 1");
         f.until_turns(2);
-        let (end, queue) = (end(&f, 1), f.snap(&id).meta.queue);
+        let (end, queue) = (f.end(1), f.snap(&id).meta.queue);
         assert_eq!(end.answers[0].read.len(), 1);
         assert!(!end.answers[0].read.contains(&queue[0].id));
         assert!(end.waiting.is_empty());
@@ -4730,7 +4729,7 @@ stopped; life $u started; ok; read -r l; ok; read -r l"#,
         let sent = f.m.send_to_agent(&id, &issue("K-1"), "go").unwrap();
         assert_eq!(f.m.stop(&id), Ok(Some(sent.turn)));
         f.until_turns(2);
-        let end = lock(&f.host.turns)[1].1.clone().unwrap();
+        let end = f.end(1);
         assert_eq!(end.turn, sent.turn);
         assert_eq!(f.m.stop(&id), Ok(None));
     }
@@ -4757,7 +4756,7 @@ exec 0<&-; touch "$OUT/deaf"; exec sleep 30"#;
         // The process dies: the message is lost, whatever the turn has said.
         let (f, id) = waits("exit 1");
         assert_eq!(f.until_turns(2), ["start", "died"]);
-        let end = lock(&f.host.turns)[1].1.clone().unwrap();
+        let end = f.end(1);
         assert_eq!((end.text(), end.tokens), ("done", 7));
         assert_eq!(f.queue(&id), [held("two")]);
         assert!(told(&f).is_empty());

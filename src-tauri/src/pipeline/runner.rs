@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::agents::Agent;
-use super::engine::{Action, Event, News, PipeState, Place, Run, StepRun};
+use super::engine::{Action, Event, News, Owed, PipeState, Place, Run, StepRun};
 use super::places::{self, PlaceChoice};
 use super::prompts;
 use super::result::WantedRepo;
@@ -660,7 +660,7 @@ impl Worker {
         let _busy = self.pipes.enter()?;
         let run = self.pipes.run(key)?;
         match action {
-            Action::Send { chat, text } => Some(self.send(&run, chat, || text)),
+            Action::Send { chat, text, what } => Some(self.send(&run, chat, what, || text)),
             Action::StopChat { chat } => {
                 let turn = caught(|| self.world.stop_chat(&chat)).unwrap_or(None);
                 Some(Event::Stopping { chat, turn })
@@ -681,10 +681,16 @@ impl Worker {
         }
     }
 
-    fn send(&self, run: &Run, chat: String, text: impl FnOnce() -> String) -> Event {
+    fn send(
+        &self,
+        run: &Run,
+        chat: String,
+        what: Vec<Owed>,
+        text: impl FnOnce() -> String,
+    ) -> Event {
         let sent = caught(|| self.world.send(&chat, &run.issue, &text()));
         match sent.unwrap_or_else(|e| Err(ChatError::new("error", e))) {
-            Ok(taken) => Event::Sent { chat, taken },
+            Ok(taken) => Event::Sent { chat, taken, what },
             Err(e) if e.code == "gone" => Event::ChatMissing { chat },
             Err(error) => Event::NotTaken { chat, error },
         }
@@ -715,7 +721,9 @@ impl Worker {
         };
         let sent = self.pipes.enter().and_then(|_busy| {
             let run = self.pipes.run(key)?;
-            Some(self.send(&run, chat, || {
+            // The first message says all.
+            let what = run.steps.get(&step.id)?.owed.clone();
+            Some(self.send(&run, chat, what, || {
                 prompts::first_message(&run, &step, &analysis)
             }))
         });
@@ -1093,8 +1101,13 @@ mod tests {
         fn begin_turn(&self, chat: &str) {
             if lock(&self.turns).insert(chat.into()) {
                 let turn = self.turn(chat);
-                let chat = chat.to_string();
-                self.tell(&chat.clone(), Event::TurnStarted { chat, turn });
+                self.tell(
+                    chat,
+                    Event::TurnStarted {
+                        chat: chat.into(),
+                        turn,
+                    },
+                );
             }
         }
 
@@ -1166,9 +1179,7 @@ mod tests {
         }
 
         fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<Taken, ChatError> {
-            let mut sends = lock(&self.sends);
-            sends.push((chat.into(), text.into()));
-            drop(sends);
+            lock(&self.sends).push((chat.into(), text.into()));
             self.wait(&self.hold);
             if self.lost.fetch_sub(1, SeqCst) > 0 {
                 return Err(ChatError::new("died", "it died"));
@@ -1310,6 +1321,11 @@ mod tests {
         }
 
         fn approve(&self, key: &str, place: &Path) {
+            self.ask_approval(key, place);
+            self.settle();
+        }
+
+        fn ask_approval(&self, key: &str, place: &Path) {
             let places = vec![Place {
                 repo: "api".into(),
                 path: place.into(),
@@ -1318,7 +1334,6 @@ mod tests {
             let version = self.pipes.run(key).unwrap().solution_version;
             let approved = Event::Approved { version, places };
             self.pipes.ask(key, approved).unwrap();
-            self.settle();
         }
 
         fn end(&self, chat: &str, text: &str) {
@@ -2550,12 +2565,7 @@ mod tests {
         f.end(&architect, &SOLUTION.replace("One", "Two"));
         f.sent();
         let (began, go) = hold(&f.world.hold);
-        let run = f.pipes.run("K-1").unwrap();
-        let approved = Event::Approved {
-            version: run.solution_version,
-            places: run.places.clone(),
-        };
-        f.pipes.ask("K-1", approved).unwrap();
+        f.ask_approval("K-1", &api);
         began.recv().unwrap();
         f.world.end_turn(&chat, CODE, false);
         go.send(()).unwrap();

@@ -217,15 +217,35 @@ pub struct Launch {
     pub agent: Option<AgentLaunch>,
 }
 
+/// A message an agent's chat has taken.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Taken {
+    pub message: String,
+    /// The turn whose end tells whether it was read: the one that runs, or the
+    /// next one. An end of an earlier turn may still be on its way.
+    pub turn: u64,
+}
+
+/// What Claude said at the end of a turn.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TurnAnswer {
+    pub text: String,
+    /// The messages it read in that turn.
+    pub read: Vec<String>,
+}
+
 /// How a turn of an agent's chat ended. Turns that waiting messages join
 /// together count as one.
 #[derive(Clone, Debug, Default)]
 pub struct TurnEnd {
     pub chat: String,
-    /// The last answer.
-    pub text: String,
-    /// The answers of the turns before it, joined to it by waiting messages.
-    pub earlier: Vec<String>,
+    /// Grows with every end of the chat, while jirmux runs.
+    pub turn: u64,
+    /// Of all the joined turns; empty when only background work has ended.
+    pub answers: Vec<TurnAnswer>,
+    /// Messages not read yet that start the next turn. Whatever else was sent
+    /// for this turn and is not in `answers` was given back.
+    pub waiting: Vec<String>,
     /// Also after a good answer: the process died before it read a message that
     /// waited for the turn to end.
     pub error: Option<ChatError>,
@@ -236,6 +256,34 @@ pub struct TurnEnd {
     /// when they are over. A `turn_started` or another `turn_ended` follows, the
     /// latter when they are stopped or the process dies.
     pub background: bool,
+}
+
+#[cfg(test)]
+impl TurnEnd {
+    pub fn of(chat: &str) -> TurnEnd {
+        TurnEnd {
+            chat: chat.into(),
+            ..TurnEnd::default()
+        }
+    }
+
+    /// A good one.
+    pub fn saying(chat: &str, text: &str) -> TurnEnd {
+        let answer = TurnAnswer {
+            text: text.into(),
+            read: Vec::new(),
+        };
+        TurnEnd {
+            turn: 1,
+            answers: vec![answer],
+            tokens: 7,
+            ..TurnEnd::of(chat)
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        self.answers.last().map_or("", |a| &a.text)
+    }
 }
 
 /// For how long nothing has come from a chat that should say something.
@@ -266,9 +314,9 @@ pub trait Host: Send + Sync + 'static {
     /// chat may not pass for the user's own then.
     fn agent(&self, id: &str) -> Result<Option<AgentChat>, ChatError>;
     fn save_agent(&self, id: &str, chat: &AgentChat) -> Result<(), ChatError>;
-    /// A turn of an agent's chat started; exactly one `turn_ended` follows.
-    /// Both are called with the chat locked: they must not wait.
-    fn turn_started(&self, chat: &str);
+    /// A turn of an agent's chat started; exactly one `turn_ended` follows, with
+    /// the same number. Both are called with the chat locked: they must not wait.
+    fn turn_started(&self, chat: &str, turn: u64);
     fn turn_ended(&self, end: TurnEnd);
     fn saved_mode(&self, id: &str) -> Option<SavedMode>;
     fn save_mode(&self, id: &str, mode: &SavedMode) -> Result<(), ChatError>;
@@ -346,6 +394,10 @@ struct Chat {
     agent: Option<AgentChat>,
     /// The host was told of a turn's start and not of its end yet.
     told_start: bool,
+    /// The number of the turn that runs, or else of the next one.
+    turn: u64,
+    /// What Claude has read in this turn, for the host.
+    heard: Vec<String>,
     /// How that turn ended, until the host is told.
     ended: Option<TurnEnd>,
     /// The host was told of an end with `background`, and of nothing since.
@@ -434,6 +486,8 @@ impl Chat {
             cwd,
             agent: None,
             told_start: false,
+            turn: 1,
+            heard: Vec::new(),
             ended: None,
             awaited: false,
             lost_after_good: false,
@@ -595,6 +649,7 @@ impl Chat {
         if let Some(l) = self.last.as_mut().filter(|l| l.uuid == id) {
             l.read = true;
             self.begin_turn();
+            self.heard.push(id.into());
             return None;
         }
         let at = self.queue.iter().position(|q| q.id == id)?;
@@ -603,6 +658,7 @@ impl Chat {
             let _ = asked.send(false);
         }
         self.begin_turn();
+        self.heard.push(id.clone());
         let read = Sent {
             uuid: id.clone(),
             text: text.clone(),
@@ -625,6 +681,7 @@ impl Chat {
             return;
         }
         self.phase = Phase::Turn;
+        self.heard.clear();
         self.unseen = None;
         self.lost_after_good = false;
         self.limit = None;
@@ -730,6 +787,19 @@ impl Chat {
         }
     }
 
+    /// The messages that start the next turn.
+    fn waiting(&self) -> Vec<String> {
+        let queued = self.queue.iter().filter(|q| !q.held).map(|q| &q.id);
+        let last = self.last.iter().filter(|_| self.last_waits());
+        queued.chain(last.map(|l| &l.uuid)).cloned().collect()
+    }
+
+    /// The number of the turn whose end the host is told now.
+    fn close_turn(&mut self) -> u64 {
+        self.turn += 1;
+        self.turn - 1
+    }
+
     /// Whether the chat loses nothing with its process: it is started again
     /// with the next message.
     fn rests(&self) -> bool {
@@ -786,24 +856,35 @@ impl Chat {
     /// `text` and `tokens` are of the turn that ends.
     fn end_turn_with(&mut self, phase: Phase, text: &str, tokens: u64) {
         if self.agent.is_some() && self.phase == Phase::Turn {
-            let (mut earlier, mut before, mut lost) = (Vec::new(), 0, None);
+            let mut read = std::mem::take(&mut self.heard);
+            // Claude has answered it, whether it said so or not.
+            let first = self.last.as_ref().filter(|l| !l.read && !l.queued);
+            read.extend(
+                first
+                    .filter(|_| phase == Phase::Finished)
+                    .map(|l| l.uuid.clone()),
+            );
+            let (mut answers, mut before, mut lost) = (Vec::new(), 0, None);
             if let Some(joined) = self.ended.take() {
-                earlier = joined.earlier;
-                earlier.push(joined.text);
+                answers = joined.answers;
                 before = joined.tokens;
                 lost = joined.error;
             }
+            answers.push(TurnAnswer {
+                text: text.into(),
+                read,
+            });
             // `Idle`: cut off by a stop or a quit.
             let stopped = self.stopping || phase == Phase::Idle;
             let error = self.error.clone().filter(|_| phase == Phase::Failed);
             self.ended = Some(TurnEnd {
                 chat: self.id.clone(),
-                text: text.into(),
-                earlier,
+                answers,
                 error: error.or(lost).filter(|_| !stopped),
                 stopped,
                 tokens: before + tokens,
                 background: self.background,
+                ..TurnEnd::default()
             });
         } else if let Some(held) = &mut self.ended {
             held.stopped |= self.stopping;
@@ -970,7 +1051,7 @@ impl Manager {
             if !c.told_start {
                 c.told_start = true;
                 c.awaited = false;
-                self.host.turn_started(&c.id);
+                self.host.turn_started(&c.id, c.turn);
             }
             return;
         }
@@ -984,6 +1065,9 @@ impl Manager {
             end.stopped |= c.stopping;
             // Its process may have died since.
             end.background &= c.background;
+            // A stop takes them back, even if Claude Code has not said so yet.
+            end.waiting = if end.stopped { Vec::new() } else { c.waiting() };
+            end.turn = c.close_turn();
             c.awaited = end.background;
             c.lost_after_good = end.error.is_some() && !end.stopped && c.phase != Phase::Failed;
             self.host.turn_ended(end);
@@ -996,6 +1080,7 @@ impl Manager {
         if std::mem::take(&mut c.awaited) {
             self.host.turn_ended(TurnEnd {
                 chat: c.id.clone(),
+                turn: c.close_turn(),
                 stopped: error.is_none(),
                 error,
                 ..TurnEnd::default()
@@ -1342,7 +1427,8 @@ impl Manager {
     /// Starts a turn; while Claude works, the message waits until it reads it.
     pub fn send(self: &Arc<Self>, id: &str, issue: &Issue, text: &str) -> Result<(), ChatError> {
         let chat = self.get(id)?;
-        self.send_to(&chat, &mut lock(&chat), issue, text)
+        self.send_to(&chat, &mut lock(&chat), issue, text)?;
+        Ok(())
     }
 
     /// `send` for the pipeline: a chat that is not known as an agent's would be
@@ -1352,7 +1438,7 @@ impl Manager {
         id: &str,
         issue: &Issue,
         text: &str,
-    ) -> Result<(), ChatError> {
+    ) -> Result<Taken, ChatError> {
         let chat = self.get(id)?;
         let mut c = lock(&chat);
         c.check_alive()?;
@@ -1421,7 +1507,7 @@ impl Manager {
         c: &mut MutexGuard<Chat>,
         issue: &Issue,
         text: &str,
-    ) -> Result<(), ChatError> {
+    ) -> Result<Taken, ChatError> {
         c.check_alive()?;
         if self.closed.load(Ordering::SeqCst) {
             // Not `died`: nothing of the chat goes on.
@@ -1448,6 +1534,11 @@ impl Manager {
             ));
         }
         let uuid = uuid::Uuid::new_v4().to_string();
+        // A start that fails ends the turn before this returns.
+        let taken = Taken {
+            message: uuid.clone(),
+            turn: c.turn,
+        };
         if c.at_work() {
             let p = c.process.as_ref();
             p.ok_or_else(|| ChatError::new("busy", "Claude is still working"))?
@@ -1459,7 +1550,7 @@ impl Manager {
                 held: false,
             });
             self.push(c, Vec::new());
-            return Ok(());
+            return Ok(taken);
         }
         if c.stale {
             self.end_process(c);
@@ -1484,7 +1575,7 @@ impl Manager {
             queued: false,
         });
         self.start_turn(chat, c, vec![item]);
-        Ok(())
+        Ok(taken)
     }
 
     /// Sends `last`, starting the process when there is none.
@@ -1941,12 +2032,14 @@ impl Manager {
         Ok(())
     }
 
-    /// Interrupts the turn; a process that does not react is killed. What an
+    /// Interrupts the turn; a process that does not react is killed. Returns the
+    /// turn of an agent's chat whose end is still to be told. What an
     /// agent of the pipeline runs in the background is stopped too: an interrupt
     /// does not reach it, so its process ends.
-    pub fn stop(&self, id: &str) -> Result<(), ChatError> {
+    pub fn stop(&self, id: &str) -> Result<Option<u64>, ChatError> {
         let chat = self.get(id)?;
         let mut c = lock(&chat);
+        let ends = (c.told_start || c.awaited).then_some(c.turn);
         if c.agent.is_some() && c.phase != Phase::Turn && (c.background || c.awaited) {
             c.stopping = true;
             let closed = self.end_process(&mut c);
@@ -1956,12 +2049,12 @@ impl Manager {
             self.push(&mut c, closed);
             c.stopping = false;
             self.tell_no_turn(&mut c, None);
-            return Ok(());
+            return Ok(ends);
         }
         // Between two turns that a waiting message joins it is that message
         // that has to be taken back.
         if !c.at_work() && c.ended.is_none() {
-            return Ok(());
+            return Ok(None);
         }
         c.stopping = true;
         c.stops_all = true;
@@ -1987,7 +2080,7 @@ impl Manager {
                 }
             }
         });
-        Ok(())
+        Ok(ends)
     }
 
     /// The user has read the error.
@@ -2245,7 +2338,7 @@ mod tests {
             lock(&self.agents).insert(id.into(), chat.clone());
             Ok(())
         }
-        fn turn_started(&self, chat: &str) {
+        fn turn_started(&self, chat: &str, _turn: u64) {
             lock(&self.turns).push((chat.into(), None));
         }
         fn turn_ended(&self, end: TurnEnd) {
@@ -4411,8 +4504,8 @@ echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'; echo x
                 }
                 Some(e) => match &e.error {
                     Some(error) => error.code.clone(),
-                    None if e.background => format!("on {}", e.text),
-                    None => format!("ok {} {}", e.text, e.tokens),
+                    None if e.background => format!("on {}", e.text()),
+                    None => format!("ok {} {}", e.text(), e.tokens),
                 },
             };
             turns.iter().map(|(_, end)| line(end)).collect()
@@ -4584,8 +4677,62 @@ say_ second; life $u started; say_ third; read -r l"#,
         }
         f.until_turns(2);
         let end = lock(&f.host.turns)[1].1.clone().unwrap();
-        assert_eq!(end.earlier, ["first", "second"]);
-        assert_eq!(end.text, "third");
+        let texts: Vec<_> = end.answers.iter().map(|a| &a.text).collect();
+        assert_eq!(texts, ["first", "second", "third"]);
+        assert!(end.answers.iter().all(|a| a.read.len() == 1));
+    }
+
+    #[test]
+    fn an_end_names_what_was_read_and_what_waits() {
+        let tell = |f: &Fx, id: &str, text: &str| f.m.send_to_agent(id, &issue("K-1"), text);
+        let end = |f: &Fx, at: usize| lock(&f.host.turns)[at].1.clone().unwrap();
+        // The first turn fails, and the second one reads the waiting message.
+        let f = fx(&format!(
+            r#"{}
+read -r l; uuid_of "$l" uuid; life $u started; read -r l; uuid_of "$l" uuid
+stopped; life $u started; ok; read -r l; ok; read -r l"#,
+            queue_lib()
+        ));
+        let id = f.agent(Access::Edit);
+        let one = tell(&f, &id, "one").unwrap();
+        let two = tell(&f, &id, "two").unwrap();
+        assert_eq!((one.turn, two.turn), (1, 1));
+        f.until_turns(4);
+        let (first, second) = (end(&f, 1), end(&f, 3));
+        assert_eq!((first.turn, second.turn), (1, 2));
+        assert_eq!(first.answers[0].read, [one.message]);
+        assert_eq!(first.waiting, std::slice::from_ref(&two.message));
+        assert_eq!(second.answers[0].read, [two.message]);
+        assert!(second.waiting.is_empty());
+        // Claude never said that it has read this one, but it has answered it.
+        let three = tell(&f, &id, "three").unwrap();
+        assert_eq!(three.turn, 3);
+        f.until_turns(6);
+        assert_eq!(end(&f, 5).answers[0].read, [three.message]);
+
+        // Given back with the process: neither read nor waiting.
+        let (f, id) = waits("exit 1");
+        f.until_turns(2);
+        let (end, queue) = (end(&f, 1), f.snap(&id).meta.queue);
+        assert_eq!(end.answers[0].read.len(), 1);
+        assert!(!end.answers[0].read.contains(&queue[0].id));
+        assert!(end.waiting.is_empty());
+    }
+
+    #[test]
+    fn a_stop_names_the_turn_that_is_to_end() {
+        let f = fx_with(
+            r#"read -r l; started "$l"; sleep 30"#,
+            Duration::from_millis(100),
+        );
+        let id = f.agent(Access::Edit);
+        assert_eq!(f.m.stop(&id), Ok(None));
+        let sent = f.m.send_to_agent(&id, &issue("K-1"), "go").unwrap();
+        assert_eq!(f.m.stop(&id), Ok(Some(sent.turn)));
+        f.until_turns(2);
+        let end = lock(&f.host.turns)[1].1.clone().unwrap();
+        assert_eq!(end.turn, sent.turn);
+        assert_eq!(f.m.stop(&id), Ok(None));
     }
 
     /// An agent's turn has said `done`, and `two` is still in the queue then.
@@ -4611,7 +4758,7 @@ exec 0<&-; touch "$OUT/deaf"; exec sleep 30"#;
         let (f, id) = waits("exit 1");
         assert_eq!(f.until_turns(2), ["start", "died"]);
         let end = lock(&f.host.turns)[1].1.clone().unwrap();
-        assert_eq!((end.text.as_str(), end.tokens), ("done", 7));
+        assert_eq!((end.text(), end.tokens), ("done", 7));
         assert_eq!(f.queue(&id), [held("two")]);
         assert!(told(&f).is_empty());
 

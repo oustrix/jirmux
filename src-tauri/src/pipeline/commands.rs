@@ -23,7 +23,7 @@ use crate::analysis::render::to_full_html;
 use crate::analysis::store::Store;
 use crate::chat::agent::AgentChat;
 use crate::chat::commands::{Chats, check_start};
-use crate::chat::manager::{ChatError, ChatState, Manager, Quiet};
+use crate::chat::manager::{ChatError, ChatState, Manager, Quiet, Taken};
 use crate::chat::model::ModelChoice;
 use crate::chat::notify;
 use crate::commands::{AppState, CmdError, Shared, blocking, safe_component, update_shared};
@@ -517,7 +517,7 @@ impl World for AppWorld {
         id.map_err(|e| e.message)
     }
 
-    fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<(), ChatError> {
+    fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<Taken, ChatError> {
         // The user may have it open in a terminal: two would write to it. A new
         // one cannot be, and asking takes a while.
         if self.chats.has_transcript(chat) {
@@ -527,9 +527,9 @@ impl World for AppWorld {
         self.chats.send_to_agent(chat, issue, text)
     }
 
-    fn stop_chat(&self, chat: &str) {
+    fn stop_chat(&self, chat: &str) -> Option<u64> {
         // One that is gone does not work either.
-        let _ = self.chats.stop(chat);
+        self.chats.stop(chat).ok().flatten()
     }
 
     fn unheard(&self, chat: &str, failed: bool) {
@@ -789,10 +789,15 @@ pub(crate) mod tests {
         fn start_chat(&self, _: &Issue, step: &PipeStep, _: &Agent) -> Result<String, String> {
             Ok(step.id.clone())
         }
-        fn send(&self, _: &str, _: &Issue, _: &str) -> Result<(), ChatError> {
-            Ok(())
+        fn send(&self, _: &str, _: &Issue, _: &str) -> Result<Taken, ChatError> {
+            Ok(Taken {
+                message: "m".into(),
+                turn: 1,
+            })
         }
-        fn stop_chat(&self, _: &str) {}
+        fn stop_chat(&self, _: &str) -> Option<u64> {
+            None
+        }
         fn unheard(&self, _: &str, _: bool) {}
         fn quiet_for(&self, _: &str) -> Option<manager::Quiet> {
             None
@@ -987,17 +992,12 @@ pub(crate) mod tests {
     }
 
     fn turn(st: &AppState, chat: &str, text: &str) {
-        let started = Event::TurnStarted { chat: chat.into() };
-        st.pipelines.chat_event(chat, started);
-        let end = TurnEnd {
+        let started = Event::TurnStarted {
             chat: chat.into(),
-            text: text.into(),
-            earlier: Vec::new(),
-            error: None,
-            stopped: false,
-            tokens: 1,
-            background: false,
+            turn: 1,
         };
+        st.pipelines.chat_event(chat, started);
+        let end = TurnEnd::saying(chat, text);
         st.pipelines.chat_event(chat, Event::TurnEnded(end));
     }
 
@@ -1084,10 +1084,12 @@ pub(crate) mod tests {
             fn start_chat(&self, _: &Issue, _: &PipeStep, _: &Agent) -> Result<String, String> {
                 panic!("a chat was started")
             }
-            fn send(&self, _: &str, _: &Issue, _: &str) -> Result<(), ChatError> {
+            fn send(&self, _: &str, _: &Issue, _: &str) -> Result<Taken, ChatError> {
                 panic!("a message was sent")
             }
-            fn stop_chat(&self, _: &str) {}
+            fn stop_chat(&self, _: &str) -> Option<u64> {
+                None
+            }
             fn unheard(&self, chat: &str, failed: bool) {
                 lock(&self.0).push((chat.into(), failed));
             }
@@ -1392,10 +1394,15 @@ pub(crate) mod tests {
             fn start_chat(&self, i: &Issue, s: &PipeStep, a: &Agent) -> Result<String, String> {
                 Quiet.start_chat(i, s, a)
             }
-            fn send(&self, _: &str, _: &Issue, _: &str) -> Result<(), ChatError> {
-                Ok(())
+            fn send(&self, _: &str, _: &Issue, _: &str) -> Result<Taken, ChatError> {
+                Ok(Taken {
+                    message: "m".into(),
+                    turn: 1,
+                })
             }
-            fn stop_chat(&self, _: &str) {}
+            fn stop_chat(&self, _: &str) -> Option<u64> {
+                None
+            }
             fn unheard(&self, _: &str, _: bool) {}
             fn quiet_for(&self, _: &str) -> Option<manager::Quiet> {
                 None

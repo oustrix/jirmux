@@ -11,7 +11,7 @@ use super::agents::{Access, Agent};
 use super::prompts;
 use super::result::{Block, Solution, StepResult, WantedRepo, read_block};
 use super::scheme::{PipeKind, PipeStep, ResultKind, Scheme};
-use crate::chat::manager::{ChatError, TurnEnd};
+use crate::chat::manager::{ChatError, Taken, TurnAnswer, TurnEnd};
 use crate::jira::Issue;
 
 /// How often a bad result block, or uncommitted changes, are sent back.
@@ -79,8 +79,8 @@ impl Why {
 
 /// What a step's chat has to be told. The chat manager may lose a message (one
 /// sent in a turn is given back when the turn is stopped or the process dies),
-/// so it is owed until a turn that could have read it ends well. Told twice
-/// does no harm.
+/// so it is owed until a turn that has read it ends well. Told twice does no
+/// harm.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Owed {
@@ -106,6 +106,15 @@ impl Owed {
             Owed::Task | Owed::GoOn | Owed::BadBlock(_) | Owed::Uncommitted(_)
         )
     }
+}
+
+/// A message on its way to a step's chat: the end of its turn settles it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Letter {
+    pub id: String,
+    pub turn: u64,
+    /// What of `StepRun::owed` it says.
+    pub what: Vec<Owed>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, TS)]
@@ -146,21 +155,17 @@ pub struct StepRun {
     #[serde(default)]
     #[ts(skip)]
     pub retried: bool,
-    /// jirmux sent a message, and no turn was reported since.
-    #[serde(default)]
-    #[ts(skip)]
-    pub sent: bool,
     /// The last turn ended while commands or agents of the chat went on. The
     /// step waits for them when it is `Working`, and a stop has to reach them in
     /// any state.
     #[serde(default)]
     #[ts(skip)]
     pub background: bool,
-    /// jirmux stopped the turn that runs or is about to: its end says nothing,
-    /// and until it has come a message would be given back unread.
+    /// The turn jirmux has stopped: its end says nothing, and until it has come
+    /// a message would be given back unread.
     #[serde(default)]
     #[ts(skip)]
-    pub cut: bool,
+    pub stopping: Option<u64>,
     /// The last question whether everything is committed, and whether its
     /// answer is still awaited.
     #[serde(default)]
@@ -176,15 +181,10 @@ pub struct StepRun {
     #[serde(default)]
     #[ts(skip)]
     pub owed: Vec<Owed>,
-    /// All that is owed was sent, to the turn that runs or the next one.
+    /// Sent, and not settled by the end of a turn yet.
     #[serde(default)]
     #[ts(skip)]
-    pub told: bool,
-    /// It was told something new in the middle of the turns that run: a result
-    /// from before the last of them knows nothing of it.
-    #[serde(default)]
-    #[ts(skip)]
-    pub overtaken: bool,
+    pub letters: Vec<Letter>,
     /// What the user answered in this step, for a chat that replaces this one.
     #[serde(default)]
     #[ts(skip)]
@@ -241,8 +241,19 @@ pub enum Event {
         step: String,
         message: String,
     },
+    /// The chat has taken what `Action::Send`, or the runner, has sent it.
+    Sent {
+        chat: String,
+        taken: Taken,
+    },
+    /// The answer to `Action::StopChat`: the turn whose end is still to come.
+    Stopping {
+        chat: String,
+        turn: Option<u64>,
+    },
     TurnStarted {
         chat: String,
+        turn: u64,
     },
     TurnEnded(TurnEnd),
     /// The user has deleted the chat.
@@ -253,8 +264,8 @@ pub enum Event {
     ChatMissing {
         chat: String,
     },
-    /// The chat's process was dying when it was sent a message, which is lost.
-    /// The turn it was in, if any, still ends by itself.
+    /// The chat has not taken the message. With `died` its process was dying: the
+    /// turn it was in, if any, still ends by itself.
     NotTaken {
         chat: String,
         error: ChatError,
@@ -348,6 +359,10 @@ impl StepRun {
     }
 
     fn owe(&mut self, what: Owed) {
+        // A letter on its way may say an older one, as of the solution.
+        for letter in &mut self.letters {
+            letter.what.retain(|w| *w != what);
+        }
         if !self.owed.contains(&what) {
             self.owed.push(what);
         }
@@ -357,15 +372,38 @@ impl StepRun {
         self.owed.contains(&Owed::Task)
     }
 
-    /// The turn that was told did not end well: what it was told is told again.
-    /// One that `worked` has at least read its task, which came first.
-    fn untold(&mut self, worked: bool) {
-        if std::mem::take(&mut self.told) {
-            if worked {
-                self.owed.retain(|o| *o != Owed::Task);
+    fn is_told(&self, what: &Owed) -> bool {
+        self.letters.iter().any(|l| l.what.contains(what))
+    }
+
+    /// What is owed and not on its way.
+    fn untold(&self) -> Vec<Owed> {
+        let owed = self.owed.iter().filter(|o| !self.is_told(o));
+        owed.cloned().collect()
+    }
+
+    /// Of the turn that ends, or of one before it, and not going on to the next.
+    fn settle_letters(&mut self, end: &TurnEnd) -> Vec<Letter> {
+        for letter in self.letters.iter_mut().filter(|l| l.turn <= end.turn) {
+            if end.waiting.contains(&letter.id) {
+                letter.turn = end.turn + 1;
             }
-            self.owe(Owed::GoOn);
         }
+        self.letters
+            .extract_if(.., |l| l.turn <= end.turn)
+            .collect()
+    }
+
+    /// No turn that has read the letters ended well: what they say is told
+    /// again. One that `worked` has at least read its task, which came first.
+    fn told_in_vain(&mut self, letters: &[Letter], worked: bool) {
+        if letters.is_empty() {
+            return;
+        }
+        if worked {
+            self.owed.retain(|o| *o != Owed::Task);
+        }
+        self.owe(Owed::GoOn);
     }
 
     fn start_counting_again(&mut self) {
@@ -379,16 +417,13 @@ impl StepRun {
             self.worked += (now - since).max(0);
             self.last_turn = since;
         }
-        self.sent = false;
         self.silent = false;
-        self.overtaken = false;
     }
 
     /// Stops the chat; the step's state is the caller's.
     fn stop(&mut self, actions: &mut Vec<Action>) {
         if let Some(chat) = &self.chat {
             actions.push(Action::StopChat { chat: chat.clone() });
-            self.cut |= self.sent || self.turn_since.is_some() || self.background;
         }
     }
 
@@ -398,7 +433,6 @@ impl StepRun {
                 chat: chat.clone(),
                 text,
             });
-            self.sent = true;
         }
     }
 
@@ -509,7 +543,9 @@ impl Run {
         !self.paused
             && matches!(step.kind, PipeKind::Agent { .. })
             && self.steps.get(&step.id).is_some_and(|s| {
-                s.state == PipeState::Waiting && !s.cut && (s.chat.is_none() || s.owes_task())
+                s.state == PipeState::Waiting
+                    && s.stopping.is_none()
+                    && (s.chat.is_none() || s.owes_task())
             })
             && self.led_to(&step.id)
     }
@@ -586,8 +622,6 @@ impl Run {
                 s.set(PipeState::Working, None);
                 // The first message follows, with all that is owed.
                 s.owe(Owed::Task);
-                s.told = true;
-                s.sent = true;
             }
             Event::StartFailed { step, message } => {
                 if self.scheme.step(&step).is_some_and(|s| self.can_start(s)) {
@@ -595,7 +629,24 @@ impl Run {
                     s.need(&step, Why::Failed { message }, actions);
                 }
             }
-            Event::TurnStarted { chat } => self.turn_started(&chat, now, actions),
+            Event::Sent { chat, taken } => {
+                if let Some((_, s)) = self.step_of(&chat) {
+                    let what = s.untold();
+                    let Taken { message: id, turn } = taken;
+                    s.letters.push(Letter { id, turn, what });
+                }
+            }
+            Event::Stopping { chat, turn } => {
+                if let Some((_, s)) = self.step_of(&chat) {
+                    s.stopping = turn;
+                    if turn.is_none() {
+                        // It was over before the stop: no end will settle these.
+                        let letters = std::mem::take(&mut s.letters);
+                        s.told_in_vain(&letters, false);
+                    }
+                }
+            }
+            Event::TurnStarted { chat, turn } => self.turn_started(&chat, turn, now, actions),
             Event::TurnEnded(end) => self.turn_ended(end, now, actions),
             Event::ChatGone { chat } => _ = self.chat_gone(&chat, now),
             Event::ChatMissing { chat } => {
@@ -683,7 +734,7 @@ impl Run {
                 // A discussion of a step that is done is stopped as well.
                 let runs = |s: &StepRun| {
                     s.state == PipeState::Working
-                        || s.sent
+                        || !s.letters.is_empty()
                         || s.turn_since.is_some()
                         || s.background
                 };
@@ -780,7 +831,7 @@ impl Run {
         let Some(s) = self.steps.get_mut(id) else {
             return;
         };
-        if s.cut {
+        if s.stopping.is_some() {
             // A message sent now would be given back: `turn_ended` calls again.
             s.set(PipeState::Working, None);
         } else if s.owes_task() {
@@ -798,26 +849,28 @@ impl Run {
         }
     }
 
-    /// Sends all that is owed, in the middle of a turn too.
+    /// Sends what is owed and not on its way, in the middle of a turn too.
     fn tell(&mut self, id: &str, actions: &mut Vec<Action>) {
         let Some(s) = self.steps.get(id) else {
             return;
         };
         // Told once the stopped turn has ended; and nothing makes sense before the
         // task, which only the runner sends.
-        if s.cut || (s.owes_task() && !s.told) {
+        if s.stopping.is_some() || (s.owes_task() && !s.is_told(&Owed::Task)) {
             return;
         }
-        let text = match prompts::owed(self, &s.owed) {
-            text if text.is_empty() => prompts::go_on(),
-            text => text,
+        let untold = s.untold();
+        let text = match prompts::owed(self, &untold) {
+            // The turn that reads it is still to come.
+            _ if untold.is_empty() && !s.owed.is_empty() => None,
+            text if text.is_empty() => Some(prompts::go_on()),
+            text => Some(text),
         };
         if let Some(s) = self.steps.get_mut(id) {
             s.set(PipeState::Working, None);
-            s.told = true;
-            let at_work = s.sent || s.turn_since.is_some();
-            s.overtaken |= at_work && s.owed.iter().any(Owed::is_news);
-            s.message(text, actions);
+            if let Some(text) = text {
+                s.message(text, actions);
+            }
         }
     }
 
@@ -839,7 +892,7 @@ impl Run {
         Ok(())
     }
 
-    fn turn_started(&mut self, chat: &str, now: i64, actions: &mut Vec<Action>) {
+    fn turn_started(&mut self, chat: &str, turn: u64, now: i64, actions: &mut Vec<Action>) {
         let Some((id, _)) = self.step_of(chat) else {
             return;
         };
@@ -852,8 +905,8 @@ impl Run {
         s.checking = false;
         // Claude wakes by itself when its background work is over.
         let woken = std::mem::take(&mut s.background);
-        let by_user = !std::mem::take(&mut s.sent) && !woken;
-        if s.cut {
+        let by_user = !woken && s.letters.iter().all(|l| l.turn != turn);
+        if s.stopping.is_some() {
             return;
         }
         match s.state {
@@ -889,29 +942,37 @@ impl Run {
         let Some((id, s)) = self.step_of(&end.chat) else {
             return;
         };
-        let overtaken = s.overtaken;
         s.close_turn(now);
         // Also after a request the user denied, which stops only the turn.
         s.background = end.background;
         s.tokens += end.tokens;
         let worked = end.tokens > 0;
-        // An end from before the message that was cut may come first and be
-        // taken for the stopped one. The step then says "Stopped" with the
-        // second end, and as nothing is counted as read here, trying again
-        // tells it all.
-        if std::mem::take(&mut s.cut) {
-            s.untold(worked);
-            // Continue was faster than the end.
-            if s.state == PipeState::Working {
-                self.resume(&id, actions);
+        let letters = s.settle_letters(&end);
+        let read = |l: &&Letter| end.answers.iter().any(|a| a.read.contains(&l.id));
+        if end.stopped || end.error.is_some() {
+            s.told_in_vain(&letters, worked);
+        } else {
+            for letter in letters.iter().filter(read) {
+                s.owed.retain(|o| !letter.what.contains(o));
+            }
+        }
+        if let Some(turn) = s.stopping {
+            // One of an earlier turn was on its way when jirmux stopped the chat.
+            if turn <= end.turn {
+                s.stopping = None;
+                // Continue was faster than the end.
+                if s.state == PipeState::Working {
+                    self.resume(&id, actions);
+                }
             }
             return;
         }
-        if end.stopped || end.error.is_some() {
-            s.untold(worked);
-        } else if std::mem::take(&mut s.told) {
-            s.owed.clear();
-        }
+        // Those that told something new.
+        let news: Vec<_> = letters
+            .iter()
+            .filter(|l| l.what.iter().any(Owed::is_news))
+            .map(|l| l.id.as_str())
+            .collect();
         let state = s.state;
         let Some(kind) = self.result_kind(&id) else {
             return;
@@ -924,10 +985,10 @@ impl Run {
             }
             PipeState::Working => match end.error {
                 Some(e) => self.failed(&id, e, now, actions),
-                None => self.answered(&id, block_of(&end, kind, overtaken), now, actions),
+                None => self.answered(&id, block_of(&end.answers, kind, &news), now, actions),
             },
             _ if end.stopped => {}
-            PipeState::Done => match block_of(&end, kind, overtaken) {
+            PipeState::Done => match block_of(&end.answers, kind, &news) {
                 // Nobody sends the step anything again: what was said before the
                 // failure counts, as if the user had written after its end.
                 Block::Bad(_) if end.error.is_some() => {}
@@ -936,7 +997,7 @@ impl Run {
             _ if end.error.is_some() => {}
             // The user wrote to a step that a step before it holds up.
             PipeState::Waiting => {
-                if block_of(&end, kind, overtaken) == Block::None
+                if block_of(&end.answers, kind, &news) == Block::None
                     && let Some(s) = self.steps.get_mut(&id)
                 {
                     s.need(&id, Why::Question, actions);
@@ -974,9 +1035,13 @@ impl Run {
         let Some(s) = self.steps.get_mut(id) else {
             return;
         };
-        // Whatever is owed, a question is the user's to read. An end that would
-        // take the step further has to know all but what it answers itself.
+        // Whatever is owed, a question is the user's to read, unless a message is
+        // on its way: the turn that reads it says how things stand. An end that
+        // would take the step further has to know all but what it answers itself.
         let further = matches!(block, Block::NeedsRepos(_) | Block::Result(_));
+        if !further && !s.letters.is_empty() {
+            return;
+        }
         if further {
             s.owed.retain(Owed::is_news);
             if !s.owed.is_empty() {
@@ -1078,7 +1143,8 @@ impl Run {
     fn chat_gone(&mut self, chat: &str, now: i64) -> Option<String> {
         let (id, s) = self.step_of(chat)?;
         s.close_turn(now);
-        s.cut = false;
+        s.letters.clear();
+        s.stopping = None;
         s.background = false;
         if s.state == PipeState::Done || s.why == Some(Why::ChatDeleted) {
             return None;
@@ -1087,27 +1153,16 @@ impl Run {
         Some(id)
     }
 
-    /// No turn has read the message, however the one that runs ends: what is
-    /// owed stays owed.
+    /// What it was to say stays owed.
     fn not_taken(&mut self, chat: &str, e: ChatError, now: i64, actions: &mut Vec<Action>) {
         let Some((id, s)) = self.step_of(chat) else {
             return;
         };
-        s.sent = false;
-        s.told = false;
-        if s.turn_since.is_some() {
+        if s.turn_since.is_some() && e.code == "died" {
             // Its end is still to come, and leads on from there.
             return;
         }
-        // No end will come.
-        let cut = std::mem::take(&mut s.cut);
-        if s.state != PipeState::Working {
-            return;
-        }
-        if cut {
-            // Stopped, and Continue has come since.
-            self.resume(&id, actions);
-        } else {
+        if s.state == PipeState::Working {
             self.failed(&id, e, now, actions);
         }
     }
@@ -1218,12 +1273,11 @@ impl Run {
     fn restarted(&mut self, actions: &mut Vec<Action>) {
         for s in self.steps.values_mut() {
             s.turn_since = None;
-            s.sent = false;
-            s.cut = false;
+            s.stopping = None;
             s.silent = false;
             s.background = false;
-            s.overtaken = false;
-            s.untold(false);
+            let letters = std::mem::take(&mut s.letters);
+            s.told_in_vain(&letters, false);
         }
         for id in self.ids(|s| s.state == PipeState::Working) {
             if self.edits(&id) || self.paused {
@@ -1267,15 +1321,16 @@ impl Run {
 
 /// The last block of the turns that ended together. An answer without one, as to
 /// a remark of the user's, leaves the result before it as it is, just as when
-/// it comes after the end; unless jirmux itself has told the step something
-/// since, which that result may not know of.
-fn block_of(end: &TurnEnd, kind: ResultKind, overtaken: bool) -> Block {
-    let earlier = end.earlier.iter().rev().filter(|_| !overtaken);
-    std::iter::once(&end.text)
-        .chain(earlier)
-        .map(|text| read_block(text, kind))
-        .find(|block| *block != Block::None)
-        .unwrap_or(Block::None)
+/// it comes after the end; but one from before the answer that has read `news`,
+/// the letters with something new, knows nothing of it.
+fn block_of(answers: &[TurnAnswer], kind: ResultKind, news: &[&str]) -> Block {
+    for answer in answers.iter().rev() {
+        let block = read_block(&answer.text, kind);
+        if block != Block::None || answer.read.iter().any(|id| news.contains(&id.as_str())) {
+            return block;
+        }
+    }
+    Block::None
 }
 
 fn notify(news: News, step: &str) -> Action {
@@ -1363,45 +1418,36 @@ mod tests {
 
     fn end(chat: &str, text: &str) -> Event {
         Event::TurnEnded(TurnEnd {
-            chat: chat.into(),
-            text: text.into(),
-            earlier: Vec::new(),
-            error: None,
-            stopped: false,
+            answers: vec![said(text)],
             tokens: 10,
-            background: false,
+            ..TurnEnd::of(chat)
         })
     }
 
     fn stopped(chat: &str) -> Event {
         Event::TurnEnded(TurnEnd {
-            chat: chat.into(),
-            text: String::new(),
-            earlier: Vec::new(),
-            error: None,
+            answers: vec![said("")],
             stopped: true,
-            tokens: 0,
-            background: false,
+            ..TurnEnd::of(chat)
         })
     }
 
     fn fail(chat: &str, code: &str, resets_at: Option<i64>) -> Event {
         Event::TurnEnded(TurnEnd {
-            chat: chat.into(),
-            text: String::new(),
-            earlier: Vec::new(),
+            answers: vec![said("")],
             error: Some(ChatError {
                 resets_at,
                 ..ChatError::new(code, format!("it {code}"))
             }),
-            stopped: false,
-            tokens: 0,
-            background: false,
+            ..TurnEnd::of(chat)
         })
     }
 
     fn started(chat: &str) -> Event {
-        Event::TurnStarted { chat: chat.into() }
+        Event::TurnStarted {
+            chat: chat.into(),
+            turn: 1,
+        }
     }
 
     fn place(repo: &str) -> Place {
@@ -1412,8 +1458,69 @@ mod tests {
         }
     }
 
+    fn said(text: &str) -> TurnAnswer {
+        TurnAnswer {
+            text: text.into(),
+            read: Vec::new(),
+        }
+    }
+
+    /// As the runner has it with a chat that takes every message. All turns are
+    /// the first one here, and its last answer has read all that was sent, unless
+    /// a test numbers them.
     fn ok(run: &mut Run, event: Event) -> Vec<Action> {
+        let began = match &event {
+            Event::Began { chat, .. } => Some(chat.clone()),
+            _ => None,
+        };
+        let actions = untaken(run, event);
+        if let Some(chat) = began {
+            taken(run, &chat, 1);
+        }
+        for action in &actions {
+            match action {
+                Send { chat, .. } => taken(run, chat, 1),
+                StopChat { chat } => {
+                    let s = &run.steps[run.chat_step(chat).unwrap()];
+                    let runs = s.turn_since.is_some() || s.background || !s.letters.is_empty();
+                    stops(run, chat, runs.then_some(1));
+                }
+                _ => {}
+            }
+        }
+        actions
+    }
+
+    /// `ok` without the answers to its actions: they are the test's to give.
+    fn untaken(run: &mut Run, mut event: Event) -> Vec<Action> {
+        if let Event::TurnEnded(end) = &mut event
+            && end.turn == 0
+        {
+            end.turn = 1;
+            let step = run.chat_step(&end.chat).map(|id| &run.steps[id]);
+            let letters = step.map_or(&[][..], |s| &s.letters);
+            if let Some(last) = end.answers.last_mut() {
+                last.read = letters.iter().map(|l| l.id.clone()).collect();
+            }
+        }
         run.apply(event, 100).unwrap()
+    }
+
+    /// The chat has taken the last message, for this turn.
+    fn taken(run: &mut Run, chat: &str, turn: u64) {
+        assert_eq!(run.apply(sent(run, chat, turn), 100), Ok(vec![]));
+    }
+
+    fn sent(run: &Run, chat: &str, turn: u64) -> Event {
+        let letters = &run.steps[run.chat_step(chat).unwrap()].letters;
+        let message = format!("{chat}-{turn}-{}", letters.len());
+        let (chat, taken) = (chat.to_string(), Taken { message, turn });
+        Event::Sent { chat, taken }
+    }
+
+    fn stops(run: &mut Run, chat: &str, turn: Option<u64>) {
+        let chat = chat.to_string();
+        assert_eq!(run.apply(Event::Stopping { chat, turn }, 100), Ok(vec![]));
     }
 
     /// An error, with the run as it was.
@@ -2211,13 +2318,10 @@ mod tests {
 
     /// The end of turns a waiting message has joined.
     fn joined(chat: &str, texts: &[&str]) -> Event {
-        let (last, earlier) = texts.split_last().unwrap();
-        let Event::TurnEnded(end) = end(chat, last) else {
-            unreachable!()
-        };
         Event::TurnEnded(TurnEnd {
-            earlier: earlier.iter().map(|t| t.to_string()).collect(),
-            ..end
+            answers: texts.iter().map(|text| said(text)).collect(),
+            tokens: 10,
+            ..TurnEnd::of(chat)
         })
     }
 
@@ -2253,7 +2357,7 @@ mod tests {
             unreachable!()
         };
         Event::TurnEnded(TurnEnd {
-            text: text.into(),
+            answers: vec![said(text)],
             tokens: 7,
             ..end
         })
@@ -2556,17 +2660,19 @@ mod tests {
             "dirty",
             "retried",
             "turn_since",
-            "sent",
-            "told",
+            "letters",
             "said",
-            "cut",
+            "stopping",
             "check",
             "checking",
             "reopened",
-            "overtaken",
             "owed",
         ] {
             assert!(step.remove(hidden).is_some(), "{hidden}");
+        }
+        // Those of 0.9.0.
+        for gone in ["sent", "told", "cut", "overtaken"] {
+            step.insert(gone.into(), true.into());
         }
         serde_json::from_value::<Run>(old).unwrap();
     }
@@ -2989,118 +3095,201 @@ mod tests {
         }
     }
 
+    /// The process dies as it is sent what the event leads to; what that leads to.
+    fn lost(run: &mut Run, event: Event) -> Vec<Action> {
+        let actions = untaken(run, event);
+        let [Send { chat, .. }] = &actions[..] else {
+            panic!("{actions:?}");
+        };
+        untaken(run, not_taken(chat))
+    }
+
+    /// The code never got the solution that was approved last.
+    fn lost_two() -> Run {
+        let mut run = in_code();
+        turn(&mut run, "solution", &proposal("Two"));
+        assert_eq!(lost(&mut run, approved(2)), []);
+        is(&run, "code", Working, None);
+        run
+    }
+
     #[test]
     fn a_message_lost_in_a_turn_is_told_after_its_end() {
-        let ends: [(Event, &str); 2] = [
-            (end("code", CODE), "well"),
-            (fail("code", "died", None), "badly"),
-        ];
-        for (ended, how) in ends {
-            let mut run = told_two(in_code());
-            assert_eq!(ok(&mut run, not_taken("code")), [], "{how}");
-            is(&run, "code", Working, None);
+        for ended in [end("code", CODE), fail("code", "died", None)] {
+            let mut run = lost_two();
             says(&ok(&mut run, ended), "code", &["Two"]);
             is(&run, "code", Working, None);
         }
         // A question is still the user's to read first.
-        let mut run = told_two(in_code());
-        ok(&mut run, not_taken("code"));
+        let mut run = lost_two();
         ok(&mut run, end("code", QUESTION));
         is(&run, "code", NeedsYou, Some(Why::Question));
         says(&ok(&mut run, Event::Continue), "code", &["Two"]);
+        // A stop waits for the end of the turn all the same.
+        let mut run = lost_two();
+        ok(&mut run, Event::Stop);
+        assert_eq!(ok(&mut run, Event::Continue), []);
+        says(&ok(&mut run, stopped("code")), "code", &["Two"]);
     }
 
     #[test]
     fn a_message_lost_outside_a_turn_is_a_failure() {
         let mut run = in_code();
-        ok(&mut run, end("code", BAD));
-        let again = ok(&mut run, not_taken("code"));
+        let again = lost(&mut run, end("code", BAD));
         says(&again, "code", &["could not be taken"]);
         is(&run, "code", Working, None);
-        assert_eq!(
-            ok(&mut run, not_taken("code")),
-            [notify(News::NeedsYou, "code")]
-        );
+        let news = [notify(News::NeedsYou, "code")];
+        assert_eq!(untaken(&mut run, not_taken("code")), news);
         is(&run, "code", NeedsYou, failed("it died"));
-        says(
-            &ok(&mut run, retry("code")),
-            "code",
-            &["could not be taken"],
-        );
+        let actions = ok(&mut run, retry("code"));
+        says(&actions, "code", &["could not be taken"]);
 
         // The first message is the runner's to send again.
         let mut run = new_run();
-        begin(&mut run, "solution");
-        assert_eq!(ok(&mut run, not_taken("solution")), []);
+        let began = || {
+            let (step, chat) = ("solution".into(), "solution".into());
+            Event::Began { step, chat }
+        };
+        untaken(&mut run, began());
+        assert_eq!(untaken(&mut run, not_taken("solution")), []);
         is(&run, "solution", Waiting, None);
-        begin(&mut run, "solution");
-        assert_eq!(
-            ok(&mut run, not_taken("solution")),
-            [notify(News::NeedsYou, "solution")]
-        );
+        untaken(&mut run, began());
+        let news = [notify(News::NeedsYou, "solution")];
+        assert_eq!(untaken(&mut run, not_taken("solution")), news);
         is(&run, "solution", NeedsYou, failed("it died"));
+    }
+
+    #[test]
+    fn a_message_refused_in_a_turn_needs_the_user() {
+        let mut run = in_code();
+        turn(&mut run, "solution", &proposal("Two"));
+        untaken(&mut run, approved(2));
+        let chat = "code".into();
+        let error = ChatError::new("no_agent", "it is nobody's");
+        let refused = Event::NotTaken { chat, error };
+        assert_eq!(ok(&mut run, refused), [notify(News::NeedsYou, "code")]);
+        is(&run, "code", NeedsYou, failed("it is nobody's"));
     }
 
     #[test]
     fn a_message_lost_in_a_discussion_holds_nothing_up() {
         // Nothing runs any more, so there is nothing to stop.
         let mut run = at_approval();
-        says(
-            &turn(&mut run, "solution", BAD),
-            "solution",
-            &["could not be taken"],
-        );
-        assert_eq!(ok(&mut run, not_taken("solution")), []);
+        ok(&mut run, started("solution"));
+        assert_eq!(lost(&mut run, end("solution", BAD)), []);
         is(&run, "solution", Done, None);
         assert_eq!(ok(&mut run, Event::Stop), []);
         ok(&mut run, Event::Continue);
         // What the step itself is told is not lost.
-        says(&ok(&mut run, sent_back()), "solution", &["Smaller, please"]);
-        says(
-            &ok(&mut run, not_taken("solution")),
-            "solution",
-            &["Smaller, please"],
-        );
+        let again = lost(&mut run, sent_back());
+        says(&again, "solution", &["Smaller, please"]);
 
         // The same, sent while the discussion runs.
         let mut run = at_approval();
         ok(&mut run, started("solution"));
-        ok(&mut run, sent_back());
-        assert_eq!(ok(&mut run, not_taken("solution")), []);
+        assert_eq!(lost(&mut run, sent_back()), []);
         let actions = ok(&mut run, end("solution", &proposal("One")));
         says(&actions, "solution", &["Smaller, please"]);
     }
 
+    /// The end of the turn `turn`, whose last answer has read `read`.
+    fn end_of(turn: u64, chat: &str, text: &str, read: &[&str]) -> TurnEnd {
+        TurnEnd {
+            turn,
+            answers: vec![read_by(text, read)],
+            ..TurnEnd::saying(chat, text)
+        }
+    }
+
+    fn read_by(text: &str, read: &[&str]) -> TurnAnswer {
+        TurnAnswer {
+            text: text.into(),
+            read: read.iter().map(|id| id.to_string()).collect(),
+        }
+    }
+
+    /// `Two` is sent to the code for this turn, by the id `code-<turn>-0`.
+    fn two_for_turn(turn_of: u64) -> Run {
+        let mut run = in_code();
+        turn(&mut run, "solution", &proposal("Two"));
+        says(&untaken(&mut run, approved(2)), "code", &["Two"]);
+        taken(&mut run, "code", turn_of);
+        run
+    }
+
     #[test]
-    fn a_message_lost_to_a_stopped_step_is_told_when_it_goes_on() {
-        // No turn, so no end will come to wait for.
-        let sent = || {
-            let mut run = in_code();
-            ok(&mut run, end("code", BAD));
-            assert_eq!(ok(&mut run, Event::Stop), [stop("code")]);
-            run
+    fn an_end_that_comes_late_is_no_answer_to_a_new_solution() {
+        // The turn was over before the solution was sent, its end not yet told.
+        for text in [CODE, QUESTION, BAD, NEEDS] {
+            let mut run = two_for_turn(2);
+            let late = Event::TurnEnded(end_of(1, "code", text, &[]));
+            assert_eq!(untaken(&mut run, late), [], "{text}");
+            is(&run, "code", Working, None);
+            assert_eq!(run.steps["code"].result, None);
+            let (chat, turn) = ("code".to_string(), 2);
+            untaken(&mut run, Event::TurnStarted { chat, turn });
+            let end = Event::TurnEnded(end_of(2, "code", CODE, &["code-2-0"]));
+            assert!(matches!(untaken(&mut run, end)[..], [CheckClean { .. }]));
+            assert_eq!(clean(&mut run, "code"), [notify(News::Ready, "ready")]);
+        }
+    }
+
+    #[test]
+    fn a_message_that_was_not_read_is_told_again() {
+        let mut run = two_for_turn(1);
+        let end = Event::TurnEnded(end_of(1, "code", CODE, &[]));
+        says(&untaken(&mut run, end), "code", &["Two"]);
+        assert_eq!(run.steps["code"].result, None);
+    }
+
+    #[test]
+    fn a_message_that_waits_is_not_sent_twice() {
+        // The turn has failed, and the next one reads the message.
+        let mut run = two_for_turn(1);
+        let failed = Event::TurnEnded(TurnEnd {
+            error: Some(ChatError::new("error", "it failed")),
+            waiting: vec!["code-1-0".into()],
+            ..end_of(1, "code", "", &[])
+        });
+        assert_eq!(untaken(&mut run, failed), []);
+        is(&run, "code", Working, None);
+        let end = Event::TurnEnded(end_of(2, "code", CODE, &["code-1-0"]));
+        assert!(matches!(untaken(&mut run, end)[..], [CheckClean { .. }]));
+    }
+
+    #[test]
+    fn a_letter_says_only_the_solution_it_was_written_with() {
+        let mut run = two_for_turn(1);
+        turn(&mut run, "solution", &proposal("Three"));
+        let actions = untaken(&mut run, approved(3));
+        says(&actions, "code", &["Three"]);
+        // It is lost, and only the one with `Two` was read.
+        untaken(&mut run, not_taken("code"));
+        let end = Event::TurnEnded(end_of(1, "code", CODE, &["code-1-0"]));
+        says(&untaken(&mut run, end), "code", &["Three"]);
+    }
+
+    #[test]
+    fn a_result_of_the_turn_that_read_the_news_outlives_a_remark() {
+        let mut run = two_for_turn(1);
+        let end = TurnEnd {
+            answers: vec![read_by(CODE, &["code-1-0"]), read_by("Fine.", &["users"])],
+            ..end_of(1, "code", "", &[])
         };
-        let mut run = sent();
-        assert_eq!(ok(&mut run, not_taken("code")), []);
+        let actions = untaken(&mut run, Event::TurnEnded(end));
+        assert!(matches!(actions[..], [CheckClean { .. }]), "{actions:?}");
+    }
+
+    #[test]
+    fn a_stop_that_comes_too_late_waits_for_nothing() {
+        let mut run = two_for_turn(1);
+        assert_eq!(untaken(&mut run, Event::Stop), [stop("code")]);
+        stops(&mut run, "code", None);
+        // The end that was on its way changes nothing any more.
+        let end = Event::TurnEnded(end_of(1, "code", CODE, &["code-1-0"]));
+        assert_eq!(untaken(&mut run, end), []);
         is(&run, "code", Interrupted, Some(Why::Stopped));
-        says(
-            &ok(&mut run, Event::Continue),
-            "code",
-            &["could not be taken"],
-        );
-        let mut run = sent();
-        assert_eq!(ok(&mut run, Event::Continue), []);
-        says(
-            &ok(&mut run, not_taken("code")),
-            "code",
-            &["could not be taken"],
-        );
-        // In a turn its end is waited for.
-        let mut run = told_two(in_code());
-        ok(&mut run, Event::Stop);
-        ok(&mut run, not_taken("code"));
-        assert_eq!(ok(&mut run, Event::Continue), []);
-        says(&ok(&mut run, stopped("code")), "code", &["Two"]);
+        says(&ok(&mut run, Event::Continue), "code", &["Two"]);
     }
 
     #[test]
@@ -3135,13 +3324,10 @@ mod tests {
         let worked = |stopped: bool| {
             let error = (!stopped).then(|| ChatError::new("died", "it died"));
             Event::TurnEnded(TurnEnd {
-                chat: "code".into(),
-                text: String::new(),
-                earlier: Vec::new(),
                 error,
                 stopped,
                 tokens: 7,
-                background: false,
+                ..TurnEnd::of("code")
             })
         };
         let mut run = in_first_code();
@@ -3244,18 +3430,20 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_that_met_an_older_end_can_be_tried_again() {
-        let mut run = at_approval();
-        ok(&mut run, started("solution"));
-        ok(&mut run, sent_back());
-        ok(&mut run, Event::Stop);
-        // The end of the turn before the comment, then the comment's own.
-        ok(&mut run, end("solution", "Because."));
-        ok(&mut run, started("solution"));
-        ok(&mut run, stopped("solution"));
-        is(&run, "solution", NeedsYou, Some(Why::Stopped));
-        let actions = ok(&mut run, retry("solution"));
-        says(&actions, "solution", &["Smaller, please"]);
+    fn a_stop_waits_for_the_end_of_its_own_turn() {
+        // The end of the turn before the new solution was still on its way.
+        let mut run = two_for_turn(2);
+        assert_eq!(untaken(&mut run, Event::Stop), [stop("code")]);
+        stops(&mut run, "code", Some(2));
+        assert_eq!(untaken(&mut run, Event::Continue), []);
+        let late = Event::TurnEnded(end_of(1, "code", CODE, &[]));
+        assert_eq!(untaken(&mut run, late), []);
+        is(&run, "code", Working, None);
+        let own = Event::TurnEnded(TurnEnd {
+            stopped: true,
+            ..end_of(2, "code", "", &["code-2-0"])
+        });
+        says(&untaken(&mut run, own), "code", &["Two", TOLD_BEFORE]);
     }
 
     /// The turn is over, but not the work it has started.

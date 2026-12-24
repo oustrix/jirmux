@@ -26,7 +26,7 @@ use crate::analysis::store::{AnalysisState, Store};
 use crate::chat::commands::tests::manager;
 use crate::chat::commands::transcript_path;
 use crate::chat::feed::Item;
-use crate::chat::manager::{ChatError, ChatState, Manager, Quiet};
+use crate::chat::manager::{ChatError, ChatState, Manager, Quiet, Taken};
 use crate::commands::AppState;
 use crate::config::{PipelineConfig, lock};
 use crate::jira::Issue;
@@ -60,11 +60,11 @@ impl World for Heard {
     fn start_chat(&self, issue: &Issue, step: &PipeStep, agent: &Agent) -> Result<String, String> {
         self.app.start_chat(issue, step, agent)
     }
-    fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<(), ChatError> {
+    fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<Taken, ChatError> {
         self.app.send(chat, issue, text)
     }
-    fn stop_chat(&self, chat: &str) {
-        self.app.stop_chat(chat);
+    fn stop_chat(&self, chat: &str) -> Option<u64> {
+        self.app.stop_chat(chat)
     }
     fn unheard(&self, chat: &str, failed: bool) {
         self.app.unheard(chat, failed);

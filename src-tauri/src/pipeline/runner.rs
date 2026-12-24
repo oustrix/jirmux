@@ -23,7 +23,7 @@ use super::prompts;
 use super::result::WantedRepo;
 use super::scheme::{PipeKind, PipeStep, Scheme};
 use super::store::RunStore;
-use crate::chat::manager::{ChatError, Quiet, TurnEnd};
+use crate::chat::manager::{ChatError, Quiet, Taken, TurnEnd};
 use crate::commands::{CmdError, safe_component};
 use crate::config::{PipelineConfig, lock};
 use crate::jira::Issue;
@@ -58,14 +58,16 @@ pub trait World: Send + Sync + 'static {
     fn analysis(&self, key: &str) -> Option<(i64, PathBuf)>;
     /// Makes a chat, without a message. `agent` has the access of the step.
     fn start_chat(&self, issue: &Issue, step: &PipeStep, agent: &Agent) -> Result<String, String>;
-    /// Once it is `Ok`, a turn that has the message begins or goes on, and its
-    /// end comes as an event, also when the process cannot be started. An error
-    /// means that the message was not taken, and no event follows from it. With
-    /// `died` the chat was at work and its process is dying: a turn that runs
+    /// Once it is `Ok`, the end of the turn it names comes as an event, also when
+    /// the process cannot be started, and tells whether the message was read. An
+    /// error means that the message was not taken, and no event follows from it.
+    /// With `died` the chat was at work and its process is dying: a turn that runs
     /// still ends by itself, well or not, but there may be none (an agent in the
     /// background is work too). With `gone` there is no such chat.
-    fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<(), ChatError>;
-    fn stop_chat(&self, chat: &str);
+    fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<Taken, ChatError>;
+    /// The turn whose end is still to come, if any. One that has come may be
+    /// among the events not applied yet.
+    fn stop_chat(&self, chat: &str) -> Option<u64>;
     /// A turn that belongs to no run has ended, `failed` or well: nobody else
     /// tells the user.
     fn unheard(&self, chat: &str, failed: bool);
@@ -652,16 +654,16 @@ impl Worker {
         let _ = caught(|| self.world.changed(key));
     }
 
-    /// What it leads to, if anything: every message that was not taken and
-    /// every check has to be told to the engine, or the step would hang.
+    /// What it leads to, if anything: what became of every message, stop and
+    /// check has to be told to the engine, or the step would hang.
     fn perform(&self, key: &str, action: Action) -> Option<Event> {
         let _busy = self.pipes.enter()?;
         let run = self.pipes.run(key)?;
         match action {
-            Action::Send { chat, text } => self.send(&run, chat, || text),
+            Action::Send { chat, text } => Some(self.send(&run, chat, || text)),
             Action::StopChat { chat } => {
-                let _ = caught(|| self.world.stop_chat(&chat));
-                None
+                let turn = caught(|| self.world.stop_chat(&chat)).unwrap_or(None);
+                Some(Event::Stopping { chat, turn })
             }
             Action::CheckClean { step, check } => Some(match uncommitted(&run.places) {
                 Ok(repos) if repos.is_empty() => Event::Clean { step, check },
@@ -679,20 +681,12 @@ impl Worker {
         }
     }
 
-    fn send(&self, run: &Run, chat: String, text: impl FnOnce() -> String) -> Option<Event> {
+    fn send(&self, run: &Run, chat: String, text: impl FnOnce() -> String) -> Event {
         let sent = caught(|| self.world.send(&chat, &run.issue, &text()));
-        let error = sent
-            .unwrap_or_else(|e| Err(ChatError::new("error", e)))
-            .err()?;
-        match error.code.as_str() {
-            // Not an end: the turn it was sent in, if any, has its own.
-            "died" => Some(Event::NotTaken { chat, error }),
-            "gone" => Some(Event::ChatMissing { chat }),
-            _ => Some(Event::TurnEnded(TurnEnd {
-                chat,
-                error: Some(error),
-                ..TurnEnd::default()
-            })),
+        match sent.unwrap_or_else(|e| Err(ChatError::new("error", e))) {
+            Ok(taken) => Event::Sent { chat, taken },
+            Err(e) if e.code == "gone" => Event::ChatMissing { chat },
+            Err(error) => Event::NotTaken { chat, error },
         }
     }
 
@@ -719,17 +713,17 @@ impl Worker {
         let Ok(actions) = self.apply(key, began) else {
             return false;
         };
-        let failed = self.pipes.enter().and_then(|_busy| {
+        let sent = self.pipes.enter().and_then(|_busy| {
             let run = self.pipes.run(key)?;
-            self.send(&run, chat, || {
+            Some(self.send(&run, chat, || {
                 prompts::first_message(&run, &step, &analysis)
-            })
+            }))
         });
         let follows: Vec<_> = actions
             .into_iter()
             .filter_map(|action| self.perform(key, action))
             .collect();
-        for event in failed.into_iter().chain(follows) {
+        for event in sent.into_iter().chain(follows) {
             self.handle(key, event, None);
         }
         true
@@ -1059,8 +1053,14 @@ mod tests {
         starts: Mutex<Vec<(String, Access)>>,
         sends: Mutex<Vec<(String, String)>>,
         stops: Mutex<Vec<String>>,
+        /// A stopped turn goes on until the test ends it.
+        slow_stop: AtomicBool,
         news: Mutex<Vec<(String, News, String)>>,
         turns: Mutex<HashSet<String>>,
+        /// How many have ended.
+        ended: Mutex<HashMap<String, u64>>,
+        /// What the turn that runs will have read.
+        unread: Mutex<HashMap<String, Vec<String>>>,
         quiet: Mutex<HashMap<String, Quiet>>,
         unheard: Mutex<Vec<(String, bool)>>,
         /// How `send` to a chat of this task fails.
@@ -1085,9 +1085,16 @@ mod tests {
             }
         }
 
+        /// The one that runs, or the next one.
+        fn turn(&self, chat: &str) -> u64 {
+            lock(&self.ended).get(chat).copied().unwrap_or(0) + 1
+        }
+
         fn begin_turn(&self, chat: &str) {
             if lock(&self.turns).insert(chat.into()) {
-                self.tell(chat, Event::TurnStarted { chat: chat.into() });
+                let turn = self.turn(chat);
+                let chat = chat.to_string();
+                self.tell(&chat.clone(), Event::TurnStarted { chat, turn });
             }
         }
 
@@ -1106,15 +1113,14 @@ mod tests {
 
         fn over(&self, chat: &str, text: &str, error: Option<ChatError>, stopped: bool) {
             assert!(lock(&self.turns).remove(chat), "{chat} is in no turn");
-            let end = TurnEnd {
-                chat: chat.into(),
-                text: text.into(),
-                earlier: Vec::new(),
+            let mut end = TurnEnd {
+                turn: self.turn(chat),
                 error,
                 stopped,
-                tokens: 10,
-                background: false,
+                ..TurnEnd::saying(chat, text)
             };
+            end.answers[0].read = lock(&self.unread).remove(chat).unwrap_or_default();
+            *lock(&self.ended).entry(chat.into()).or_default() += 1;
             self.tell(chat, Event::TurnEnded(end));
         }
     }
@@ -1159,8 +1165,10 @@ mod tests {
             Ok(chat)
         }
 
-        fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<(), ChatError> {
-            lock(&self.sends).push((chat.into(), text.into()));
+        fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<Taken, ChatError> {
+            let mut sends = lock(&self.sends);
+            sends.push((chat.into(), text.into()));
+            drop(sends);
             self.wait(&self.hold);
             if self.lost.fetch_sub(1, SeqCst) > 0 {
                 return Err(ChatError::new("died", "it died"));
@@ -1176,17 +1184,25 @@ mod tests {
                 Some(code) => return Err(ChatError::new(code, format!("it {code}"))),
                 None => {}
             }
+            let turn = self.turn(chat);
+            let mut unread = lock(&self.unread);
+            let unread = unread.entry(chat.into()).or_default();
+            let message = format!("{chat}-{turn}-{}", unread.len());
+            unread.push(message.clone());
             if !self.eager.load(SeqCst) {
                 self.begin_turn(chat);
             }
-            Ok(())
+            Ok(Taken { message, turn })
         }
 
-        fn stop_chat(&self, chat: &str) {
+        fn stop_chat(&self, chat: &str) -> Option<u64> {
             lock(&self.stops).push(chat.into());
-            if lock(&self.turns).contains(chat) {
+            let turn = self.turn(chat);
+            let runs = lock(&self.turns).contains(chat);
+            if runs && !self.slow_stop.load(SeqCst) {
                 self.end_turn(chat, "", true);
             }
+            runs.then_some(turn)
         }
 
         fn unheard(&self, chat: &str, failed: bool) {
@@ -2005,13 +2021,8 @@ mod tests {
         let chat = f.start("K-1");
         lock(&f.world.turns).remove(&chat);
         let end = TurnEnd {
-            chat: chat.clone(),
-            text: "I wait".into(),
-            earlier: Vec::new(),
-            error: None,
-            stopped: false,
-            tokens: 10,
             background: true,
+            ..TurnEnd::saying(&chat, "I wait")
         };
         f.world.tell(&chat, Event::TurnEnded(end));
         f.settle();
@@ -2516,17 +2527,44 @@ mod tests {
         f.world.begin_turn(&chat);
         f.settle();
         f.sent();
-        // The chat takes its time to stop.
-        lock(&f.world.turns).clear();
+        f.world.slow_stop.store(true, SeqCst);
         f.pipes.ask("K-1", Event::Stop).unwrap();
         f.pipes.ask("K-1", Event::Continue).unwrap();
         f.settle();
         assert_eq!(*lock(&f.world.stops), std::slice::from_ref(&chat));
         assert_eq!(f.sent(), []);
-        lock(&f.world.turns).insert(chat.clone());
         f.world.end_turn(&chat, "", true);
         f.settle();
         assert_eq!(f.sent(), [(chat, prompts::go_on())]);
+    }
+
+    /// The turn ends while the engine tells its chat something new.
+    #[test]
+    fn a_turn_that_ends_as_it_is_told_a_new_solution_does_not_make_it_ready() {
+        let f = Fixture::started();
+        let api = f.tmp.path().join("api");
+        repo(&api);
+        let chat = f.code("K-1", &api);
+        let architect = f.chat("K-1", "solution");
+        f.world.begin_turn(&architect);
+        f.end(&architect, &SOLUTION.replace("One", "Two"));
+        f.sent();
+        let (began, go) = hold(&f.world.hold);
+        let run = f.pipes.run("K-1").unwrap();
+        let approved = Event::Approved {
+            version: run.solution_version,
+            places: run.places.clone(),
+        };
+        f.pipes.ask("K-1", approved).unwrap();
+        began.recv().unwrap();
+        f.world.end_turn(&chat, CODE, false);
+        go.send(()).unwrap();
+        f.settle();
+        assert_eq!(f.sent().len(), 1);
+        f.is("K-1", "code", Working, None);
+        f.is("K-1", "ready", Waiting, None);
+        f.end(&chat, CODE);
+        f.is("K-1", "ready", Done, None);
     }
 
     #[test]

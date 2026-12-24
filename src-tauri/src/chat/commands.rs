@@ -209,8 +209,11 @@ impl Host for AppHost {
     }
 
     // `chat_event` only queues.
-    fn turn_started(&self, chat: &str) {
-        let started = Event::TurnStarted { chat: chat.into() };
+    fn turn_started(&self, chat: &str, turn: u64) {
+        let started = Event::TurnStarted {
+            chat: chat.into(),
+            turn,
+        };
         self.state.pipelines.chat_event(chat, started);
     }
 
@@ -545,7 +548,11 @@ pub fn refresh_claude_info(app: AppHandle, state: Shared<'_>, chats: SharedChats
 #[tauri::command]
 pub async fn stop_chat(chats: SharedChats<'_>, id: String) -> Result<(), CmdError> {
     let m = chats.manager.clone();
-    blocking(move || Ok(m.stop(&id)?)).await
+    blocking(move || {
+        m.stop(&id)?;
+        Ok(())
+    })
+    .await
 }
 
 /// The step of a pipeline the chat may belong to is told, once it is gone.
@@ -809,15 +816,7 @@ pub(crate) mod tests {
         });
         let solution =
             "```jirmux-result\n{\"text\": \"One\", \"repos\": [{\"name\": \"api\"}]}\n```";
-        host.turn_ended(TurnEnd {
-            chat: "solution".into(),
-            text: solution.into(),
-            earlier: Vec::new(),
-            error: None,
-            stopped: false,
-            tokens: 7,
-            background: false,
-        });
+        host.turn_ended(TurnEnd::saying("solution", solution));
         until(&st, "the approval", |run| {
             is(run, "approval", PipeState::NeedsYou)
         });
@@ -889,19 +888,11 @@ pub(crate) mod tests {
         until(&st, "the Architect", |run| {
             is(run, "solution", PipeState::Working)
         });
-        host.turn_started("solution");
+        host.turn_started("solution", 1);
         until(&st, "a turn", |run| {
             run.steps["solution"].turn_since.is_some()
         });
-        host.turn_ended(TurnEnd {
-            chat: "solution".into(),
-            text: "Which of the two?".into(),
-            earlier: Vec::new(),
-            error: None,
-            stopped: false,
-            tokens: 7,
-            background: false,
-        });
+        host.turn_ended(TurnEnd::saying("solution", "Which of the two?"));
         until(&st, "a question", |run| {
             run.steps["solution"].why == Some(Why::Question)
         });

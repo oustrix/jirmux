@@ -377,12 +377,10 @@ Known gaps:
 
 First, what makes the engine simpler before more steps come:
 
-- [ ] Messages and turns get ids: `send` answers with the message's id, a turn's
-      start and end carry the turn's number and the ids it read. This replaces
-      `told`, `overtaken` and most of `cut`. It also settles a case that is still
-      wrong: a turn that ends in the moment jirmux tells its agent a new solution
-      or analysis is taken for the turn that read it, so the step may tell Ready
-      for the old solution before the new one is worked on
+- [x] Messages and turns have ids: `send` answers with the message's id and its
+      turn, a turn's end carries its number and the ids each answer has read. A turn
+      that ends in the moment jirmux tells its agent a new solution or analysis is
+      no longer taken for the turn that read it
 - [ ] The fields that belong to a running process leave the saved run
 - [ ] The backend alone tells a pipeline's standing and why a step waits, in place
       of the rules repeated in `src/pipeline.ts`

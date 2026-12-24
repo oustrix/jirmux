@@ -48,7 +48,7 @@ fn pipeline_text(issue: &Issue, news: News, label: &str) -> (String, String) {
         News::Approval => "Approve the solution".into(),
         News::NeedsYou => format!("Needs you: {label}"),
         News::Ready => "Ready".into(),
-        News::Silent => "Silent for 10 minutes".to_string(),
+        News::Silent => "Silent for 10 minutes or more".to_string(),
     };
     (format!("{} · {what}", issue.key), issue.summary.clone())
 }
@@ -173,7 +173,7 @@ mod tests {
             (News::Approval, "K-1 · Approve the solution"),
             (News::NeedsYou, "K-1 · Needs you: question"),
             (News::Ready, "K-1 · Ready"),
-            (News::Silent, "K-1 · Silent for 10 minutes"),
+            (News::Silent, "K-1 · Silent for 10 minutes or more"),
         ] {
             let text = pipeline_text(&issue, news, "question");
             assert_eq!(text, (title.into(), "Add a field".into()));

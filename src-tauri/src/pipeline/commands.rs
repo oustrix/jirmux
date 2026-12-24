@@ -5,7 +5,6 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -22,7 +21,7 @@ use crate::analysis::render::to_full_html;
 use crate::analysis::store::Store;
 use crate::chat::agent::AgentChat;
 use crate::chat::commands::{Chats, check_start};
-use crate::chat::manager::{ChatError, ChatState, Manager};
+use crate::chat::manager::{ChatError, ChatState, Manager, Quiet};
 use crate::chat::model::ModelChoice;
 use crate::chat::notify;
 use crate::commands::{AppState, CmdError, Shared, blocking, safe_component, update_shared};
@@ -516,7 +515,7 @@ impl World for AppWorld {
         self.chats.unheard(chat, failed);
     }
 
-    fn quiet_for(&self, chat: &str) -> Option<Duration> {
+    fn quiet_for(&self, chat: &str) -> Option<Quiet> {
         self.chats.quiet_for(chat)
     }
 
@@ -735,9 +734,11 @@ pub async fn pipeline_scheme() -> Result<PipelineScheme, CmdError> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::analysis::store::AnalysisState;
-    use crate::chat::manager::TurnEnd;
+    use crate::chat::manager::{self, TurnEnd};
     use crate::pipeline::engine::Place;
     use crate::pipeline::places::PlaceState;
     use crate::pipeline::result::Solution;
@@ -770,7 +771,7 @@ pub(crate) mod tests {
         }
         fn stop_chat(&self, _: &str) {}
         fn unheard(&self, _: &str, _: bool) {}
-        fn quiet_for(&self, _: &str) -> Option<Duration> {
+        fn quiet_for(&self, _: &str) -> Option<manager::Quiet> {
             None
         }
         fn changed(&self, _: &str) {}
@@ -1271,7 +1272,7 @@ pub(crate) mod tests {
             }
             fn stop_chat(&self, _: &str) {}
             fn unheard(&self, _: &str, _: bool) {}
-            fn quiet_for(&self, _: &str) -> Option<Duration> {
+            fn quiet_for(&self, _: &str) -> Option<manager::Quiet> {
                 None
             }
             fn changed(&self, key: &str) {

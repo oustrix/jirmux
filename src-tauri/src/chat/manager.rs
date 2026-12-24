@@ -221,14 +221,25 @@ pub struct TurnEnd {
     pub text: String,
     /// The answers of the turns before it, joined to it by waiting messages.
     pub earlier: Vec<String>,
+    /// Also after a good answer: the process died before it read a message that
+    /// waited for the turn to end.
     pub error: Option<ChatError>,
-    /// The user stopped it, or jirmux quits.
+    /// The user stopped it or deleted the chat, or jirmux quits.
     pub stopped: bool,
     pub tokens: u64,
     /// Commands or agents of the chat go on: Claude starts a turn of its own
     /// when they are over. A `turn_started` or another `turn_ended` follows, the
     /// latter when they are stopped or the process dies.
     pub background: bool,
+}
+
+/// For how long nothing has come from a chat that should say something.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quiet {
+    pub time: Duration,
+    /// It is in a turn while commands or agents go on in the background: the turn
+    /// may be waiting for them.
+    pub beside_work: bool,
 }
 
 /// The rest of the app, as the chats see it.
@@ -687,6 +698,17 @@ impl Chat {
         self.queue.iter().any(|q| !q.held) || self.last_waits()
     }
 
+    /// The process is gone. An end that waited for a message is not a good one
+    /// for who sent it: nobody has read it.
+    fn lose_waiting(&mut self, why: &ChatError) {
+        if !self.stopping
+            && self.goes_on()
+            && let Some(held) = &mut self.ended
+        {
+            held.error.get_or_insert_with(|| why.clone());
+        }
+    }
+
     /// Whether the chat loses nothing with its process: it is started again
     /// with the next message.
     fn rests(&self) -> bool {
@@ -737,19 +759,22 @@ impl Chat {
     /// `text` and `tokens` are of the turn that ends.
     fn end_turn_with(&mut self, phase: Phase, text: &str, tokens: u64) {
         if self.agent.is_some() && self.phase == Phase::Turn {
-            let (mut earlier, mut before) = (Vec::new(), 0);
+            let (mut earlier, mut before, mut lost) = (Vec::new(), 0, None);
             if let Some(joined) = self.ended.take() {
                 earlier = joined.earlier;
                 earlier.push(joined.text);
                 before = joined.tokens;
+                lost = joined.error;
             }
+            // `Idle`: cut off by a stop or a quit.
+            let stopped = self.stopping || phase == Phase::Idle;
+            let error = self.error.clone().filter(|_| phase == Phase::Failed);
             self.ended = Some(TurnEnd {
                 chat: self.id.clone(),
                 text: text.into(),
                 earlier,
-                error: self.error.clone().filter(|_| phase == Phase::Failed),
-                // `Idle`: cut off by a stop or a quit.
-                stopped: self.stopping || phase == Phase::Idle,
+                error: error.or(lost).filter(|_| !stopped),
+                stopped,
                 tokens: before + tokens,
                 background: self.background,
             });
@@ -773,6 +798,10 @@ impl Chat {
         let requests = self.model.turn_ended(self.process.is_some());
         self.tell(requests);
     }
+}
+
+fn died(why: impl Into<String>) -> ChatError {
+    ChatError::new("died", why)
 }
 
 /// Waits for a process that was told to end.
@@ -1225,18 +1254,18 @@ impl Manager {
         Ok(id)
     }
 
-    /// For how long nothing has come from a turn that waits for nobody: no
-    /// open request, no commands or agents in the background. Between turns, for
-    /// how long nothing has come of the background work the host was told of.
-    pub fn quiet_for(&self, id: &str) -> Option<Duration> {
+    /// For how long nothing has come from a turn without an open request. Between
+    /// turns, for how long nothing has come of the background work the host was
+    /// told of.
+    pub fn quiet_for(&self, id: &str) -> Option<Quiet> {
         let chat = lock(&self.chats).get(id).cloned()?;
         let c = lock(&chat);
-        let works = match c.phase {
-            Phase::Turn => !c.background,
-            _ => c.awaited,
-        };
-        let silent = works && c.pending.is_empty();
-        silent.then(|| c.active.elapsed())
+        let in_turn = c.phase == Phase::Turn;
+        let silent = (in_turn || c.awaited) && c.pending.is_empty();
+        silent.then(|| Quiet {
+            time: c.active.elapsed(),
+            beside_work: in_turn && c.background,
+        })
     }
 
     /// Chats of a task: new ones the index does not have yet, then `indexed`.
@@ -1435,6 +1464,7 @@ impl Manager {
                 return Ok(());
             }
             // It died between turns.
+            c.lose_waiting(&died("claude exited"));
             let message = c.last.take();
             self.end_process(c);
             c.last = message;
@@ -1697,8 +1727,9 @@ impl Manager {
     fn on_exit(&self, c: &mut Chat, stderr: Option<String>) {
         // The next turn was to bring the news; now it will not come.
         let untold = c.how_ended().filter(|_| c.goes_on() && c.agent.is_none());
+        let died = died(stderr.unwrap_or_else(|| "claude exited".into()));
+        c.lose_waiting(&died);
         let items = self.end_process(c);
-        let died = ChatError::new("died", stderr.unwrap_or_else(|| "claude exited".into()));
         if c.phase == Phase::Turn && !c.stopping {
             c.error = Some(died.clone());
             c.end_turn(Phase::Failed);
@@ -1943,6 +1974,10 @@ impl Manager {
         // Hidden before it leaves the map: `get` must not bring it back.
         self.host.hide(id)?;
         c.deleted = true;
+        if let Some(held) = &mut c.ended {
+            // The message it waits for goes with the chat.
+            held.stopped = true;
+        }
         let (closed, ending) = c.drop_process();
         if c.unseen.take().is_some() {
             self.push(&mut c, closed);
@@ -4386,11 +4421,32 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"done","usa
             f.send(&id, "two").unwrap();
             (f, id)
         };
-        // The process dies.
+        // The process dies: the message is lost, whatever the turn has said.
         let (f, id) = waits("exit 1");
-        assert_eq!(f.until_turns(2), ["start", "ok done 7"]);
+        assert_eq!(f.until_turns(2), ["start", "died"]);
+        let end = lock(&f.host.turns)[1].1.clone().unwrap();
+        assert_eq!((end.text.as_str(), end.tokens), ("done", 7));
         assert_eq!(f.queue(&id), [held("two")]);
         assert!(told(&f).is_empty());
+
+        // The user has stopped it before that.
+        let (f, id) = waits("read -r l; exit 1");
+        f.until(ChatState::Finished);
+        f.m.stop(&id).unwrap();
+        assert_eq!(f.until_turns(2), ["start", "stopped"]);
+
+        // It takes no more messages, and the next one starts another process:
+        // its end is not a good one for who sent `two`.
+        let (f, id) = waits(
+            r#"if [ "$(wc -l < "$OUT/starts")" -gt 1 ]; then read -r l; exit; fi
+exec 0<&-; touch "$OUT/deaf"; exec sleep 30"#,
+        );
+        f.eventually("deaf", || f.host.dir.join("deaf").exists());
+        f.send(&id, "three").unwrap();
+        // The new process waits for a second message, as the first one did.
+        f.send(&id, "four").unwrap();
+        assert_eq!(f.until_turns(2), ["start", "died"]);
+        assert_eq!(f.queue(&id)[0], held("two"));
 
         // The message is dropped.
         let (f, id) = waits(
@@ -4403,11 +4459,12 @@ u=${l#*\"uuid\":\"}; echo '{"type":"command_lifecycle","state":"cancelled","comm
         assert_eq!(f.until_turns(2), ["start", "ok done 7"]);
         assert_eq!(f.queue(&id), [held("two")]);
 
-        // The chat is deleted, or jirmux quits.
+        // The user deletes the chat, and the message with it.
         let (f, id) = waits("read -r l");
         f.until(ChatState::Finished);
         f.m.delete(&id).unwrap();
-        assert_eq!(f.turns(), ["start", "ok done 7"]);
+        assert_eq!(f.turns(), ["start", "stopped"]);
+        // jirmux quits: the pipelines hear nothing any more.
         let (f, _) = waits("read -r l");
         f.until(ChatState::Finished);
         f.m.shutdown(Duration::ZERO);
@@ -4781,12 +4838,18 @@ echo '{"type":"nothing_to_show"}'; ask r1 Bash t1 '{"command":"x"}'; read -r l; 
         let id = f.agent(Access::Edit);
         assert_eq!(f.m.quiet_for(&id), None);
         assert_eq!(f.m.quiet_for("unknown"), None);
+        let silent = |beside_work: bool| {
+            f.eventually("silent", || {
+                f.m.quiet_for(&id).is_some_and(|q| {
+                    q.beside_work == beside_work && q.time > Duration::from_millis(50)
+                })
+            });
+        };
         f.send(&id, "go").unwrap();
-        f.eventually("background", || f.m.quiet_for(&id).is_none());
+        // The turn may hang beside a server that never ends.
+        silent(true);
         f.send(&id, "a").unwrap();
-        f.eventually("silent", || {
-            f.m.quiet_for(&id) > Some(Duration::from_millis(50))
-        });
+        silent(false);
         f.send(&id, "b").unwrap();
         f.until(ChatState::NeedsYou);
         assert_eq!(f.m.quiet_for(&id), None);
@@ -4873,7 +4936,12 @@ echo '{"type":"assistant","parent_tool_use_id":"t1","message":{"id":"s1","conten
 until [ -f "$OUT/end" ]; do sleep 0.02; done; tasks ''; read -r l"#,
             STOP_TIMEOUT,
         );
-        let quiet = || f.m.quiet_for(&id).unwrap();
+        let quiet = || {
+            let quiet = f.m.quiet_for(&id).unwrap();
+            // The turn is over: it is the work itself that is waited for.
+            assert!(!quiet.beside_work);
+            quiet.time
+        };
         f.eventually("silent", || quiet() > Duration::from_millis(300));
         std::fs::write(f.host.dir.join("go"), "").unwrap();
         // The subagent says something.

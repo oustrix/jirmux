@@ -612,7 +612,7 @@ function Situation(p: StepProps & { s: StepRun; now: number }) {
   if (s.state === "working")
     return say(
       s.silent
-        ? `Nothing was heard from ${who} for 10 minutes: see in its chat what it does.`
+        ? `Nothing was heard from ${who} for 10 minutes or more: see in its chat what it does.`
         : `${who} is at work. You can write to it at any time.`,
       <>
         {chat(true)}

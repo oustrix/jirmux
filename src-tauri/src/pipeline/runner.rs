@@ -22,7 +22,7 @@ use super::prompts;
 use super::result::WantedRepo;
 use super::scheme::{PipeKind, PipeStep, Scheme};
 use super::store::RunStore;
-use crate::chat::manager::{ChatError, TurnEnd};
+use crate::chat::manager::{ChatError, Quiet, TurnEnd};
 use crate::commands::{CmdError, safe_component};
 use crate::config::{PipelineConfig, lock};
 use crate::jira::Issue;
@@ -31,6 +31,9 @@ use crate::pulls;
 const TICK: Duration = Duration::from_secs(30);
 /// After how long without a word a working chat is called silent.
 const SILENT: Duration = Duration::from_secs(600);
+/// The same in a turn beside commands or agents in the background, which it may
+/// be waiting for. Not without end: one of them may be a server.
+const SILENT_BESIDE_WORK: Duration = Duration::from_secs(1800);
 /// How long `shutdown` waits for what is being done.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
 /// How often a call that waits for the worker looks whether jirmux quits.
@@ -65,9 +68,9 @@ pub trait World: Send + Sync + 'static {
     /// A turn that belongs to no run has ended, `failed` or well: nobody else
     /// tells the user.
     fn unheard(&self, chat: &str, failed: bool);
-    /// For how long nothing has come from a turn that waits for nobody, or from
-    /// the background work a turn has left.
-    fn quiet_for(&self, chat: &str) -> Option<Duration>;
+    /// For how long nothing has come from a turn that does not wait for the user,
+    /// or from the background work a turn has left.
+    fn quiet_for(&self, chat: &str) -> Option<Quiet>;
     /// The task's run or error is another one now.
     fn changed(&self, key: &str);
     /// `step`: the id of the step the news is about.
@@ -871,7 +874,14 @@ impl Worker {
                     caught(|| self.world.quiet_for(chat)).ok().flatten()
                 };
                 let step = id.clone();
-                let event = match quiet.is_some_and(|quiet| quiet >= SILENT) {
+                let silent = quiet.is_some_and(|quiet| {
+                    let limit = match quiet.beside_work {
+                        true => SILENT_BESIDE_WORK,
+                        false => SILENT,
+                    };
+                    quiet.time >= limit
+                });
+                let event = match silent {
                     true if !s.silent => Event::Silent { step },
                     false if s.silent => Event::Heard { step },
                     _ => continue,
@@ -1004,7 +1014,7 @@ mod tests {
         stops: Mutex<Vec<String>>,
         news: Mutex<Vec<(String, News, String)>>,
         turns: Mutex<HashSet<String>>,
-        quiet: Mutex<HashMap<String, Duration>>,
+        quiet: Mutex<HashMap<String, Quiet>>,
         unheard: Mutex<Vec<(String, bool)>>,
         /// How `send` to a chat of this task fails.
         fails: Mutex<HashMap<String, &'static str>>,
@@ -1136,7 +1146,7 @@ mod tests {
             lock(&self.unheard).push((chat.into(), failed));
         }
 
-        fn quiet_for(&self, chat: &str) -> Option<Duration> {
+        fn quiet_for(&self, chat: &str) -> Option<Quiet> {
             lock(&self.quiet).get(chat).copied()
         }
 
@@ -1886,11 +1896,13 @@ mod tests {
     fn silence_is_told_once() {
         let f = Fixture::started();
         let chat = f.start("K-1");
-        let quiet = |min: u64| {
-            lock(&f.world.quiet).insert(chat.clone(), Duration::from_secs(min * 60));
+        let quiet_beside = |min: u64, beside_work: bool| {
+            let time = Duration::from_secs(min * 60);
+            lock(&f.world.quiet).insert(chat.clone(), Quiet { time, beside_work });
             f.tick();
             f.step("K-1", "solution").silent
         };
+        let quiet = |min: u64| quiet_beside(min, false);
         let silent = [told("K-1", News::Silent, "solution")];
         assert!(!quiet(9));
         assert!(quiet(11));
@@ -1901,6 +1913,12 @@ mod tests {
         assert!(!quiet(0));
         assert!(quiet(11));
         assert_eq!(f.news(), silent);
+        // Commands in the background are given longer.
+        assert!(!quiet_beside(29, true));
+        assert_eq!(f.news(), []);
+        assert!(quiet_beside(30, true));
+        assert_eq!(f.news(), silent);
+        f.is("K-1", "solution", Working, None);
         f.end(&chat, QUESTION);
         assert!(!f.step("K-1", "solution").silent);
         assert!(!quiet(13));
@@ -1929,7 +1947,11 @@ mod tests {
         f.pipes.start(&issue("K-2", None), false).unwrap();
         f.settle();
         f.is("K-2", "solution", Waiting, None);
-        lock(&f.world.quiet).insert(chat, Duration::from_secs(660));
+        let quiet = Quiet {
+            time: Duration::from_secs(660),
+            beside_work: false,
+        };
+        lock(&f.world.quiet).insert(chat, quiet);
         f.tick();
         f.is("K-1", "solution", NeedsYou, Some(Why::Question));
         assert_eq!(f.news(), [told("K-1", News::NeedsYou, "solution")]);

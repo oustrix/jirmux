@@ -894,8 +894,14 @@ impl Run {
                 Some(e) => self.failed(&id, e, now, actions),
                 None => self.answered(&id, block_of(&end, kind, overtaken), now, actions),
             },
-            _ if end.stopped || end.error.is_some() => {}
-            PipeState::Done => self.discussed(&id, block_of(&end, kind, overtaken), actions),
+            _ if end.stopped => {}
+            PipeState::Done => match block_of(&end, kind, overtaken) {
+                // Nobody sends the step anything again: what was said before the
+                // failure counts, as if the user had written after its end.
+                Block::Bad(_) if end.error.is_some() => {}
+                block => self.discussed(&id, block, actions),
+            },
+            _ if end.error.is_some() => {}
             // The user wrote to a step that a step before it holds up.
             PipeState::Waiting => {
                 if block_of(&end, kind, overtaken) == Block::None
@@ -2160,6 +2166,72 @@ mod tests {
         let mut run = in_code();
         ok(&mut run, joined("code", &["Hm.", QUESTION]));
         is(&run, "code", NeedsYou, Some(Why::Question));
+    }
+
+    /// Its turn has ended with this text, and the process died before it read the
+    /// message that waited.
+    fn died_after(chat: &str, text: &str) -> Event {
+        let Event::TurnEnded(end) = fail(chat, "died", None) else {
+            unreachable!()
+        };
+        Event::TurnEnded(TurnEnd {
+            text: text.into(),
+            tokens: 7,
+            ..end
+        })
+    }
+
+    #[test]
+    fn a_message_lost_between_two_turns_is_told_again() {
+        let mut run = in_code();
+        ok(&mut run, started("code"));
+        turn(&mut run, "solution", &proposal("Two"));
+        says(&ok(&mut run, approved(2)), "code", &["Two"]);
+        // The code of the old solution does not make the step ready.
+        let actions = ok(&mut run, died_after("code", CODE));
+        says(&actions, "code", &["Two", TOLD_BEFORE]);
+        is(&run, "code", Working, None);
+        assert_eq!(run.steps["code"].result, None);
+        // The agent answers again.
+        let actions = turn(&mut run, "code", CODE);
+        assert!(matches!(actions[..], [CheckClean { .. }]), "{actions:?}");
+        clean(&mut run, "code");
+        assert!(run.is_ready());
+
+        // The same with a new analysis.
+        let mut run = new_run();
+        begin(&mut run, "solution");
+        ok(&mut run, started("solution"));
+        ok(&mut run, Event::AnalysisRedone { at: 50 });
+        let actions = ok(&mut run, died_after("solution", &proposal("Old")));
+        says(&actions, "solution", &["analysed again"]);
+        assert_eq!(run.proposed(), None);
+        turn(&mut run, "solution", &proposal("New"));
+        assert_eq!(run.proposed().unwrap().text, "New");
+    }
+
+    #[test]
+    fn a_solution_said_before_a_lost_remark_counts() {
+        // Nothing is sent again to a step that is done.
+        let mut run = at_approval();
+        ok(&mut run, started("solution"));
+        ok(&mut run, died_after("solution", &proposal("Two")));
+        assert_eq!(run.proposed().unwrap().text, "Two");
+        is(&run, "solution", Done, None);
+        // Neither is a block that cannot be read, nor what was stopped.
+        ok(&mut run, started("solution"));
+        assert_eq!(ok(&mut run, died_after("solution", BAD)), []);
+        let Event::TurnEnded(end) = died_after("solution", &proposal("Three")) else {
+            unreachable!()
+        };
+        ok(&mut run, started("solution"));
+        let end = TurnEnd {
+            error: None,
+            stopped: true,
+            ..end
+        };
+        ok(&mut run, Event::TurnEnded(end));
+        assert_eq!(run.proposed().unwrap().text, "Two");
     }
 
     #[test]

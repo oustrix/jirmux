@@ -1,7 +1,5 @@
 import { memo } from "react";
-import type { AnalysisSummary, Ask, ChatState, Issue } from "../api";
-import { chatLabel } from "../chats";
-import { chatFirst, pipelineLine } from "../pipeline";
+import type { AnalysisSummary, ChatState, Issue } from "../api";
 import { plural } from "../plural";
 import { taskKind } from "../taskKind";
 import { relativeTime } from "../time";
@@ -12,13 +10,10 @@ interface Props {
   count: number;
   latest: string | null;
   analysis?: AnalysisSummary;
-  /** Of the most urgent active chat. */
-  chatState?: ChatState;
-  asks?: Ask | null;
-  /** Of the task's pipeline. Not its summary, which is made anew with every
+  /** See `taskLine`. Not the object itself, which is made anew with every
    * load: the card is memoized. */
-  pipelineState?: ChatState;
-  pipelineLabel?: string;
+  state?: ChatState;
+  line?: string;
   onSelect: (issue: Issue) => void;
 }
 
@@ -27,24 +22,12 @@ export default memo(function TaskCard({
   count,
   latest,
   analysis,
-  chatState,
-  asks,
-  pipelineState,
-  pipelineLabel = "",
+  state,
+  line,
   onSelect,
 }: Props) {
   const when = latest ? relativeTime(latest) : "";
   const dot = analysis && analysisDot(analysis);
-  const line =
-    pipelineState && !chatFirst(chatState, pipelineState)
-      ? {
-          state: pipelineState,
-          text: pipelineLine({ state: pipelineState, label: pipelineLabel }),
-        }
-      : chatState && {
-          state: chatState,
-          text: chatLabel(chatState, asks ?? null),
-        };
   return (
     <button
       type="button"
@@ -60,10 +43,10 @@ export default memo(function TaskCard({
       </div>
       <div className="card-summary">{issue.summary}</div>
       {issue.priority && <div className="card-meta">{issue.priority}</div>}
-      {line ? (
-        <div className={`card-chat ${line.state}`}>
-          <span className={`chat-dot ${line.state}`} />
-          {line.text}
+      {state ? (
+        <div className={`card-chat ${state}`}>
+          <span className={`chat-dot ${state}`} />
+          {line}
         </div>
       ) : (
         count > 0 && (

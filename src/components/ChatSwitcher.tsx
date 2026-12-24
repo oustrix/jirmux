@@ -27,9 +27,9 @@ export const ChatSwitch = createContext<Switch>({
   openPipeline: () => {},
 });
 
-/** "12m" for a step at work, else what a card says. */
+/** "12m" for a step at work that is not silent, else what a card says. */
 const pipelineNote = (p: PipelineSummary) =>
-  p.state === "working" && p.label !== "silent" && p.since !== null
+  p.state === "working" && p.since !== null
     ? spent(Math.max(0, Date.now() / 1000 - p.since))
     : pipelineLine(p);
 

@@ -369,6 +369,17 @@ Known gaps:
 
 ### Part 5b: checks (next)
 
+First, what makes the engine simpler before more steps come:
+
+- [ ] Messages and turns get ids: `send` answers with the message's id, a turn's
+      start and end carry the turn's number and the ids it read. This replaces
+      `told`, `overtaken` and most of `cut`
+- [ ] The fields that belong to a running process leave the saved run
+- [ ] The backend alone tells a pipeline's standing and why a step waits, in place
+      of the rules repeated in `src/pipeline.ts`
+
+Then the checks:
+
 - [ ] Unit QA writes what the unit tests must check, hands it to the Implementer
       while it works, and afterwards checks every point by running the tests
 - [ ] Manual QA writes a test plan for the stand

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import {
   getPipeline,
   onPipelineChanged,
@@ -8,6 +8,7 @@ import {
 } from "./api";
 import type { ApiError } from "./errors";
 import { usePoll } from "./usePoll";
+import { useReloaded } from "./useReloaded";
 import { useTauriEvent } from "./useTauriEvent";
 import { useVisible } from "./useVisible";
 
@@ -50,19 +51,7 @@ export function usePipeline(key: string): {
 
 /** The pipelines of all tasks, the most urgent first. */
 export function usePipelineSummaries(): PipelineSummary[] {
-  const [all, setAll] = useState<PipelineSummary[]>([]);
-  const reqId = useRef(0);
-  const load = useCallback(() => {
-    const id = ++reqId.current;
-    pipelines()
-      .then((p) => {
-        if (id !== reqId.current) return;
-        // The same ones: nothing is drawn again.
-        setAll((old) => (JSON.stringify(old) === JSON.stringify(p) ? old : p));
-      })
-      .catch(() => {});
-  }, []);
-  useEffect(load, [load]);
+  const [all, load] = useReloaded<PipelineSummary[]>(pipelines, []);
   useTauriEvent(onPipelineChanged, load);
   return all;
 }

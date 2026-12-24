@@ -3,12 +3,12 @@ import type {
   ActiveChat,
   AnalysisSummary,
   Board as BoardData,
-  ChatState,
   Issue,
   PipelineSummary,
   SessionSummary,
 } from "../api";
 import { toColumns } from "../board";
+import { type TaskLine, taskLine } from "../pipeline";
 import { readList, writeList } from "../storedList";
 import { groupByKind, KIND_LABELS } from "../taskKind";
 import type { useUpdater } from "../useUpdater";
@@ -32,13 +32,7 @@ interface Props {
   /** The unfinished pipelines, and the ready ones not looked at yet. */
   pipelines: Map<string, PipelineSummary>;
   /** The tasks the board does not show that have one or a chat at work. */
-  offBoard: OffBoard[];
-}
-
-export interface OffBoard {
-  issue: Issue;
-  state: ChatState;
-  line: string;
+  offBoard: TaskLine[];
 }
 
 export default function Board(p: Props) {
@@ -118,20 +112,24 @@ export default function Board(p: Props) {
                       <h3 className={`kind-heading kind-${g.kind}`}>
                         {KIND_LABELS[g.kind]}
                       </h3>
-                      {g.issues.map((i) => (
-                        <TaskCard
-                          key={i.key}
-                          issue={i}
-                          count={p.summaries[i.key]?.count ?? 0}
-                          latest={p.summaries[i.key]?.latest ?? null}
-                          analysis={p.analyses[i.key]}
-                          chatState={p.chats.get(i.key)?.state}
-                          asks={p.chats.get(i.key)?.asks}
-                          pipelineState={p.pipelines.get(i.key)?.state}
-                          pipelineLabel={p.pipelines.get(i.key)?.label}
-                          onSelect={p.onSelect}
-                        />
-                      ))}
+                      {g.issues.map((i) => {
+                        const does = taskLine(
+                          p.chats.get(i.key),
+                          p.pipelines.get(i.key),
+                        );
+                        return (
+                          <TaskCard
+                            key={i.key}
+                            issue={i}
+                            count={p.summaries[i.key]?.count ?? 0}
+                            latest={p.summaries[i.key]?.latest ?? null}
+                            analysis={p.analyses[i.key]}
+                            state={does?.state}
+                            line={does?.line}
+                            onSelect={p.onSelect}
+                          />
+                        );
+                      })}
                     </Fragment>
                   ))}
                 </div>

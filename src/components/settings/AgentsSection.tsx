@@ -78,7 +78,7 @@ const oneLine = (text: string) => text.replace(/\p{Cc}/gu, " ");
 type Claude = { info: ClaudeInfo | null; error: string | null };
 type Skills = { list: string; names: string[] | null };
 type Op = { save: Agent } | "reset" | "delete";
-type Failure = { message: string; op: "save" | "reset" | "delete" };
+type Failure = { message: string; saving: boolean };
 
 const leftKey = (id: string) => `agent:${id}`;
 /** What a form that is closed leaves to the next one of its agent: text that is
@@ -297,22 +297,21 @@ function AgentForm({
   };
 
   const { submit, status } = useSerialSave<Op>(async (op, { isLatest }) => {
-    const kind = typeof op === "string" ? op : "save";
     let failure: Failure | null = null;
     try {
-      if (op === "reset") await agentWrite(resetAgent(id));
-      else if (op === "delete") await agentWrite(deleteAgent(id));
-      else {
-        await agentWrite(saveAgent(op.save, saved.current));
-        saved.current = op.save;
-        refusals.current = 0;
-        if (isLatest()) wanted.current = false;
-      }
       if (op === "reset") {
+        await agentWrite(resetAgent(id));
         wanted.current = false;
         // What was typed goes too; the list brings the original.
         setClashing([]);
         show(saved.current);
+      } else if (op === "delete") {
+        await agentWrite(deleteAgent(id));
+      } else {
+        await agentWrite(saveAgent(op.save, saved.current));
+        saved.current = op.save;
+        refusals.current = 0;
+        if (isLatest()) wanted.current = false;
       }
       onWritten();
     } catch (e) {
@@ -323,7 +322,7 @@ function AgentForm({
         target.current = saved.current;
         // Once the file is read again; else the next blur sends it.
         wanted.current = refused && refusals.current < MOST_REFUSALS;
-        failure = { message, op: kind };
+        failure = { message, saving: typeof op !== "string" };
         setFailure(failure);
         block(false);
       }
@@ -383,7 +382,7 @@ function AgentForm({
     show(same(next, typed.current) ? typed.current : next);
     // It is in the file, or is about to be sent again, or asked about.
     if (mine.length === 0 || wanted.current)
-      setFailure((f) => (f?.op === "save" ? null : f));
+      setFailure((f) => (f?.saving ? null : f));
     if (mine.length === 0) wanted.current = false;
     if (wanted.current) save();
   };

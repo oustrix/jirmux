@@ -1,6 +1,13 @@
 import { cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AnalysisSummary, ChatState, Issue } from "../api";
+import type {
+  ActiveChat,
+  AnalysisSummary,
+  ChatState,
+  Issue,
+  PipelineSummary,
+} from "../api";
+import { taskLine } from "../pipeline";
 import TaskCard from "./TaskCard";
 
 afterEach(cleanup);
@@ -77,8 +84,8 @@ it("shows what the most urgent chat does instead of the count", () => {
       issue={issue}
       count={2}
       latest={null}
-      chatState="needs_you"
-      asks="permission"
+      state="needs_you"
+      line="needs you: permission"
       onSelect={vi.fn()}
     />,
   );
@@ -98,20 +105,17 @@ it("counts chats", () => {
 });
 
 describe("a task with a pipeline", () => {
-  const line = (
-    pipelineState: ChatState,
-    pipelineLabel: string,
-    chatState?: ChatState,
-  ) => {
+  const line = (state: ChatState, label: string, chatState?: ChatState) => {
+    const asks = chatState === "needs_you" ? "permission" : null;
+    const chat = chatState && ({ issue, state: chatState, asks } as ActiveChat);
+    const does = taskLine(chat, { issue, state, label } as PipelineSummary);
     const c = render(
       <TaskCard
         issue={issue}
         count={2}
         latest={null}
-        pipelineState={pipelineState}
-        pipelineLabel={pipelineLabel}
-        chatState={chatState}
-        asks={chatState === "needs_you" ? "permission" : null}
+        state={does?.state}
+        line={does?.line}
         onSelect={vi.fn()}
       />,
     ).container;

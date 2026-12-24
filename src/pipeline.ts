@@ -1,5 +1,7 @@
 import type {
+  ActiveChat,
   ChatState,
+  Issue,
   PipelineSummary,
   PipeStep,
   Place,
@@ -10,19 +12,40 @@ import type {
   StepRun,
   WantedRepo,
 } from "./api";
+import { chatLabel } from "./chats";
 import { plural } from "./plural";
 import { hhmm, shortDate } from "./time";
 
 // ---- outside the task ----
 
 /** What a card says about a task's pipeline. */
-export const pipelineLine = (p: Pick<PipelineSummary, "state" | "label">) =>
+export const pipelineLine = (p: PipelineSummary) =>
   p.state === "needs_you" ? `needs you: ${p.label}` : p.label;
 
+/** What a task is doing, in one line. */
+export interface TaskLine {
+  issue: Issue;
+  state: ChatState;
+  line: string;
+}
+
 /** A task tells about its pipeline, unless a chat of it calls the user and the
- * pipeline does not. */
-export const chatFirst = (chat: ChatState | undefined, pipeline: ChatState) =>
-  chat === "needs_you" && pipeline !== "needs_you";
+ * pipeline does not. `chat`: its most urgent one. */
+export function taskLine(
+  chat?: ActiveChat,
+  pipeline?: PipelineSummary,
+): TaskLine | undefined {
+  if (
+    pipeline &&
+    (chat?.state !== "needs_you" || pipeline.state === "needs_you")
+  ) {
+    const { issue, state } = pipeline;
+    return { issue, state, line: pipelineLine(pipeline) };
+  }
+  if (!chat) return undefined;
+  const { issue, state, asks } = chat;
+  return { issue, state, line: chatLabel(state, asks) };
+}
 
 // ---- the diagram ----
 

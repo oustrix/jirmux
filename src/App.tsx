@@ -18,8 +18,8 @@ import {
   type Planning,
   quitApp,
 } from "./api";
-import { atWork, chatLabel, openChatKey, URGENCY } from "./chats";
-import Board, { type OffBoard } from "./components/Board";
+import { atWork, openChatKey, URGENCY } from "./chats";
+import Board from "./components/Board";
 import { ChatSwitch } from "./components/ChatSwitcher";
 import Onboarding from "./components/Onboarding";
 import Pager from "./components/Pager";
@@ -30,7 +30,7 @@ import TaskView from "./components/TaskView";
 import type { View } from "./components/TopBar";
 import type { ApiError } from "./errors";
 import { createJiraStore } from "./jiraStore";
-import { chatFirst, pipelineLine } from "./pipeline";
+import { type TaskLine, taskLine } from "./pipeline";
 import type { SectionId } from "./settingsSearch";
 import { useActiveChats } from "./useActiveChats";
 import { useAnalysisStates } from "./useAnalysisStates";
@@ -48,29 +48,17 @@ const notConfigured = (e: ApiError) => e.code === "not_configured";
 function listOffBoard(
   issues: Issue[],
   chats: ActiveChat[],
-  pipelines: PipelineSummary[],
-): OffBoard[] {
+  pipelines: Map<string, PipelineSummary>,
+): TaskLine[] {
   const listed = new Set(issues.map((i) => i.key));
   // Of each task, its most urgent chat at work: an unseen end does not hide it.
   const working = new Map<string, ActiveChat>();
   for (const c of chats)
     if (atWork(c.state) && !working.has(c.issue.key))
       working.set(c.issue.key, c);
-  const ofChat = (c: ActiveChat) => ({
-    issue: c.issue,
-    state: c.state,
-    line: chatLabel(c.state, c.asks),
-  });
-  const all: OffBoard[] = pipelines.map((p) => {
-    const chat = working.get(p.issue.key);
-    working.delete(p.issue.key);
-    return chat && chatFirst(chat.state, p.state)
-      ? ofChat(chat)
-      : { issue: p.issue, state: p.state, line: pipelineLine(p) };
-  });
-  return all
-    .concat([...working.values()].map(ofChat))
-    .filter((t) => !listed.has(t.issue.key))
+  return [...new Set([...pipelines.keys(), ...working.keys()])]
+    .filter((key) => !listed.has(key))
+    .flatMap((key) => taskLine(working.get(key), pipelines.get(key)) ?? [])
     .sort((a, b) => URGENCY[a.state] - URGENCY[b.state]);
 }
 
@@ -223,7 +211,7 @@ export default function App() {
   const pipelineByTask = new Map<string, PipelineSummary>(
     pipelines.map((p) => [p.issue.key, p]),
   );
-  const offBoard = listOffBoard(data?.issues ?? [], active, pipelines);
+  const offBoard = listOffBoard(data?.issues ?? [], active, pipelineByTask);
 
   const openChat = ({ id, issue }: OpenChat) => {
     // What was saved there is not known here: the board asks again.

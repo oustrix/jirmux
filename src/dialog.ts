@@ -39,6 +39,9 @@ export async function showChatMenu(del: () => void): Promise<void> {
   await (await chatMenu).popup();
 }
 
+const warn = (title: string, message: string, okLabel: string) =>
+  ask(message, { title, kind: "warning", okLabel, cancelLabel: "Cancel" });
+
 /** Asks before a chat is deleted; true when the user agreed. `running`: it
  * has a process, which the delete ends. */
 export function confirmDeleteChat(
@@ -48,52 +51,33 @@ export function confirmDeleteChat(
   const stops = running
     ? " Claude Code is stopped here, with anything it still runs in the background."
     : "";
-  return ask(
+  return warn(
+    "Delete this chat?",
     `"${title}" disappears from jirmux. Claude Code keeps its transcript: claude --resume still finds it.${stops}`,
-    {
-      title: "Delete this chat?",
-      kind: "warning",
-      okLabel: "Delete",
-      cancelLabel: "Cancel",
-    },
+    "Delete",
   );
 }
 
 /** Asks before the pipeline of a task is closed. */
 export const confirmClosePipeline = (key: string): Promise<boolean> =>
-  ask(
+  warn(
+    `Close the pipeline of ${key}?`,
     "Its agents stop, with anything they still run in the background. Their chats, the worktrees and the code stay. No pipeline starts by itself for this task again: Start begins a new one.",
-    {
-      title: `Close the pipeline of ${key}?`,
-      kind: "warning",
-      okLabel: "Close",
-      cancelLabel: "Cancel",
-    },
+    "Close",
   );
 
 /** Asks before a built-in agent gets back what jirmux came with. */
 export const confirmResetAgent = (name: string): Promise<boolean> =>
-  ask("What you changed in it is lost.", {
-    title: `Reset "${name}"?`,
-    kind: "warning",
-    okLabel: "Reset",
-    cancelLabel: "Cancel",
-  });
+  warn(`Reset "${name}"?`, "What you changed in it is lost.", "Reset");
 
 /** Asks before the file of the user's own agent is deleted. */
 export const confirmDeleteAgent = (name: string): Promise<boolean> =>
-  ask("Its prompt cannot be brought back.", {
-    title: `Delete "${name}"?`,
-    kind: "warning",
-    okLabel: "Delete",
-    cancelLabel: "Cancel",
-  });
+  warn(`Delete "${name}"?`, "Its prompt cannot be brought back.", "Delete");
 
 /** Asks before the comments of a review are deleted. */
 export const confirmDeleteComments = (count: number): Promise<boolean> =>
-  ask("They were not sent to a chat and cannot be brought back.", {
-    title: count === 1 ? "Delete the comment?" : `Delete ${count} comments?`,
-    kind: "warning",
-    okLabel: "Delete",
-    cancelLabel: "Cancel",
-  });
+  warn(
+    count === 1 ? "Delete the comment?" : `Delete ${count} comments?`,
+    "They were not sent to a chat and cannot be brought back.",
+    "Delete",
+  );

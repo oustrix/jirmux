@@ -1,5 +1,6 @@
 //! A chat of a pipeline's agent: what is kept about it, and what its `claude`
-//! may do. The boundary of `Read` is that of the analysis. `Edit` is the user's own
+//! may do. The boundary of `Read` is that of the analysis, with the pages of
+//! Confluence to read. `Edit` is the user's own
 //! chat with a list of bans: it guards against mistakes, not against an agent
 //! that tries to get around it.
 
@@ -38,6 +39,16 @@ const EDIT_DENY: [&str; 12] = [
     "mcp__*__set_review_status",
     "mcp__*__manage_comment",
     "mcp__*__manage_attachments",
+];
+
+/// What a `Read` agent may also use of the Jira server; the analysis may not.
+/// Nothing that downloads files or lists people.
+const CONFLUENCE_READ: [&str; 5] = [
+    "confluence_search",
+    "confluence_get_page",
+    "confluence_get_page_children",
+    "confluence_get_comments",
+    "confluence_get_labels",
 ];
 
 /// Which agent a chat belongs to, kept so that a resumed chat is started with
@@ -136,7 +147,15 @@ fn read(
         .iter()
         .map(|r| r.to_string_lossy().into_owned())
         .collect();
-    let Tools { allowed, denied } = read_tools(has_cbm, jira.filter(|_| has_jira), &repos);
+    // One whose name is not safe in a rule is not there.
+    let jira = jira.filter(|_| has_jira);
+    let Tools {
+        mut allowed,
+        denied,
+    } = read_tools(has_cbm, jira, &repos);
+    if let Some(server) = jira {
+        allowed.extend(CONFLUENCE_READ.map(|t| format!("mcp__{server}__{t}")));
+    }
     let file =
         write_temp_mcp_config(&json).map_err(|e| format!("Cannot write the MCP config: {e}"))?;
     let args = [
@@ -238,6 +257,21 @@ mod tests {
         let allowed = value(&l, "--allowedTools");
         assert!(allowed.contains("mcp__atlassian__jira_get_issue"));
         assert!(allowed.contains("mcp__codebase-memory-mcp__search_graph"));
+        // Reads pages; downloads nothing, lists no people.
+        let confluence: Vec<_> = allowed
+            .split(',')
+            .filter(|t| t.contains("confluence"))
+            .collect();
+        assert_eq!(
+            confluence,
+            [
+                "mcp__atlassian__confluence_search",
+                "mcp__atlassian__confluence_get_page",
+                "mcp__atlassian__confluence_get_page_children",
+                "mcp__atlassian__confluence_get_comments",
+                "mcp__atlassian__confluence_get_labels",
+            ]
+        );
         // Bash only for git that reads, only where the path is safe in a rule.
         let bash: Vec<_> = allowed.split(',').filter(|t| t.contains("Bash")).collect();
         assert_eq!(bash.len(), 6);
@@ -245,6 +279,7 @@ mod tests {
         let denied = value(&l, "--disallowedTools");
         assert!(denied.contains("Bash(git * --output*)"));
         assert!(denied.contains("mcp__atlassian__jira_transition_issue"));
+        assert!(denied.contains("mcp__atlassian__confluence_update_page"));
 
         let config = servers(&l);
         let names: Vec<_> = config["mcpServers"].as_object().unwrap().keys().collect();
@@ -272,6 +307,7 @@ mod tests {
         for jira in ["absent", "a,b"] {
             let l = launched(Access::Read, &[McpServer::Jira], jira);
             assert!(!l.args.concat().contains("jira_"), "{jira}");
+            assert!(!l.args.concat().contains("confluence_"), "{jira}");
             assert_eq!(servers(&l), serde_json::json!({"mcpServers": {}}));
         }
     }

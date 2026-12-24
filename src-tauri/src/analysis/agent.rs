@@ -582,6 +582,8 @@ mod tests {
             assert!(denied.contains("mcp__atlassian__confluence_update_page"));
             assert!(denied.contains("mcp__codebase-memory-mcp__index_repository"));
             assert!(denied.contains("Bash(git * --output*)"));
+            // Only the agents of a pipeline read Confluence.
+            assert!(!arg_after(&a, "--allowedTools").contains("confluence_"));
             for tok in a.join(",").split(',') {
                 assert!(!matches!(tok, "Write" | "Edit" | "NotebookEdit"), "{tok}");
             }

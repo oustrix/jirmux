@@ -222,7 +222,12 @@ pub enum Event {
         chat: String,
     },
     TurnEnded(TurnEnd),
+    /// The user has deleted the chat.
     ChatGone {
+        chat: String,
+    },
+    /// jirmux sent it a message, and there is no such chat.
+    ChatMissing {
         chat: String,
     },
     /// The chat's process was dying when it was sent a message, which is lost.
@@ -569,7 +574,12 @@ impl Run {
             }
             Event::TurnStarted { chat } => self.turn_started(&chat, now, actions),
             Event::TurnEnded(end) => self.turn_ended(end, now, actions),
-            Event::ChatGone { chat } => self.chat_gone(&chat, now),
+            Event::ChatGone { chat } => _ = self.chat_gone(&chat, now),
+            Event::ChatMissing { chat } => {
+                if let Some(id) = self.chat_gone(&chat, now) {
+                    actions.push(notify(News::NeedsYou, &id));
+                }
+            }
             Event::NotTaken { chat, error } => self.not_taken(&chat, error, now, actions),
             Event::Clean { step, check } => {
                 let s = self.step_mut(&step)?;
@@ -919,7 +929,6 @@ impl Run {
             return;
         };
         match e.code.as_str() {
-            "gone" => s.set(PipeState::NeedsYou, Some(Why::ChatDeleted)),
             "limit" => {
                 // A time already past would be tried at once, again and again.
                 let until = e.resets_at.filter(|&at| at > now);
@@ -1040,16 +1049,17 @@ impl Run {
         }
     }
 
-    fn chat_gone(&mut self, chat: &str, now: i64) {
-        let Some((_, s)) = self.step_of(chat) else {
-            return;
-        };
+    /// The step that has to do without it now, unless that was known.
+    fn chat_gone(&mut self, chat: &str, now: i64) -> Option<String> {
+        let (id, s) = self.step_of(chat)?;
         s.close_turn(now);
         s.cut = false;
         s.background = false;
-        if s.state != PipeState::Done {
-            s.set(PipeState::NeedsYou, Some(Why::ChatDeleted));
+        if s.state == PipeState::Done || s.why == Some(Why::ChatDeleted) {
+            return None;
         }
+        s.set(PipeState::NeedsYou, Some(Why::ChatDeleted));
+        Some(id)
     }
 
     /// No turn has read the message, however the one that runs ends: what is
@@ -2367,10 +2377,61 @@ mod tests {
         assert_eq!(ok(&mut run, retry("code")), []);
         assert_eq!(run.steps["code"].chat, None);
         assert_eq!(run.startable(), ["code"]);
-        // Told by a message that could not be sent.
+    }
+
+    #[test]
+    fn a_chat_jirmux_misses_is_told_to_the_user() {
+        let missing = |chat: &str| Event::ChatMissing { chat: chat.into() };
         let mut run = in_code();
-        assert_eq!(ok(&mut run, fail("code", "gone", None)), []);
+        ok(&mut run, started("code"));
+        let actions = ok(&mut run, missing("code"));
+        assert_eq!(actions, [notify(News::NeedsYou, "code")]);
         is(&run, "code", NeedsYou, Some(Why::ChatDeleted));
+        assert_eq!(run.steps["code"].turn_since, None);
+        // Told once, and not at all to who has deleted it.
+        assert_eq!(ok(&mut run, missing("code")), []);
+        let mut run = in_code();
+        ok(
+            &mut run,
+            Event::ChatGone {
+                chat: "code".into(),
+            },
+        );
+        assert_eq!(ok(&mut run, missing("code")), []);
+        // A step that is done needs no chat.
+        ignored(&mut in_code(), missing("solution"));
+    }
+
+    #[test]
+    fn a_text_from_before_the_approval_is_not_sent_to_an_edit_agent() {
+        // research -> solution -> approval -> code -> notes -> last.
+        let text = |id, after: &[&str]| agent_step(id, after, "architect", ResultKind::Text);
+        let mut scheme = Scheme::default_scheme();
+        for step in &mut scheme.steps {
+            match step.id.as_str() {
+                "solution" => step.after = vec!["research".into()],
+                "ready" => step.after = vec!["last".into()],
+                _ => {}
+            }
+        }
+        scheme.steps.extend([
+            text("research", &["analysis"]),
+            text("notes", &["code"]),
+            agent_step("last", &["notes"], "implementer", ResultKind::Code),
+        ]);
+        let mut run = run_of(scheme);
+        let said = |text: &str| {
+            let text = text.into();
+            Some(StepResult::Text { text })
+        };
+        run.steps.get_mut("research").unwrap().result = said("Found before");
+        run.steps.get_mut("notes").unwrap().result = said("Found after");
+        // The Architect reads it, and so does any agent that cannot write.
+        assert!(first_message(&run, "solution").contains("Found before"));
+        assert!(first_message(&run, "notes").contains("Found before"));
+        assert!(!first_message(&run, "code").contains("Found before"));
+        let last = first_message(&run, "last");
+        assert!(last.contains("Found after") && !last.contains("Found before"));
     }
 
     #[test]

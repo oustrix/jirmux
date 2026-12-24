@@ -91,10 +91,17 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
         ));
     }
     let before = run.scheme.ancestors(&step.id);
+    let edits = run.scheme.access_of(&step.id, &run.agents) == Some(Access::Edit);
     for done in run.scheme.steps.iter().filter(|s| before.contains(&s.id)) {
         let text = match run.steps.get(&done.id).and_then(|s| s.result.as_ref()) {
             // The last one proposed may not be the one approved.
             Some(StepResult::Solution(_)) if run.approved.is_some() => continue,
+            // The approval's card does not show it, and it may have changed since:
+            // an agent that writes is told only what the user has approved. The
+            // Architect has read it.
+            Some(StepResult::Text { .. }) if edits && !run.scheme.past_approval(&done.id) => {
+                continue;
+            }
             Some(result) => result_text(result),
             None => continue,
         };
@@ -103,7 +110,7 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
             done.name
         ));
     }
-    if run.scheme.access_of(&step.id, &run.agents) == Some(Access::Edit) {
+    if edits {
         parts.push(format!("Work in:\n{}", places_list(&run.places)));
     }
     if let Some(s) = run.steps.get(&step.id) {

@@ -640,7 +640,7 @@ impl Worker {
         match error.code.as_str() {
             // Not an end: the turn it was sent in, if any, has its own.
             "died" => Some(Event::NotTaken { chat, error }),
-            "gone" => Some(Event::ChatGone { chat }),
+            "gone" => Some(Event::ChatMissing { chat }),
             _ => Some(Event::TurnEnded(TurnEnd {
                 chat,
                 error: Some(error),
@@ -1588,6 +1588,7 @@ mod tests {
         let chat = f.start("K-1");
         f.end(&chat, QUESTION);
         f.sent();
+        f.news();
         let retry = || Event::Retry {
             step: "solution".into(),
         };
@@ -1595,6 +1596,8 @@ mod tests {
         f.pipes.ask("K-1", retry()).unwrap();
         f.settle();
         f.is("K-1", "solution", NeedsYou, Some(Why::ChatDeleted));
+        // Nobody has deleted it here.
+        assert_eq!(f.news(), [told("K-1", News::NeedsYou, "solution")]);
         lock(&f.world.fails).clear();
         f.sent();
         f.pipes.ask("K-1", retry()).unwrap();

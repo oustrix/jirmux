@@ -597,6 +597,7 @@ impl Worker {
             _ => Some(Event::TurnEnded(TurnEnd {
                 chat,
                 text: String::new(),
+                earlier: Vec::new(),
                 error: Some(error),
                 stopped: false,
                 tokens: 0,
@@ -1011,6 +1012,7 @@ mod tests {
             let end = TurnEnd {
                 chat: chat.into(),
                 text: text.into(),
+                earlier: Vec::new(),
                 error,
                 stopped,
                 tokens: 10,
@@ -1750,6 +1752,7 @@ mod tests {
         let end = TurnEnd {
             chat: chat.clone(),
             text: "I wait".into(),
+            earlier: Vec::new(),
             error: None,
             stopped: false,
             tokens: 10,

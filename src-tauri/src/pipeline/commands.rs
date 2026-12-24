@@ -929,6 +929,7 @@ pub(crate) mod tests {
         let end = TurnEnd {
             chat: chat.into(),
             text: text.into(),
+            earlier: Vec::new(),
             error: None,
             stopped: false,
             tokens: 1,

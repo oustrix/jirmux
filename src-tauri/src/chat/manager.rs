@@ -214,11 +214,13 @@ pub struct Launch {
 
 /// How a turn of an agent's chat ended. Turns that waiting messages join
 /// together count as one.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct TurnEnd {
     pub chat: String,
     /// The last answer.
     pub text: String,
+    /// The answers of the turns before it, joined to it by waiting messages.
+    pub earlier: Vec<String>,
     pub error: Option<ChatError>,
     /// The user stopped it, or jirmux quits.
     pub stopped: bool,
@@ -357,6 +359,9 @@ struct Chat {
     turns: u64,
     /// The user ended the turn: its failure is not an error.
     stopping: bool,
+    /// It is a real stop, not a request the user has denied: what runs in the
+    /// background ends too.
+    stops_all: bool,
     /// Claude Code has not answered the interrupt yet: it ends whatever turn
     /// runs by then.
     interrupting: bool,
@@ -422,6 +427,7 @@ impl Chat {
             generation: 0,
             turns: 0,
             stopping: false,
+            stops_all: false,
             interrupting: false,
             limit: None,
             last: None,
@@ -592,6 +598,7 @@ impl Chat {
         self.limit = None;
         // A stop that is still on its way ends this turn, not the one before.
         self.stopping = self.interrupting;
+        self.stops_all = self.interrupting;
         if !self.interrupting {
             self.turns += 1;
         }
@@ -730,10 +737,16 @@ impl Chat {
     /// `text` and `tokens` are of the turn that ends.
     fn end_turn_with(&mut self, phase: Phase, text: &str, tokens: u64) {
         if self.agent.is_some() && self.phase == Phase::Turn {
-            let before = self.ended.take().map_or(0, |e| e.tokens);
+            let (mut earlier, mut before) = (Vec::new(), 0);
+            if let Some(joined) = self.ended.take() {
+                earlier = joined.earlier;
+                earlier.push(joined.text);
+                before = joined.tokens;
+            }
             self.ended = Some(TurnEnd {
                 chat: self.id.clone(),
                 text: text.into(),
+                earlier,
                 error: self.error.clone().filter(|_| phase == Phase::Failed),
                 // `Idle`: cut off by a stop or a quit.
                 stopped: self.stopping || phase == Phase::Idle,
@@ -752,6 +765,7 @@ impl Chat {
             self.told = false;
         }
         self.stopping = false;
+        self.stops_all = false;
         if let Some(mode) = self.pending_mode.take() {
             self.switch_mode(&mode);
         }
@@ -906,7 +920,7 @@ impl Manager {
             end.stopped |= c.stopping;
             // Its process may have died since.
             end.background &= c.background;
-            c.awaited = end.background && !end.stopped;
+            c.awaited = end.background;
             self.host.turn_ended(end);
         }
     }
@@ -918,6 +932,7 @@ impl Manager {
             self.host.turn_ended(TurnEnd {
                 chat: c.id.clone(),
                 text: String::new(),
+                earlier: Vec::new(),
                 stopped: error.is_none(),
                 error,
                 tokens: 0,
@@ -1549,9 +1564,9 @@ impl Manager {
             }
             "result" => {
                 let picked = c.model.is_pending();
-                let stopped = c.stopping;
+                let stops_all = c.stops_all;
                 items.extend(self.on_result(c, v));
-                if stopped && c.agent.is_some() && c.background {
+                if stops_all && c.agent.is_some() && c.background {
                     // The interrupt has ended the turn alone.
                     items.extend(self.end_process(c));
                     c.end_turn(Phase::Idle);
@@ -1856,6 +1871,7 @@ impl Manager {
             return Ok(());
         }
         c.stopping = true;
+        c.stops_all = true;
         c.interrupting = c.process.is_some();
         if let Some(p) = &c.process {
             let _ = p.send(&process::interrupt(&format!(
@@ -4285,6 +4301,26 @@ while read -r l; do case "$l" in *'"type":"user"'*) rec "$l"; started "$l"; done
     }
 
     #[test]
+    fn a_joined_end_has_the_answers_of_all_its_turns() {
+        let f = fx(&format!(
+            r#"{}
+say_() {{ echo '{{"type":"result","subtype":"success","is_error":false,"result":"'$1'"}}'; }}
+read -r l; uuid_of "$l" uuid; life $u started; read -r l; uuid_of "$l" uuid
+say_ first; life $u started; read -r l; uuid_of "$l" uuid
+say_ second; life $u started; say_ third; read -r l"#,
+            queue_lib()
+        ));
+        let id = f.agent(Access::Edit);
+        for text in ["one", "two", "three"] {
+            f.send(&id, text).unwrap();
+        }
+        f.until_turns(2);
+        let end = lock(&f.host.turns)[1].1.clone().unwrap();
+        assert_eq!(end.earlier, ["first", "second"]);
+        assert_eq!(end.text, "third");
+    }
+
+    #[test]
     fn an_end_does_not_wait_for_a_message_that_never_comes() {
         // The first result says `done`; `two` is still in the queue then.
         let first = r#"read -r l; rec "$l"; started "$l"; read -r l
@@ -4818,6 +4854,30 @@ until [ -f "$OUT/end" ]; do sleep 0.02; done; tasks ''; read -r l"#,
             assert!(gone(pid(&f)), "{after}");
             f.eventually("over", || !f.m.is_running(&id));
         }
+    }
+
+    #[test]
+    fn a_denial_leaves_the_background_work() {
+        let f = fx(&format!(
+            r#"{TASKS}read -r l; rec "$l"; started "$l"; set -m; sleep 60 & echo $! > "$OUT/pid"; set +m
+tasks '{{"task_id":"b"}}'; ask r1 Bash t1 '{{"command":"x"}}'; read -r l; stopped
+until [ -f "$OUT/go" ]; do sleep 0.02; done; wake; read -r l; stopped; read -r l"#
+        ));
+        let id = f.agent(Access::Edit);
+        f.send(&id, "go").unwrap();
+        f.until(ChatState::NeedsYou);
+        f.m.answer(&id, &f.open_request(&id), Answer::Deny).unwrap();
+        assert_eq!(f.until_turns(2), ["start", "stopped"]);
+        let pid = f.file("pid").trim().parse::<i32>().unwrap();
+        assert!(f.m.is_running(&id) && !gone(pid));
+        // Still to be stopped.
+        assert!(lock(&f.host.turns)[1].1.as_ref().unwrap().background);
+        std::fs::write(f.host.dir.join("go"), "").unwrap();
+        assert_eq!(f.until_turns(3)[2], "start");
+        f.m.stop(&id).unwrap();
+        assert_eq!(f.until_turns(4)[3], "stopped");
+        f.eventually("over", || !f.m.is_running(&id));
+        assert!(gone(pid));
     }
 
     #[test]

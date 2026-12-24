@@ -802,6 +802,7 @@ pub(crate) mod tests {
         host.turn_ended(TurnEnd {
             chat: "solution".into(),
             text: solution.into(),
+            earlier: Vec::new(),
             error: None,
             stopped: false,
             tokens: 7,
@@ -884,6 +885,7 @@ pub(crate) mod tests {
         host.turn_ended(TurnEnd {
             chat: "solution".into(),
             text: "Which of the two?".into(),
+            earlier: Vec::new(),
             error: None,
             stopped: false,
             tokens: 7,

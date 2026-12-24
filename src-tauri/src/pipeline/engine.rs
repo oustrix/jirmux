@@ -77,6 +77,16 @@ pub enum Owed {
     Uncommitted(Vec<String>),
 }
 
+impl Owed {
+    /// Changes what the step has to bring; the others only ask for it.
+    fn is_news(&self) -> bool {
+        !matches!(
+            self,
+            Owed::Task | Owed::GoOn | Owed::BadBlock(_) | Owed::Uncommitted(_)
+        )
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, TS)]
 #[ts(export)]
 pub struct StepRun {
@@ -145,6 +155,11 @@ pub struct StepRun {
     #[serde(default)]
     #[ts(skip)]
     pub told: bool,
+    /// It was told something new in the middle of the turns that run: a result
+    /// from before the last of them knows nothing of it.
+    #[serde(default)]
+    #[ts(skip)]
+    pub overtaken: bool,
     /// What the user answered in this step, for a chat that replaces this one.
     #[serde(default)]
     #[ts(skip)]
@@ -330,6 +345,7 @@ impl StepRun {
         }
         self.sent = false;
         self.silent = false;
+        self.overtaken = false;
     }
 
     /// Stops the chat; the step's state is the caller's.
@@ -752,6 +768,8 @@ impl Run {
         if let Some(s) = self.steps.get_mut(id) {
             s.set(PipeState::Working, None);
             s.told = true;
+            let at_work = s.sent || s.turn_since.is_some();
+            s.overtaken |= at_work && s.owed.iter().any(Owed::is_news);
             s.message(text, actions);
         }
     }
@@ -824,8 +842,10 @@ impl Run {
         let Some((id, s)) = self.step_of(&end.chat) else {
             return;
         };
+        let overtaken = s.overtaken;
         s.close_turn(now);
-        s.background = end.background && !end.stopped;
+        // Also after a request the user denied, which stops only the turn.
+        s.background = end.background;
         s.tokens += end.tokens;
         let worked = end.tokens > 0;
         // An end from before the message that was cut may come first and be
@@ -845,18 +865,25 @@ impl Run {
         } else if std::mem::take(&mut s.told) {
             s.owed.clear();
         }
-        match s.state {
-            PipeState::Working if end.stopped => s.set(PipeState::NeedsYou, Some(Why::Stopped)),
+        let state = s.state;
+        let Some(kind) = self.result_kind(&id) else {
+            return;
+        };
+        match state {
+            PipeState::Working if end.stopped => {
+                if let Some(s) = self.steps.get_mut(&id) {
+                    s.set(PipeState::NeedsYou, Some(Why::Stopped));
+                }
+            }
             PipeState::Working => match end.error {
                 Some(e) => self.failed(&id, e, now, actions),
-                None => self.answered(&id, &end.text, now, actions),
+                None => self.answered(&id, block_of(&end, kind, overtaken), now, actions),
             },
             _ if end.stopped || end.error.is_some() => {}
-            PipeState::Done => self.discussed(&id, &end.text, actions),
+            PipeState::Done => self.discussed(&id, block_of(&end, kind, overtaken), actions),
             // The user wrote to a step that a step before it holds up.
             PipeState::Waiting => {
-                let kind = self.result_kind(&id);
-                if kind.is_some_and(|kind| read_block(&end.text, kind) == Block::None)
+                if block_of(&end, kind, overtaken) == Block::None
                     && let Some(s) = self.steps.get_mut(&id)
                 {
                     s.need(Why::Question, actions);
@@ -887,32 +914,25 @@ impl Run {
     }
 
     /// A turn of a working step ended well.
-    fn answered(&mut self, id: &str, text: &str, now: i64, actions: &mut Vec<Action>) {
-        let (edits, Some(kind)) = (self.edits(id), self.result_kind(id)) else {
-            return;
-        };
+    fn answered(&mut self, id: &str, block: Block, now: i64, actions: &mut Vec<Action>) {
+        let edits = self.edits(id);
         let Some(s) = self.steps.get_mut(id) else {
             return;
         };
-        let block = read_block(text, kind);
         // Whatever is owed, a question is the user's to read. An end that would
         // take the step further has to know all but what it answers itself.
         let further = matches!(block, Block::NeedsRepos(_) | Block::Result(_));
         if further {
-            s.owed.retain(|o| {
-                !matches!(
-                    o,
-                    Owed::Task | Owed::GoOn | Owed::BadBlock(_) | Owed::Uncommitted(_)
-                )
-            });
+            s.owed.retain(Owed::is_news);
             if !s.owed.is_empty() {
                 return self.resume(id, actions);
             }
         }
         match block {
+            // The user's remark is answered, whatever runs beside it.
+            Block::None if s.reopened => {}
             // The turn that follows it says how it went.
             Block::None if s.background => return,
-            Block::None if s.reopened => {}
             Block::None => return s.need(Why::Question, actions),
             Block::Bad(e) if s.bad_blocks < SEND_BACK => {
                 s.bad_blocks += 1;
@@ -946,15 +966,15 @@ impl Run {
     }
 
     /// A turn in the chat of a step that stays done.
-    fn discussed(&mut self, id: &str, text: &str, actions: &mut Vec<Action>) {
+    fn discussed(&mut self, id: &str, block: Block, actions: &mut Vec<Action>) {
         // One that changes files does not stay done: this end came alone.
         if self.edits(id) {
             return;
         }
-        let (Some(kind), Some(s)) = (self.result_kind(id), self.steps.get_mut(id)) else {
+        let Some(s) = self.steps.get_mut(id) else {
             return;
         };
-        match read_block(text, kind) {
+        match block {
             Block::Bad(e) if s.bad_blocks < SEND_BACK => {
                 s.bad_blocks += 1;
                 s.message(prompts::bad_block(&e), actions);
@@ -1142,6 +1162,7 @@ impl Run {
             s.cut = false;
             s.silent = false;
             s.background = false;
+            s.overtaken = false;
             s.untold(false);
         }
         for id in self.ids(|s| s.state == PipeState::Working) {
@@ -1183,6 +1204,19 @@ impl Run {
             _ => s.set(PipeState::Waiting, None),
         }
     }
+}
+
+/// The last block of the turns that ended together. An answer without one, as to
+/// a remark of the user's, leaves the result before it as it is, just as when
+/// it comes after the end; unless jirmux itself has told the step something
+/// since, which that result may not know of.
+fn block_of(end: &TurnEnd, kind: ResultKind, overtaken: bool) -> Block {
+    let earlier = end.earlier.iter().rev().filter(|_| !overtaken);
+    std::iter::once(&end.text)
+        .chain(earlier)
+        .map(|text| read_block(text, kind))
+        .find(|block| *block != Block::None)
+        .unwrap_or(Block::None)
 }
 
 fn notes(places: &[Place]) -> Vec<PlaceNote> {
@@ -1275,6 +1309,7 @@ mod tests {
         Event::TurnEnded(TurnEnd {
             chat: chat.into(),
             text: text.into(),
+            earlier: Vec::new(),
             error: None,
             stopped: false,
             tokens: 10,
@@ -1286,6 +1321,7 @@ mod tests {
         Event::TurnEnded(TurnEnd {
             chat: chat.into(),
             text: String::new(),
+            earlier: Vec::new(),
             error: None,
             stopped: true,
             tokens: 0,
@@ -1297,6 +1333,7 @@ mod tests {
         Event::TurnEnded(TurnEnd {
             chat: chat.into(),
             text: String::new(),
+            earlier: Vec::new(),
             error: Some(ChatError {
                 resets_at,
                 ..ChatError::new(code, format!("it {code}"))
@@ -2073,6 +2110,98 @@ mod tests {
         is(&run, "code", NeedsYou, Some(Why::Question));
     }
 
+    /// The end of turns a waiting message has joined.
+    fn joined(chat: &str, texts: &[&str]) -> Event {
+        let (last, earlier) = texts.split_last().unwrap();
+        let Event::TurnEnded(end) = end(chat, last) else {
+            unreachable!()
+        };
+        Event::TurnEnded(TurnEnd {
+            earlier: earlier.iter().map(|t| t.to_string()).collect(),
+            ..end
+        })
+    }
+
+    #[test]
+    fn a_result_before_a_waiting_message_is_not_lost() {
+        let mut run = in_code();
+        let actions = ok(&mut run, joined("code", &[CODE, "You are welcome."]));
+        assert!(matches!(actions[..], [CheckClean { .. }]));
+        assert_eq!(clean(&mut run, "code"), [Notify(News::Ready)]);
+
+        // The last one counts, whatever is in those before it.
+        let mut run = new_run();
+        begin(&mut run, "solution");
+        ok(&mut run, started("solution"));
+        let texts = [BAD, &proposal("One"), &proposal("Two"), "Fine."];
+        ok(&mut run, joined("solution", &texts));
+        assert_eq!(run.to_approve(1).unwrap().text, "Two");
+        // Also in a discussion.
+        ok(&mut run, started("solution"));
+        ok(&mut run, joined("solution", &[&proposal("Three"), "Fine."]));
+        assert_eq!(run.to_approve(2).unwrap().text, "Three");
+
+        // None at all is a question, as before.
+        let mut run = in_code();
+        ok(&mut run, joined("code", &["Hm.", QUESTION]));
+        is(&run, "code", NeedsYou, Some(Why::Question));
+    }
+
+    #[test]
+    fn a_result_from_before_what_jirmux_told_is_outdated() {
+        // Written for the solution that another one has replaced since.
+        let mut run = in_code();
+        turn(&mut run, "solution", &proposal("Two"));
+        says(&ok(&mut run, approved(2)), "code", &["Two"]);
+        let mut answered = run.clone();
+        ok(&mut run, joined("code", &[CODE, QUESTION]));
+        is(&run, "code", NeedsYou, Some(Why::Question));
+        assert_eq!(run.steps["code"].result, None);
+        // What came after it is not.
+        ok(&mut answered, joined("code", &[QUESTION, CODE]));
+        assert_eq!(clean(&mut answered, "code"), [Notify(News::Ready)]);
+        // The next turns are not marked by it.
+        turn(&mut run, "code", QUESTION);
+        ok(&mut run, started("code"));
+        ok(&mut run, joined("code", &[CODE, "Fine."]));
+        assert_eq!(clean(&mut run, "code"), [Notify(News::Ready)]);
+
+        // From an analysis that was made again.
+        let mut run = new_run();
+        begin_told(&mut run, "solution");
+        ok(&mut run, Event::AnalysisRedone { at: 50 });
+        ok(&mut run, joined("solution", &[&proposal("One"), QUESTION]));
+        is(&run, "solution", NeedsYou, Some(Why::Question));
+        assert_eq!(run.solution_version, 0);
+    }
+
+    #[test]
+    fn a_remark_beside_a_running_server_ends_with_the_check() {
+        let mut run = in_code();
+        ok(&mut run, waits("code", CODE));
+        clean(&mut run, "code");
+        ok(&mut run, started("code"));
+        let actions = ok(&mut run, waits("code", "Renamed."));
+        assert!(matches!(actions[..], [CheckClean { .. }]));
+        assert_eq!(clean(&mut run, "code"), [Notify(News::Ready)]);
+        assert!(run.is_ready());
+    }
+
+    #[test]
+    fn a_denial_leaves_background_work_to_stop() {
+        let mut run = in_code();
+        let Event::TurnEnded(denied) = stopped("code") else {
+            unreachable!()
+        };
+        let denied = TurnEnd {
+            background: true,
+            ..denied
+        };
+        ok(&mut run, Event::TurnEnded(denied));
+        is(&run, "code", NeedsYou, Some(Why::Stopped));
+        assert_eq!(ok(&mut run, Event::Stop), [stop("code")]);
+    }
+
     #[test]
     fn a_new_analysis() {
         let redone = |at| Event::AnalysisRedone { at };
@@ -2169,6 +2298,7 @@ mod tests {
             "check",
             "checking",
             "reopened",
+            "overtaken",
             "owed",
         ] {
             assert!(step.remove(hidden).is_some(), "{hidden}");
@@ -2724,6 +2854,7 @@ mod tests {
             Event::TurnEnded(TurnEnd {
                 chat: "code".into(),
                 text: String::new(),
+                earlier: Vec::new(),
                 error,
                 stopped,
                 tokens: 7,

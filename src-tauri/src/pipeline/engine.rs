@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::agents::{Access, Agent};
-use super::prompts::{self, PlaceNote};
+use super::prompts;
 use super::result::{Block, Solution, StepResult, WantedRepo, read_block};
 use super::scheme::{PipeKind, PipeStep, ResultKind, Scheme};
 use crate::chat::manager::{ChatError, TurnEnd};
@@ -288,7 +288,7 @@ pub enum Action {
     Send { chat: String, text: String },
     StopChat { chat: String },
     CheckClean { step: String, check: u32 },
-    Notify(News),
+    Notify { news: News, step: String },
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, TS)]
@@ -374,9 +374,10 @@ impl StepRun {
         }
     }
 
-    fn need(&mut self, why: Why, actions: &mut Vec<Action>) {
+    /// `step`: its own id.
+    fn need(&mut self, step: &str, why: Why, actions: &mut Vec<Action>) {
         self.set(PipeState::NeedsYou, Some(why));
-        actions.push(Action::Notify(News::NeedsYou));
+        actions.push(notify(News::NeedsYou, step));
     }
 
     fn awaits(&self, check: u32) -> bool {
@@ -460,21 +461,16 @@ impl Run {
     /// one that is offered.
     pub fn to_approve(&self, version: u32) -> Result<&Solution, String> {
         let solution = match self.open_approval() {
-            Some(_) => match self.solution_step().and_then(|(_, s)| s.result.as_ref()) {
-                Some(StepResult::Solution(solution)) => Some(solution),
-                _ => return Err("There is no solution to approve".into()),
-            },
-            None => self.offered.as_ref(),
+            Some(_) => self.proposed().ok_or("There is no solution to approve")?,
+            None => {
+                let offered = self.offered.as_ref();
+                offered.ok_or("No solution waits for an approval")?
+            }
         };
-        let solution = solution.ok_or("No solution waits for an approval")?;
         if version != self.solution_version {
             return Err("The solution has changed: look at the new one".into());
         }
         Ok(solution)
-    }
-
-    pub fn place_notes(&self) -> Vec<PlaceNote> {
-        notes(&self.places)
     }
 
     fn is(&self, id: &str, state: PipeState) -> bool {
@@ -515,6 +511,14 @@ impl Run {
         let mut steps = self.scheme.steps.iter();
         let step = steps.find(|s| self.result_kind(&s.id) == Some(ResultKind::Solution))?;
         Some((step, self.steps.get(&step.id)?))
+    }
+
+    /// The last solution, approved or not.
+    pub fn proposed(&self) -> Option<&Solution> {
+        match &self.solution_step()?.1.result {
+            Some(StepResult::Solution(solution)) => Some(solution),
+            _ => None,
+        }
     }
 
     fn solution_id(&self) -> Option<String> {
@@ -559,7 +563,8 @@ impl Run {
             }
             Event::StartFailed { step, message } => {
                 if self.scheme.step(&step).is_some_and(|s| self.can_start(s)) {
-                    self.step_mut(&step)?.need(Why::Failed { message }, actions);
+                    let s = self.step_mut(&step)?;
+                    s.need(&step, Why::Failed { message }, actions);
                 }
             }
             Event::TurnStarted { chat } => self.turn_started(&chat, now, actions),
@@ -583,7 +588,7 @@ impl Run {
                     self.resume(&step, actions);
                 } else {
                     let message = format!("There are uncommitted changes in: {}", repos.join(", "));
-                    s.need(Why::Failed { message }, actions);
+                    s.need(&step, Why::Failed { message }, actions);
                 }
             }
             Event::CheckFailed {
@@ -593,7 +598,7 @@ impl Run {
             } => {
                 let s = self.step_mut(&step)?;
                 if s.awaits(check) {
-                    s.need(Why::Failed { message }, actions);
+                    s.need(&step, Why::Failed { message }, actions);
                 }
             }
             Event::Approved { version, places } => self.approve(version, places, now, actions)?,
@@ -678,10 +683,10 @@ impl Run {
                 if s.turn_since.is_none() && s.background {
                     // Perhaps a server that never ends: what the agent said last
                     // is for the user to read.
-                    s.need(Why::Question, actions);
+                    s.need(&step, Why::Question, actions);
                 } else if s.turn_since.is_some() && !s.silent {
                     s.silent = true;
-                    actions.push(Action::Notify(News::Silent));
+                    actions.push(notify(News::Silent, &step));
                 }
             }
         }
@@ -718,7 +723,7 @@ impl Run {
                 (PipeKind::Approval, PipeState::Waiting) if led_to => {
                     s.started_at.get_or_insert(now);
                     s.set(PipeState::NeedsYou, Some(Why::Approval));
-                    actions.push(Action::Notify(News::Approval));
+                    actions.push(notify(News::Approval, &step.id));
                 }
                 (PipeKind::Approval, PipeState::NeedsYou) if !led_to => {
                     s.set(PipeState::Waiting, None);
@@ -727,7 +732,7 @@ impl Run {
                     s.started_at.get_or_insert(now);
                     s.finish(now);
                     self.seen = false;
-                    actions.push(Action::Notify(News::Ready));
+                    actions.push(notify(News::Ready, &step.id));
                 }
                 (PipeKind::Ready, PipeState::Done) if !led_to => {
                     s.set(PipeState::Waiting, None);
@@ -766,8 +771,9 @@ impl Run {
         let Some(s) = self.steps.get(id) else {
             return;
         };
-        if s.owes_task() && !s.told {
-            // Nothing makes sense before the task, which only the runner sends.
+        // Told once the stopped turn has ended; and nothing makes sense before the
+        // task, which only the runner sends.
+        if s.cut || (s.owes_task() && !s.told) {
             return;
         }
         let text = match prompts::owed(self, &s.owed) {
@@ -895,7 +901,7 @@ impl Run {
                 if block_of(&end, kind, overtaken) == Block::None
                     && let Some(s) = self.steps.get_mut(&id)
                 {
-                    s.need(Why::Question, actions);
+                    s.need(&id, Why::Question, actions);
                 }
             }
             _ => {}
@@ -918,7 +924,7 @@ impl Run {
                 s.retried = true;
                 self.resume(id, actions);
             }
-            _ => s.need(Why::Failed { message: e.message }, actions),
+            _ => s.need(id, Why::Failed { message: e.message }, actions),
         }
     }
 
@@ -942,17 +948,17 @@ impl Run {
             Block::None if s.reopened => {}
             // The turn that follows it says how it went.
             Block::None if s.background => return,
-            Block::None => return s.need(Why::Question, actions),
+            Block::None => return s.need(id, Why::Question, actions),
             Block::Bad(e) if s.bad_blocks < SEND_BACK => {
                 s.bad_blocks += 1;
                 s.owe(Owed::BadBlock(e));
                 return self.resume(id, actions);
             }
-            Block::Bad(_) => return s.need(Why::NoBlock, actions),
+            Block::Bad(_) => return s.need(id, Why::NoBlock, actions),
             Block::NeedsRepos(repos) => {
                 // More than a remark of the user's: it has to report again.
                 s.reopened = false;
-                return s.need(Why::Repos { repos }, actions);
+                return s.need(id, Why::Repos { repos }, actions);
             }
             Block::Result(result) => {
                 s.bad_blocks = 0;
@@ -997,7 +1003,7 @@ impl Run {
     }
 
     fn take_result(&mut self, id: &str, result: StepResult, actions: &mut Vec<Action>) {
-        let open = self.open_approval().is_some();
+        let approval = self.open_approval();
         let Some(s) = self.steps.get_mut(id) else {
             return;
         };
@@ -1010,8 +1016,8 @@ impl Run {
         if self.approved.is_none() {
             if last != Some(StepResult::Solution(solution)) {
                 self.solution_version += 1;
-                if open {
-                    actions.push(Action::Notify(News::Approval));
+                if let Some(approval) = approval {
+                    actions.push(notify(News::Approval, &approval));
                 }
             }
         } else if self.approved.as_ref() == Some(&solution) {
@@ -1023,7 +1029,7 @@ impl Run {
             if self.offered.as_ref() != Some(&solution) {
                 self.solution_version += 1;
                 self.offered = Some(solution);
-                actions.push(Action::Notify(News::NeedsYou));
+                actions.push(notify(News::NeedsYou, id));
             }
         }
     }
@@ -1108,8 +1114,6 @@ impl Run {
             s.owed.retain(|o| !matches!(o, Owed::BadBlock(_)));
             s.owe(Owed::Solution);
             match (s.state, &s.why) {
-                // Told once the stopped turn has ended.
-                (PipeState::Working, _) if first && s.cut => {}
                 (PipeState::Working, _) if first => self.tell(id, actions),
                 (PipeState::Working, _) => {
                     s.stop(actions);
@@ -1212,8 +1216,6 @@ impl Run {
         s.start_counting_again();
         s.owe(Owed::Analysis);
         match s.state {
-            // Told once the stopped turn has ended.
-            PipeState::Working if s.cut => {}
             PipeState::Working => self.tell(&id, actions),
             PipeState::Interrupted => {}
             // `settle` tells it, unless the run is paused.
@@ -1235,14 +1237,11 @@ fn block_of(end: &TurnEnd, kind: ResultKind, overtaken: bool) -> Block {
         .unwrap_or(Block::None)
 }
 
-fn notes(places: &[Place]) -> Vec<PlaceNote> {
-    places
-        .iter()
-        .map(|p| PlaceNote {
-            repo: p.repo.clone(),
-            path: p.path.clone(),
-        })
-        .collect()
+fn notify(news: News, step: &str) -> Action {
+    Action::Notify {
+        news,
+        step: step.into(),
+    }
 }
 
 #[cfg(test)]
@@ -1251,7 +1250,7 @@ mod tests {
 
     use super::*;
     use crate::pipeline::agents::AgentStore;
-    use Action::{CheckClean, Notify, Send, StopChat};
+    use Action::{CheckClean, Send, StopChat};
     use PipeState::{Done, Interrupted, NeedsYou, Waiting, Working};
 
     const QUESTION: &str = "Which of the two?";
@@ -1534,7 +1533,7 @@ mod tests {
         is(&run, "solution", Working, None);
         assert!(run.startable().is_empty());
         let actions = turn(&mut run, "solution", &proposal("One"));
-        assert_eq!(actions, [Notify(News::Approval)]);
+        assert_eq!(actions, [notify(News::Approval, "approval")]);
         is(&run, "solution", Done, None);
         is(&run, "approval", NeedsYou, Some(Why::Approval));
         assert_eq!(run.solution_version, 1);
@@ -1546,7 +1545,7 @@ mod tests {
         let mut run = new_run();
         begin(&mut run, "solution");
         let actions = turn(&mut run, "solution", QUESTION);
-        assert_eq!(actions, [Notify(News::NeedsYou)]);
+        assert_eq!(actions, [notify(News::NeedsYou, "solution")]);
         is(&run, "solution", NeedsYou, Some(Why::Question));
         // Only an answer goes on, not Continue.
         ignored(&mut run, Event::Continue);
@@ -1585,7 +1584,7 @@ mod tests {
         kept(&run);
 
         let actions = turn(&mut run, "solution", &proposal("Two"));
-        assert_eq!(actions, [Notify(News::Approval)]);
+        assert_eq!(actions, [notify(News::Approval, "approval")]);
         assert_eq!(run.solution_version, 2);
         is(&run, "approval", NeedsYou, Some(Why::Approval));
         ok(&mut run, approved(2));
@@ -1606,7 +1605,7 @@ mod tests {
             is(&run, "solution", Working, None);
         }
         let actions = turn(&mut run, "solution", BAD);
-        assert_eq!(actions, [Notify(News::NeedsYou)]);
+        assert_eq!(actions, [notify(News::NeedsYou, "solution")]);
         is(&run, "solution", NeedsYou, Some(Why::NoBlock));
         // The user wrote: the count starts again.
         let actions = turn(&mut run, "solution", BAD);
@@ -1636,7 +1635,7 @@ mod tests {
         refused(&mut run, comment());
         refused(&mut run, approved(1));
         let actions = turn(&mut run, "solution", &proposal("Two"));
-        assert_eq!(actions, [Notify(News::Approval)]);
+        assert_eq!(actions, [notify(News::Approval, "approval")]);
         assert_eq!(run.solution_version, 2);
     }
 
@@ -1677,7 +1676,7 @@ mod tests {
             );
             assert_eq!(turn(&mut run, "code", CODE), [ask(check)]);
         }
-        assert_eq!(dirty(&mut run, "code"), [Notify(News::NeedsYou)]);
+        assert_eq!(dirty(&mut run, "code"), [notify(News::NeedsYou, "code")]);
         is(
             &run,
             "code",
@@ -1689,7 +1688,7 @@ mod tests {
         turn(&mut run, "code", CODE);
         assert!(matches!(dirty(&mut run, "code")[..], [Send { .. }]));
         turn(&mut run, "code", CODE);
-        assert_eq!(clean(&mut run, "code"), [Notify(News::Ready)]);
+        assert_eq!(clean(&mut run, "code"), [notify(News::Ready, "ready")]);
         is(&run, "code", Done, None);
         is(&run, "ready", Done, None);
         assert!(run.is_ready() && !run.seen);
@@ -1723,7 +1722,7 @@ mod tests {
             message: "no repository".into(),
         };
         ignored(&mut run, unread(1));
-        assert_eq!(ok(&mut run, unread(2)), [Notify(News::NeedsYou)]);
+        assert_eq!(ok(&mut run, unread(2)), [notify(News::NeedsYou, "code")]);
         is(&run, "code", NeedsYou, failed("no repository"));
 
         let mut run = in_code();
@@ -1736,7 +1735,7 @@ mod tests {
     fn one_more_repository() {
         let mut run = in_code();
         let actions = ok(&mut run, end("code", NEEDS));
-        assert_eq!(actions, [Notify(News::NeedsYou)]);
+        assert_eq!(actions, [notify(News::NeedsYou, "code")]);
         let web = WantedRepo {
             name: "web".into(),
             why: "the form".into(),
@@ -1758,7 +1757,7 @@ mod tests {
         let step = "code".to_string();
         let places = vec![place("docs")];
         refused(&mut run, Event::ReposAdded { step, places });
-        let told = prompts::repos_added(&notes(&[place("web")]));
+        let told = prompts::repos_added(&[place("web")]);
         assert_eq!(ok(&mut run, added()), [send("code", told)]);
         assert_eq!(run.places, [place("api"), place("web")]);
         is(&run, "code", Working, None);
@@ -1778,14 +1777,14 @@ mod tests {
     fn a_later_solution_is_only_offered() {
         let mut run = in_code();
         let actions = turn(&mut run, "solution", &proposal("Two"));
-        assert_eq!(actions, [Notify(News::NeedsYou)]);
+        assert_eq!(actions, [notify(News::NeedsYou, "solution")]);
         assert_eq!(run.offered.as_ref().unwrap().text, "Two");
         assert_eq!(run.approved.as_ref().unwrap().text, "One");
         is(&run, "code", Working, None);
         is(&run, "approval", Done, None);
         // Nor does it hold up the end.
         ok(&mut run, end("code", CODE));
-        assert_eq!(clean(&mut run, "code"), [Notify(News::Ready)]);
+        assert_eq!(clean(&mut run, "code"), [notify(News::Ready, "ready")]);
         refused(&mut run, approved(1));
 
         let mut dropped = run.clone();
@@ -1808,7 +1807,7 @@ mod tests {
         assert_eq!(two.text, "Two");
         assert_eq!(
             actions,
-            [send("code", prompts::new_solution(&two, &notes(&places)))]
+            [send("code", prompts::new_solution(&two, &places))]
         );
         assert_eq!(run.places, places);
         assert_eq!(run.offered, None);
@@ -1848,7 +1847,7 @@ mod tests {
         turn(&mut run, "solution", &proposal("Two"));
         let actions = ok(&mut run, approved(2));
         let told = |chat, run: &Run| {
-            let text = prompts::new_solution(run.approved.as_ref().unwrap(), &run.place_notes());
+            let text = prompts::new_solution(run.approved.as_ref().unwrap(), &run.places);
             send(chat, text)
         };
         assert_eq!(actions, [stop("code2"), told("code", &run)]);
@@ -1862,7 +1861,7 @@ mod tests {
         is(&run, "code2", Working, None);
         assert!(run.startable().is_empty());
         turn(&mut run, "code2", CODE);
-        assert_eq!(clean(&mut run, "code2"), [Notify(News::Ready)]);
+        assert_eq!(clean(&mut run, "code2"), [notify(News::Ready, "ready")]);
     }
 
     #[test]
@@ -1908,7 +1907,7 @@ mod tests {
             turn(run, "solution", &proposal("Two"));
         };
         let told = |run: &Run| {
-            let text = prompts::new_solution(run.approved.as_ref().unwrap(), &run.place_notes());
+            let text = prompts::new_solution(run.approved.as_ref().unwrap(), &run.places);
             send("code", text)
         };
         // A limit still has to pass.
@@ -1940,7 +1939,7 @@ mod tests {
         ok(&mut run, stopped("code"));
         assert_eq!(ok(&mut run, approved(2)), []);
         let actions = ok(&mut run, Event::Continue);
-        let text = prompts::new_solution(run.approved.as_ref().unwrap(), &run.place_notes());
+        let text = prompts::new_solution(run.approved.as_ref().unwrap(), &run.places);
         assert_eq!(actions, [send("code", text)]);
     }
 
@@ -1952,13 +1951,13 @@ mod tests {
             is(&run, "code", Working, None);
             ok(&mut run, started("code"));
             let actions = ok(&mut run, fail("code", code, None));
-            assert_eq!(actions, [Notify(News::NeedsYou)]);
+            assert_eq!(actions, [notify(News::NeedsYou, "code")]);
             is(&run, "code", NeedsYou, failed(&format!("it {code}")));
         }
         for code in ["auth", "not_found", "folder"] {
             let mut run = in_code();
             let actions = ok(&mut run, fail("code", code, None));
-            assert_eq!(actions, [Notify(News::NeedsYou)]);
+            assert_eq!(actions, [notify(News::NeedsYou, "code")]);
             is(&run, "code", NeedsYou, failed(&format!("it {code}")));
             assert_eq!(ok(&mut run, retry("code")), [go_on("code")]);
         }
@@ -1981,7 +1980,7 @@ mod tests {
         assert_eq!(run.startable(), ["solution"]);
         begin(&mut run, "solution");
         let actions = ok(&mut run, fail("solution", "died", None));
-        assert_eq!(actions, [Notify(News::NeedsYou)]);
+        assert_eq!(actions, [notify(News::NeedsYou, "solution")]);
     }
 
     #[test]
@@ -2029,7 +2028,7 @@ mod tests {
         begin(&mut run, "solution");
         ok(&mut run, Event::Pause);
         let actions = turn(&mut run, "solution", &proposal("One"));
-        assert_eq!(actions, [Notify(News::Approval)]);
+        assert_eq!(actions, [notify(News::Approval, "approval")]);
         ok(&mut run, approved(1));
         assert!(run.startable().is_empty());
         assert_eq!(ok(&mut run, Event::Continue), []);
@@ -2111,7 +2110,7 @@ mod tests {
         let actions = ok(&mut run, end("code", "Renamed."));
         assert!(matches!(actions[..], [CheckClean { .. }]));
         assert!(run.steps["code"].result.is_some());
-        assert_eq!(clean(&mut run, "code"), [Notify(News::Ready)]);
+        assert_eq!(clean(&mut run, "code"), [notify(News::Ready, "ready")]);
         assert!(run.is_ready() && !run.seen);
         // Asking for a repository is more than a remark: it has to report.
         turn(&mut run, "code", NEEDS);
@@ -2143,7 +2142,7 @@ mod tests {
         let mut run = in_code();
         let actions = ok(&mut run, joined("code", &[CODE, "You are welcome."]));
         assert!(matches!(actions[..], [CheckClean { .. }]));
-        assert_eq!(clean(&mut run, "code"), [Notify(News::Ready)]);
+        assert_eq!(clean(&mut run, "code"), [notify(News::Ready, "ready")]);
 
         // The last one counts, whatever is in those before it.
         let mut run = new_run();
@@ -2175,12 +2174,12 @@ mod tests {
         assert_eq!(run.steps["code"].result, None);
         // What came after it is not.
         ok(&mut answered, joined("code", &[QUESTION, CODE]));
-        assert_eq!(clean(&mut answered, "code"), [Notify(News::Ready)]);
+        assert_eq!(clean(&mut answered, "code"), [notify(News::Ready, "ready")]);
         // The next turns are not marked by it.
         turn(&mut run, "code", QUESTION);
         ok(&mut run, started("code"));
         ok(&mut run, joined("code", &[CODE, "Fine."]));
-        assert_eq!(clean(&mut run, "code"), [Notify(News::Ready)]);
+        assert_eq!(clean(&mut run, "code"), [notify(News::Ready, "ready")]);
 
         // From an analysis that was made again.
         let mut run = new_run();
@@ -2199,7 +2198,7 @@ mod tests {
         ok(&mut run, started("code"));
         let actions = ok(&mut run, waits("code", "Renamed."));
         assert!(matches!(actions[..], [CheckClean { .. }]));
-        assert_eq!(clean(&mut run, "code"), [Notify(News::Ready)]);
+        assert_eq!(clean(&mut run, "code"), [notify(News::Ready, "ready")]);
         assert!(run.is_ready());
     }
 
@@ -2380,7 +2379,7 @@ mod tests {
             step: "code".into(),
         };
         let mut run = in_code();
-        assert_eq!(ok(&mut run, silent()), [Notify(News::Silent)]);
+        assert_eq!(ok(&mut run, silent()), [notify(News::Silent, "code")]);
         assert!(run.steps["code"].silent);
         ignored(&mut run, silent());
         ok(&mut run, end("code", QUESTION));
@@ -2440,7 +2439,7 @@ mod tests {
             step: "solution".into(),
             message: "no claude".into(),
         };
-        assert_eq!(ok(&mut run, event), [Notify(News::NeedsYou)]);
+        assert_eq!(ok(&mut run, event), [notify(News::NeedsYou, "solution")]);
         is(&run, "solution", NeedsYou, failed("no claude"));
         ok(&mut run, retry("solution"));
         assert_eq!(run.startable(), ["solution"]);
@@ -2483,7 +2482,7 @@ mod tests {
         ok(&mut run, started("code"));
         assert!(!run.is_ready());
         ok(&mut run, end("code", "Done."));
-        assert_eq!(clean(&mut run, "code"), [Notify(News::Ready)]);
+        assert_eq!(clean(&mut run, "code"), [notify(News::Ready, "ready")]);
     }
 
     #[test]
@@ -2644,11 +2643,11 @@ mod tests {
         begin(&mut run, "code");
         ok(&mut run, started("code"));
         let actions = ok(&mut run, fail("code", "died", None));
-        assert_eq!(actions, [Notify(News::NeedsYou)]);
+        assert_eq!(actions, [notify(News::NeedsYou, "code")]);
         // The user writes to an agent that never got its task, and is told
         // what it says. Only Try again sends the task.
         let actions = turn(&mut run, "code", QUESTION);
-        assert_eq!(actions, [Notify(News::NeedsYou)]);
+        assert_eq!(actions, [notify(News::NeedsYou, "code")]);
         is(&run, "code", NeedsYou, Some(Why::Question));
         assert!(run.startable().is_empty());
         ok(&mut run, retry("code"));
@@ -2713,7 +2712,7 @@ mod tests {
             for run in cut_in_the_first_turn(step) {
                 let mut asks = run.clone();
                 let actions = turn(&mut asks, step, QUESTION);
-                assert_eq!(actions, [Notify(News::NeedsYou)], "{step}");
+                assert_eq!(actions, [notify(News::NeedsYou, step)], "{step}");
                 is(&asks, step, NeedsYou, Some(Why::Question));
                 ok(&mut asks, Event::Tick);
                 assert!(asks.startable().is_empty());
@@ -2747,7 +2746,7 @@ mod tests {
         ok(&mut run, end("code2", BAD));
         is(&run, "code2", Waiting, None);
         let actions = turn(&mut run, "code2", QUESTION);
-        assert_eq!(actions, [Notify(News::NeedsYou)]);
+        assert_eq!(actions, [notify(News::NeedsYou, "code2")]);
         is(&run, "code2", NeedsYou, Some(Why::Question));
         // Written to again, it is still not told to work beside the first.
         assert_eq!(ok(&mut run, started("code2")), []);
@@ -2798,7 +2797,10 @@ mod tests {
         let again = ok(&mut run, not_taken("code"));
         says(&again, "code", &["could not be taken"]);
         is(&run, "code", Working, None);
-        assert_eq!(ok(&mut run, not_taken("code")), [Notify(News::NeedsYou)]);
+        assert_eq!(
+            ok(&mut run, not_taken("code")),
+            [notify(News::NeedsYou, "code")]
+        );
         is(&run, "code", NeedsYou, failed("it died"));
         says(
             &ok(&mut run, retry("code")),
@@ -2814,7 +2816,7 @@ mod tests {
         begin(&mut run, "solution");
         assert_eq!(
             ok(&mut run, not_taken("solution")),
-            [Notify(News::NeedsYou)]
+            [notify(News::NeedsYou, "solution")]
         );
         is(&run, "solution", NeedsYou, failed("it died"));
     }
@@ -2886,11 +2888,11 @@ mod tests {
         let mut run = in_first_code();
         let step = || "code".to_string();
         let silent = || Event::Silent { step: step() };
-        assert_eq!(ok(&mut run, silent()), [Notify(News::Silent)]);
+        assert_eq!(ok(&mut run, silent()), [notify(News::Silent, "code")]);
         ignored(&mut run, silent());
         assert_eq!(ok(&mut run, Event::Heard { step: step() }), []);
         assert!(!run.steps["code"].silent);
-        assert_eq!(ok(&mut run, silent()), [Notify(News::Silent)]);
+        assert_eq!(ok(&mut run, silent()), [notify(News::Silent, "code")]);
     }
 
     #[test]
@@ -3000,7 +3002,7 @@ mod tests {
         assert_eq!(turn(&mut run, "solution", &proposal("Two")), []);
         ok(&mut run, Event::OfferDropped);
         let actions = turn(&mut run, "solution", &proposal("Two"));
-        assert_eq!(actions, [Notify(News::NeedsYou)]);
+        assert_eq!(actions, [notify(News::NeedsYou, "solution")]);
         assert_eq!(run.offered.as_ref().unwrap().text, "Two");
         let version = run.solution_version;
         says(&ok(&mut run, approved(version)), "code", &["Two"]);
@@ -3052,11 +3054,14 @@ mod tests {
         ok(&mut run, started("code"));
         assert!(!run.steps["code"].background);
         ok(&mut run, end("code", CODE));
-        assert_eq!(clean(&mut run, "code"), [Notify(News::Ready)]);
+        assert_eq!(clean(&mut run, "code"), [notify(News::Ready, "ready")]);
 
         // Without anything left it is a question.
         let mut run = in_background();
-        assert_eq!(turn(&mut run, "code", QUESTION), [Notify(News::NeedsYou)]);
+        assert_eq!(
+            turn(&mut run, "code", QUESTION),
+            [notify(News::NeedsYou, "code")]
+        );
         is(&run, "code", NeedsYou, Some(Why::Question));
     }
 
@@ -3069,7 +3074,7 @@ mod tests {
     fn background_work_does_not_hold_up_a_result() {
         let mut run = in_code();
         ok(&mut run, waits("code", CODE));
-        assert_eq!(clean(&mut run, "code"), [Notify(News::Ready)]);
+        assert_eq!(clean(&mut run, "code"), [notify(News::Ready, "ready")]);
         let mut run = in_code();
         says(&ok(&mut run, waits("code", BAD)), "code", &["again"]);
         let mut run = in_code();
@@ -3085,7 +3090,10 @@ mod tests {
             ok(&mut run, started("code"));
         }
         ok(&mut run, waits("code", "I wait"));
-        assert_eq!(turn(&mut run, "code", BAD), [Notify(News::NeedsYou)]);
+        assert_eq!(
+            turn(&mut run, "code", BAD),
+            [notify(News::NeedsYou, "code")]
+        );
         is(&run, "code", NeedsYou, Some(Why::NoBlock));
     }
 
@@ -3095,14 +3103,14 @@ mod tests {
             step: "code".into(),
         };
         let mut run = in_background();
-        assert_eq!(ok(&mut run, silent()), [Notify(News::NeedsYou)]);
+        assert_eq!(ok(&mut run, silent()), [notify(News::NeedsYou, "code")]);
         is(&run, "code", NeedsYou, Some(Why::Question));
         ignored(&mut run, silent());
         // It has come to an end after all.
         ok(&mut run, started("code"));
         is(&run, "code", Working, None);
         ok(&mut run, end("code", CODE));
-        assert_eq!(clean(&mut run, "code"), [Notify(News::Ready)]);
+        assert_eq!(clean(&mut run, "code"), [notify(News::Ready, "ready")]);
     }
 
     #[test]

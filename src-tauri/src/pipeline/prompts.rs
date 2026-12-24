@@ -1,18 +1,11 @@
 //! Every text sent to an agent.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::agents::{Access, Agent, Skill};
-use super::engine::{Owed, Run};
+use super::engine::{Owed, Place, Run};
 use super::result::{Solution, StepResult, WantedRepo};
 use super::scheme::{PipeKind, PipeStep, ResultKind};
-
-/// Where an agent works on one repository.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PlaceNote {
-    pub repo: String,
-    pub path: PathBuf,
-}
 
 /// What is added to the note of an agent's chat.
 pub fn note(agent: &Agent, skills: &[Skill], kind: ResultKind) -> String {
@@ -111,7 +104,7 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
         ));
     }
     if run.scheme.access_of(&step.id, &run.agents) == Some(Access::Edit) {
-        parts.push(format!("Work in:\n{}", places_list(&run.place_notes())));
+        parts.push(format!("Work in:\n{}", places_list(&run.places)));
     }
     if let Some(s) = run.steps.get(&step.id) {
         // What was sent back is known only to the chat that proposed it.
@@ -138,11 +131,11 @@ pub fn owed(run: &Run, owed: &[Owed]) -> String {
             Owed::Analysis => Some(analysis_redone()),
             Owed::Solution => {
                 let solution = run.approved.as_ref()?;
-                Some(new_solution(solution, &run.place_notes()))
+                Some(new_solution(solution, &run.places))
             }
             Owed::SentBack(comment) => Some(sent_back(comment)),
             Owed::ReposAdded(repos) => {
-                let mut places = run.place_notes();
+                let mut places = run.places.clone();
                 places.retain(|p| repos.contains(&p.repo));
                 Some(repos_added(&places))
             }
@@ -214,7 +207,7 @@ pub fn go_on() -> String {
     format!("Go on with the work of this step from where you stopped. {END}")
 }
 
-fn places_list(places: &[PlaceNote]) -> String {
+fn places_list(places: &[Place]) -> String {
     places
         .iter()
         .map(|p| format!("- {}: {}", p.repo, p.path.display()))
@@ -222,7 +215,7 @@ fn places_list(places: &[PlaceNote]) -> String {
         .join("\n")
 }
 
-pub fn repos_added(places: &[PlaceNote]) -> String {
+pub fn repos_added(places: &[Place]) -> String {
     format!(
         "The repositories you asked for were added:\n{}\n\nGo on with your work. {END}",
         places_list(places)
@@ -262,7 +255,7 @@ fn solution_text(s: &Solution) -> String {
     text
 }
 
-pub fn new_solution(s: &Solution, places: &[PlaceNote]) -> String {
+pub fn new_solution(s: &Solution, places: &[Place]) -> String {
     format!(
         "The user approved a new solution. It replaces the one you worked from.\n\n{}\n\n\
          Work in:\n{}\n\n{END}",
@@ -336,9 +329,10 @@ mod tests {
 
     #[test]
     fn what_the_user_and_the_model_wrote_is_passed_on() {
-        let places = [PlaceNote {
+        let places = [Place {
             repo: "api".into(),
             path: "/w/K-1/api".into(),
+            start: "abc".into(),
         }];
         assert!(repos_added(&places).contains("- api: /w/K-1/api"));
         assert!(repos_refused("not ```now```").contains("not ```now```"));

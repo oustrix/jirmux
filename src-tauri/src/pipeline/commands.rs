@@ -16,7 +16,7 @@ use super::engine::{Event, News, PipeState, Run, StepRun, Why};
 use super::places::{self, PlaceCard, PlaceChoice};
 use super::prompts;
 use super::result::{StepResult, WantedRepo};
-use super::runner::{Pipelines, World};
+use super::runner::{APPROVED, NOT_ANALYSED, Pipelines, World};
 use super::scheme::{PipeKind, PipeStep, Scheme, SchemeError};
 use crate::analysis::render::to_full_html;
 use crate::analysis::store::Store;
@@ -257,11 +257,7 @@ fn view(
     let Some(run) = run else {
         return view;
     };
-    let proposed = run.solution_step().and_then(|(_, s)| match &s.result {
-        Some(StepResult::Solution(solution)) => Some(solution),
-        _ => None,
-    });
-    let solution = run.approved.as_ref().or(proposed);
+    let solution = run.approved.as_ref().or(run.proposed());
     view.solution_html = solution.map(|s| to_full_html(&s.text));
     view.offered_html = run.offered.as_ref().map(|s| to_full_html(&s.text));
     for (id, step) in &run.steps {
@@ -283,7 +279,7 @@ const DONE: &str = "The task is done in Jira";
 fn why_not(st: &AppState, agents: &AgentStore, scheme: &Path, key: &str) -> Option<String> {
     let run = st.pipelines.run(key);
     if run.as_ref().is_some_and(|run| run.approved.is_some()) {
-        return Some("The solution is already approved".into());
+        return Some(APPROVED.into());
     }
     let board = lock(&st.board);
     let issue = board.iter().find(|i| i.key == key);
@@ -295,7 +291,7 @@ fn why_not(st: &AppState, agents: &AgentStore, scheme: &Path, key: &str) -> Opti
     }
     drop(board);
     if last_analysis(st.analysis.store(), key).is_none() {
-        return Some("The task has to be analysed first".into());
+        return Some(NOT_ANALYSED.into());
     }
     plan(agents, scheme).err()
 }

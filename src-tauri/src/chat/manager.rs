@@ -932,12 +932,9 @@ impl Manager {
         if std::mem::take(&mut c.awaited) {
             self.host.turn_ended(TurnEnd {
                 chat: c.id.clone(),
-                text: String::new(),
-                earlier: Vec::new(),
                 stopped: error.is_none(),
                 error,
-                tokens: 0,
-                background: false,
+                ..TurnEnd::default()
             });
         }
     }

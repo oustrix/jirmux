@@ -37,6 +37,8 @@ const ANSWER_POLL: Duration = Duration::from_millis(100);
 
 const NOT_STARTED: &str = "The pipelines are not loaded yet";
 const QUITTING: &str = "jirmux is quitting";
+pub(super) const NOT_ANALYSED: &str = "The task has to be analysed first";
+pub(super) const APPROVED: &str = "The solution is already approved";
 const WORKER_FAILED: &str = "The pipeline could not do this: see its state and try again";
 
 /// The rest of the app, as the pipelines see it. Called on the worker's thread
@@ -134,7 +136,6 @@ pub struct Pipelines {
     tick: Duration,
 }
 
-/// While it lives, no other worktrees are made for the task.
 /// What a claim is held for, told to who comes second.
 #[derive(Clone, Copy)]
 enum Doing {
@@ -142,6 +143,7 @@ enum Doing {
     Closing,
 }
 
+/// While it lives, no other worktrees are made for the task.
 struct Claim<'a> {
     pipes: &'a Pipelines,
     key: String,
@@ -255,20 +257,10 @@ impl Pipelines {
         root: Option<&Path>,
         worktrees_root: &Path,
     ) -> Result<(), CmdError> {
-        let _claim = self.claim(key, Doing::Making)?;
-        let run = self.run_to_change(key)?;
-        let solution = run.to_approve(version);
-        let solution = solution.map_err(|_| CmdError::plan_changed())?;
-        let places = places_for(&run, &solution.repos, choices, root, worktrees_root)?;
-        self.ask(key, Event::Approved { version, places })
-            .map_err(|e| {
-                // Another solution may have come while git worked.
-                let run = self.run(key);
-                match run.is_some_and(|run| run.to_approve(version).is_ok()) {
-                    true => e.into(),
-                    false => CmdError::plan_changed(),
-                }
-            })
+        let wanted = |run: &Run| Some(run.to_approve(version).ok()?.repos.clone());
+        self.agree(key, choices, root, worktrees_root, wanted, |places| {
+            Event::Approved { version, places }
+        })
     }
 
     /// The user lets a step have the repositories it asks for, as `approve`.
@@ -280,19 +272,34 @@ impl Pipelines {
         root: Option<&Path>,
         worktrees_root: &Path,
     ) -> Result<(), CmdError> {
+        let wanted = |run: &Run| Some(run.asked_for_repos(step).ok()?.to_vec());
+        self.agree(key, choices, root, worktrees_root, wanted, |places| {
+            Event::ReposAdded {
+                step: step.into(),
+                places,
+            }
+        })
+    }
+
+    /// Makes the worktrees of what is `wanted` and tells the run by `event`.
+    /// `None`: nothing is wanted any more.
+    fn agree(
+        &self,
+        key: &str,
+        choices: &[PlaceChoice],
+        root: Option<&Path>,
+        worktrees_root: &Path,
+        wanted: impl Fn(&Run) -> Option<Vec<WantedRepo>>,
+        event: impl FnOnce(Vec<Place>) -> Event,
+    ) -> Result<(), CmdError> {
         let _claim = self.claim(key, Doing::Making)?;
         let run = self.run_to_change(key)?;
-        let asked = run.asked_for_repos(step);
-        let asked = asked.map_err(|_| CmdError::plan_changed())?;
-        let places = places_for(&run, asked, choices, root, worktrees_root)?;
-        let step = step.to_string();
-        let added = Event::ReposAdded {
-            step: step.clone(),
-            places,
-        };
-        self.ask(key, added).map_err(|e| {
-            let run = self.run(key);
-            match run.is_some_and(|run| run.asked_for_repos(&step) == Ok(asked)) {
+        let repos = wanted(&run).ok_or_else(CmdError::plan_changed)?;
+        let places = places_for(&run, &repos, choices, root, worktrees_root)?;
+        self.ask(key, event(places)).map_err(|e| {
+            // Something else may be wanted since git began to work.
+            let now = self.run(key).and_then(|run| wanted(&run));
+            match now == Some(repos) {
                 true => e.into(),
                 false => CmdError::plan_changed(),
             }
@@ -530,7 +537,7 @@ impl Worker {
         taken == Some(true)
     }
 
-    fn apply(&self, key: &str, event: Event) -> Result<Vec<Todo>, String> {
+    fn apply(&self, key: &str, event: Event) -> Result<Vec<Action>, String> {
         let _busy = self.pipes.enter().ok_or(QUITTING)?;
         let before = self.pipes.run(key);
         let before = before.ok_or_else(|| no_pipeline(key))?;
@@ -544,16 +551,10 @@ impl Worker {
             self.changed(key);
             Err(e)
         });
-        let todo = applied?
-            .into_iter()
-            .map(|action| match action {
-                Action::Notify(news) => Todo::Notify(news, subject(&before, &run, news)),
-                action => Todo::Act(action),
-            })
-            .collect();
+        let actions = applied?;
         let changed = run != before;
         self.keep(run, changed);
-        Ok(todo)
+        Ok(actions)
     }
 
     /// A change that needs no decision of the engine.
@@ -574,11 +575,7 @@ impl Worker {
     /// same, and is saved with the next event, changed by it or not.
     fn keep(&self, run: Run, changed: bool) {
         let key = run.issue.key.clone();
-        let unsaved = matches!(
-            lock(&self.pipes.troubles).get(&key),
-            Some(Trouble::Unsaved(_))
-        );
-        if !changed && !unsaved {
+        if !changed && !self.unsaved(&key) {
             return;
         }
         let saved = self.pipes.store.save(&run);
@@ -593,22 +590,27 @@ impl Worker {
         self.changed(&key);
     }
 
+    fn unsaved(&self, key: &str) -> bool {
+        let troubles = lock(&self.pipes.troubles);
+        matches!(troubles.get(key), Some(Trouble::Unsaved(_)))
+    }
+
     fn changed(&self, key: &str) {
         let _ = caught(|| self.world.changed(key));
     }
 
     /// What it leads to, if anything: every message that was not taken and
     /// every check has to be told to the engine, or the step would hang.
-    fn perform(&self, key: &str, todo: Todo) -> Option<Event> {
+    fn perform(&self, key: &str, action: Action) -> Option<Event> {
         let _busy = self.pipes.enter()?;
         let run = self.pipes.run(key)?;
-        match todo {
-            Todo::Act(Action::Send { chat, text }) => self.send(&run, chat, || text),
-            Todo::Act(Action::StopChat { chat }) => {
+        match action {
+            Action::Send { chat, text } => self.send(&run, chat, || text),
+            Action::StopChat { chat } => {
                 let _ = caught(|| self.world.stop_chat(&chat));
                 None
             }
-            Todo::Act(Action::CheckClean { step, check }) => Some(match uncommitted(&run.places) {
+            Action::CheckClean { step, check } => Some(match uncommitted(&run.places) {
                 Ok(repos) if repos.is_empty() => Event::Clean { step, check },
                 Ok(repos) => Event::Dirty { step, check, repos },
                 Err(message) => Event::CheckFailed {
@@ -617,8 +619,7 @@ impl Worker {
                     message,
                 },
             }),
-            Todo::Act(Action::Notify(_)) => None,
-            Todo::Notify(news, step) => {
+            Action::Notify { news, step } => {
                 let _ = caught(|| self.world.notify(&run.issue, news, &step));
                 None
             }
@@ -636,12 +637,8 @@ impl Worker {
             "gone" => Some(Event::ChatGone { chat }),
             _ => Some(Event::TurnEnded(TurnEnd {
                 chat,
-                text: String::new(),
-                earlier: Vec::new(),
                 error: Some(error),
-                stopped: false,
-                tokens: 0,
-                background: false,
+                ..TurnEnd::default()
             })),
         }
     }
@@ -666,7 +663,7 @@ impl Worker {
             chat: chat.clone(),
         };
         // Refused when the step may not start any more: then it is not told to.
-        let Ok(todo) = self.apply(key, began) else {
+        let Ok(actions) = self.apply(key, began) else {
             return false;
         };
         let failed = self.pipes.enter().and_then(|_busy| {
@@ -675,9 +672,9 @@ impl Worker {
                 prompts::first_message(&run, &step, &analysis)
             })
         });
-        let follows: Vec<_> = todo
+        let follows: Vec<_> = actions
             .into_iter()
-            .filter_map(|todo| self.perform(key, todo))
+            .filter_map(|action| self.perform(key, action))
             .collect();
         for event in failed.into_iter().chain(follows) {
             self.handle(key, event, None);
@@ -754,14 +751,14 @@ impl Worker {
                 return Err(format!("The pipeline of {key} is already started"));
             }
             if run.approved.is_some() {
-                return Err("The solution is already approved".into());
+                return Err(APPROVED.into());
             }
         }
         let mut run = {
             let _busy = self.pipes.enter().ok_or(QUITTING)?;
             caught(|| {
                 let analysis = self.world.analysis(&key);
-                let (at, _) = analysis.ok_or("The task has to be analysed first")?;
+                let (at, _) = analysis.ok_or(NOT_ANALYSED)?;
                 let (scheme, agents) = self.world.plan()?;
                 Ok::<_, String>(Run::new(issue, scheme, agents, at, self.world.now()))
             })??
@@ -784,7 +781,7 @@ impl Worker {
         if let Some(mut old) = old {
             let stops = old.apply(Event::Stop, 0).unwrap_or_default();
             for stop in stops {
-                self.perform(&key, Todo::Act(stop));
+                self.perform(&key, stop);
             }
         }
         Ok(())
@@ -796,11 +793,7 @@ impl Worker {
         let store = &self.pipes.store;
         if let Some(run) = &run {
             // The file may lag behind, or there is none yet.
-            let unsaved = matches!(
-                lock(&self.pipes.troubles).get(key),
-                Some(Trouble::Unsaved(_))
-            );
-            if unsaved || !store.has(key) {
+            if self.unsaved(key) || !store.has(key) {
                 let saved = store.save(run);
                 saved.map_err(|e| format!("Cannot save the pipeline: {e}"))?;
             }
@@ -884,39 +877,6 @@ impl Worker {
             }
         }
     }
-}
-
-/// An action, with the step the news is about.
-enum Todo {
-    Act(Action),
-    Notify(News, String),
-}
-
-/// The step that made the news.
-fn subject(before: &Run, after: &Run, news: News) -> String {
-    let made = |step: &&PipeStep| {
-        let (Some(was), Some(is)) = (before.steps.get(&step.id), after.steps.get(&step.id)) else {
-            return false;
-        };
-        match news {
-            News::Approval => step.kind == PipeKind::Approval,
-            News::Ready => step.kind == PipeKind::Ready,
-            News::Silent => is.silent && !was.silent,
-            News::NeedsYou => {
-                step.kind != PipeKind::Approval
-                    && is.state == PipeState::NeedsYou
-                    && (was.state != is.state || was.why != is.why)
-            }
-        }
-    };
-    let steps = &after.scheme.steps;
-    // Else a new solution is offered.
-    let step = steps.iter().find(made).or_else(|| {
-        steps.iter().find(|s| {
-            before.steps.get(&s.id).map(|s| &s.result) != after.steps.get(&s.id).map(|s| &s.result)
-        })
-    });
-    step.map(|s| s.id.clone()).unwrap_or_default()
 }
 
 /// The agent of a step, with no more access than the step gives it.

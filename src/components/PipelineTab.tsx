@@ -119,7 +119,8 @@ function Pipeline(props: Props) {
   const { key } = issue;
   const loaded = usePipeline(key);
   const { view, error, reload } = loaded;
-  /** Start, Pause, Continue and Stop: not held up by a slow approval. */
+  /** Start, Close, Pause, Continue and Stop. The last three are not held up by
+   * a slow approval; Start and Close would race with it. */
   const control = useAsk(`pipeline-control/${key}`, loaded);
   /** The answers to a step. */
   const answer = useAsk(`pipeline-answer/${key}`, loaded);

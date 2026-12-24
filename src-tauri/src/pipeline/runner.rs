@@ -3,9 +3,10 @@
 //! the events of a chat are applied in their order, and one that comes while
 //! its step is being started waits until the step knows its chat.
 //!
-//! No lock is held while the worker calls the `World`, and nothing but `ask`
-//! and `start` waits for the worker: the chat manager calls `chat_event` with
-//! a chat locked.
+//! No lock is held while the worker calls the `World`, and nothing but what goes
+//! through `wait_for` (`ask`, `start`, `close`, and `approve` and `add_repos`,
+//! which ask) waits for the worker: the chat manager calls `chat_event` with a
+//! chat locked.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -43,7 +44,7 @@ const WORKER_FAILED: &str = "The pipeline could not do this: see its state and t
 
 /// The rest of the app, as the pipelines see it. Called on the worker's thread
 /// with nothing locked. The calls may be slow and may lead to `chat_event` or
-/// `post`, but not to `ask` or `start`, which wait for that same thread.
+/// `post`, but to nothing that waits for that same thread (see `wait_for`).
 pub trait World: Send + Sync + 'static {
     fn config(&self) -> PipelineConfig;
     /// The scheme, checked, and the agents it uses, all readable.
@@ -391,6 +392,8 @@ impl Pipelines {
         let _ = self.outbox.send(message);
     }
 
+    /// Never from the worker's thread, nor with a chat locked: the worker may
+    /// need that chat before it answers.
     fn wait_for(&self, message: impl FnOnce(Answer) -> Message) -> Result<(), String> {
         self.at_work()?;
         let (answer, answered) = mpsc::channel();

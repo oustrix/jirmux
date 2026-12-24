@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-/** What `fetch` answered last, `initial` until then and after a failure, and a
- * way to ask again. `fetch` must not change. */
+/** What `fetch` answered last, `initial` until the first answer, and a way to
+ * ask again. A reload that fails keeps what was there. `fetch` must not
+ * change. */
 export function useReloaded<T>(
   fetch: () => Promise<T>,
   initial: T,

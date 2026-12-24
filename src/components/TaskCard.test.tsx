@@ -139,6 +139,28 @@ describe("a task with a pipeline", () => {
     ]);
   });
 
+  it("tells about any active chat when the pipeline stands", () => {
+    for (const [state, told] of [
+      ["needs_you", "needs you: permission"],
+      ["failed", "failed"],
+      ["finished", "finished"],
+      ["working", "working"],
+    ] as const)
+      expect(line("not_running", "paused", state)).toEqual([
+        `card-chat ${state}`,
+        told,
+      ]);
+    expect(line("not_running", "paused")).toEqual([
+      "card-chat not_running",
+      "paused",
+    ]);
+    for (const state of ["failed", "finished", "working"] as const)
+      expect(line("needs_you", "question", state)).toEqual([
+        "card-chat needs_you",
+        "needs you: question",
+      ]);
+  });
+
   it("tells about the pipeline when both need the user", () => {
     expect(line("needs_you", "approve the solution", "needs_you")).toEqual([
       "card-chat needs_you",

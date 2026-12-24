@@ -783,6 +783,20 @@ describe("pipelines", () => {
     expect(await screen.findByText("needs you: permission")).toBeTruthy();
     expect(screen.getAllByText(/^off /)).toHaveLength(1);
   });
+
+  it("a chat at work is told there before a pipeline that stands", async () => {
+    api.pipelines.mockResolvedValue([
+      at("A-1", { state: "not_running", label: "paused" }),
+    ]);
+    api.activeChats.mockResolvedValue([
+      { issue: { key: "A-1" }, state: "working", asks: null },
+    ]);
+    api.getBoard.mockResolvedValue(board);
+    render(<App />);
+    expect(await screen.findByText("working")).toBeTruthy();
+    expect(screen.queryByText("paused")).toBeNull();
+    expect(screen.getAllByText(/^off /)).toHaveLength(1);
+  });
 });
 
 describe("quitting with chats at work", () => {

@@ -1,5 +1,7 @@
-//! One `claude` process of a chat, speaking `stream-json` both ways. Unlike
-//! the analysis it runs with the user's own settings and may change files.
+//! One `claude` process of a chat, speaking `stream-json` both ways. The user's
+//! chats and the agents that edit run with the user's own settings and may change
+//! files; an agent that only reads runs inside the boundary of the analysis, see
+//! `chat::agent`.
 
 use super::agent::AgentLaunch;
 use super::context::ChatContext;

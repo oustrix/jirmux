@@ -30,15 +30,17 @@ export interface TaskLine {
 }
 
 /** A task tells about its pipeline, unless a chat of it calls the user and the
- * pipeline does not. `chat`: its most urgent one. */
+ * pipeline does not, or the pipeline stands: then any active chat has more to
+ * tell. `chat`: its most urgent one. */
 export function taskLine(
   chat?: ActiveChat,
   pipeline?: PipelineSummary,
 ): TaskLine | undefined {
-  if (
-    pipeline &&
-    (chat?.state !== "needs_you" || pipeline.state === "needs_you")
-  ) {
+  const chatFirst =
+    chat &&
+    (pipeline?.state === "not_running" ||
+      (chat.state === "needs_you" && pipeline?.state !== "needs_you"));
+  if (pipeline && !chatFirst) {
     const { issue, state } = pipeline;
     return { issue, state, line: pipelineLine(pipeline) };
   }

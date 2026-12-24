@@ -356,6 +356,8 @@ Known gaps:
   but a result given while they still run is accepted: "Ready" may come early. A
   question asked beside a command that never ends, such as a server, is told after 10
   minutes of silence
+- What a step that is done or asks something still runs in the background has no Stop
+  button: deleting the chat, closing the pipeline or quitting jirmux ends it
 - An agent's chat whose `claude` never got to write a transcript shows "The chat was
   deleted" after a restart; Try again starts a new one
 - An MCP server an agent names and the user does not have is left out in silence

@@ -3358,6 +3358,33 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_counts_the_turns_of_a_new_chat_or_process_anew() {
+        // Two turns have ended before.
+        let before = || {
+            let mut run = in_code();
+            ok(&mut run, end("code", QUESTION));
+            assert_eq!(run.steps["code"].ended, 2);
+            run
+        };
+        let mut restarted = before();
+        ok(&mut restarted, Event::Restarted);
+        let mut replaced = before();
+        let chat = "code".into();
+        ok(&mut replaced, Event::ChatGone { chat });
+        ok(&mut replaced, retry("code"));
+        let (step, chat) = ("code".into(), "code".into());
+        untaken(&mut replaced, Event::Began { step, chat });
+        for mut run in [restarted, replaced] {
+            let (chat, turn) = ("code".to_string(), 1);
+            untaken(&mut run, Event::TurnStarted { chat, turn });
+            assert_eq!(untaken(&mut run, Event::Stop), [stop("code")]);
+            stops(&mut run, "code", 1);
+            assert_eq!(run.steps["code"].stopping, Some(1));
+            assert_eq!(untaken(&mut run, Event::Continue), []);
+        }
+    }
+
+    #[test]
     fn a_letter_whose_turn_never_starts_does_not_hang_the_step() {
         let waits = || {
             let mut run = two_for_turn(2);

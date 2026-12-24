@@ -241,9 +241,11 @@ pub struct TurnEnd {
     pub chat: String,
     /// Grows with every end of the chat, while jirmux runs.
     pub turn: u64,
-    /// Of all the joined turns; empty when only background work has ended.
+    /// Of all the joined turns; empty when no turn ran: only background work has
+    /// ended, or a waiting message never started its turn.
     pub answers: Vec<TurnAnswer>,
-    /// Messages not read yet that start the next turn. Whatever else was sent
+    /// Messages not read yet that start the next turn: a `turn_started` or
+    /// another `turn_ended` follows, as with `background`. Whatever else was sent
     /// for this turn and is not in `answers` was given back.
     pub waiting: Vec<String>,
     /// Also after a good answer: the process died before it read a message that
@@ -1393,8 +1395,9 @@ impl Manager {
 
     /// For how long nothing has come from a turn without an open request. Between
     /// turns, for how long nothing has come of what the host still waits for: the
-    /// background work it was told of, or the turn of a waiting message, for which
-    /// the end of the last one is held (`Chat::ended`).
+    /// background work it was told of, or the turn of a waiting message. The end of
+    /// the last one is held for that (`Chat::ended`), or was told with a failure
+    /// (`Chat::promised`).
     pub fn quiet_for(&self, id: &str) -> Option<Quiet> {
         let chat = lock(&self.chats).get(id).cloned()?;
         let c = lock(&chat);

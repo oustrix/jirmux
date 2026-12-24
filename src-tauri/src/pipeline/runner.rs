@@ -72,7 +72,8 @@ pub trait World: Send + Sync + 'static {
     /// tells the user.
     fn unheard(&self, chat: &str, failed: bool);
     /// For how long nothing has come from a turn that does not wait for the user,
-    /// or from the background work a turn has left.
+    /// from the background work a turn has left, or from a turn that a waiting
+    /// message is to start.
     fn quiet_for(&self, chat: &str) -> Option<Quiet>;
     /// The task's run or error is another one now.
     fn changed(&self, key: &str);

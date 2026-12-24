@@ -137,6 +137,19 @@ describe("standing and controls", () => {
     expect(standing({ ...ready, offered: solution("api") })).toBe("needs_you");
     expect(standing(codeRun({ state: "waiting" }))).toBe("waiting");
   });
+
+  it("does not call the user to a paused pipeline of a done task", () => {
+    const run = pipeRun({}, { paused: true });
+    expect(standing(run)).toBe("needs_you");
+    const issue = { ...run.issue, status_category: "done" };
+    expect(standing({ ...run, issue })).toBe("paused");
+    expect(standing({ ...run, issue, paused: false })).toBe("needs_you");
+    const offered = codeRun(
+      { state: "waiting" },
+      { paused: true, offered: solution("api"), issue },
+    );
+    expect(standing(offered)).toBe("paused");
+  });
 });
 
 describe("choose", () => {

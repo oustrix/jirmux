@@ -4,4 +4,4 @@ import type { WantedRepo } from "./WantedRepo";
 /**
  * Why a step is `NeedsYou` or `Interrupted`.
  */
-export type Why = { "kind": "approval" } | { "kind": "question" } | { "kind": "no_block" } | { "kind": "failed", message: string, } | { "kind": "stopped" } | { "kind": "chat_deleted" } | { "kind": "repos", repos: Array<WantedRepo>, } | { "kind": "new_solution" } | { "kind": "restarted" } | { "kind": "limit", until: number, };
+export type Why = { "kind": "approval" } | { "kind": "question" } | { "kind": "no_block" } | { "kind": "failed", message: string, } | { "kind": "stopped" } | { "kind": "chat_deleted" } | { "kind": "repos", repos: Array<WantedRepo>, } | { "kind": "restarted" } | { "kind": "limit", until: number, };

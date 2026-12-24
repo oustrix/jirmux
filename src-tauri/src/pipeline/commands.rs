@@ -17,7 +17,7 @@ use super::places::{self, PlaceCard, PlaceChoice};
 use super::prompts;
 use super::result::{StepResult, WantedRepo};
 use super::runner::{Pipelines, World};
-use super::scheme::{PipeKind, PipeStep, ResultKind, Scheme, SchemeError};
+use super::scheme::{PipeKind, PipeStep, Scheme, SchemeError};
 use crate::analysis::render::to_full_html;
 use crate::analysis::store::Store;
 use crate::chat::agent::AgentChat;
@@ -107,13 +107,15 @@ struct Standing<'a> {
     first: bool,
 }
 
+const PAUSED: &str = "paused";
+const NEW_SOLUTION: &str = "new solution";
+
 /// What the user has to do about a step that does not go on by itself.
 fn word(why: Option<&Why>) -> &'static str {
     match why {
         Some(Why::Approval) => "approve the solution",
         Some(Why::Question) => "question",
         Some(Why::Repos { .. }) => "another repository",
-        Some(Why::NewSolution) => "new solution",
         Some(Why::Stopped | Why::Restarted | Why::Limit { .. }) => "interrupted",
         Some(Why::Failed { .. } | Why::NoBlock | Why::ChatDeleted) | None => "failed",
     }
@@ -127,6 +129,9 @@ fn standing_of<'a>(run: &Run, step: &'a PipeStep, s: &'a StepRun) -> Option<Stan
         // call them.
         PipeState::Interrupted if s.why == Some(Why::Restarted) && !run.paused => {
             (ChatState::NeedsYou, word(s.why.as_ref()).into(), false)
+        }
+        PipeState::Interrupted | PipeState::Waiting if run.paused => {
+            (ChatState::NotRunning, PAUSED.into(), true)
         }
         PipeState::Interrupted => (ChatState::NotRunning, word(s.why.as_ref()).into(), true),
         PipeState::Working if s.silent => (ChatState::Working, "silent".into(), true),
@@ -146,35 +151,29 @@ fn standing_of<'a>(run: &Run, step: &'a PipeStep, s: &'a StepRun) -> Option<Stan
     })
 }
 
-/// The step that proposes the solution.
-fn solution_step(run: &Run) -> Option<(&PipeStep, &StepRun)> {
-    let step = run.scheme.steps.iter().find(|s| {
-        matches!(
-            s.kind,
-            PipeKind::Agent {
-                result: ResultKind::Solution,
-                ..
-            }
-        )
-    })?;
-    Some((step, run.steps.get(&step.id)?))
-}
-
 /// The most urgent of its steps, the first of equal ones.
 fn standing(run: &Run) -> Option<Standing<'_>> {
     let steps = run.scheme.steps.iter();
     let steps = steps.filter_map(|step| standing_of(run, step, run.steps.get(&step.id)?));
-    let offer = run.offered.as_ref().and_then(|_| solution_step(run));
+    let offer = run.offered.as_ref().and_then(|_| run.solution_step());
     let offer = offer.map(|(step, s)| Standing {
         step,
         run: s,
         state: ChatState::NeedsYou,
-        label: word(Some(&Why::NewSolution)).into(),
+        label: NEW_SOLUTION.into(),
         first: false,
     });
-    steps
-        .chain(offer)
-        .min_by_key(|s| Reverse((s.state, s.first)))
+    // What a paused pipeline of a done task asks for, nobody needs any more.
+    let over = run.paused && run.issue.is_done();
+    let all = steps.chain(offer).map(|s| match s.state {
+        ChatState::NeedsYou if over => Standing {
+            state: ChatState::NotRunning,
+            label: PAUSED.into(),
+            ..s
+        },
+        _ => s,
+    });
+    all.min_by_key(|s| Reverse((s.state, s.first)))
 }
 
 /// `None`: ready and looked at, with nothing left to say.
@@ -183,10 +182,7 @@ fn summary(run: &Run) -> Option<(bool, PipelineSummary)> {
         return None;
     }
     let now = standing(run)?;
-    let chat = match now.step.kind {
-        PipeKind::Approval => solution_step(run)?.1.chat.clone(),
-        _ => now.run.chat.clone(),
-    };
+    let chat = chat_of(run, &now.step.id).map(String::from);
     let s = now.run;
     let summary = PipelineSummary {
         issue: run.issue.clone(),
@@ -206,11 +202,21 @@ fn summaries(runs: &[Run]) -> Vec<PipelineSummary> {
     all.into_iter().map(|(_, s)| s).collect()
 }
 
+/// Where the user sees what a step does; for the approval, the chat that has
+/// proposed the solution.
+fn chat_of<'a>(run: &'a Run, step: &str) -> Option<&'a str> {
+    let s = match run.scheme.step(step)?.kind {
+        PipeKind::Approval => run.solution_step()?.1,
+        _ => run.steps.get(step)?,
+    };
+    s.chat.as_deref()
+}
+
 /// What the news `NeedsYou` about a step is called.
 fn news_label(run: &Run, step: &str) -> &'static str {
     match run.steps.get(step) {
         Some(s) if s.state == PipeState::NeedsYou => word(s.why.as_ref()),
-        _ if run.offered.is_some() => word(Some(&Why::NewSolution)),
+        _ if run.offered.is_some() => NEW_SOLUTION,
         s => word(s.and_then(|s| s.why.as_ref())),
     }
 }
@@ -251,7 +257,7 @@ fn view(
     let Some(run) = run else {
         return view;
     };
-    let proposed = solution_step(&run).and_then(|(_, s)| match &s.result {
+    let proposed = run.solution_step().and_then(|(_, s)| match &s.result {
         Some(StepResult::Solution(solution)) => Some(solution),
         _ => None,
     });
@@ -271,10 +277,6 @@ fn view(
     view
 }
 
-fn done_in_jira(issue: &Issue) -> bool {
-    issue.status_category == "done"
-}
-
 const DONE: &str = "The task is done in Jira";
 
 /// Why the task's pipeline cannot be started, or started over.
@@ -287,7 +289,7 @@ fn why_not(st: &AppState, agents: &AgentStore, scheme: &Path, key: &str) -> Opti
     let issue = board.iter().find(|i| i.key == key);
     if issue
         .or(run.as_ref().map(|r| &r.issue))
-        .is_some_and(done_in_jira)
+        .is_some_and(Issue::is_done)
     {
         return Some(DONE.into());
     }
@@ -546,6 +548,11 @@ impl World for AppWorld {
 
     fn notify(&self, issue: &Issue, news: News, step: &str) {
         let run = self.state.pipelines.run(&issue.key);
+        let chat = run.as_ref().and_then(|run| chat_of(run, step));
+        if chat.is_some_and(|chat| self.chats.is_watched(chat)) {
+            // The user sees it happen, as with a chat of their own.
+            return;
+        }
         let label = run.map_or("", |run| news_label(&run, step));
         notify::show_pipeline(issue, news, label);
     }
@@ -581,7 +588,7 @@ pub async fn pipelines(state: Shared<'_>) -> Result<Vec<PipelineSummary>, CmdErr
 pub async fn start_pipeline(state: Shared<'_>, issue: Issue, again: bool) -> Result<(), CmdError> {
     let st = state.inner().clone();
     blocking(move || {
-        if done_in_jira(&issue) {
+        if issue.is_done() {
             return Err(DONE.to_string().into());
         }
         Ok(st.pipelines.start(&issue, again)?)
@@ -668,6 +675,13 @@ pub async fn stop_pipeline(state: Shared<'_>, key: String) -> Result<(), CmdErro
     ask(state, key, Event::Stop).await
 }
 
+/// Stops the agents and sets the run aside for good.
+#[tauri::command]
+pub async fn close_pipeline(state: Shared<'_>, key: String) -> Result<(), CmdError> {
+    let st = state.inner().clone();
+    blocking(move || st.pipelines.close(&key)).await
+}
+
 #[tauri::command]
 pub async fn retry_step(state: Shared<'_>, key: String, step: String) -> Result<(), CmdError> {
     ask(state, key, Event::Retry { step }).await
@@ -750,6 +764,7 @@ pub(crate) mod tests {
     use crate::pipeline::engine::Place;
     use crate::pipeline::places::PlaceState;
     use crate::pipeline::result::Solution;
+    use crate::pipeline::scheme::ResultKind;
     use crate::pipeline::store::RunStore;
 
     const SOLUTION: &str =
@@ -863,7 +878,6 @@ pub(crate) mod tests {
             ("code", NeedsYou, Some(Why::ChatDeleted), C::NeedsYou, "failed", Some("code")),
             ("code", NeedsYou, Some(Why::Stopped), C::NeedsYou, "interrupted", Some("code")),
             ("code", NeedsYou, Some(repos), C::NeedsYou, "another repository", Some("code")),
-            ("code", NeedsYou, Some(Why::NewSolution), C::NeedsYou, "new solution", Some("code")),
             ("code", Interrupted, Some(Why::Restarted), C::NeedsYou, "interrupted", Some("code")),
             ("code", Interrupted, Some(Why::Stopped), C::NotRunning, "interrupted", Some("code")),
             ("code", Interrupted, Some(limit), C::NotRunning, "interrupted", Some("code")),
@@ -895,10 +909,52 @@ pub(crate) mod tests {
         assert_eq!((s.state, s.label.as_str()), (C::NeedsYou, "new solution"));
         assert_eq!(s.chat.as_deref(), Some("solution"));
         assert_eq!(news_label(&run, "solution"), "new solution");
+    }
 
-        let mut run = run_at("code", Interrupted, Some(Why::Restarted));
+    #[test]
+    fn a_paused_pipeline_says_so() {
+        use ChatState as C;
+        use PipeState::{Interrupted, NeedsYou, Waiting, Working};
+        let shown = |step, state, why, done: bool| {
+            let mut run = run_at(step, state, why);
+            run.paused = true;
+            if done {
+                run.issue.status_category = "done".into();
+            }
+            let s = summary(&run).unwrap().1;
+            (s.state, s.label)
+        };
+        let paused = (C::NotRunning, "paused".to_string());
+        for why in [Why::Restarted, Why::Stopped, Why::Limit { until: 5 }] {
+            assert_eq!(shown("code", Interrupted, Some(why), false), paused);
+        }
+        assert_eq!(shown("code", Waiting, None, false), paused);
+        let works = shown("code", Working, None, false);
+        assert_eq!(works, (C::Working, "pipeline: code".into()));
+        let approval = || Some(Why::Approval);
+        assert_eq!(
+            shown("approval", NeedsYou, approval(), false).0,
+            C::NeedsYou
+        );
+        // Nothing is left to do in a task that is done.
+        assert_eq!(shown("approval", NeedsYou, approval(), true), paused);
+        assert_eq!(shown("code", NeedsYou, Some(Why::Question), true), paused);
+        let mut run = run_at("code", Waiting, None);
+        run.offered = Some(solution("Two", &[]));
+        run.issue.status_category = "done".into();
+        assert_eq!(summary(&run).unwrap().1.state, C::NeedsYou);
         run.paused = true;
         assert_eq!(summary(&run).unwrap().1.state, C::NotRunning);
+    }
+
+    #[test]
+    fn news_are_about_a_chat_the_user_may_be_watching() {
+        let run = run_at("code", PipeState::Working, None);
+        assert_eq!(chat_of(&run, "code"), Some("code"));
+        // The solution is read there, and discussed.
+        assert_eq!(chat_of(&run, "approval"), Some("solution"));
+        // No chat says that all is done.
+        assert_eq!(chat_of(&run, "ready"), None);
     }
 
     #[test]

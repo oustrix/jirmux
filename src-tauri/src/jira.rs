@@ -31,6 +31,12 @@ pub struct Issue {
     pub sprints: Vec<Sprint>,
 }
 
+impl Issue {
+    pub fn is_done(&self) -> bool {
+        self.status_category == "done"
+    }
+}
+
 /// A status transition from the changelog: `to` is the status name.
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]

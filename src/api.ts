@@ -492,6 +492,10 @@ export const continuePipeline = (key: string) =>
 export const stopPipeline = (key: string) =>
   call<void>("stop_pipeline", { key });
 
+/** Stops its agents and forgets it; chats, worktrees and code stay. */
+export const closePipeline = (key: string) =>
+  call<void>("close_pipeline", { key });
+
 export const retryStep = (key: string, step: string) =>
   call<void>("retry_step", { key, step });
 

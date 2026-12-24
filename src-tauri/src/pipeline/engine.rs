@@ -47,8 +47,6 @@ pub enum Why {
     Repos {
         repos: Vec<WantedRepo>,
     },
-    /// No step has it: `Run.offered` stands beside them.
-    NewSolution,
     Restarted,
     Limit {
         #[ts(type = "number")]
@@ -111,6 +109,10 @@ pub struct StepRun {
     pub turn_since: Option<i64>,
 
     // Only for the engine. A `run.json` of an earlier version may lack any.
+    /// When the last turn that ended had begun.
+    #[serde(default)]
+    #[ts(skip)]
+    pub last_turn: i64,
     #[serde(default)]
     #[ts(skip)]
     pub bad_blocks: u8,
@@ -194,8 +196,13 @@ pub struct Run {
     pub approved: Option<Solution>,
     /// A later solution, which changes nothing until it is approved.
     pub offered: Option<Solution>,
+    /// When the turn that offered it began.
+    #[serde(default)]
+    #[ts(skip)]
+    pub offered_at: i64,
     pub places: Vec<Place>,
-    /// The task was analysed again after the approval.
+    /// The task was analysed again after the approval, and no solution made
+    /// since was approved.
     pub task_changed: bool,
     /// The user has looked at it since it became ready.
     pub seen: bool,
@@ -342,6 +349,7 @@ impl StepRun {
     fn close_turn(&mut self, now: i64) {
         if let Some(since) = self.turn_since.take() {
             self.worked += (now - since).max(0);
+            self.last_turn = since;
         }
         self.sent = false;
         self.silent = false;
@@ -406,6 +414,7 @@ impl Run {
             solution_version: 0,
             approved: None,
             offered: None,
+            offered_at: 0,
             places: Vec::new(),
             task_changed: false,
             seen: false,
@@ -451,13 +460,10 @@ impl Run {
     /// one that is offered.
     pub fn to_approve(&self, version: u32) -> Result<&Solution, String> {
         let solution = match self.open_approval() {
-            Some(_) => {
-                let step = self.solution_step().and_then(|id| self.steps.get(&id));
-                match step.and_then(|s| s.result.as_ref()) {
-                    Some(StepResult::Solution(solution)) => Some(solution),
-                    _ => return Err("There is no solution to approve".into()),
-                }
-            }
+            Some(_) => match self.solution_step().and_then(|(_, s)| s.result.as_ref()) {
+                Some(StepResult::Solution(solution)) => Some(solution),
+                _ => return Err("There is no solution to approve".into()),
+            },
             None => self.offered.as_ref(),
         };
         let solution = solution.ok_or("No solution waits for an approval")?;
@@ -504,12 +510,15 @@ impl Run {
         }
     }
 
-    /// The scheme has at most one step of either kind.
-    fn solution_step(&self) -> Option<String> {
+    /// The step that proposes the solution: the scheme has at most one.
+    pub fn solution_step(&self) -> Option<(&PipeStep, &StepRun)> {
         let mut steps = self.scheme.steps.iter();
-        steps
-            .find(|s| self.result_kind(&s.id) == Some(ResultKind::Solution))
-            .map(|s| s.id.clone())
+        let step = steps.find(|s| self.result_kind(&s.id) == Some(ResultKind::Solution))?;
+        Some((step, self.steps.get(&step.id)?))
+    }
+
+    fn solution_id(&self) -> Option<String> {
+        self.solution_step().map(|(step, _)| step.id.clone())
     }
 
     /// The approval, when it waits for the user.
@@ -594,7 +603,7 @@ impl Run {
                 }
                 let solution = self
                     .open_approval()
-                    .and_then(|_| self.solution_step())
+                    .and_then(|_| self.solution_id())
                     .ok_or("No solution waits for an approval")?;
                 self.user_said(&solution, Owed::SentBack(comment), actions)?;
             }
@@ -993,6 +1002,7 @@ impl Run {
             return;
         };
         let last = s.result.replace(result.clone());
+        let made_at = s.last_turn;
         let StepResult::Solution(solution) = result else {
             return;
         };
@@ -1007,10 +1017,14 @@ impl Run {
         } else if self.approved.as_ref() == Some(&solution) {
             // Back to the approved one: nothing is left to offer.
             self.offered = None;
-        } else if self.offered.as_ref() != Some(&solution) {
-            self.solution_version += 1;
-            self.offered = Some(solution);
-            actions.push(Action::Notify(News::NeedsYou));
+        } else {
+            // The same one may be offered again, for a newer analysis.
+            self.offered_at = made_at;
+            if self.offered.as_ref() != Some(&solution) {
+                self.solution_version += 1;
+                self.offered = Some(solution);
+                actions.push(Action::Notify(News::NeedsYou));
+            }
         }
     }
 
@@ -1064,6 +1078,7 @@ impl Run {
             self.step_mut(&approval)?.finish(now);
         } else {
             self.offered = None;
+            self.task_changed &= self.offered_at <= self.analysis_at;
             self.replace_solution(actions);
         }
         Ok(())
@@ -1180,12 +1195,13 @@ impl Run {
         if at <= self.analysis_at {
             return;
         }
-        let solution = self.solution_step().filter(|_| self.approved.is_none());
+        // Past the approval too: the same one is told at every start.
+        self.analysis_at = at;
+        let solution = self.solution_id().filter(|_| self.approved.is_none());
         let Some(id) = solution else {
             self.task_changed = true;
             return;
         };
-        self.analysis_at = at;
         let Some(s) = self.steps.get_mut(&id) else {
             return;
         };
@@ -2235,8 +2251,38 @@ mod tests {
         let mut run = in_code();
         assert_eq!(ok(&mut run, redone(50)), []);
         assert!(run.task_changed);
-        run.task_changed = false;
-        assert_eq!(run, in_code());
+        assert_eq!(run.analysis_at, 50);
+        ignored(&mut run, redone(50));
+    }
+
+    #[test]
+    fn a_solution_of_the_new_analysis_ends_the_warning() {
+        let at = |run: &mut Run, now, event| run.apply(event, now).unwrap();
+        let offer = |run: &mut Run, (began, over), text: &str| {
+            at(run, began, started("solution"));
+            at(run, over, end("solution", &proposal(text)));
+        };
+        let mut run = in_code();
+        at(&mut run, 200, started("solution"));
+        ok(&mut run, Event::AnalysisRedone { at: 210 });
+        // Begun before the analysis was there.
+        at(&mut run, 220, end("solution", &proposal("Two")));
+        ok(&mut run, approved(2));
+        assert!(run.task_changed);
+        // Kept, it changes nothing.
+        offer(&mut run, (230, 240), "Three");
+        ok(&mut run, Event::OfferDropped);
+        assert!(run.task_changed);
+        offer(&mut run, (250, 260), "Three");
+        ok(&mut run, approved(4));
+        assert!(!run.task_changed);
+        // Proposed before, and again after the next analysis.
+        offer(&mut run, (270, 280), "Four");
+        ok(&mut run, Event::AnalysisRedone { at: 300 });
+        assert!(run.task_changed);
+        offer(&mut run, (310, 320), "Four");
+        ok(&mut run, approved(5));
+        assert!(!run.task_changed);
     }
 
     #[test]

@@ -1,7 +1,15 @@
-import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import {
+  type ReactNode,
+  useContext,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import {
+  type Ask as Asks,
   addPipelineRepos,
   approveSolution,
+  closePipeline,
   continuePipeline,
   dropOffer,
   type Issue,
@@ -16,13 +24,16 @@ import {
   sendBackSolution,
   startPipeline,
   stopPipeline,
+  type WantedRepo,
 } from "../api";
 import { tokens } from "../chatStatus";
+import { confirmClosePipeline } from "../dialog";
 import {
   agentName,
   cardsFor,
   controls,
   defaultStep,
+  heldAsDone,
   joined,
   keptOf,
   ledTo,
@@ -39,6 +50,7 @@ import {
 import { usePipeline } from "../usePipelines";
 import { useWork } from "../useWork";
 import ApprovalCard, { forgetDraft, Questions } from "./ApprovalCard";
+import { ChatSwitch } from "./ChatSwitcher";
 import ErrorBanner from "./ErrorBanner";
 import JiraHtml from "./JiraHtml";
 import PipelineGraph from "./PipelineGraph";
@@ -60,6 +72,10 @@ export default function PipelineTab(props: Props) {
 
 /** The card of the solution to approve. */
 const solutionCard = (key: string) => `pipeline-solution/${key}`;
+const offerCard = (key: string) => `pipeline-offer/${key}`;
+/** The card of the repositories a step asks for. */
+const reposCard = (key: string, step: string, repos: WantedRepo[]) =>
+  `pipeline-repos/${key}/${step}/${repos.map((r) => r.name).join(",")}`;
 
 type Loaded = ReturnType<typeof usePipeline>;
 const nothing = () => {};
@@ -144,6 +160,25 @@ function Pipeline(props: Props) {
       {again ? "Start over" : "Start"}
     </button>
   );
+  const close = (
+    <button
+      type="button"
+      disabled={control.busy || answer.busy}
+      onClick={() =>
+        void control.run(async () => {
+          if (!(await confirmClosePipeline(key))) return;
+          await closePipeline(key);
+          answered(solutionCard(key));
+          answered(offerCard(key));
+          for (const [id, { why }] of Object.entries(run?.steps ?? {}))
+            if (why?.kind === "repos") answered(reposCard(key, id, why.repos));
+          setChosen(null);
+        })
+      }
+    >
+      Close
+    </button>
+  );
   const errors = (
     <>
       {error && <ErrorBanner message={error.message} />}
@@ -157,6 +192,8 @@ function Pipeline(props: Props) {
       <>
         <div className="pl-bar">
           <b>Pipeline</b>
+          <span className="pl-space" />
+          {view.error !== null && close}
         </div>
         {errors}
         <div className="tab-pad">
@@ -178,8 +215,9 @@ function Pipeline(props: Props) {
     steps.find((s) => s.id === defaultStep(run));
   return (
     <>
-      <Header run={run} control={control} />
+      <Header run={run} control={control} close={close} />
       {errors}
+      <Requests run={run} onOpenChat={props.onOpenChat} />
       {run.approved === null && (
         <div className="pl-line">
           {start(true)}
@@ -232,7 +270,45 @@ const STANDING: Record<Standing, string> = {
   waiting: "waiting",
 };
 
-function Header({ run, control }: { run: Run; control: Ask }) {
+const ASKS: Record<Asks, string> = {
+  permission: "asks for a permission",
+  question: "has a question",
+  plan: "proposes a plan",
+};
+
+/** What the agents at work wait for in their chats: the run does not know. */
+function Requests({
+  run,
+  onOpenChat,
+}: {
+  run: Run;
+  onOpenChat: (id: string) => void;
+}) {
+  const { chats } = useContext(ChatSwitch);
+  return run.scheme.steps.map((step) => {
+    const id = run.steps[step.id]?.chat;
+    const asks = chats.find(
+      (c) => c.id === id && c.state === "needs_you",
+    )?.asks;
+    if (!id || !asks) return null;
+    return (
+      <div key={step.id} className="pl-line pl-warn">
+        <span>{`${agentName(run, step)} ${ASKS[asks]}`}</span>
+        <OpenChat id={id} onOpenChat={onOpenChat} />
+      </div>
+    );
+  });
+}
+
+function Header({
+  run,
+  control,
+  close,
+}: {
+  run: Run;
+  control: Ask;
+  close: ReactNode;
+}) {
   const { key } = run.issue;
   const state = standing(run);
   const can = controls(run);
@@ -260,6 +336,7 @@ function Header({ run, control }: { run: Run; control: Ask }) {
       {can.pause && button("Pause", pausePipeline)}
       {can.goOn && button("Continue", continuePipeline)}
       {can.stop && button("Stop", stopPipeline)}
+      {close}
     </div>
   );
 }
@@ -339,8 +416,7 @@ function StepPanel(p: StepProps) {
 
   if (s.why?.kind === "repos") {
     const { repos } = s.why;
-    const names = repos.map((r) => r.name).join(",");
-    const card = `pipeline-repos/${key}/${step.id}/${names}`;
+    const card = reposCard(key, step.id, repos);
     return (
       <ApprovalCard
         key={card}
@@ -367,7 +443,7 @@ function StepPanel(p: StepProps) {
     );
   }
 
-  const offer = `pipeline-offer/${key}`;
+  const offer = offerCard(key);
   return (
     <>
       {offered && step.id === architect?.id && (
@@ -525,9 +601,11 @@ function Situation(p: StepProps & { s: StepRun; now: number }) {
     return say(
       !ledTo(run, step.id)
         ? "Starts when the steps before it are done."
-        : run.paused
-          ? "The pipeline is paused: the step starts once you continue."
-          : "Waits for its turn: other tasks are at work, or the usage limit is reached.",
+        : heldAsDone(run, step.id)
+          ? "The task is done in Jira: the step does not start."
+          : run.paused
+            ? "The pipeline is paused: the step starts once you continue."
+            : "Waits for its turn: other tasks are at work, or the usage limit is reached.",
       chat(),
     );
   if (s.state === "working")

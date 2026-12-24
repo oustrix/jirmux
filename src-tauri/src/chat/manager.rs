@@ -943,7 +943,7 @@ impl Manager {
 
     /// Tells the user what is new, unless they are looking at the chat.
     fn tell_news(&self, c: &mut Chat) {
-        let watched = lock(&self.watched).as_ref() == Some(&c.id);
+        let watched = self.is_watched(&c.id);
         if watched {
             c.unseen = None;
         }
@@ -1921,7 +1921,7 @@ impl Manager {
     pub fn stop_idle(&self, idle: Duration) {
         for chat in self.all() {
             let Ok(mut c) = chat.try_lock() else { continue };
-            let watched = lock(&self.watched).as_ref() == Some(&c.id);
+            let watched = self.is_watched(&c.id);
             if watched || c.active.elapsed() < idle || !c.rests() {
                 continue;
             }
@@ -2017,6 +2017,10 @@ impl Manager {
                 self.push(&mut c, Vec::new());
             }
         }
+    }
+
+    pub fn is_watched(&self, id: &str) -> bool {
+        lock(&self.watched).as_deref() == Some(id)
     }
 
     /// Interrupts what is running, waits up to `grace`, ends every process.
@@ -3837,6 +3841,7 @@ ask r2 AskUserQuestion t2 '{"questions":[]}'; read -r l"#,
             lock(&f.host.told).clear();
             let id = f.chat();
             f.m.watch(watched.then_some(&*id));
+            assert_eq!(f.m.is_watched(&id), watched);
             f.send(&id, "a").unwrap();
             f.eventually("asked", || f.snap(&id).meta.state == ChatState::NeedsYou);
             f.m.watch(None);

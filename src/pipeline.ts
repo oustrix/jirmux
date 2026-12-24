@@ -122,6 +122,8 @@ const isReady = (run: Run) =>
     (s) => s.kind === "ready" && run.steps[s.id]?.state === "done",
   );
 
+const isDone = (run: Run) => run.issue.status_category === "done";
+
 /** What the user stopped or a limit holds does not call them. */
 const needsYou = (run: Run, s: StepRun | undefined) =>
   s?.state === "needs_you" ||
@@ -150,7 +152,10 @@ export type Standing =
 export function standing(run: Run): Standing {
   const all = Object.values(run.steps);
   const some = (state: StepRun["state"]) => all.some((s) => s.state === state);
-  if (run.offered || all.some((s) => needsYou(run, s))) return "needs_you";
+  // What a paused pipeline of a done task asks for, nobody needs any more.
+  const over = run.paused && isDone(run);
+  if (!over && (run.offered || all.some((s) => needsYou(run, s))))
+    return "needs_you";
   if (some("working")) return "working";
   if (isReady(run)) return "ready";
   if (run.paused) return "paused";
@@ -178,6 +183,20 @@ export function ledTo(run: Run, id: string): boolean {
   const after = run.scheme.steps.find((s) => s.id === id)?.after ?? [];
   return after.every((a) => run.steps[a]?.state === "done" && ledTo(run, a));
 }
+
+const pastApproval = (run: Run, id: string): boolean => {
+  const { steps } = run.scheme;
+  const after = steps.find((s) => s.id === id)?.after ?? [];
+  return after.some(
+    (a) =>
+      steps.find((s) => s.id === a)?.kind === "approval" ||
+      pastApproval(run, a),
+  );
+};
+
+/** Nobody needs the solution of a task that is done. */
+export const heldAsDone = (run: Run, id: string) =>
+  isDone(run) && !pastApproval(run, id);
 
 export function agentName(run: Run, step: PipeStep | undefined): string {
   if (step?.kind !== "agent") return "";

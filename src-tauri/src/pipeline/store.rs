@@ -9,6 +9,8 @@ use super::engine::Run;
 use crate::analysis::store::write_atomic;
 use crate::commands::safe_component;
 
+const CLOSED: &str = "run.closed";
+
 pub struct RunStore {
     root: PathBuf,
 }
@@ -70,12 +72,37 @@ impl RunStore {
     /// Puts a file that cannot be used out of the way of a new run, as
     /// `run.bad`.
     pub fn set_aside(&self, key: &str) -> io::Result<()> {
-        let dir = self.dir(key)?;
-        match std::fs::rename(dir.join("run.json"), dir.join("run.bad")) {
+        match self.put_away(key, "run.bad") {
             // There was none, or the user has removed it.
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             done => done,
         }
+    }
+
+    /// Keeps the run of a closed pipeline as `run.closed`.
+    pub fn close(&self, key: &str) -> io::Result<()> {
+        self.put_away(key, CLOSED)
+    }
+
+    /// The user has closed a pipeline of the task.
+    pub fn closed(&self, key: &str) -> bool {
+        self.dir(key).is_ok_and(|dir| there(&dir.join(CLOSED)))
+    }
+
+    /// Those put away before stay: the next one is `<name>.2`, and so on.
+    fn put_away(&self, key: &str, name: &str) -> io::Result<()> {
+        let dir = self.dir(key)?;
+        let mut to = dir.join(name);
+        let mut n = 1;
+        loop {
+            match to.symlink_metadata() {
+                Ok(_) => n += 1,
+                Err(e) if e.kind() == ErrorKind::NotFound => break,
+                Err(e) => return Err(e),
+            }
+            to = dir.join(format!("{name}.{n}"));
+        }
+        std::fs::rename(dir.join("run.json"), to)
     }
 }
 
@@ -175,6 +202,32 @@ mod tests {
         assert!(!file("K-1").exists());
         let bad = std::fs::read_to_string(tmp.path().join("K-1/run.bad")).unwrap();
         assert_eq!(bad, "{");
+    }
+
+    #[test]
+    fn what_is_put_away_is_never_lost() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RunStore::new(tmp.path().to_path_buf());
+        let dir = tmp.path().join("K-1");
+        assert!(!store.closed("K-1") && store.close("K-1").is_err());
+        for i in 0..3 {
+            store.save(&run("K-1")).unwrap();
+            std::fs::write(dir.join("run.json"), format!("closed {i}")).unwrap();
+            store.close("K-1").unwrap();
+            assert!(store.closed("K-1") && !store.has("K-1"));
+            std::fs::write(dir.join("run.json"), format!("bad {i}")).unwrap();
+            store.set_aside("K-1").unwrap();
+        }
+        assert!(store.load_all().is_empty());
+        let mut all: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+            .collect();
+        all.sort();
+        let expected = [
+            "bad 0", "bad 1", "bad 2", "closed 0", "closed 1", "closed 2",
+        ];
+        assert_eq!(all, expected);
     }
 
     #[test]

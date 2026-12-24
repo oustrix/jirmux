@@ -7,7 +7,8 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PipelineView, PlaceCard, Run, StepRun } from "../api";
+import type { ActiveChat, PipelineView, PlaceCard, Run, StepRun } from "../api";
+import { active } from "../chat.fixture";
 import {
   codeRun,
   ISSUE,
@@ -30,13 +31,17 @@ const api = vi.hoisted(() => ({
   pausePipeline: vi.fn(),
   continuePipeline: vi.fn(),
   stopPipeline: vi.fn(),
+  closePipeline: vi.fn(),
   retryStep: vi.fn(),
   onPipelineChanged: vi.fn(),
   pipelines: vi.fn(),
   openUrl: vi.fn(),
 }));
 vi.mock("../api", () => api);
+const dialog = vi.hoisted(() => ({ confirmClosePipeline: vi.fn() }));
+vi.mock("../dialog", () => dialog);
 
+import { ChatSwitch } from "./ChatSwitcher";
 import PipelineTab from "./PipelineTab";
 
 const go = {
@@ -545,6 +550,17 @@ describe("the steps", () => {
     expect(screen.getByText(/paused/, { selector: "p" })).toBeTruthy();
   });
 
+  it("says that a done task's step does not start", async () => {
+    const run = pipeRun({
+      solution: { state: "waiting", chat: null, result: null },
+      approval: { state: "waiting", why: null },
+    });
+    run.issue = { ...run.issue, status_category: "done" };
+    show(pipeView(run));
+    fireEvent.click(await found(/^Solution/));
+    expect(screen.getByText(/The task is done in Jira/)).toBeTruthy();
+  });
+
   it("shows a silent agent", async () => {
     show(pipeView(codeRun({ silent: true })));
     expect(await screen.findByText(/for 10 minutes/)).toBeTruthy();
@@ -554,6 +570,75 @@ describe("the steps", () => {
     const run = codeRun({ result: { kind: "text", text: "raw" } });
     show(pipeView(run, { text_html: { code: "<p>Rendered</p>" } }));
     expect(await screen.findByText("Rendered")).toBeTruthy();
+  });
+});
+
+describe("Close", () => {
+  beforeEach(() => {
+    dialog.confirmClosePipeline.mockResolvedValue(true);
+  });
+
+  it("closes after a confirmation, and offers Start again", async () => {
+    show(pipeView(codeRun()));
+    dialog.confirmClosePipeline.mockResolvedValueOnce(false);
+    fireEvent.click(await found("Close"));
+    await waitFor(() => expect(button("Close").disabled).toBe(false));
+    expect(api.closePipeline).not.toHaveBeenCalled();
+    api.getPipeline.mockResolvedValue(pipeView(null));
+    click("Close");
+    expect(await found("Start")).toBeTruthy();
+    expect(dialog.confirmClosePipeline).toHaveBeenCalledWith("K-1");
+    expect(api.closePipeline).toHaveBeenCalledWith("K-1");
+  });
+
+  it("is there for a ready run and a broken one, not without any", async () => {
+    show(pipeView(codeRun({ state: "done" }, {}, { state: "done" })));
+    expect(await found("Close")).toBeTruthy();
+    await changes(pipeView(null, { error: "run.json: bad" }));
+    expect(button("Close")).toBeTruthy();
+    await changes(pipeView(null));
+    expect(screen.queryByRole("button", { name: "Close" })).toBeNull();
+  });
+
+  it("says why it could not", async () => {
+    api.closePipeline.mockRejectedValue({ code: "busy", message: "Wait" });
+    show(pipeView(codeRun()));
+    fireEvent.click(await found("Close"));
+    expect((await screen.findByRole("alert")).textContent).toContain("Wait");
+    await settle();
+  });
+});
+
+describe("what an agent's chat asks", () => {
+  const withChats = (view: PipelineView, chats: ActiveChat[]) => {
+    api.getPipeline.mockResolvedValue(view);
+    const value = {
+      chats,
+      open: vi.fn(),
+      pipelines: [],
+      openPipeline: vi.fn(),
+    };
+    render(<ChatSwitch value={value}>{tab()}</ChatSwitch>);
+  };
+
+  it("is said in the tab, with the way there", async () => {
+    const run = codeRun();
+    const id = run.steps.code.chat ?? "";
+    withChats(pipeView(run), [
+      active("other", { state: "needs_you", asks: "permission" }),
+      active(id, { state: "needs_you", asks: "permission" }),
+    ]);
+    const line = await screen.findByText("Implementer asks for a permission");
+    expect(screen.getAllByText(/asks for/)).toHaveLength(1);
+    fireEvent.click(line.parentElement?.querySelector("button") as Element);
+    expect(go.onOpenChat).toHaveBeenCalledWith(id);
+  });
+
+  it("is not said of a chat that works", async () => {
+    const run = codeRun();
+    withChats(pipeView(run), [active(run.steps.code.chat ?? "")]);
+    await found(/^Code/);
+    expect(screen.queryByText(/asks for/)).toBeNull();
   });
 });
 

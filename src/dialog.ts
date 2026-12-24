@@ -59,6 +59,18 @@ export function confirmDeleteChat(
   );
 }
 
+/** Asks before the pipeline of a task is closed. */
+export const confirmClosePipeline = (key: string): Promise<boolean> =>
+  ask(
+    "Its agents stop, with anything they still run in the background. Their chats, the worktrees and the code stay. No pipeline starts by itself for this task again: Start begins a new one.",
+    {
+      title: `Close the pipeline of ${key}?`,
+      kind: "warning",
+      okLabel: "Close",
+      cancelLabel: "Cancel",
+    },
+  );
+
 /** Asks before a built-in agent gets back what jirmux came with. */
 export const confirmResetAgent = (name: string): Promise<boolean> =>
   ask("What you changed in it is lost.", {

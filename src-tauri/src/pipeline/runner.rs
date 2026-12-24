@@ -86,6 +86,10 @@ enum Message {
         again: bool,
         answer: Answer,
     },
+    Close {
+        key: String,
+        answer: Answer,
+    },
     AnalysisDone(String),
     Observe(Vec<Issue>),
     Seen(String),
@@ -284,6 +288,15 @@ impl Pipelines {
         })
     }
 
+    /// The user does not want the pipeline: its agents stop, and it is
+    /// forgotten until they start another. The file is kept, as `run.closed`,
+    /// and so are the chats and the worktrees.
+    pub fn close(&self, key: &str) -> Result<(), CmdError> {
+        let _claim = self.claim(key)?;
+        let key = key.to_string();
+        Ok(self.wait_for(|answer| Message::Close { key, answer })?)
+    }
+
     /// Worktrees of a task are made by one click at a time.
     fn claim(&self, key: &str) -> Result<Claim<'_>, CmdError> {
         if !lock(&self.claims).insert(key.into()) {
@@ -460,6 +473,9 @@ impl Worker {
                 answer,
             } => {
                 let _ = answer.send(self.start(*issue, again));
+            }
+            Message::Close { key, answer } => {
+                let _ = answer.send(self.close(&key));
             }
             Message::AnalysisDone(key) => self.analysis_done(&key),
             Message::Observe(board) => self.observe(board),
@@ -674,6 +690,8 @@ impl Worker {
         let (_, run, id) = runs
             .iter()
             .flat_map(|run| run.startable().into_iter().map(move |id| (run, id)))
+            // Queued before the task was done: nobody needs its solution.
+            .filter(|(run, id)| run.scheme.past_approval(id) || !run.issue.is_done())
             .filter(|(run, id)| has_place(run, id))
             .map(|(run, id)| {
                 let rank = priority_rank(run.issue.priority.as_deref());
@@ -748,6 +766,38 @@ impl Worker {
         Ok(())
     }
 
+    fn close(&self, key: &str) -> Result<(), String> {
+        let _busy = self.pipes.enter().ok_or(QUITTING)?;
+        let run = self.pipes.run(key);
+        let store = &self.pipes.store;
+        if let Some(run) = &run {
+            // The file may lag behind, or there is none yet.
+            let unsaved = matches!(
+                lock(&self.pipes.troubles).get(key),
+                Some(Trouble::Unsaved(_))
+            );
+            if unsaved || !store.has(key) {
+                let saved = store.save(run);
+                saved.map_err(|e| format!("Cannot save the pipeline: {e}"))?;
+            }
+        } else if !store.has(key) {
+            return Err(no_pipeline(key));
+        }
+        let closed = store.close(key);
+        closed.map_err(|e| format!("Cannot set run.json aside: {e}"))?;
+        // First forgotten: what its chats say from here on is nobody's.
+        lock(&self.pipes.runs).remove(key);
+        lock(&self.pipes.troubles).remove(key);
+        self.changed(key);
+        // All of them: one that is done may have left a command running.
+        for chat in run.iter().flat_map(|r| r.steps.values()) {
+            if let Some(chat) = &chat.chat {
+                let _ = caught(|| self.world.stop_chat(chat));
+            }
+        }
+        Ok(())
+    }
+
     fn analysis_done(&self, key: &str) {
         if self.pipes.run(key).is_some() {
             if let Ok(Some((at, _))) = caught(|| self.world.analysis(key)) {
@@ -755,13 +805,15 @@ impl Worker {
             }
             return;
         }
-        // What to do with a run that could not be loaded is for the user to say.
-        if self.pipes.store.has(key) || !self.world.config().auto {
+        // What to do with a run that could not be loaded is for the user to say,
+        // and one they have closed they do not want.
+        let store = &self.pipes.store;
+        if store.has(key) || store.closed(key) || !self.world.config().auto {
             return;
         }
         let board = self.board.iter().flatten();
         let issue = board.into_iter().find(|i| i.key == key);
-        if let Some(issue) = issue.filter(|i| i.status_category != "done") {
+        if let Some(issue) = issue.filter(|i| !i.is_done()) {
             // Nobody asked: why it cannot start is told where the user would
             // start it.
             let _ = self.start(issue.clone(), false);
@@ -1692,6 +1744,106 @@ mod tests {
         let bad = std::fs::read_to_string(dir.join("run.bad")).unwrap();
         assert_eq!(bad, "{");
         assert_eq!(f.saved("K-1"), f.pipes.run("K-1").unwrap());
+    }
+
+    #[test]
+    fn a_closed_pipeline_is_over_until_the_user_starts_another() {
+        let mut f = Fixture::started();
+        let api = f.tmp.path().join("api");
+        repo(&api);
+        let code = f.code("K-1", &api);
+        let architect = f.chat("K-1", "solution");
+        let other = f.start("K-2");
+        f.news();
+        f.sent();
+        f.pipes.close("K-1").unwrap();
+        // Also one between turns may have left something running.
+        let stops = std::mem::take(&mut *lock(&f.world.stops));
+        assert!(stops.contains(&code) && stops.contains(&architect));
+        assert!(!stops.contains(&other));
+        let gone = |f: &Fixture| {
+            f.settle();
+            assert_eq!(f.pipes.run("K-1"), None);
+            assert_eq!(f.pipes.error("K-1"), None);
+        };
+        // What comes late is nobody's.
+        f.world.begin_turn(&code);
+        f.world.end_turn(&code, CODE, false);
+        f.pipes.post("K-1", Event::Continue);
+        gone(&f);
+        let dir = f.tmp.path().join("pipeline/K-1");
+        assert!(!dir.join("run.json").exists() && dir.join("run.closed").exists());
+        assert!(f.sent().is_empty() && f.news().is_empty());
+        assert!(f.pipes.close("K-1").is_err());
+
+        // Nor does it start by itself, now or after a restart.
+        let again = |f: &Fixture| {
+            f.pipes.observe(&[issue("K-1", None), issue("K-2", None)]);
+            f.pipes.analysis_done("K-1");
+            gone(f);
+        };
+        again(&f);
+        f.restart();
+        again(&f);
+        f.start("K-1");
+        f.is("K-1", "solution", Working, None);
+        f.is("K-2", "solution", Working, None);
+        assert!(dir.join("run.closed").exists());
+    }
+
+    #[test]
+    fn a_ready_and_a_broken_pipeline_can_be_closed() {
+        let mut f = Fixture::started();
+        let api = f.tmp.path().join("api");
+        repo(&api);
+        let code = f.code("K-1", &api);
+        f.end(&code, CODE);
+        assert!(f.pipes.run("K-1").unwrap().is_ready());
+        f.pipes.close("K-1").unwrap();
+        assert_eq!(f.pipes.run("K-1"), None);
+
+        f.start("K-2");
+        f.pipes.shutdown();
+        let dir = f.tmp.path().join("pipeline/K-2");
+        std::fs::write(dir.join("run.json"), "{").unwrap();
+        f.restart();
+        assert!(f.pipes.error("K-2").is_some());
+        f.pipes.close("K-2").unwrap();
+        assert_eq!(f.pipes.error("K-2"), None);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("run.closed")).unwrap(),
+            "{"
+        );
+        assert!(f.pipes.close("K-3").is_err());
+    }
+
+    #[test]
+    fn one_whose_worktrees_are_being_made_is_not_closed() {
+        let f = Fixture::started();
+        f.start("K-1");
+        let claim = f.pipes.claim("K-1").unwrap();
+        assert_eq!(f.pipes.close("K-1").unwrap_err().code, "busy");
+        drop(claim);
+        f.pipes.close("K-1").unwrap();
+    }
+
+    #[test]
+    fn an_architect_in_the_queue_does_not_start_for_a_done_task() {
+        let f = Fixture::started();
+        lock(&f.world.config).architects = 1;
+        let first = f.start("K-1");
+        f.start_waiting("K-2");
+        let done = Issue {
+            status_category: "done".into(),
+            ..issue("K-2", None)
+        };
+        f.pipes.observe(&[issue("K-1", None), done]);
+        f.end(&first, QUESTION);
+        f.is("K-2", "solution", Waiting, None);
+        // It was opened again.
+        f.pipes.observe(&[issue("K-1", None), issue("K-2", None)]);
+        f.settle();
+        f.is("K-2", "solution", Working, None);
     }
 
     #[test]

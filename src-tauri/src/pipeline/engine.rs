@@ -2471,6 +2471,25 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_without_its_record_is_replaced_once_deleted() {
+        let mut run = in_code();
+        // Not tried again by itself: it would fail the same way.
+        let actions = ok(&mut run, fail("code", "no_agent", None));
+        assert_eq!(actions, [notify(News::NeedsYou, "code")]);
+        is(&run, "code", NeedsYou, failed("it no_agent"));
+        ok(
+            &mut run,
+            Event::ChatGone {
+                chat: "code".into(),
+            },
+        );
+        is(&run, "code", NeedsYou, Some(Why::ChatDeleted));
+        ok(&mut run, retry("code"));
+        assert_eq!(run.startable(), ["code"]);
+        assert_eq!(run.steps["code"].chat, None);
+    }
+
+    #[test]
     fn a_text_from_before_the_approval_is_not_sent_to_an_edit_agent() {
         // research -> solution -> approval -> code -> notes -> last.
         let text = |id, after: &[&str]| agent_step(id, after, "architect", ResultKind::Text);

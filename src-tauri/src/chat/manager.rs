@@ -4232,7 +4232,6 @@ echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'; echo x
     fn agent_chat(access: Access) -> AgentChat {
         AgentChat {
             key: "K-1".into(),
-            step: "design".into(),
             title: "Architect".into(),
             access,
             note: "Propose.".into(),

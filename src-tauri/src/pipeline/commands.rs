@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 use ts_rs::TS;
 
@@ -62,27 +62,10 @@ pub struct PipelineSummary {
     pub label: String,
     /// Of the step; the Architect's when a solution waits for the user.
     pub chat: Option<String>,
-    /// When the turn that runs began, else when the step ended or began.
+    /// When the turn that runs began, else when the step ended or began; `None`
+    /// for a silent step, whose time tells nothing.
     #[ts(type = "number | null")]
     pub since: Option<i64>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
-#[ts(export)]
-pub struct PipelineSettings {
-    pub auto: bool,
-    pub tasks: u32,
-    pub architects: u32,
-}
-
-impl From<&PipelineConfig> for PipelineSettings {
-    fn from(c: &PipelineConfig) -> Self {
-        PipelineSettings {
-            auto: c.auto,
-            tasks: c.tasks,
-            architects: c.architects,
-        }
-    }
 }
 
 /// The scheme new pipelines start with.
@@ -184,13 +167,18 @@ fn summary(run: &Run) -> Option<(bool, PipelineSummary)> {
     let now = standing(run)?;
     let chat = chat_of(run, &now.step.id).map(String::from);
     let s = now.run;
+    let silent = s.silent && s.state == PipeState::Working;
     let summary = PipelineSummary {
         issue: run.issue.clone(),
         step: now.step.name.clone(),
         state: now.state,
         label: now.label,
         chat,
-        since: s.turn_since.or(s.finished_at).or(s.started_at),
+        since: s
+            .turn_since
+            .or(s.finished_at)
+            .or(s.started_at)
+            .filter(|_| !silent),
     };
     Some((now.first, summary))
 }
@@ -330,14 +318,14 @@ fn last_analysis(store: &Store, key: &str) -> Option<(i64, PathBuf)> {
 }
 
 /// The scheme of the file `scheme` with the agents its steps use, if it can be
-/// run.
-fn read_plan(agents: &AgentStore, scheme: &Path) -> Result<(Scheme, Vec<Agent>), PipelineScheme> {
-    let scheme = Scheme::load(scheme).map_err(|message| PipelineScheme {
-        scheme: None,
-        error: Some(SchemeError {
-            step: None,
-            message,
-        }),
+/// run; else why not, with the scheme if the file can be read as one.
+fn read_plan(
+    agents: &AgentStore,
+    scheme: &Path,
+) -> Result<(Scheme, Vec<Agent>), (Option<Scheme>, SchemeError)> {
+    let scheme = Scheme::load(scheme).map_err(|message| {
+        let step = None;
+        (None, SchemeError { step, message })
     })?;
     let mut used: Vec<Agent> = Vec::new();
     let mut error = None;
@@ -358,21 +346,14 @@ fn read_plan(agents: &AgentStore, scheme: &Path) -> Result<(Scheme, Vec<Agent>),
     }
     match error.or_else(|| scheme.check(&used).err()) {
         None => Ok((scheme, used)),
-        error => Err(PipelineScheme {
-            scheme: Some(scheme),
-            error,
-        }),
+        Some(error) => Err((Some(scheme), error)),
     }
 }
 
 fn plan(agents: &AgentStore, scheme: &Path) -> Result<(Scheme, Vec<Agent>), String> {
-    read_plan(agents, scheme).map_err(|bad| match bad.error {
-        Some(SchemeError {
-            step: Some(step),
-            message,
-        }) => format!("The pipeline's step `{step}`: {message}"),
-        Some(e) => format!("The pipeline cannot be run: {}", e.message),
-        None => "The pipeline cannot be run".into(),
+    read_plan(agents, scheme).map_err(|(_, SchemeError { step, message })| match step {
+        Some(step) => format!("The pipeline's step `{step}`: {message}"),
+        None => format!("The pipeline cannot be run: {message}"),
     })
 }
 
@@ -388,7 +369,6 @@ fn agent_chat(
     };
     Ok(AgentChat {
         key: issue.key.clone(),
-        step: step.id.clone(),
         title: step.name.clone(),
         access: agent.access,
         note: prompts::note(agent, skills, *result),
@@ -728,13 +708,13 @@ pub async fn agent_fixed_text(agent: Agent) -> Result<String, CmdError> {
 #[tauri::command]
 pub async fn set_pipeline_settings(
     state: Shared<'_>,
-    settings: PipelineSettings,
+    settings: PipelineConfig,
 ) -> Result<(), CmdError> {
     update_shared(state.inner().clone(), move |c| {
         c.pipeline = PipelineConfig {
-            auto: settings.auto,
             tasks: settings.tasks.clamp(1, MOST_AT_ONCE),
             architects: settings.architects.clamp(1, MOST_AT_ONCE),
+            ..settings
         };
         Ok(())
     })
@@ -744,14 +724,11 @@ pub async fn set_pipeline_settings(
 #[tauri::command]
 pub async fn pipeline_scheme() -> Result<PipelineScheme, CmdError> {
     blocking(|| {
-        let read = read_plan(&agent_store(), &scheme_path());
-        Ok(read.map_or_else(
-            |bad| bad,
-            |(scheme, _)| PipelineScheme {
-                scheme: Some(scheme),
-                error: None,
-            },
-        ))
+        let (scheme, error) = match read_plan(&agent_store(), &scheme_path()) {
+            Ok((scheme, _)) => (Some(scheme), None),
+            Err((scheme, error)) => (scheme, Some(error)),
+        };
+        Ok(PipelineScheme { scheme, error })
     })
     .await
 }
@@ -903,7 +880,8 @@ pub(crate) mod tests {
 
         let mut run = run_at("code", Working, None);
         run.steps.get_mut("code").unwrap().silent = true;
-        assert_eq!(summary(&run).unwrap().1.label, "silent");
+        let s = summary(&run).unwrap().1;
+        assert_eq!((s.label.as_str(), s.since), ("silent", None));
         // More urgent than the work that goes on.
         run.offered = Some(solution("Two", &[]));
         let s = summary(&run).unwrap().1;
@@ -1166,7 +1144,7 @@ pub(crate) mod tests {
         let agent = agents.iter_mut().find(|a| a.id == "implementer").unwrap();
         let edits = agent_chat(&issue("K-1"), step, agent, &[]).unwrap();
         assert_eq!((edits.key.as_str(), edits.title.as_str()), ("K-1", "Code"));
-        assert_eq!((edits.step.as_str(), edits.access), ("code", Access::Edit));
+        assert_eq!(edits.access, Access::Edit);
         // The worker gives it the lowered one.
         agent.access = Access::Read;
         let reads = agent_chat(&issue("K-1"), step, agent, &[]).unwrap();
@@ -1264,11 +1242,11 @@ pub(crate) mod tests {
         let mut scheme = Scheme::default_scheme();
         scheme.steps.retain(|s| s.id != "ready");
         std::fs::write(&path, toml::to_string(&scheme).unwrap()).unwrap();
-        let bad = read_plan(&agents, &path).unwrap_err();
-        assert_eq!(bad.scheme, Some(scheme));
-        assert!(bad.error.unwrap().message.contains("no Ready"));
+        let (read, error) = read_plan(&agents, &path).unwrap_err();
+        assert_eq!(read, Some(scheme));
+        assert!(error.message.contains("no Ready"));
         std::fs::write(&path, "nonsense").unwrap();
-        assert_eq!(read_plan(&agents, &path).unwrap_err().scheme, None);
+        assert_eq!(read_plan(&agents, &path).unwrap_err().0, None);
     }
 
     #[test]

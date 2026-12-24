@@ -1,12 +1,10 @@
 //! The runs on disk: `<KEY>/run.json` in `~/.jirmux/pipeline`.
 
-use std::fs::{DirBuilder, Permissions};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use super::engine::Run;
-use crate::analysis::store::write_atomic;
+use crate::analysis::store::{private_dir, write_atomic};
 use crate::commands::safe_component;
 
 const CLOSED: &str = "run.closed";
@@ -62,8 +60,7 @@ impl RunStore {
         let dir = self.dir(&run.issue.key)?;
         // Both quote the task and the code.
         for dir in [&self.root, &dir] {
-            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-            std::fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+            private_dir(dir)?;
         }
         let bytes = serde_json::to_vec(run).map_err(io::Error::other)?;
         write_atomic(&dir.join("run.json"), &bytes)
@@ -131,6 +128,9 @@ fn read(path: &Path, key: &str) -> Result<Run, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
     use crate::jira::Issue;
     use crate::pipeline::agents::{Access, AgentStore};

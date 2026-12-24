@@ -43,7 +43,7 @@ pub struct ChatSpec {
 }
 
 pub fn chat_args(s: &ChatSpec) -> Vec<String> {
-    let fixed = s.agent.as_ref().is_some_and(|a| a.fixed_mode);
+    let fixed = s.agent.as_ref().is_some_and(|a| a.read_only);
     let mut args: Vec<String> = [
         "-p",
         "--input-format",
@@ -127,7 +127,7 @@ impl ChatProcess {
         on_exit: impl FnOnce(Option<String>) + Send + 'static,
     ) -> Result<ChatProcess, String> {
         let fixed: &[_] = match &spec.agent {
-            Some(a) if a.git_env => &GIT_ENV,
+            Some(a) if a.read_only => &GIT_ENV,
             _ => &[],
         };
         let mut child = command(&spec.bin, &chat_args(&spec), &spec.env, fixed, &spec.cwd)
@@ -399,7 +399,6 @@ pub(crate) mod tests {
     fn read_only() -> AgentLaunch {
         let chat = AgentChat {
             key: "K-1".into(),
-            step: "design".into(),
             title: "Architect".into(),
             access: Access::Read,
             note: String::new(),
@@ -499,8 +498,7 @@ pub(crate) mod tests {
         s.context.settings = Some("{}".into());
         s.agent = Some(AgentLaunch {
             args: vec!["--disallowedTools".into(), "Bash(git push*)".into()],
-            fixed_mode: false,
-            git_env: false,
+            read_only: false,
             mcp_file: None,
         });
         let args = chat_args(&s).join(" ");

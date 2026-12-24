@@ -42,8 +42,6 @@ const EDIT_DENY: [&str; 12] = [
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AgentChat {
     pub key: String,
-    /// The step of the pipeline.
-    pub step: String,
     pub title: String,
     pub access: Access,
     /// Added to the chat's note.
@@ -77,10 +75,9 @@ impl AgentChats {
 /// What an agent's access adds to the launch of its chat.
 pub struct AgentLaunch {
     pub args: Vec<String>,
-    /// The mode is `dontAsk`, and the chat's own `--settings` are left out.
-    pub fixed_mode: bool,
-    /// Git must not write the index of the user's checkouts.
-    pub git_env: bool,
+    /// The mode is `dontAsk` and the chat's own `--settings` are left out; and
+    /// git gets `GIT_ENV`, so as not to write the index of the user's checkouts.
+    pub read_only: bool,
     /// Named in `args`; has to outlive the process.
     pub mcp_file: Option<TempFile>,
 }
@@ -134,8 +131,7 @@ fn read(
     .to_vec();
     Ok(AgentLaunch {
         args,
-        fixed_mode: true,
-        git_env: true,
+        read_only: true,
         mcp_file: Some(file),
     })
 }
@@ -157,8 +153,7 @@ fn edit() -> AgentLaunch {
         .collect();
     AgentLaunch {
         args: vec!["--disallowedTools".into(), denied.join(",")],
-        fixed_mode: false,
-        git_env: false,
+        read_only: false,
         mcp_file: None,
     }
 }
@@ -176,7 +171,6 @@ mod tests {
     fn chat(access: Access, mcp: &[McpServer]) -> AgentChat {
         AgentChat {
             key: "K-1".into(),
-            step: "design".into(),
             title: "Architect".into(),
             access,
             note: "Propose one solution.".into(),
@@ -205,7 +199,7 @@ mod tests {
     fn read_has_no_way_to_write() {
         let both = [McpServer::CodebaseMemory, McpServer::Jira];
         let l = launched(Access::Read, &both, "atlassian");
-        assert!(l.fixed_mode && l.git_env);
+        assert!(l.read_only);
         assert!(l.args.iter().any(|a| a == "--strict-mcp-config"));
         assert_eq!(value(&l, "--setting-sources"), "");
         assert_eq!(value(&l, "--settings"), r#"{"disableAllHooks":true}"#);
@@ -260,7 +254,7 @@ mod tests {
         // The bans do not depend on what the user calls the server.
         for jira in ["atlassian", "my jira", "a,b", ""] {
             let l = launched(Access::Edit, &[], jira);
-            assert!(!l.fixed_mode && !l.git_env && l.mcp_file.is_none());
+            assert!(!l.read_only && l.mcp_file.is_none());
             assert_eq!(l.args.len(), 2);
             let denied: Vec<_> = value(&l, "--disallowedTools").split(',').collect();
             for c in ["push", "fetch", "pull", "worktree"] {
@@ -313,6 +307,17 @@ mod tests {
         let again = AgentChats::new(path);
         assert_eq!(again.get("c1").unwrap(), Some(c));
         assert_eq!(again.get("c2").unwrap(), None);
+    }
+
+    #[test]
+    fn a_record_with_the_step_it_once_had_still_loads() {
+        let c = chat(Access::Read, &[]);
+        let mut old = serde_json::to_value(&c).unwrap();
+        old["step"] = "design".into();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-chats.json");
+        std::fs::write(&path, serde_json::json!({"c1": old}).to_string()).unwrap();
+        assert_eq!(AgentChats::new(path).get("c1").unwrap(), Some(c));
     }
 
     #[test]

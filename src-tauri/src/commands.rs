@@ -7,11 +7,10 @@ use crate::bitbucket::{Bitbucket, BitbucketError, NewPr, Site};
 use crate::chat::manager::ChatError;
 use crate::chat::store::JsonMap;
 use crate::code_index::{self, CodeIndexStatus, IndexedProject};
-use crate::config::{self, Config, lock};
+use crate::config::{self, Config, PipelineConfig, lock};
 use crate::jira::{
     Board, Issue, IssueDetails, JiraClient, JiraError, PlanIssue, Sprint, TaskContext,
 };
-use crate::pipeline::commands::PipelineSettings;
 use crate::pipeline::runner::Pipelines;
 use crate::pipeline::store::RunStore;
 use crate::pulls::{self, RepoPulls, draft::Draft};
@@ -249,7 +248,7 @@ pub struct SettingsDto {
     pub status_order: Vec<String>,
     /// What "Reset to default" in Settings puts back.
     pub default_status_order: Vec<String>,
-    pub pipeline: PipelineSettings,
+    pub pipeline: PipelineConfig,
 }
 
 /// Sent as `code-index-progress` after each repository `code_index_repos`
@@ -301,7 +300,7 @@ fn settings_dto(cfg: &Config, has_token: bool) -> SettingsDto {
             .collect(),
         status_order: cfg.status_order.clone(),
         default_status_order: config::default_status_order(),
-        pipeline: (&cfg.pipeline).into(),
+        pipeline: cfg.pipeline.clone(),
     }
 }
 

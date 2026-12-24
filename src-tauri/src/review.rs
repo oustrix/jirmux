@@ -509,7 +509,7 @@ pub fn file_id(repo: &Path, path: &str) -> Result<FileId, String> {
 pub fn changes(repo: &Path, scope: &Scope, base: Option<&str>) -> Result<Changes, String> {
     let all = Branches::read(repo);
     let (mut branch, head) = worktree::head_info(repo);
-    if branch == "detached"
+    if branch == worktree::DETACHED
         && let Some(rebased) = rebased_branch(repo)
     {
         branch = rebased;

@@ -144,7 +144,8 @@ impl Default for AnalysisConfig {
 }
 
 /// Switches and limits of the agent pipeline.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[ts(export, rename = "PipelineSettings")]
 pub struct PipelineConfig {
     /// A successful analysis starts the pipeline by itself.
     #[serde(default = "d_true")]

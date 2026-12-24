@@ -1,15 +1,14 @@
 //! Agents: a prompt, a model and an access level each, one file per agent, and
 //! the skills this machine has for them.
 
-use std::fs::{DirBuilder, DirEntry, Permissions};
+use std::fs::DirEntry;
 use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::analysis::store::write_atomic;
+use crate::analysis::store::{private_dir, write_atomic};
 use crate::chat::model::ModelChoice;
 
 /// What an agent may do at most; ordered, so that a step may only lower it.
@@ -302,11 +301,7 @@ impl AgentStore {
                 .map_err(|e| format!("cannot save the agent: {e}"));
         }
         let text = write(agent)?;
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.dir)
-            .and_then(|()| std::fs::set_permissions(&self.dir, Permissions::from_mode(0o700)))
+        private_dir(&self.dir)
             .and_then(|()| write_atomic(&self.path(&agent.id), text.as_bytes()))
             .map_err(|e| format!("cannot save the agent: {e}"))
     }
@@ -423,8 +418,10 @@ pub fn skills(home: &Path) -> Vec<Skill> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
 
     fn store() -> (tempfile::TempDir, AgentStore) {
         let tmp = tempfile::tempdir().unwrap();

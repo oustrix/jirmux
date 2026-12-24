@@ -52,18 +52,18 @@ pub struct ContextInput<'a> {
     pub suggested: &'a [RepoMeta],
     pub repos: &'a [TaskRepo],
     pub projects_dir: &'a Path,
-    pub work: Work<'a>,
+    pub work: Work,
 }
 
 /// Whose chat it is, and which worktrees it may change.
-#[derive(Clone, Copy, Debug)]
-pub enum Work<'a> {
+#[derive(Debug)]
+pub enum Work {
     /// The user's own: all of the task.
     All,
     /// An agent that only reads.
     Nothing,
     /// An agent: those its pipeline was given.
-    In(&'a [PathBuf]),
+    In(Vec<PathBuf>),
     /// An agent with no run that tells which: closed, made anew, broken, or not
     /// loaded yet.
     Unknown,
@@ -80,7 +80,7 @@ pub(crate) fn one_line(s: &str, max: usize) -> String {
 }
 
 /// What a chat may do in the worktrees of one repository.
-fn place_of(trees: &[&Path], work: Work) -> String {
+fn place_of(trees: &[&Path], work: &Work) -> String {
     let list = |trees: Vec<&Path>| {
         let paths: Vec<_> = trees.iter().map(|t| t.display().to_string()).collect();
         paths.join(", ")
@@ -154,7 +154,7 @@ pub fn context_note(c: &ContextInput) -> String {
         let trees = c.repos.iter().filter(|r| r.repo == *repo);
         let trees: Vec<&Path> = trees.map(|r| r.path.as_path()).collect();
         let place = if !trees.is_empty() {
-            place_of(&trees, c.work)
+            place_of(&trees, &c.work)
         } else if matches!(c.work, Work::All) {
             missing = true;
             format!("not added yet, read only at {}", repo.display())
@@ -353,7 +353,7 @@ mod tests {
         for (repo, dir) in [("api", "api"), ("api", "api-old"), ("web", "web")] {
             f.worktree(repo, dir);
         }
-        let own = [f.task.join("api")];
+        let own = || Work::In(vec![f.task.join("api")]);
         let picked = [meta("api", "x"), meta("docs", "y")];
         let note = |work| f.note_for(work, &f.task, &picked);
         let line = |n: &str, repo: &str| {
@@ -363,7 +363,7 @@ mod tests {
         };
         let at = |dir: &str| f.task.join(dir).display().to_string();
 
-        let n = note(Work::In(&own));
+        let n = note(own());
         let expected = format!(
             "- api (x): work in {}; read only, not yours: {}",
             at("api"),
@@ -380,7 +380,7 @@ mod tests {
 
         let n = note(Work::Nothing);
         assert!(line(&n, "api").contains("read only at"), "{n}");
-        for work in [Work::In(&own), Work::Nothing, Work::Unknown] {
+        for work in [own(), Work::Nothing, Work::Unknown] {
             let n = note(work);
             // Its way is the block of its step.
             for own in ["ask the user to add", "list of chats", "more may be added"] {

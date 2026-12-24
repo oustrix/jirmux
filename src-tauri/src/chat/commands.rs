@@ -133,14 +133,12 @@ impl AppHost {
             let jira = config.analysis.jira_mcp_server.clone();
             (config.agent_env.clone(), jira)
         };
-        let places = agent
-            .filter(|a| a.access == Access::Edit)
-            .and_then(|a| places_of(&self.state, &a.key, id));
-        let work = match (agent.map(|a| a.access), &places) {
-            (None, _) => Work::All,
-            (Some(Access::Read), _) => Work::Nothing,
-            (Some(Access::Edit), Some(places)) => Work::In(places),
-            (Some(Access::Edit), None) => Work::Unknown,
+        let work = match agent.map(|a| (a.access, &a.key)) {
+            None => Work::All,
+            Some((Access::Read, _)) => Work::Nothing,
+            Some((Access::Edit, key)) => {
+                places_of(&self.state, key, id).map_or(Work::Unknown, Work::In)
+            }
         };
         let mut context = context_of(&self.state, issue, cwd, work);
         let agent = match agent {
@@ -704,7 +702,6 @@ pub(crate) mod tests {
     fn architect() -> AgentChat {
         AgentChat {
             key: "K-1".into(),
-            step: "design".into(),
             title: "Architect".into(),
             access: Access::Read,
             note: "Propose one solution.".into(),
@@ -767,7 +764,7 @@ pub(crate) mod tests {
         let folder = format!("The task's folder is {}.", cwd.display());
         assert!(l.context.note.contains(&folder), "{}", l.context.note);
         let agent = l.agent.unwrap();
-        assert!(agent.fixed_mode);
+        assert!(agent.read_only);
         let args = agent.args.join(" ");
         let rule = format!("Bash(git -C {}/api log *)", root.display());
         assert!(args.contains(&rule), "{args}");

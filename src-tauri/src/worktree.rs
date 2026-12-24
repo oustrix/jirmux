@@ -181,11 +181,14 @@ pub fn default_branch_of(repo: &Path, fits: impl Fn(&str) -> bool) -> Option<Str
         .map(String::from)
 }
 
-/// The checked-out branch (`detached` on a detached HEAD) and the HEAD commit.
+/// What `head_info` calls no branch.
+pub const DETACHED: &str = "detached";
+
+/// The checked-out branch (`DETACHED` on a detached HEAD) and the HEAD commit.
 /// The commit is empty when the repository has none.
 pub fn head_info(repo: &Path) -> (String, String) {
     let branch = git_stdout(repo, &["symbolic-ref", "--short", "HEAD"])
-        .unwrap_or_else(|| "detached".to_string());
+        .unwrap_or_else(|| DETACHED.to_string());
     let head = git_stdout(repo, &["rev-parse", "HEAD"]).unwrap_or_default();
     (branch, head)
 }

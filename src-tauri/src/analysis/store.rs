@@ -216,11 +216,7 @@ impl Store {
         if self.dir_ready.load(Ordering::Acquire) {
             return Ok(());
         }
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.root)?;
-        std::fs::set_permissions(&self.root, Permissions::from_mode(0o700))?;
+        private_dir(&self.root)?;
         self.dir_ready.store(true, Ordering::Release);
         Ok(())
     }
@@ -229,6 +225,12 @@ impl Store {
         self.ensure_dir()?;
         write_atomic(dest, bytes)
     }
+}
+
+/// Makes the directory if it is missing; `0700` either way.
+pub fn private_dir(dir: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    std::fs::set_permissions(dir, Permissions::from_mode(0o700))
 }
 
 /// A `0600` temp file in the same directory, then `rename`.

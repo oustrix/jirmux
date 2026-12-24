@@ -15,6 +15,7 @@ step: string, state: ChatState, label: string,
  */
 chat: string | null, 
 /**
- * When the turn that runs began, else when the step ended or began.
+ * When the turn that runs began, else when the step ended or began; `None`
+ * for a silent step, whose time tells nothing.
  */
 since: number | null, };

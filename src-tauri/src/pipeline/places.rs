@@ -2,7 +2,6 @@
 //! the user has agreed. The names of the repositories come from an agent, so a
 //! name is only looked up among the repositories, never made part of a path.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -15,9 +14,6 @@ use super::result::WantedRepo;
 use crate::commands::{CmdError, safe_component};
 use crate::pulls;
 use crate::worktree::{self, Repo, WorktreePlan};
-
-/// What `worktree::head_info` calls no branch.
-const DETACHED: &str = "detached";
 
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -116,32 +112,27 @@ pub fn make(
         };
         ways.push((&w.name, ground.way(choice)?));
     }
-    // By the place in `wanted`.
-    let mut places = BTreeMap::new();
-    let place = |name: &String, path: &Path, start| Place {
-        repo: name.clone(),
-        path: path.into(),
-        start,
-    };
-    for (i, (name, way)) in ways.iter().enumerate() {
-        if let Way::New { repo, plan, base } = way {
-            let path = worktree::create(repo, plan, *base);
-            let path = path.map_err(|e| of(name, e.trim()))?;
-            let start = head(&path).map_err(|e| of(name, &e))?.1;
-            places.insert(i, place(name, &path, start));
-        }
+    // With the branch the user saw it on, if it was there.
+    let mut trees = Vec::new();
+    for (name, way) in ways {
+        trees.push(match way {
+            Way::There(tree) => (name, tree.path, Some(tree.branch)),
+            Way::New { repo, plan, base } => {
+                let path = worktree::create(repo, &plan, base);
+                (name, path.map_err(|e| of(name, e.trim()))?, None)
+            }
+        });
     }
     // Looked at again, and last: the new ones may have taken git a while.
-    for (i, (name, way)) in ways.iter().enumerate() {
-        if let Way::There(tree) = way {
-            let (branch, start) = head(&tree.path).map_err(|e| of(name, &e))?;
-            if branch != tree.branch {
-                return Err(CmdError::plan_changed());
-            }
-            places.insert(i, place(name, &tree.path, start));
+    let place = |(name, path, shown): (&String, PathBuf, Option<String>)| {
+        let (branch, start) = head(&path).map_err(|e| of(name, &e))?;
+        if shown.is_some_and(|shown| shown != branch) {
+            return Err(CmdError::plan_changed());
         }
-    }
-    Ok(places.into_values().collect())
+        let repo = name.clone();
+        Ok(Place { repo, path, start })
+    };
+    trees.into_iter().map(place).collect()
 }
 
 fn of(repo: &str, e: &str) -> CmdError {
@@ -268,7 +259,7 @@ impl<'a> Ground<'a> {
                 if choice.branch.as_ref() != Some(&tree.branch) {
                     return Err(CmdError::plan_changed());
                 }
-                if tree.branch == DETACHED {
+                if tree.branch == worktree::DETACHED {
                     let e = format!(
                         "{} is on no branch: check one out there first",
                         tree.path.display()

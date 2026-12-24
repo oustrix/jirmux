@@ -759,7 +759,8 @@ impl Chat {
         self.phase = phase;
         let how = self.how_ended();
         if how.is_some() {
-            // The pipeline tells about its agents' turns itself.
+            // The pipeline tells about its agents' turns itself, and gives
+            // back those that are not its own (`unheard`).
             let news = !self.stopping && !self.goes_on() && self.agent.is_none();
             self.unseen = how.filter(|_| news);
             self.told = false;
@@ -2017,6 +2018,26 @@ impl Manager {
                 self.push(&mut c, Vec::new());
             }
         }
+    }
+
+    /// No pipeline tells about the agent's turn that has ended, `failed` or
+    /// well: it is told as one of the user's chats. Not asked at the end
+    /// itself, where the chat is locked.
+    pub fn unheard(&self, id: &str, failed: bool) {
+        let Some(chat) = lock(&self.chats).get(id).cloned() else {
+            return;
+        };
+        let mut c = lock(&chat);
+        let how = match failed {
+            true if c.phase == Phase::Failed => ChatState::Failed,
+            // Its process may have gone since.
+            false if matches!(c.phase, Phase::Finished | Phase::Idle) => ChatState::Finished,
+            // Another turn has begun, or it was only the work in the background.
+            _ => return,
+        };
+        c.unseen = Some(how);
+        c.told = false;
+        self.push(&mut c, Vec::new());
     }
 
     pub fn is_watched(&self, id: &str) -> bool {
@@ -4279,6 +4300,38 @@ while read -r l; do case "$l" in *'"type":"user"'*) rec "$l"; started "$l"; done
     }
 
     #[test]
+    fn a_turn_that_no_pipeline_heard_is_told_like_any_other() {
+        let f = fx(DONE);
+        let id = f.agent(Access::Edit);
+        f.send(&id, "go").unwrap();
+        f.until_turns(2);
+        assert!(f.m.active().is_empty());
+        f.m.unheard(&id, false);
+        assert_eq!(told(&f), [(ChatState::Finished, None)]);
+        assert!(f.snap(&id).meta.unseen);
+        assert_eq!(f.m.active()[0].state, ChatState::Finished);
+
+        // Not to who looks at it, nor once another turn has begun.
+        f.m.watch(Some(&id));
+        assert!(f.m.active().is_empty());
+        f.m.unheard(&id, false);
+        f.m.watch(None);
+        assert!(!f.snap(&id).meta.unseen && told(&f).len() == 1);
+        // The failure it is told of is over.
+        f.m.unheard(&id, true);
+        f.m.unheard("nobody", false);
+        assert!(f.m.active().is_empty() && told(&f).len() == 1);
+
+        let f = fx("read -r l; exit 1");
+        let id = f.agent(Access::Edit);
+        f.send(&id, "go").unwrap();
+        f.until_turns(2);
+        f.m.unheard(&id, true);
+        assert_eq!(told(&f), [(ChatState::Failed, None)]);
+        assert!(f.snap(&id).meta.unseen);
+    }
+
+    #[test]
     fn an_agents_request_is_news() {
         let f = fx(r#"read -r l; ask r1 Bash t1 '{"command":"x"}'; read -r l"#);
         let id = f.agent(Access::Edit);
@@ -4407,12 +4460,14 @@ u=${l#*\"uuid\":\"}; echo '{"type":"command_lifecycle","state":"cancelled","comm
         let f = fx(&format!(
             r#"{}
 read -r l; uuid_of "$l" uuid; life $u started; read -r l; uuid_of "$l" uuid
-read -r l; ok; life $u started; sleep 30"#,
+touch "$OUT/ready"; read -r l; ok; life $u started; sleep 30"#,
             queue_lib()
         ));
         let id = f.agent(Access::Edit);
         f.send(&id, "one").unwrap();
         f.send(&id, "two").unwrap();
+        // The grace is for the turns, not for a slow start of the process.
+        f.eventually("both read", || f.host.dir.join("ready").exists());
         f.m.shutdown(Duration::from_secs(1));
         assert_eq!(f.turns(), ["start", "stopped", "start", "stopped"]);
     }

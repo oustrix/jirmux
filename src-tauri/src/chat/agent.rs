@@ -22,7 +22,7 @@ const GIT_DENY: [&str; 4] = ["push", "fetch", "pull", "worktree"];
 const GIT_BEFORE: [&str; 4] = ["", "-C * ", "-c * ", "--no-pager "];
 /// The other ways to the same: Claude Code's own worktrees, and pull requests
 /// and their comments through an MCP server.
-const EDIT_DENY: [&str; 10] = [
+const EDIT_DENY: [&str; 12] = [
     "Bash(git remote update*)",
     "EnterWorktree",
     "Agent(isolation:worktree)",
@@ -33,6 +33,8 @@ const EDIT_DENY: [&str; 10] = [
     "mcp__*__add_comment",
     "mcp__*__update_pull_request",
     "mcp__*__set_review_status",
+    "mcp__*__manage_comment",
+    "mcp__*__manage_attachments",
 ];
 
 /// Which agent a chat belongs to, kept so that a resumed chat is started with
@@ -282,6 +284,8 @@ mod tests {
                 "mcp__*__add_comment",
                 "mcp__*__update_pull_request",
                 "mcp__*__set_review_status",
+                "mcp__*__manage_comment",
+                "mcp__*__manage_attachments",
             ] {
                 assert!(denied.contains(&rule), "{rule}");
             }

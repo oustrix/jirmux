@@ -66,6 +66,9 @@ impl World for Heard {
     fn stop_chat(&self, chat: &str) {
         self.app.stop_chat(chat);
     }
+    fn unheard(&self, chat: &str, failed: bool) {
+        self.app.unheard(chat, failed);
+    }
     fn quiet_for(&self, chat: &str) -> Option<Duration> {
         self.app.quiet_for(chat)
     }

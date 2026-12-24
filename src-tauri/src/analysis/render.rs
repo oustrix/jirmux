@@ -18,12 +18,16 @@ pub fn to_html(md: &str) -> String {
 /// For a text the user approves and an agent is then sent as it is: nothing of
 /// it may stay unseen. HTML, the targets and titles of links and images, and
 /// the info line of a code block are shown as text. Markdown has more ways to
-/// swallow words (definitions of links, a table row that is too long): a text
-/// that would lose any is shown as it was written.
+/// swallow words (definitions of links, a table row that is too long), and
+/// numbers a list anew: a text that would not read the same is shown as it was
+/// written.
 pub fn to_full_html(md: &str) -> String {
     let mut out = Vec::new();
     let mut shown = String::new();
     let mut links = Vec::new();
+    // The next number of each open list.
+    let mut lists = Vec::new();
+    let mut counts = true;
     for (event, range) in Parser::new_ext(md, OPTIONS).into_offset_iter() {
         let mut say = |out: &mut Vec<_>, text: CowStr<'static>| {
             shown.push_str(&text);
@@ -79,10 +83,17 @@ pub fn to_full_html(md: &str) -> String {
             event => {
                 match &event {
                     Event::Text(text) | Event::Code(text) => shown.push_str(text),
-                    // The number is drawn by the list.
+                    Event::Start(Tag::List(first)) => lists.push(*first),
+                    Event::End(TagEnd::List(_)) => _ = lists.pop(),
+                    // The number is drawn by the list, which counts by itself.
                     Event::Start(Tag::Item) => {
-                        let number = md[range].chars().take_while(char::is_ascii_digit);
-                        shown.extend(number);
+                        if let Some(Some(next)) = lists.last_mut() {
+                            let number = md[range].chars().take_while(char::is_ascii_digit);
+                            let number: String = number.collect();
+                            counts &= number == next.to_string();
+                            shown.push_str(&number);
+                            *next += 1;
+                        }
                     }
                     _ => {}
                 }
@@ -90,7 +101,7 @@ pub fn to_full_html(md: &str) -> String {
             }
         }
     }
-    if !words(md).eq(words(&shown)) {
+    if !counts || !words(md).eq(words(&shown)) {
         out = vec![
             Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)),
             Event::Text(md.to_string().into()),
@@ -215,6 +226,10 @@ mod tests {
             ("| a |\n|---|\n| b | drop the table |", "drop the table"),
             ("- [x] done\n- [ ] not", "[x] done"),
             ("&#100;rop &amp; more", "&#100;rop &amp; more"),
+            // A list counts by itself, whatever stands there.
+            ("1. a\n5. b\n9. c", "1. a\n5. b\n9. c"),
+            ("1. a\n\n   3. x\n   3. y\n2. b", "3. x\n   3. y"),
+            ("- 2. a\n  4. b", "- 2. a\n  4. b"),
         ] {
             assert!(read(md).contains(seen), "{md}\n->\n{}", to_full_html(md));
         }
@@ -237,6 +252,9 @@ mod tests {
         ] {
             assert!(out.contains(part), "{part}: {out}");
         }
+        let counted = to_full_html("4. a\n   1. x\n   2. y\n5. b\n\ntext\n\n1. c");
+        assert!(counted.contains(r#"<ol start="4">"#), "{counted}");
+        assert!(!counted.contains("<pre>"), "{counted}");
         let bad = to_full_html(
             "<img src=x onerror=y()> <script>z</script> [l](javascript:x) ![i](http://h/a.png)",
         );

@@ -59,6 +59,9 @@ pub trait World: Send + Sync + 'static {
     /// background is work too). With `gone` there is no such chat.
     fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<(), ChatError>;
     fn stop_chat(&self, chat: &str);
+    /// A turn that belongs to no run has ended, `failed` or well: nobody else
+    /// tells the user.
+    fn unheard(&self, chat: &str, failed: bool);
     /// For how long nothing has come from a turn that waits for nobody, or from
     /// the background work a turn has left.
     fn quiet_for(&self, chat: &str) -> Option<Duration>;
@@ -126,12 +129,19 @@ pub struct Pipelines {
     troubles: Mutex<HashMap<String, Trouble>>,
     gate: Mutex<Gate>,
     idle: Condvar,
-    /// The tasks whose worktrees are being made.
-    claims: Mutex<BTreeSet<String>>,
+    /// The tasks whose worktrees are being made, or whose pipeline is closed.
+    claims: Mutex<BTreeMap<String, Doing>>,
     tick: Duration,
 }
 
 /// While it lives, no other worktrees are made for the task.
+/// What a claim is held for, told to who comes second.
+#[derive(Clone, Copy)]
+enum Doing {
+    Making,
+    Closing,
+}
+
 struct Claim<'a> {
     pipes: &'a Pipelines,
     key: String,
@@ -216,7 +226,8 @@ impl Pipelines {
         })
     }
 
-    /// Does not wait. Events of chats that belong to no step are dropped.
+    /// Does not wait. The end of a turn that belongs to no step is given back
+    /// to its chat (`World::unheard`), other events of such chats are dropped.
     pub fn chat_event(&self, chat: &str, event: Event) {
         self.tell(Message::Chat {
             chat: chat.into(),
@@ -244,7 +255,7 @@ impl Pipelines {
         root: Option<&Path>,
         worktrees_root: &Path,
     ) -> Result<(), CmdError> {
-        let _claim = self.claim(key)?;
+        let _claim = self.claim(key, Doing::Making)?;
         let run = self.run_to_change(key)?;
         let solution = run.to_approve(version);
         let solution = solution.map_err(|_| CmdError::plan_changed())?;
@@ -269,7 +280,7 @@ impl Pipelines {
         root: Option<&Path>,
         worktrees_root: &Path,
     ) -> Result<(), CmdError> {
-        let _claim = self.claim(key)?;
+        let _claim = self.claim(key, Doing::Making)?;
         let run = self.run_to_change(key)?;
         let asked = run.asked_for_repos(step);
         let asked = asked.map_err(|_| CmdError::plan_changed())?;
@@ -292,17 +303,23 @@ impl Pipelines {
     /// forgotten until they start another. The file is kept, as `run.closed`,
     /// and so are the chats and the worktrees.
     pub fn close(&self, key: &str) -> Result<(), CmdError> {
-        let _claim = self.claim(key)?;
+        let _claim = self.claim(key, Doing::Closing)?;
         let key = key.to_string();
         Ok(self.wait_for(|answer| Message::Close { key, answer })?)
     }
 
-    /// Worktrees of a task are made by one click at a time.
-    fn claim(&self, key: &str) -> Result<Claim<'_>, CmdError> {
-        if !lock(&self.claims).insert(key.into()) {
-            let e = format!("The worktrees of {key} are being made");
+    /// Worktrees of a task are made by one click at a time, and not while its
+    /// pipeline is closed.
+    fn claim(&self, key: &str, doing: Doing) -> Result<Claim<'_>, CmdError> {
+        let mut claims = lock(&self.claims);
+        if let Some(other) = claims.get(key) {
+            let e = match other {
+                Doing::Making => format!("The worktrees of {key} are being made"),
+                Doing::Closing => format!("The pipeline of {key} is being closed"),
+            };
             return Err(CmdError::new("busy", e));
         }
+        claims.insert(key.into(), doing);
         Ok(Claim {
             pipes: self,
             key: key.into(),
@@ -463,8 +480,15 @@ impl Worker {
                     .iter()
                     .find(|(_, run)| run.chat_step(&chat).is_some())
                     .map(|(key, _)| key.clone());
-                if let Some(key) = key {
-                    self.handle(&key, event, None);
+                match (key, event) {
+                    (Some(key), event) => _ = self.handle(&key, event, None),
+                    // What was stopped is no news.
+                    (None, Event::TurnEnded(end)) if !end.stopped => {
+                        if let Some(_busy) = self.pipes.enter() {
+                            self.world.unheard(&chat, end.error.is_some());
+                        }
+                    }
+                    _ => {}
                 }
             }
             Message::Start {
@@ -1018,6 +1042,7 @@ mod tests {
         news: Mutex<Vec<(String, News, String)>>,
         turns: Mutex<HashSet<String>>,
         quiet: Mutex<HashMap<String, Duration>>,
+        unheard: Mutex<Vec<(String, bool)>>,
         /// How `send` to a chat of this task fails.
         fails: Mutex<HashMap<String, &'static str>>,
         /// How many messages from now on find a process that is dying: an error,
@@ -1142,6 +1167,10 @@ mod tests {
             if lock(&self.turns).contains(chat) {
                 self.end_turn(chat, "", true);
             }
+        }
+
+        fn unheard(&self, chat: &str, failed: bool) {
+            lock(&self.unheard).push((chat.into(), failed));
         }
 
         fn quiet_for(&self, chat: &str) -> Option<Duration> {
@@ -1766,11 +1795,19 @@ mod tests {
             assert_eq!(f.pipes.run("K-1"), None);
             assert_eq!(f.pipes.error("K-1"), None);
         };
-        // What comes late is nobody's.
+        gone(&f);
+        // The user need not be told of what Close has stopped.
+        assert_eq!(*lock(&f.world.unheard), []);
+        // What comes late is nobody's: only the chat itself tells of it.
         f.world.begin_turn(&code);
         f.world.end_turn(&code, CODE, false);
+        f.world.begin_turn(&code);
+        let died = ChatError::new("died", "it died");
+        f.world.over(&code, "", Some(died), false);
         f.pipes.post("K-1", Event::Continue);
         gone(&f);
+        let ends = [(code.clone(), false), (code.clone(), true)];
+        assert_eq!(*lock(&f.world.unheard), ends);
         let dir = f.tmp.path().join("pipeline/K-1");
         assert!(!dir.join("run.json").exists() && dir.join("run.closed").exists());
         assert!(f.sent().is_empty() && f.news().is_empty());
@@ -1821,8 +1858,18 @@ mod tests {
     fn one_whose_worktrees_are_being_made_is_not_closed() {
         let f = Fixture::started();
         f.start("K-1");
-        let claim = f.pipes.claim("K-1").unwrap();
-        assert_eq!(f.pipes.close("K-1").unwrap_err().code, "busy");
+        let claim = f.pipes.claim("K-1", Doing::Making).unwrap();
+        let e = f.pipes.close("K-1").unwrap_err();
+        assert_eq!(e.code, "busy");
+        assert!(e.message.contains("worktrees"), "{}", e.message);
+        drop(claim);
+        // Nor the other way round.
+        let claim = f.pipes.claim("K-1", Doing::Closing).unwrap();
+        let approved = f.pipes.approve("K-1", 1, &[], None, &f.trees());
+        for e in [f.pipes.close("K-1"), approved] {
+            let e = e.unwrap_err();
+            assert_eq!(e.message, "The pipeline of K-1 is being closed");
+        }
         drop(claim);
         f.pipes.close("K-1").unwrap();
     }
@@ -2373,13 +2420,16 @@ mod tests {
     fn a_panic_gives_the_claim_back() {
         let f = Fixture::new();
         let caught = caught(|| {
-            let _claim = f.pipes.claim("K-1").unwrap();
-            assert_eq!(f.pipes.claim("K-1").err().unwrap().code, "busy");
-            assert!(f.pipes.claim("K-2").is_ok());
+            let _claim = f.pipes.claim("K-1", Doing::Making).unwrap();
+            assert_eq!(
+                f.pipes.claim("K-1", Doing::Making).err().unwrap().code,
+                "busy"
+            );
+            assert!(f.pipes.claim("K-2", Doing::Making).is_ok());
             panic!("git");
         });
         assert!(caught.is_err());
-        assert!(f.pipes.claim("K-1").is_ok());
+        assert!(f.pipes.claim("K-1", Doing::Making).is_ok());
     }
 
     #[test]

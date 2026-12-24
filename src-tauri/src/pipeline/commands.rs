@@ -536,6 +536,10 @@ impl World for AppWorld {
         let _ = self.chats.stop(chat);
     }
 
+    fn unheard(&self, chat: &str, failed: bool) {
+        self.chats.unheard(chat, failed);
+    }
+
     fn quiet_for(&self, chat: &str) -> Option<Duration> {
         self.chats.quiet_for(chat)
     }
@@ -792,6 +796,7 @@ pub(crate) mod tests {
             Ok(())
         }
         fn stop_chat(&self, _: &str) {}
+        fn unheard(&self, _: &str, _: bool) {}
         fn quiet_for(&self, _: &str) -> Option<Duration> {
             None
         }
@@ -1291,6 +1296,7 @@ pub(crate) mod tests {
                 Ok(())
             }
             fn stop_chat(&self, _: &str) {}
+            fn unheard(&self, _: &str, _: bool) {}
             fn quiet_for(&self, _: &str) -> Option<Duration> {
                 None
             }

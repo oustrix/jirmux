@@ -64,8 +64,9 @@ pub enum Work<'a> {
     Nothing,
     /// An agent: those its pipeline was given.
     In(&'a [PathBuf]),
-    /// An agent whose pipeline is gone.
-    Closed,
+    /// An agent with no run that tells which: closed, made anew, broken, or not
+    /// loaded yet.
+    Unknown,
 }
 
 /// `s` on one line, at most `max` characters.
@@ -87,7 +88,7 @@ fn place_of(trees: &[&Path], work: Work) -> String {
     match work {
         Work::All => format!("work in {}", list(trees.to_vec())),
         Work::Nothing => format!("read only at {}", list(trees.to_vec())),
-        Work::Closed => format!("worktree at {}", list(trees.to_vec())),
+        Work::Unknown => format!("worktree at {}", list(trees.to_vec())),
         Work::In(own) => {
             let own: Vec<PathBuf> = own.iter().map(|p| canon(p)).collect();
             let (mine, others): (Vec<&Path>, Vec<&Path>) =
@@ -176,9 +177,9 @@ pub fn context_note(c: &ContextInput) -> String {
             "Change files only where it says \"work in\", and in a worktree jirmux tells you \
              later that it was added. All else is read only.\n"
         }
-        Work::Closed => {
-            "The pipeline you worked in was closed: change files only in the worktrees you \
-             changed before, or where the user tells you to.\n"
+        Work::Unknown => {
+            "jirmux cannot tell now which worktrees your pipeline gave you: change files only in \
+             those you changed before, or where the user tells you to.\n"
         }
     });
 
@@ -379,7 +380,7 @@ mod tests {
 
         let n = note(Work::Nothing);
         assert!(line(&n, "api").contains("read only at"), "{n}");
-        for work in [Work::In(&own), Work::Nothing, Work::Closed] {
+        for work in [Work::In(&own), Work::Nothing, Work::Unknown] {
             let n = note(work);
             // Its way is the block of its step.
             for own in ["ask the user to add", "list of chats", "more may be added"] {
@@ -387,7 +388,7 @@ mod tests {
             }
             assert!(n.contains("Do not push") && n.contains("Read the analysis."));
         }
-        for work in [Work::Nothing, Work::Closed] {
+        for work in [Work::Nothing, Work::Unknown] {
             assert!(!note(work).contains(": work in"));
         }
     }

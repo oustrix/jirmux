@@ -107,8 +107,8 @@ fn repos_of(st: &AppState, key: &str) -> Vec<PathBuf> {
     repos
 }
 
-/// The worktrees an approval gave to the agent of the chat; `None` when its
-/// pipeline is gone.
+/// The worktrees an approval gave to the agent of the chat; `None` when no
+/// run tells: it is closed, made anew, broken, or not loaded yet.
 fn places_of(st: &AppState, key: &str, chat: &str) -> Option<Vec<PathBuf>> {
     let run = st.pipelines.run(key)?;
     run.chat_step(chat)?;
@@ -140,7 +140,7 @@ impl AppHost {
             (None, _) => Work::All,
             (Some(Access::Read), _) => Work::Nothing,
             (Some(Access::Edit), Some(places)) => Work::In(places),
-            (Some(Access::Edit), None) => Work::Closed,
+            (Some(Access::Edit), None) => Work::Unknown,
         };
         let mut context = context_of(&self.state, issue, cwd, work);
         let agent = match agent {
@@ -839,12 +839,13 @@ pub(crate) mod tests {
             "{mine}"
         );
         assert!(mine.contains("- web: read only"), "{mine}");
-        // Of a run that is gone.
+        // Of a run that is gone, broken or not loaded yet.
         let old = note("another");
         assert!(
-            old.contains("was closed") && !old.contains(": work in"),
+            old.contains("jirmux cannot tell now which worktrees") && !old.contains(": work in"),
             "{old}"
         );
+        assert!(!old.contains("closed"), "{old}");
         st.pipelines.shutdown();
     }
 

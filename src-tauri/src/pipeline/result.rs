@@ -112,7 +112,11 @@ fn tidy(value: &mut Value) {
             map.values_mut().for_each(tidy);
         }
         Value::Array(items) => items.iter_mut().for_each(tidy),
-        Value::String(text) => text.retain(|c| !unseen(c)),
+        Value::String(text) => {
+            // They part lines, though not every font shows it.
+            *text = text.replace(['\u{2028}', '\u{2029}'], "\n");
+            text.retain(|c| !unseen(c));
+        }
         _ => {}
     }
 }
@@ -123,7 +127,9 @@ fn unseen(c: char) -> bool {
     match c {
         '\n' | '\t' => false,
         '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' => true,
-        '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' => true,
+        // Fillers and a blank that pass for letters.
+        '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}' | '\u{2800}' => true,
+        '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' => true,
         '\u{fe00}'..='\u{fe0e}' | '\u{e0000}'..='\u{e0fff}' => true,
         c => c.is_control(),
     }
@@ -463,7 +469,11 @@ mod tests {
         let json = serde_json::json!({
             "text": format!("Fix\n\tit{hidden} \u{202e}now\u{200b} \u{26a0}\u{fe0f}"),
             "repos": [{"name": format!("api{hidden}"), "why": format!("there{hidden}")}],
-            "questions": [format!("Which{hidden}?")],
+            "questions": [
+                format!("Which{hidden}?"),
+                "a\u{34f}\u{115f}\u{1160}\u{3164}\u{ffa0}\u{2800}b",
+                "one\u{2028}two\u{2029}three",
+            ],
         });
         let answer = format!("```jirmux-result\n{json}\n```");
         let Block::Result(StepResult::Solution(s)) = read_block(&answer, ResultKind::Solution)
@@ -475,6 +485,6 @@ mod tests {
             (s.repos[0].name.as_str(), s.repos[0].why.as_str()),
             ("api", "there")
         );
-        assert_eq!(s.questions, ["Which?"]);
+        assert_eq!(s.questions, ["Which?", "ab", "one\ntwo\nthree"]);
     }
 }

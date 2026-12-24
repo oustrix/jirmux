@@ -739,6 +739,12 @@ impl Chat {
             && proc::descendant_groups(p.pid() as i32).is_some_and(|g| g.is_empty())
     }
 
+    /// The host waits for more: the rest of a turn, what comes of the background
+    /// work, or the turn of a waiting message.
+    fn owes_more(&self) -> bool {
+        self.phase == Phase::Turn || self.awaited || self.ended.is_some()
+    }
+
     /// Takes note of what ends with the process.
     fn note_ties(&mut self, v: &Value) {
         match (str_of(v, "type"), str_of(v, "subtype")) {
@@ -1279,16 +1285,17 @@ impl Manager {
     }
 
     /// For how long nothing has come from a turn without an open request. Between
-    /// turns, for how long nothing has come of the background work the host was
-    /// told of.
+    /// turns, for how long nothing has come of what the host still waits for: the
+    /// background work it was told of, or the turn of a waiting message, for which
+    /// the end of the last one is held (`Chat::ended`).
     pub fn quiet_for(&self, id: &str) -> Option<Quiet> {
         let chat = lock(&self.chats).get(id).cloned()?;
         let c = lock(&chat);
-        let in_turn = c.phase == Phase::Turn;
-        let silent = (in_turn || c.awaited) && c.pending.is_empty();
+        let silent = c.owes_more() && c.pending.is_empty();
         silent.then(|| Quiet {
             time: c.active.elapsed(),
-            beside_work: in_turn && c.background,
+            // A waiting message does not wait for the work.
+            beside_work: c.phase == Phase::Turn && c.background,
         })
     }
 
@@ -1575,7 +1582,7 @@ impl Manager {
         let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
         let before = c.meta();
         let mut items = Vec::new();
-        if c.phase == Phase::Turn || c.awaited {
+        if c.owes_more() {
             // For `quiet_for`: also what changes nothing on screen.
             c.active = Instant::now();
         }
@@ -4986,8 +4993,8 @@ ok; {after}"#,
     #[test]
     fn quiet_for_counts_only_silent_work() {
         let f = fx(r#"read -r l; started "$l"
-echo '{"type":"system","subtype":"background_tasks_changed","tasks":[{"id":"b"}]}'; read -r l
-echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'; read -r l
+echo '{"type":"system","subtype":"background_tasks_changed","tasks":[{"id":"b"}]}'; read -r l; started "$l"
+echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'; read -r l; started "$l"
 echo '{"type":"nothing_to_show"}'; ask r1 Bash t1 '{"command":"x"}'; read -r l; ok; read -r l"#);
         let id = f.agent(Access::Edit);
         assert_eq!(f.m.quiet_for(&id), None);
@@ -5010,6 +5017,28 @@ echo '{"type":"nothing_to_show"}'; ask r1 Bash t1 '{"command":"x"}'; read -r l; 
         f.m.answer(&id, &f.open_request(&id), Answer::Allow)
             .unwrap();
         f.until(ChatState::Finished);
+        assert_eq!(f.m.quiet_for(&id), None);
+    }
+
+    #[test]
+    fn quiet_for_counts_the_wait_for_a_message_that_never_starts() {
+        // Beside background work too: no turn waits for it here.
+        let (f, id) = waits(
+            r#"echo '{"type":"system","subtype":"background_tasks_changed","tasks":[{"id":"b"}]}'
+until [ -f "$OUT/say" ]; do sleep 0.02; done
+echo '{"type":"nothing_to_show"}'; read -r l; stopped"#,
+        );
+        f.until(ChatState::Finished);
+        let quiet = || f.m.quiet_for(&id).expect("a held end counts");
+        f.eventually("silent", || quiet().time > Duration::from_millis(300));
+        assert!(!quiet().beside_work);
+        // Whatever comes is a sign of life.
+        std::fs::write(f.host.dir.join("say"), "").unwrap();
+        f.eventually("heard", || quiet().time < Duration::from_millis(200));
+        assert_eq!(f.turns(), ["start"]);
+        // The user's way on.
+        f.m.stop(&id).unwrap();
+        assert_eq!(f.until_turns(2), ["start", "stopped"]);
         assert_eq!(f.m.quiet_for(&id), None);
     }
 

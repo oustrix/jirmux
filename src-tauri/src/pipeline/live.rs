@@ -493,7 +493,8 @@ fn live_stop_between_joined_turns() {
     let message = "Now end with the block again, with the text `two`.";
     live.chats.send(&chat, &run.issue, message).unwrap();
     live.say("a message waits");
-    while live.chats.quiet_for(&chat).is_some() {
+    let working = || live.chats.snapshot(&chat, 1).unwrap().meta.state == ChatState::Working;
+    while working() {
         assert!(Instant::now() < end, "the turn does not end");
         std::hint::spin_loop();
     }

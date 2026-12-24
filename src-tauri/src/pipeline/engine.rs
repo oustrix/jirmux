@@ -3116,6 +3116,21 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_step_goes_on_after_a_stop() {
+        // Claude never starts what jirmux told it last.
+        let mut run = told_two(in_code());
+        let step = "code".to_string();
+        let news = ok(&mut run, Event::Silent { step });
+        assert_eq!(news, [notify(News::Silent, "code")]);
+        assert_eq!(ok(&mut run, Event::Stop), [stop("code")]);
+        is(&run, "code", Interrupted, Some(Why::Stopped));
+        ok(&mut run, stopped("code"));
+        assert!(!run.steps["code"].silent);
+        says(&ok(&mut run, Event::Continue), "code", &["Two"]);
+        is(&run, "code", Working, None);
+    }
+
+    #[test]
     fn a_cut_turn_that_worked_has_read_its_task() {
         let worked = |stopped: bool| {
             let error = (!stopped).then(|| ChatError::new("died", "it died"));

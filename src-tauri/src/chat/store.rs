@@ -38,6 +38,11 @@ impl<V: Serialize + DeserializeOwned + Clone + PartialEq> JsonMap<V> {
         Ok(())
     }
 
+    /// What was read is read again next time.
+    pub fn forget(&self) {
+        *lock(&self.all) = None;
+    }
+
     fn with<T>(&self, f: impl FnOnce(&mut HashMap<String, V>) -> T) -> T {
         let mut all = lock(&self.all);
         let all = all.get_or_insert_with(|| {

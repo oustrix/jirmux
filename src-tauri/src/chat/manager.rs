@@ -66,7 +66,7 @@ pub enum Ask {
 }
 
 /// `code`: `not_found`, `auth`, `limit`, `died`, `folder`, `busy`, `empty`,
-/// `new_chat`, `gone`, `taken`, `fixed_mode`, `quitting` or `error`.
+/// `new_chat`, `gone`, `taken`, `fixed_mode`, `quitting`, `no_agent` or `error`.
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
 pub struct ChatError {
@@ -1307,6 +1307,27 @@ impl Manager {
     pub fn send(self: &Arc<Self>, id: &str, issue: &Issue, text: &str) -> Result<(), ChatError> {
         let chat = self.get(id)?;
         self.send_to(&chat, &mut lock(&chat), issue, text)
+    }
+
+    /// `send` for the pipeline: a chat that is not known as an agent's would be
+    /// started as the user's own, with all that they may do.
+    pub fn send_to_agent(
+        self: &Arc<Self>,
+        id: &str,
+        issue: &Issue,
+        text: &str,
+    ) -> Result<(), ChatError> {
+        let chat = self.get(id)?;
+        let mut c = lock(&chat);
+        c.check_alive()?;
+        if c.agent.is_none() {
+            return Err(ChatError::new(
+                "no_agent",
+                "The record of what the agent of this chat may do is lost: delete the chat, \
+                 and Try again starts a new one",
+            ));
+        }
+        self.send_to(&chat, &mut c, issue, text)
     }
 
     /// Sends the messages Claude Code gave back, in their order.
@@ -4691,6 +4712,23 @@ read -r a; printf '%s\n' "$a" >> "$OUT/answers"; ok; read -r l"#);
         assert_eq!(answers.matches("\"allow\"").count(), 2);
         assert!(!answers.contains("updatedPermissions"), "{answers}");
         assert_eq!(f.snap(&id).meta.mode, "manual");
+    }
+
+    #[test]
+    fn the_pipeline_sends_nothing_to_a_chat_without_an_agent() {
+        let f = fx(LOOP_OK);
+        let to_agent = |id: &str| f.m.send_to_agent(id, &issue("K-1"), "go");
+        // The record and the mark are both lost: it passes for the user's own.
+        let own = f.chat();
+        let e = to_agent(&own).unwrap_err();
+        assert_eq!(e.code, "no_agent");
+        assert!(e.message.contains("delete the chat"));
+        assert!(!f.m.is_running(&own) && f.snap(&own).items.is_empty());
+        assert_eq!(to_agent("nobody").unwrap_err().code, "gone");
+        let id = f.agent(Access::Read);
+        to_agent(&id).unwrap();
+        f.until(ChatState::Finished);
+        assert!(last_args(&f).contains("dontAsk"));
     }
 
     #[test]

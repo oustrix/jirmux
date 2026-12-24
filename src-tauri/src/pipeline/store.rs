@@ -1,13 +1,51 @@
 //! The runs on disk: `<KEY>/run.json` in `~/.jirmux/pipeline`.
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use super::engine::Run;
 use crate::analysis::store::{private_dir, write_atomic};
 use crate::commands::safe_component;
 
 const CLOSED: &str = "run.closed";
+
+const LOCK_POLL: Duration = Duration::from_millis(100);
+const ELSEWHERE: &str = "Another jirmux is running, and pipelines work there. \
+     To have them here, quit both and start this one again";
+
+/// The right to run the pipelines of one `~/.jirmux`, as long as the file is
+/// open: runs and agents' chats are written from memory, and two jirmux would
+/// undo each other's work. The system gives it back with the process, however
+/// that ends. Waits up to `wait` for one that is just quitting, as after an
+/// update; the error is for the user.
+pub fn lock_alone(path: &Path, wait: Duration) -> Result<File, String> {
+    let cannot = |e: io::Error| {
+        format!(
+            "Pipelines do not work, as {} cannot be locked: {e}",
+            path.display()
+        )
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(cannot)?;
+    }
+    let mut options = OpenOptions::new();
+    let file = options.create(true).append(true).mode(0o600).open(path);
+    let file = file.map_err(cannot)?;
+    let end = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < end => {
+                std::thread::sleep(LOCK_POLL);
+            }
+            Err(TryLockError::WouldBlock) => return Err(ELSEWHERE.into()),
+            Err(TryLockError::Error(e)) => return Err(cannot(e)),
+        }
+    }
+}
 
 pub struct RunStore {
     root: PathBuf,
@@ -144,6 +182,28 @@ mod tests {
             ..Issue::default()
         };
         Run::new(issue, Scheme::default_scheme(), agents, 5, 10)
+    }
+
+    #[test]
+    fn one_jirmux_at_a_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("new/pipeline.lock");
+        let first = lock_alone(&path, Duration::ZERO).unwrap();
+        let e = lock_alone(&path, Duration::ZERO).unwrap_err();
+        assert!(e.contains("Another jirmux is running"), "{e}");
+        // The first one is quitting.
+        std::thread::scope(|s| {
+            let second = s.spawn(|| lock_alone(&path, Duration::from_secs(10)));
+            std::thread::sleep(Duration::from_millis(50));
+            drop(first);
+            second.join().unwrap().unwrap();
+        });
+        // Not told as another jirmux.
+        let e = lock_alone(tmp.path(), Duration::ZERO).unwrap_err();
+        assert!(
+            !e.contains("Another") && e.contains("cannot be locked"),
+            "{e}"
+        );
     }
 
     #[test]

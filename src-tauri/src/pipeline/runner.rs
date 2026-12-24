@@ -9,6 +9,7 @@
 //! chat locked.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fs::File;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -120,6 +121,10 @@ enum Trouble {
 #[derive(Default)]
 struct Gate {
     started: bool,
+    /// Why they will not start as long as jirmux runs.
+    refused: Option<String>,
+    /// See `lock_alone`: held until the process ends.
+    alone: Option<File>,
     stopped: bool,
     /// The worker applies an event or performs an action.
     busy: bool,
@@ -212,6 +217,48 @@ impl Pipelines {
             board: None,
         };
         std::thread::spawn(move || worker.run(inbox));
+    }
+
+    /// Before `startup`: no other jirmux has the pipelines.
+    pub fn hold(&self, alone: File) {
+        lock(&self.gate).alone = Some(alone);
+    }
+
+    /// In place of `startup`: nothing is loaded, started or written, and who
+    /// asks is told `why`. The turns of agents' chats are nobody's here, so they
+    /// are given back.
+    pub fn refuse(self: &Arc<Self>, why: String, world: Arc<dyn World>) {
+        let Some(inbox) = lock(&self.inbox).take() else {
+            return;
+        };
+        lock(&self.gate).refused = Some(why);
+        let pipes = self.clone();
+        std::thread::spawn(move || {
+            for message in inbox {
+                match message {
+                    Message::Quit => return,
+                    Message::Chat {
+                        chat,
+                        event: Event::TurnEnded(end),
+                    } => pipes.give_back(&*world, &chat, &end),
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    pub fn refused(&self) -> Option<String> {
+        lock(&self.gate).refused.clone()
+    }
+
+    /// The end of a turn that belongs to no run.
+    fn give_back(&self, world: &dyn World, chat: &str, end: &TurnEnd) {
+        // What was stopped is no news.
+        if !end.stopped
+            && let Some(_busy) = self.enter()
+        {
+            world.unheard(chat, end.error.is_some());
+        }
     }
 
     /// Does not wait. An event for a task without a run is dropped.
@@ -423,6 +470,9 @@ impl Pipelines {
         if gate.stopped {
             return Err(QUITTING.into());
         }
+        if let Some(why) = &gate.refused {
+            return Err(why.clone());
+        }
         if !gate.started {
             return Err(NOT_STARTED.into());
         }
@@ -495,11 +545,8 @@ impl Worker {
                     .map(|(key, _)| key.clone());
                 match (key, event) {
                     (Some(key), event) => _ = self.handle(&key, event, None),
-                    // What was stopped is no news.
-                    (None, Event::TurnEnded(end)) if !end.stopped => {
-                        if let Some(_busy) = self.pipes.enter() {
-                            self.world.unheard(&chat, end.error.is_some());
-                        }
+                    (None, Event::TurnEnded(end)) => {
+                        self.pipes.give_back(&*self.world, &chat, &end);
                     }
                     _ => {}
                 }

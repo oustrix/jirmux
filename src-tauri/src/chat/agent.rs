@@ -5,6 +5,8 @@
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,6 +15,7 @@ use super::store::JsonMap;
 use crate::analysis::agent::{
     CONFLUENCE_DENY, JIRA_DENY, TempFile, Tools, mcp_config, read_tools, write_temp_mcp_config,
 };
+use crate::config::lock;
 use crate::pipeline::agents::{Access, McpServer};
 
 /// Git commands no agent runs: jirmux does these itself, on the user's click.
@@ -52,23 +55,47 @@ pub struct AgentChat {
 
 /// `~/.jirmux/agent-chats.json`, by chat id. What cannot be read is an error,
 /// never "not an agent's": the chat would lose its boundary. Records are parsed
-/// one by one, so a bad one fails its own chat only.
-pub struct AgentChats(JsonMap<Value>);
+/// one by one, so a bad one fails its own chat only. The file is read again when
+/// it has changed: another jirmux, which has the pipelines, may have made a chat
+/// that would pass for the user's own here.
+pub struct AgentChats {
+    path: PathBuf,
+    all: JsonMap<Value>,
+    /// Of the file as it was read.
+    stamp: Mutex<Option<(SystemTime, u64)>>,
+}
 
 impl AgentChats {
     pub fn new(path: PathBuf) -> Self {
-        AgentChats(JsonMap::new(path))
+        AgentChats {
+            all: JsonMap::new(path.clone()),
+            path,
+            stamp: Mutex::default(),
+        }
     }
 
     pub fn get(&self, id: &str) -> io::Result<Option<AgentChat>> {
-        self.0.check()?;
-        let chat = self.0.get(id).map(serde_json::from_value);
+        let _fresh = self.refresh()?;
+        let chat = self.all.get(id).map(serde_json::from_value);
         Ok(chat.transpose()?)
     }
 
     pub fn put(&self, id: &str, chat: &AgentChat) -> io::Result<()> {
-        self.0.check()?;
-        self.0.put(id, &serde_json::to_value(chat)?)
+        let _fresh = self.refresh()?;
+        self.all.put(id, &serde_json::to_value(chat)?)
+    }
+
+    /// Nobody else reads the file anew while the guard lives.
+    fn refresh(&self) -> io::Result<MutexGuard<'_, Option<(SystemTime, u64)>>> {
+        let meta = self.path.metadata().ok();
+        let now = meta.and_then(|m| Some((m.modified().ok()?, m.len())));
+        let mut stamp = lock(&self.stamp);
+        if *stamp != now {
+            self.all.forget();
+            *stamp = now;
+        }
+        self.all.check()?;
+        Ok(stamp)
     }
 }
 
@@ -307,6 +334,22 @@ mod tests {
         let again = AgentChats::new(path);
         assert_eq!(again.get("c1").unwrap(), Some(c));
         assert_eq!(again.get("c2").unwrap(), None);
+    }
+
+    #[test]
+    fn records_of_another_jirmux_are_seen_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-chats.json");
+        let [one, other] = [(); 2].map(|()| AgentChats::new(path.clone()));
+        let c = chat(Access::Read, &[]);
+        assert_eq!(other.get("c1").unwrap(), None);
+        one.put("c1", &c).unwrap();
+        assert_eq!(other.get("c1").unwrap(), Some(c.clone()));
+        one.put("c2", &c).unwrap();
+        other.put("c3", &c).unwrap();
+        for id in ["c1", "c2", "c3"] {
+            assert_eq!(one.get(id).unwrap(), Some(c.clone()), "{id}");
+        }
     }
 
     #[test]

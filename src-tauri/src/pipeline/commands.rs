@@ -5,6 +5,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -17,6 +18,7 @@ use super::prompts;
 use super::result::{StepResult, WantedRepo};
 use super::runner::{APPROVED, NOT_ANALYSED, Pipelines, World};
 use super::scheme::{PipeKind, PipeStep, Scheme, SchemeError};
+use super::store::lock_alone;
 use crate::analysis::render::to_full_html;
 use crate::analysis::store::Store;
 use crate::chat::agent::AgentChat;
@@ -30,6 +32,9 @@ use crate::jira::Issue;
 
 /// At most so many tasks or architects at once.
 const MOST_AT_ONCE: u32 = 9;
+
+/// For how long the last jirmux may still be quitting.
+const LOCK_WAIT: Duration = Duration::from_secs(3);
 
 /// What the Pipeline tab shows of a task.
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
@@ -264,6 +269,9 @@ const DONE: &str = "The task is done in Jira";
 
 /// Why the task's pipeline cannot be started, or started over.
 fn why_not(st: &AppState, agents: &AgentStore, scheme: &Path, key: &str) -> Option<String> {
+    if let Some(why) = st.pipelines.refused() {
+        return Some(why);
+    }
     let run = st.pipelines.run(key);
     if run.as_ref().is_some_and(|run| run.approved.is_some()) {
         return Some(APPROVED.into());
@@ -459,7 +467,20 @@ pub fn startup(app: &AppHandle, state: &Arc<AppState>, chats: &Chats) {
         agents: agent_store(),
         scheme: scheme_path(),
     });
-    load(&state.pipelines, world);
+    // Beside the folder of the runs: each of those is a task.
+    let file = config::home_dir().join(".jirmux/pipeline.lock");
+    load_alone(&state.pipelines, world, &file, LOCK_WAIT);
+}
+
+/// `load`, unless another jirmux has the pipelines.
+fn load_alone(pipelines: &Arc<Pipelines>, world: Arc<dyn World>, file: &Path, wait: Duration) {
+    match lock_alone(file, wait) {
+        Ok(alone) => {
+            pipelines.hold(alone);
+            load(pipelines, world);
+        }
+        Err(why) => pipelines.refuse(why, world),
+    }
 }
 
 pub(super) fn load(pipelines: &Arc<Pipelines>, world: Arc<dyn World>) {
@@ -503,7 +524,7 @@ impl World for AppWorld {
             let free = check_start(&self.chats, chat, false);
             free.map_err(|e| ChatError::new(&e.code, e.message))?;
         }
-        self.chats.send(chat, issue, text)
+        self.chats.send_to_agent(chat, issue, text)
     }
 
     fn stop_chat(&self, chat: &str) {
@@ -559,7 +580,11 @@ pub async fn get_pipeline(state: Shared<'_>, key: String) -> Result<PipelineView
 #[tauri::command]
 pub async fn pipelines(state: Shared<'_>) -> Result<Vec<PipelineSummary>, CmdError> {
     let st = state.inner().clone();
-    blocking(move || Ok(summaries(&st.pipelines.all()))).await
+    blocking(move || match st.pipelines.refused() {
+        Some(why) => Err(why.into()),
+        None => Ok(summaries(&st.pipelines.all())),
+    })
+    .await
 }
 
 /// `again`: anew, while no solution is approved.
@@ -734,8 +759,6 @@ pub async fn pipeline_scheme() -> Result<PipelineScheme, CmdError> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::time::Duration;
-
     use super::*;
     use crate::analysis::store::AnalysisState;
     use crate::chat::manager::{self, TurnEnd};
@@ -1038,6 +1061,104 @@ pub(crate) mod tests {
         *lock(&st.board) = vec![done];
         assert_eq!(why(), DONE);
         assert!(look(&st, &agents, &scheme, "../K-1").is_err());
+    }
+
+    #[test]
+    fn a_second_jirmux_leaves_the_pipelines_alone() {
+        /// Notes whose turns were given back.
+        struct Second(Mutex<Vec<(String, bool)>>);
+        impl World for Second {
+            fn config(&self) -> PipelineConfig {
+                Quiet.config()
+            }
+            fn plan(&self) -> Result<(Scheme, Vec<Agent>), String> {
+                Quiet.plan()
+            }
+            fn analysis(&self, key: &str) -> Option<(i64, PathBuf)> {
+                Quiet.analysis(key)
+            }
+            fn start_chat(&self, _: &Issue, _: &PipeStep, _: &Agent) -> Result<String, String> {
+                panic!("a chat was started")
+            }
+            fn send(&self, _: &str, _: &Issue, _: &str) -> Result<(), ChatError> {
+                panic!("a message was sent")
+            }
+            fn stop_chat(&self, _: &str) {}
+            fn unheard(&self, chat: &str, failed: bool) {
+                lock(&self.0).push((chat.into(), failed));
+            }
+            fn quiet_for(&self, _: &str) -> Option<manager::Quiet> {
+                None
+            }
+            fn changed(&self, _: &str) {}
+            fn notify(&self, _: &Issue, _: News, _: &str) {}
+            fn now(&self) -> i64 {
+                10
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (file, runs) = (tmp.path().join("pipeline.lock"), tmp.path().join("runs"));
+        let mut run = run_at("code", PipeState::Working, None);
+        run.approved = Some(solution("One", &[]));
+        RunStore::new(runs.clone()).save(&run).unwrap();
+        let saved = || std::fs::read(runs.join("K-1/run.json")).unwrap();
+        let before = saved();
+        let other = lock_alone(&file, Duration::ZERO).unwrap();
+
+        let mut st = AppState::for_tests(tmp.path().join("wt"));
+        st.pipelines = Pipelines::new(RunStore::new(runs.clone()));
+        st.analysis.store().write_result("K-1", "# x").unwrap();
+        let world = Arc::new(Second(Mutex::default()));
+        let pipes = &st.pipelines;
+        load_alone(pipes, world.clone(), &file, Duration::ZERO);
+        let elsewhere = |told: String| assert!(told.contains("Another jirmux"), "{told}");
+        elsewhere(pipes.ask("K-1", Event::Continue).unwrap_err());
+        elsewhere(pipes.start(&issue("K-2"), false).unwrap_err());
+        elsewhere(pipes.close("K-1").unwrap_err().message);
+        let trees = tmp.path().join("wt");
+        elsewhere(
+            pipes
+                .approve("K-1", 1, &[], None, &trees)
+                .unwrap_err()
+                .message,
+        );
+        let added = pipes.add_repos("K-1", "code", &[], None, &trees);
+        elsewhere(added.unwrap_err().message);
+        let view = look(&st, &nowhere(), Path::new("/no.toml"), "K-1").unwrap();
+        assert_eq!((view.run, view.error), (None, None));
+        elsewhere(view.can_start.unwrap());
+        // Nothing starts by itself, and a turn in an agent's chat is told.
+        pipes.observe(&[issue("K-2")]);
+        pipes.analysis_done("K-2");
+        for (chat, stopped) in [("stopped", true), ("ended", false)] {
+            let end = TurnEnd {
+                chat: chat.into(),
+                stopped,
+                ..TurnEnd::default()
+            };
+            pipes.chat_event(chat, Event::TurnEnded(end));
+        }
+        for _ in 0..500 {
+            if !lock(&world.0).is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*lock(&world.0), [("ended".to_string(), false)]);
+        assert!(pipes.keys().is_empty());
+        assert_eq!(saved(), before);
+        assert!(!runs.join("K-2").exists());
+        pipes.shutdown();
+        elsewhere(lock_alone(&file, Duration::ZERO).unwrap_err());
+
+        // Alone it holds the file as long as it lives.
+        drop(other);
+        let pipes = Pipelines::new(RunStore::new(runs.clone()));
+        load_alone(&pipes, Arc::new(Quiet), &file, Duration::ZERO);
+        pipes.ask("K-1", Event::Pause).unwrap();
+        elsewhere(lock_alone(&file, Duration::ZERO).unwrap_err());
+        pipes.shutdown();
     }
 
     #[test]

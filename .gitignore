@@ -37,3 +37,6 @@ docs/superpowers/
 # local superpowers artifacts (mockups, plan execution log)
 .superpowers/
 .claude/worktrees/
+
+# built by scripts/whisper.sh
+src-tauri/whisper/

@@ -1371,7 +1371,7 @@ pub async fn open_url(app: AppHandle, url: String) -> Result<(), CmdError> {
     open_external(&app, url)
 }
 
-fn open_external(app: &AppHandle, url: String) -> Result<(), CmdError> {
+pub(crate) fn open_external(app: &AppHandle, url: String) -> Result<(), CmdError> {
     Ok(app
         .opener()
         .open_url(url, None::<&str>)

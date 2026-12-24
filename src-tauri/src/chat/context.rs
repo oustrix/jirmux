@@ -4,6 +4,7 @@
 use crate::analysis::store::RepoMeta;
 use crate::sessions::encode_project_name;
 use crate::worktree::{TaskRepo, canon};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 const WHY_MAX_CHARS: usize = 200;
@@ -14,17 +15,23 @@ pub struct ChatContext {
     /// See `context_note`.
     pub note: String,
     /// See `memory_settings`.
-    pub settings: Option<String>,
+    pub settings: Option<Value>,
 }
 
 impl ChatContext {
-    /// Arguments of `claude`.
-    pub fn args(&self) -> Vec<String> {
+    /// Arguments of `claude`, which may do what `rules` say without asking.
+    pub fn args(&self, rules: &[String]) -> Vec<String> {
         // Without the snapshot flag a resumed chat keeps the note it was
         // started with.
         let mut args = vec!["--system-prompt-snapshot", "off"];
         args.extend(["--append-system-prompt", &self.note]);
-        if let Some(settings) = &self.settings {
+        // All in one: of two `--settings` only one would count.
+        let mut settings = self.settings.clone();
+        if !rules.is_empty() {
+            settings.get_or_insert_with(|| json!({}))["permissions"] = json!({ "allow": rules });
+        }
+        let settings = settings.map(|s| s.to_string());
+        if let Some(settings) = &settings {
             args.extend(["--settings", settings]);
         }
         args.into_iter().map(String::from).collect()
@@ -208,7 +215,7 @@ pub fn context_note(c: &ContextInput) -> String {
     out
 }
 
-/// The JSON for `--settings` that makes a chat in the task's folder use the
+/// The `--settings` that make a chat in the task's folder use the
 /// repository root's memory: by default each task would get an empty one.
 /// `None` for a chat inside a repository (it has that repository's memory)
 /// and when the user chose a folder in `user_settings`
@@ -219,13 +226,13 @@ pub fn memory_settings(
     repo_root: Option<&Path>,
     projects_dir: &Path,
     user_settings: &str,
-) -> Option<String> {
-    let user: serde_json::Value = serde_json::from_str(user_settings).unwrap_or_default();
+) -> Option<Value> {
+    let user: Value = serde_json::from_str(user_settings).unwrap_or_default();
     if cwd != task_dir || user.get("autoMemoryDirectory").is_some() {
         return None;
     }
     let dir = memory_dir(projects_dir, repo_root?);
-    Some(serde_json::json!({ "autoMemoryDirectory": dir }).to_string())
+    Some(json!({ "autoMemoryDirectory": dir }))
 }
 
 #[cfg(test)]
@@ -464,8 +471,7 @@ mod tests {
         let get = |cwd: &Path, root: Option<&Path>, user: &str| {
             memory_settings(cwd, &f.task, root, &f.projects, user)
         };
-        let json: serde_json::Value =
-            serde_json::from_str(&get(&f.task, Some(&f.root), "{}").unwrap()).unwrap();
+        let json = get(&f.task, Some(&f.root), "{}").unwrap();
         assert_eq!(
             json["autoMemoryDirectory"],
             memory_dir(&f.projects, &f.root).to_string_lossy().as_ref()

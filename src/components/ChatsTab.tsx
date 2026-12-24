@@ -137,8 +137,8 @@ export default function ChatsTab({ issue, onOpenDiff }: Props) {
   // Escape closes what is open here, else goes from the chat to its row. It
   // never leaves the task or stops Claude. On the document: runs after the
   // components inside, which may take the key, and before TaskView's listener
-  // on the window. A layout effect: a key pressed right after something opened
-  // must find the listener that knows of it.
+  // on the window. A layout effect: a key pressed right after a dialog appeared
+  // must not meet the listener that does not know of it yet.
   useLayoutEffect(() => {
     const h = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;

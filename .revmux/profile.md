@@ -26,6 +26,8 @@
 - The user locked out of Settings, or the board silently stuck/blank after an error; frontend↔Tauri contract mismatches (command names, camelCase args, snake_case DTO fields, `ApiError {code, message}`).
 - Breaks when launched from Finder (minimal PATH; `config::augmented_path()` exists for this).
 
+- The microphone left on, or a recording kept or sent anywhere; text of voice typing put into another chat, or sent without the user.
+
 ## Blast radius
 - One user's machine; no server, no other users. Worst cases: wrong/extra git branches or worktrees in the user's repos, lost trust in what the board shows, a leaked token.
 

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Stands before the real codesign while `tauri` runs (see "tauri" in
+# package.json), which cannot be told a designated requirement. An app signed ad
+# hoc is known to macOS by its hash, so every update was another app to it and
+# the microphone was asked for again. Here jirmux is named by its identifier.
+set -euo pipefail
+
+id=dev.oustrix.jirmux
+app="${*: -1}"
+if [[ " $* " == *" --force "* && "$app" == *.app ]] &&
+  [[ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" == "$id" ]]; then
+  exec /usr/bin/codesign "-r=designated => identifier \"$id\"" "$@"
+fi
+exec /usr/bin/codesign "$@"

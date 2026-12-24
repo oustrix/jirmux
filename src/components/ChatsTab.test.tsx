@@ -350,25 +350,25 @@ describe("Escape", () => {
     expect(esc().defaultPrevented).toBe(true);
   });
 
-  it("closes the confirmation also at the moment it appears", async () => {
+  it("closes the confirmation at the very moment it appears", async () => {
     render(<ChatsTab issue={issue} onOpenDiff={onOpenDiff} />);
     fireEvent.click(await screen.findByText("1 repository"));
     await click("+ Add…");
-    let pressed = false;
-    const seen = new MutationObserver(() => {
-      if (pressed || !screen.queryByRole("button", { name: "Create" })) return;
-      pressed = true;
-      window.document.dispatchEvent(
-        new KeyboardEvent("keydown", { key: "Escape", cancelable: true }),
-      );
+    const repo = await screen.findByRole("button", { name: "repo" });
+    const create = () => screen.queryByRole("button", { name: "Create" });
+    // Told of the change before effects that wait for the paint have run.
+    const pressed = new Promise<void>((done) => {
+      const seen = new MutationObserver(() => {
+        if (!create()) return;
+        seen.disconnect();
+        esc();
+        done();
+      });
+      seen.observe(document.body, { childList: true, subtree: true });
     });
-    seen.observe(document.body, { childList: true, subtree: true });
-    await click("repo");
-    await waitFor(() => expect(pressed).toBe(true));
-    seen.disconnect();
-    await waitFor(() =>
-      expect(screen.queryByRole("button", { name: "Create" })).toBeNull(),
-    );
+    fireEvent.click(repo);
+    await waitFor(() => pressed);
+    expect(create()).toBeNull();
     expect(screen.getByPlaceholderText("Search repositories…")).toBeTruthy();
   });
 

@@ -194,6 +194,7 @@ export default function ChatView({ id, issue, title, elsewhere }: Props) {
       </div>
       <Composer
         chatId={id}
+        issueKey={issue.key}
         meta={meta}
         disabled={blocked || !chat.writable}
         autoFocus={chat.items.length === 0}

@@ -16,6 +16,8 @@ npm run tauri dev      # run in development mode
 npm run tauri build    # build the .app
 ```
 
+The build also compiles whisper.cpp for voice typing (`scripts/whisper.sh`, once, about a minute; without CMake it takes one from PyPI for itself). To have voice typing in `tauri dev`, run the script by hand.
+
 The built app: `src-tauri/target/release/bundle/macos/jirmux.app`.
 
 All checks, as in CI: `npm run check` (Biome, `cargo fmt/clippy/test`, `npm test`, the frontend build). Frontend formatting: `npm run format`.
@@ -34,13 +36,15 @@ The Planning tab (next to Board in the top bar) shows how your tasks of the acti
 
 The Chats tab of a task holds its chats with Claude Code. A chat belongs to the task, not to a repository: it runs in the task's folder and knows the task, its analysis and the repositories the analysis suggests. Repositories are added under the list of chats, each as a git worktree. Claude works with your own Claude Code settings, skills and MCP servers; new chats start in the Auto permission mode and with your default model. The model and effort of a chat are switched in its message field; below it are its context and your 5-hour and 7-day limits. Typing `/` offers your commands and skills. Permission requests, questions and plans appear in the chat. A message sent while Claude works is read after its current step; until then it can be edited or removed. A chat goes on when you leave its page. It is an ordinary Claude Code session, so it can be continued in a terminal, and sessions started in a terminal inside the task's folder show up here. To delete a chat, right click it in the list and pick Delete Chat (stop it first if Claude is working): jirmux only hides it (its id goes to `~/.jirmux/hidden-chats.json`), Claude Code keeps the transcript, so `claude --resume` still finds it.
 
+Messages can be spoken: hold Space in the message field, speak and let go, or click the microphone to start and to stop (Escape cancels, 5 minutes at most). The text appears where the caret is and is never sent by itself. Speech is expected in Russian with English terms and is recognised on this Mac by [Whisper](https://github.com/ggml-org/whisper.cpp): the first use offers to download its model (1.1 GB), and each recognition takes about 2.2 GB of memory for a few seconds. macOS asks for access to the microphone at the first use.
+
 The Pipeline tab lets agents do a task. Once the task is analysed, the Architect reads the code and proposes a short solution. Nothing is changed until you approve it: the card shows the solution, its open questions and the worktrees that will be made, with the branch each starts from. You can also send it back with a comment, or discuss it in the Architect's chat. After the approval the Implementer writes the code in those worktrees and commits it; if it needs another repository, it asks. "Ready for you" sums up what was done and where it differs from the solution; the Diff and Pull requests tabs take it from there.
 
 The agents work in ordinary chats of the task: open one to see what it does, answer a question or correct it. The Architect can only read. The Implementer works with your own settings, skills and MCP servers, but may not push, fetch, make worktrees, write to Jira or Confluence or create, change, review or comment on pull requests. Pause lets the running step finish and starts no other, Stop interrupts it, Continue goes on from there, also after a restart of jirmux. Close is for a pipeline you do not want: its agents stop, with what they still run in the background; their chats, the worktrees and the code stay, and only Start begins another one for the task. The board's cards, `Chats ▾` and notifications tell when a pipeline needs you; a paused one of a task that is done in Jira does not.
 
 Settings → Agents holds the prompt, model, access, skills and MCP servers of each agent; Settings → Pipeline, whether a pipeline starts by itself after an analysis (on by default) and how many work at the same time. A pipeline that has started keeps the agents it started with.
 
-The Diff tab of a task shows what its branches change, one repository at a time: the whole branch with uncommitted changes, only the uncommitted ones, or a single commit. The base branch is found automatically and can be changed. The list follows Claude's edits every 3 seconds. Keys: `j`/`k` next and previous file, `[`/`]` hunks, `s` split view, `c` changes only, `v` viewed. `vendor` and `node_modules` are folded.
+The Diff tab of a task shows what its branches change, one repository at a time: the whole branch with uncommitted changes, only the uncommitted ones, or a single commit. The base branch is found automatically and can be changed. The list follows Claude's edits every 3 seconds. Keys: `j`/`k` next and previous file, `[`/`]` hunks, `s` split view, `c` changes only, `v` viewed. `vendor` and `node_modules` are folded; `.revmux` is not shown.
 
 Review comments are written there too: click a line number, or drag over several, and save with Cmd+Enter. They wait in the app, also over a restart, and follow their lines while the code changes. "Send to chat" sends the comments of all repositories as one message with files, lines and code, and removes them from the diff. A file marked as viewed keeps the mark until its content changes. An edit in a chat has a link "Open in Diff".
 
@@ -72,6 +76,7 @@ If that is not possible, settings have a "Skip Jira TLS certificate verification
 - `[[days_off]]` in the same config: holidays and vacations for the Planning tab, one entry per day or range: `from = "2026-12-24"`, `to = "2026-12-25"` (inclusive; without `to` it is one day), optional `label`. Added and removed in the Planning tab; an entry that cannot be read is skipped
 - Analysis: `~/.jirmux/analysis/<KEY>.md` (result), `<KEY>.json` (state), `<KEY>.log` (log of the last run)
 - Pipeline (of two jirmux running at once, only the first has the pipelines): `~/.jirmux/pipeline/<KEY>/run.json` (state; a closed one stays beside it as `run.closed`, one that could not be read as `run.bad`), `~/.jirmux/agents/<id>.md` (agents changed or added in Settings: TOML between `---` lines, then the prompt), `~/.jirmux/pipeline.toml` (your own steps in place of the built-in ones; it is written by hand, and Settings → Pipeline shows it or what is wrong with it)
+- Voice typing: the model in `~/.jirmux/models`; recordings in `~/.jirmux/voice` only until they are recognised
 - Worktrees: `~/.jirmux/worktrees/<KEY>/<repo>`, the branch is named exactly `<KEY>`
 
 Chats are Claude Code sessions started in `~/.jirmux/worktrees/<KEY>` or inside it (by the session's `cwd`); other sessions are not shown. A chat whose folder was removed can only be read.

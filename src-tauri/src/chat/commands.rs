@@ -12,6 +12,7 @@ use super::manager::{
 use super::model::{ModelChoice, ModelStore, SavedModel};
 use super::modes::{ModeStore, SavedMode};
 use super::notify::{self, OpenChat};
+use super::store::RuleStore;
 use crate::analysis;
 use crate::commands::{
     AppState, CmdError, Shared, blocking, checked_plan, repo_from_path, safe_component,
@@ -55,6 +56,7 @@ struct AppHost {
     modes: ModeStore,
     models: ModelStore,
     agents: AgentChats,
+    rules: RuleStore,
     account: Arc<Account>,
     app: Arc<OnceLock<AppHandle>>,
 }
@@ -239,6 +241,15 @@ impl Host for AppHost {
         let _ = self.models.put(id, model);
     }
 
+    fn saved_rules(&self, id: &str) -> Vec<String> {
+        self.rules.get(id).unwrap_or_default()
+    }
+
+    fn save_rules(&self, id: &str, rules: &[String]) {
+        // Best effort: without them Claude asks again after a restart.
+        let _ = self.rules.put(id, &rules.to_vec());
+    }
+
     fn limits(&self, limits: Limits) {
         self.account.set_limits(limits);
         if let Some(app) = self.app.get() {
@@ -282,6 +293,7 @@ impl Chats {
             modes: ModeStore::new(config::home_dir().join(".jirmux/chat-modes.json")),
             models: ModelStore::new(config::home_dir().join(".jirmux/chat-models.json")),
             agents: AgentChats::new(config::home_dir().join(".jirmux/agent-chats.json")),
+            rules: RuleStore::new(config::home_dir().join(".jirmux/chat-rules.json")),
             account: account.clone(),
             app: app.clone(),
         };
@@ -686,6 +698,7 @@ pub(crate) mod tests {
             state,
             modes: ModeStore::new(dir.join("modes.json")),
             models: ModelStore::new(dir.join("models.json")),
+            rules: RuleStore::new(dir.join("rules.json")),
             agents: AgentChats::new(dir.join("agent-chats.json")),
             account: Arc::default(),
             app: Arc::default(),

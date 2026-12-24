@@ -29,6 +29,11 @@ pub struct OpenChat {
     pub issue: Issue,
 }
 
+/// macOS strips printf-style escapes from the body; `%%` is a percent sign.
+fn body(text: &str) -> String {
+    text.replace('%', "%%")
+}
+
 fn text(chat: &ActiveChat) -> (String, String) {
     let what = match (chat.state, chat.asks) {
         (ChatState::NeedsYou, Some(Ask::Permission)) => "Needs you: permission",
@@ -38,8 +43,8 @@ fn text(chat: &ActiveChat) -> (String, String) {
         (ChatState::Failed, _) => "Failed",
         _ => "Finished",
     };
-    let title = chat.title.clone().unwrap_or_else(|| "New chat".into());
-    (format!("{} · {what}", chat.issue.key), title)
+    let title = chat.title.as_deref().unwrap_or("New chat");
+    (format!("{} · {what}", chat.issue.key), body(title))
 }
 
 /// `label`: what the pipeline waits for, with `NeedsYou`.
@@ -50,7 +55,7 @@ fn pipeline_text(issue: &Issue, news: News, label: &str) -> (String, String) {
         News::Ready => "Ready".into(),
         News::Silent => "Silent for 10 minutes or more".to_string(),
     };
-    (format!("{} · {what}", issue.key), issue.summary.clone())
+    (format!("{} · {what}", issue.key), body(&issue.summary))
 }
 
 define_class!(
@@ -181,6 +186,16 @@ mod tests {
     }
 
     #[test]
+    fn a_percent_sign_of_the_summary_is_shown() {
+        let issue = Issue {
+            summary: "Cover 100% of %d".into(),
+            ..serde_json::from_str(r#"{"key":"K-1","summary":"","status":"Open"}"#).unwrap()
+        };
+        let (_, body) = pipeline_text(&issue, News::Ready, "");
+        assert_eq!(body, "Cover 100%% of %%d");
+    }
+
+    #[test]
     fn an_old_notification_still_opens_its_chat() {
         let old = r#"{"id":"c1","issue":{"key":"K-1"}}"#;
         let open: OpenChat = serde_json::from_str(old).unwrap();
@@ -218,6 +233,10 @@ mod tests {
         assert_eq!(
             of(chat(ChatState::Failed, None, Some("Fix"))),
             "K-1 · Failed | Fix"
+        );
+        assert_eq!(
+            of(chat(ChatState::Finished, None, Some("Cover 100% of %d"))),
+            "K-1 · Finished | Cover 100%% of %%d"
         );
     }
 }

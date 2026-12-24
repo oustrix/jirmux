@@ -3883,6 +3883,8 @@ printf '%s\n' '{"type":"stream_event","event":{"type":"message_start"}}'; sleep 
                 cwd,
             },
         );
+        // It counts the turns anew.
+        lock(&f.host.turns).clear();
         Arc::new(Manager::new(f.host.clone()))
     }
 

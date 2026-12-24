@@ -870,7 +870,7 @@ pub(crate) mod tests {
             message: "x".into(),
         };
         let repos = Why::Repos { repos: Vec::new() };
-        let limit = Why::Limit { until: 5 };
+        let limit = Why::Limit { until: 5, of: None };
         #[rustfmt::skip]
         let table = [
             ("approval", NeedsYou, Some(Why::Approval), C::NeedsYou, "approve the solution", Some("solution")),
@@ -928,7 +928,11 @@ pub(crate) mod tests {
             (s.state, s.label)
         };
         let paused = (C::NotRunning, "paused".to_string());
-        for why in [Why::Restarted, Why::Stopped, Why::Limit { until: 5 }] {
+        for why in [
+            Why::Restarted,
+            Why::Stopped,
+            Why::Limit { until: 5, of: None },
+        ] {
             assert_eq!(shown("code", Interrupted, Some(why), false), paused);
         }
         assert_eq!(shown("code", Waiting, None, false), paused);

@@ -364,6 +364,9 @@ Known gaps:
 - A scheme written by hand: one solution and one approval at most; an agent that only
   reads after the approval is not told of a solution approved later; steps without
   `pos` are drawn on top of each other
+- The usage limit `seven_day_overage_included` holds back all tasks, though it seems to
+  be of one model: its name does not say of which
+- Saving an agent from the form loses the comments written by hand in its front matter
 - Text in an agent's form that has not lost the focus is lost with Cmd+Q
 - The agents' files and the scheme stay on this machine: nothing syncs them
 

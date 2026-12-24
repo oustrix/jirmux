@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::agents::Agent;
-use super::engine::{Action, Event, News, PipeState, Place, Run, StepRun, Why};
+use super::engine::{Action, Event, News, PipeState, Place, Run, StepRun};
 use super::places::{self, PlaceChoice};
 use super::prompts;
 use super::result::WantedRepo;
@@ -740,8 +740,7 @@ impl Worker {
     fn next(&self) -> Option<(Run, PipeStep)> {
         let runs = self.pipes.all();
         let now = self.world.now();
-        // A usage limit is of the account, not of the task that met it.
-        let limited = |s: &StepRun| matches!(s.why, Some(Why::Limit { until }) if until > now);
+        let limited = |s: &StepRun| s.why.as_ref().is_some_and(|why| why.holds_everyone(now));
         if runs.iter().any(|run| run.steps.values().any(limited)) {
             return None;
         }
@@ -1029,6 +1028,7 @@ mod tests {
     use super::*;
     use crate::pipeline::agents::{Access, AgentStore};
     use crate::pipeline::engine::PipeState::{Done, Interrupted, NeedsYou, Waiting, Working};
+    use crate::pipeline::engine::Why;
     use crate::pipeline::places::PlaceState;
     use crate::pipeline::scheme::ResultKind;
     use crate::testing::{git, script};
@@ -1539,7 +1539,7 @@ mod tests {
         lock(&f.world.fails).insert("K-1".into(), "limit");
         f.start("K-1");
         let until = 1000 + 1800;
-        let why = Some(Why::Limit { until });
+        let why = Some(Why::Limit { until, of: None });
         f.is("K-1", "solution", Interrupted, why.clone());
         f.start_waiting("K-2");
         lock(&f.world.fails).clear();
@@ -1551,6 +1551,31 @@ mod tests {
         f.tick();
         f.is("K-1", "solution", Working, None);
         f.is("K-2", "solution", Working, None);
+    }
+
+    #[test]
+    fn a_limit_of_one_model_holds_only_its_step() {
+        let f = Fixture::started();
+        let chat = f.start("K-1");
+        let error = ChatError {
+            resets_at: Some(5000),
+            limit: Some("seven_day_opus".into()),
+            ..ChatError::new("limit", "it limit")
+        };
+        f.world.over(&chat, "", Some(error), false);
+        f.settle();
+        let why = Some(Why::Limit {
+            until: 5000,
+            of: Some("seven_day_opus".into()),
+        });
+        f.is("K-1", "solution", Interrupted, why.clone());
+        f.start("K-2");
+        f.is("K-2", "solution", Working, None);
+        f.tick();
+        f.is("K-1", "solution", Interrupted, why);
+        f.world.clock.store(5000, SeqCst);
+        f.tick();
+        f.is("K-1", "solution", Working, None);
     }
 
     #[test]

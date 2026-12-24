@@ -18,6 +18,10 @@ use crate::jira::Issue;
 const SEND_BACK: u8 = 2;
 /// How long to wait for a limit that does not say when it resets.
 const LIMIT_WAIT: i64 = 1800;
+/// The limits that name a model, of `rateLimitType` in the SDK's
+/// `SDKRateLimitInfo` (Claude Code 2.1.358). The others there: `five_hour`,
+/// `seven_day`, `seven_day_overage_included` and `overage`.
+const MODEL_LIMITS: [&str; 2] = ["seven_day_opus", "seven_day_sonnet"];
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, TS)]
 #[serde(rename_all = "snake_case")]
@@ -51,7 +55,26 @@ pub enum Why {
     Limit {
         #[ts(type = "number")]
         until: i64,
+        /// Claude Code's name of the limit. Without one it is the account's.
+        #[serde(default)]
+        #[ts(skip)]
+        of: Option<String>,
     },
+}
+
+impl Why {
+    /// A usage limit that no step of any task gets round before `until`. One of
+    /// a single model holds only the step that met it: the others may run on
+    /// another, or meet it themselves.
+    pub fn holds_everyone(&self, now: i64) -> bool {
+        match self {
+            Why::Limit { until, of } => {
+                let of_a_model = of.as_deref().is_some_and(|of| MODEL_LIMITS.contains(&of));
+                *until > now && !of_a_model
+            }
+            _ => false,
+        }
+    }
 }
 
 /// What a step's chat has to be told. The chat manager may lose a message (one
@@ -675,8 +698,7 @@ impl Run {
             Event::Retry { step } => self.retry(&step, actions)?,
             Event::Tick => {
                 if !self.paused {
-                    let over =
-                        |s: &StepRun| matches!(s.why, Some(Why::Limit { until }) if until <= now);
+                    let over = |s: &StepRun| matches!(s.why, Some(Why::Limit { until, .. }) if until <= now);
                     for id in self.ids(over) {
                         self.resume(&id, actions);
                     }
@@ -933,7 +955,10 @@ impl Run {
                 // A time already past would be tried at once, again and again.
                 let until = e.resets_at.filter(|&at| at > now);
                 let until = until.unwrap_or(now + LIMIT_WAIT);
-                s.set(PipeState::Interrupted, Some(Why::Limit { until }));
+                s.set(
+                    PipeState::Interrupted,
+                    Some(Why::Limit { until, of: e.limit }),
+                );
             }
             "died" | "error" if !s.retried => {
                 s.retried = true;
@@ -1931,7 +1956,15 @@ mod tests {
         ok(&mut run, fail("code", "limit", Some(500)));
         offer(&mut run);
         assert_eq!(ok(&mut run, approved(2)), []);
-        is(&run, "code", Interrupted, Some(Why::Limit { until: 500 }));
+        is(
+            &run,
+            "code",
+            Interrupted,
+            Some(Why::Limit {
+                until: 500,
+                of: None,
+            }),
+        );
         // Unless the user writes first: then it joins that turn.
         let mut wrote = run.clone();
         assert_eq!(ok(&mut wrote, started("code")), [told(&run)]);
@@ -2001,7 +2034,7 @@ mod tests {
 
     #[test]
     fn a_limit_waits_for_its_reset() {
-        let limit = |until| Some(Why::Limit { until });
+        let limit = |until| Some(Why::Limit { until, of: None });
         let mut run = in_code();
         assert_eq!(ok(&mut run, fail("code", "limit", Some(500))), []);
         is(&run, "code", Interrupted, limit(500));
@@ -2024,6 +2057,41 @@ mod tests {
         ok(&mut run, Event::Pause);
         assert_eq!(run.apply(Event::Tick, 600), Ok(vec![]));
         assert_eq!(run.apply(Event::Continue, 600), Ok(vec![go_on("code")]));
+    }
+
+    #[test]
+    fn only_a_limit_that_names_a_model_leaves_the_others() {
+        let met = |of: Option<&str>| {
+            let mut run = in_code();
+            let Event::TurnEnded(mut end) = fail("code", "limit", Some(500)) else {
+                unreachable!()
+            };
+            end.error.as_mut().unwrap().limit = of.map(String::from);
+            ok(&mut run, Event::TurnEnded(end));
+            // Kept with the run.
+            let json = serde_json::to_string(&run).unwrap();
+            let run: Run = serde_json::from_str(&json).unwrap();
+            assert_eq!(run.steps["code"].state, Interrupted);
+            run.steps["code"].why.clone().unwrap()
+        };
+        for of in ["seven_day_opus", "seven_day_sonnet"] {
+            assert!(!met(Some(of)).holds_everyone(499), "{of}");
+        }
+        for of in [
+            None,
+            Some("five_hour"),
+            Some("seven_day"),
+            Some("seven_day_overage_included"),
+            Some("overage"),
+            Some("one_of_tomorrow"),
+        ] {
+            assert!(met(of).holds_everyone(499), "{of:?}");
+            assert!(!met(of).holds_everyone(500), "{of:?}");
+        }
+        assert!(!Why::Stopped.holds_everyone(0));
+        // From before the kind was kept.
+        let old: Why = serde_json::from_str(r#"{"kind":"limit","until":500}"#).unwrap();
+        assert!(old.holds_everyone(499));
     }
 
     #[test]

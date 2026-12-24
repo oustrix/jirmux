@@ -75,6 +75,10 @@ pub struct ChatError {
     /// Unix seconds, with `limit`.
     #[ts(type = "number | null")]
     pub resets_at: Option<i64>,
+    /// Which limit, with `limit`: Claude Code's name of it, if it told one. Only
+    /// for the pipeline.
+    #[serde(skip)]
+    pub limit: Option<String>,
 }
 
 impl ChatError {
@@ -83,6 +87,7 @@ impl ChatError {
             code: code.into(),
             message: message.into(),
             resets_at: None,
+            limit: None,
         }
     }
 }
@@ -318,6 +323,13 @@ struct Sent {
     queued: bool,
 }
 
+/// The limit that has refused the turn, as far as Claude Code told.
+#[derive(Clone)]
+struct Rejected {
+    resets_at: Option<i64>,
+    kind: Option<String>,
+}
+
 struct Read {
     stamp: (SystemTime, u64),
     /// The end of the last complete line.
@@ -376,7 +388,7 @@ struct Chat {
     /// Claude Code has not answered the interrupt yet: it ends whatever turn
     /// runs by then.
     interrupting: bool,
-    limit: Option<Option<i64>>,
+    limit: Option<Rejected>,
     /// The last message sent outside a turn, or read from `queue`; until it is
     /// `read` it may be waiting too. `None` once its turn is over.
     last: Option<Sent>,
@@ -1605,10 +1617,12 @@ impl Manager {
                 if let Some(limits) = account::event_limits(v) {
                     self.host.limits(limits);
                 }
-                if v.pointer("/rate_limit_info/status").and_then(Value::as_str) == Some("rejected")
-                {
-                    let at = v.pointer("/rate_limit_info/resetsAt");
-                    c.limit = Some(at.and_then(Value::as_i64));
+                let info = v.get("rate_limit_info").unwrap_or(&Value::Null);
+                if str_of(info, "status") == Some("rejected") {
+                    c.limit = Some(Rejected {
+                        resets_at: info.get("resetsAt").and_then(Value::as_i64),
+                        kind: str_of(info, "rateLimitType").map(String::from),
+                    });
                 }
             }
             "result" => {
@@ -1736,9 +1750,10 @@ impl Manager {
         if text("api_error") == Some("no_credential") {
             e.code = "auth".into();
             c.stale = true;
-        } else if let Some(resets_at) = c.limit {
+        } else if let Some(Rejected { resets_at, kind }) = c.limit.clone() {
             e.code = "limit".into();
             e.resets_at = resets_at;
+            e.limit = kind;
         }
         c.error = Some(e);
         c.end_turn_with(Phase::Failed, answer, tokens);
@@ -3376,6 +3391,27 @@ echo '{"type":"result","subtype":"error_max_turns","is_error":true}'; read -r l"
             let e = f.until(ChatState::Failed).meta.error.unwrap();
             assert_eq!((e.code.as_str(), e.resets_at), (code, resets));
             assert!(!e.message.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_limit_is_told_with_its_kind() {
+        for (kind, told) in [
+            (
+                r#","rateLimitType":"seven_day_opus""#,
+                Some("seven_day_opus"),
+            ),
+            ("", None),
+        ] {
+            let f = fx(&format!(
+                r#"read -r l; echo '{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":9{kind}}}}}'
+echo '{{"type":"result","subtype":"success","is_error":true,"result":"limit"}}'; read -r l"#
+            ));
+            let id = f.agent(Access::Read);
+            f.send(&id, "go").unwrap();
+            assert_eq!(f.until_turns(2), ["start", "limit"]);
+            let error = lock(&f.host.turns)[1].1.clone().unwrap().error.unwrap();
+            assert_eq!((error.resets_at, error.limit.as_deref()), (Some(9), told));
         }
     }
 

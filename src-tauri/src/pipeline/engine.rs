@@ -166,6 +166,10 @@ pub struct StepRun {
     #[serde(default)]
     #[ts(skip)]
     pub stopping: Option<u64>,
+    /// The last turn of the chat whose end has come.
+    #[serde(default)]
+    #[ts(skip)]
+    pub ended: u64,
     /// The last question whether everything is committed, and whether its
     /// answer is still awaited.
     #[serde(default)]
@@ -247,10 +251,11 @@ pub enum Event {
         taken: Taken,
         what: Vec<Owed>,
     },
-    /// The answer to `Action::StopChat`: the turn whose end is still to come.
+    /// The answer to `Action::StopChat`: the last turn of the chat. Its end may
+    /// have been applied already, or be on its way.
     Stopping {
         chat: String,
-        turn: Option<u64>,
+        turn: u64,
     },
     TurnStarted {
         chat: String,
@@ -409,9 +414,10 @@ impl StepRun {
     }
 
     /// No turn that has read the letters ended well: what they say is told
-    /// again. One that `worked` has at least read its task, which came first.
+    /// again. One that `worked` has at least read its task, which came first. A
+    /// step that is done is told nothing again.
     fn told_in_vain(&mut self, letters: &[Letter], worked: bool) {
-        if letters.is_empty() {
+        if letters.is_empty() || self.state == PipeState::Done {
             return;
         }
         if worked {
@@ -652,8 +658,9 @@ impl Run {
             }
             Event::Stopping { chat, turn } => {
                 if let Some((_, s)) = self.step_of(&chat) {
-                    s.stopping = turn;
-                    if turn.is_none() {
+                    if turn > s.ended {
+                        s.stopping = Some(turn);
+                    } else {
                         // It was over before the stop: no end will settle these.
                         let letters = std::mem::take(&mut s.letters);
                         s.told_in_vain(&letters, false);
@@ -777,11 +784,12 @@ impl Run {
                 if s.state != PipeState::Working {
                     return Ok(());
                 }
-                if s.turn_since.is_none() && s.background {
+                let to_come = s.turn_since.is_some() || !s.letters.is_empty();
+                if !to_come && s.background {
                     // Perhaps a server that never ends: what the agent said last
                     // is for the user to read.
                     s.need(&step, Why::Question, actions);
-                } else if s.turn_since.is_some() && !s.silent {
+                } else if to_come && !s.silent {
                     s.silent = true;
                     actions.push(notify(News::Silent, &step));
                 }
@@ -961,6 +969,7 @@ impl Run {
         s.background = end.background;
         s.tokens += end.tokens;
         let worked = end.tokens > 0;
+        s.ended = end.turn;
         let letters = s.settle_letters(&end);
         let read = |l: &&Letter| end.answers.iter().any(|a| a.read.contains(&l.id));
         if end.stopped || end.error.is_some() {
@@ -1272,6 +1281,7 @@ impl Run {
         s.start_counting_again();
         if s.chat.is_none() || s.why == Some(Why::ChatDeleted) {
             s.chat = None;
+            s.ended = 0;
             s.reopened = false;
             // The first message names the analysis, the approved solution and
             // the worktrees by itself.
@@ -1290,6 +1300,8 @@ impl Run {
         for s in self.steps.values_mut() {
             s.turn_since = None;
             s.stopping = None;
+            // The chat manager counts anew, as it does for a new chat.
+            s.ended = 0;
             s.silent = false;
             s.background = false;
             let letters = std::mem::take(&mut s.letters);
@@ -1462,7 +1474,7 @@ mod tests {
     fn started(chat: &str) -> Event {
         Event::TurnStarted {
             chat: chat.into(),
-            turn: 1,
+            turn: 0,
         }
     }
 
@@ -1485,9 +1497,9 @@ mod tests {
         }
     }
 
-    /// As the runner has it with a chat that takes every message. All turns are
-    /// the first one here, and its last answer has read all that was sent, unless
-    /// a test numbers them.
+    /// As the runner has it with a chat that takes every message. An event about a
+    /// turn is of the one after the last that ended, and its last answer has read
+    /// all that was sent, unless a test numbers them.
     fn ok(run: &mut Run, event: Event) -> Vec<Action> {
         let began = match &event {
             Event::Began { chat, .. } => Some(chat.clone()),
@@ -1495,19 +1507,20 @@ mod tests {
         };
         let mut actions = untaken(run, event);
         if let Some(chat) = began {
-            taken(run, &chat, 1);
+            taken(run, &chat, 1 + ended(run, &chat));
         }
         for action in &mut actions {
             match action {
                 Send { chat, what, .. } => {
                     // Taken out: the tests compare the texts.
                     let what = std::mem::take(what);
-                    take(run, chat, 1, what);
+                    take(run, chat, 1 + ended(run, chat), what);
                 }
                 StopChat { chat } => {
                     let s = &run.steps[run.chat_step(chat).unwrap()];
                     let runs = s.turn_since.is_some() || s.background || !s.letters.is_empty();
-                    stops(run, chat, runs.then_some(1));
+                    let last = ended(run, chat) + u64::from(runs);
+                    stops(run, chat, last);
                 }
                 _ => {}
             }
@@ -1517,10 +1530,15 @@ mod tests {
 
     /// `ok` without the answers to its actions: they are the test's to give.
     fn untaken(run: &mut Run, mut event: Event) -> Vec<Action> {
+        if let Event::TurnStarted { chat, turn } = &mut event
+            && *turn == 0
+        {
+            *turn = 1 + ended(run, chat);
+        }
         if let Event::TurnEnded(end) = &mut event
             && end.turn == 0
         {
-            end.turn = 1;
+            end.turn = 1 + ended(run, &end.chat);
             let step = run.chat_step(&end.chat).map(|id| &run.steps[id]);
             let letters = step.map_or(&[][..], |s| &s.letters);
             if let Some(last) = end.answers.last_mut() {
@@ -1528,6 +1546,10 @@ mod tests {
             }
         }
         run.apply(event, 100).unwrap()
+    }
+
+    fn ended(run: &Run, chat: &str) -> u64 {
+        run.chat_step(chat).map_or(0, |id| run.steps[id].ended)
     }
 
     /// The chat has taken all that is owed, for this turn.
@@ -1544,7 +1566,7 @@ mod tests {
         assert_eq!(run.apply(sent, 100), Ok(vec![]));
     }
 
-    fn stops(run: &mut Run, chat: &str, turn: Option<u64>) {
+    fn stops(run: &mut Run, chat: &str, turn: u64) {
         let chat = chat.to_string();
         assert_eq!(run.apply(Event::Stopping { chat, turn }, 100), Ok(vec![]));
     }
@@ -2690,6 +2712,7 @@ mod tests {
             "letters",
             "said",
             "stopping",
+            "ended",
             "check",
             "checking",
             "reopened",
@@ -3228,7 +3251,8 @@ mod tests {
         }
     }
 
-    /// `Two` is sent to the code for this turn, by the id `code-<turn>-0`.
+    /// `Two` is sent to the code for this turn, by the id
+    /// `code-<turn>-0`; the second one runs.
     fn two_for_turn(turn_of: u64) -> Run {
         let mut run = in_code();
         turn(&mut run, "solution", &proposal("Two"));
@@ -3241,14 +3265,14 @@ mod tests {
     fn an_end_that_comes_late_is_no_answer_to_a_new_solution() {
         // The turn was over before the solution was sent, its end not yet told.
         for text in [CODE, QUESTION, BAD, NEEDS] {
-            let mut run = two_for_turn(2);
-            let late = Event::TurnEnded(end_of(1, "code", text, &[]));
+            let mut run = two_for_turn(3);
+            let late = Event::TurnEnded(end_of(2, "code", text, &[]));
             assert_eq!(untaken(&mut run, late), [], "{text}");
             is(&run, "code", Working, None);
             assert_eq!(run.steps["code"].result, None);
-            let (chat, turn) = ("code".to_string(), 2);
+            let (chat, turn) = ("code".to_string(), 3);
             untaken(&mut run, Event::TurnStarted { chat, turn });
-            let end = Event::TurnEnded(end_of(2, "code", CODE, &["code-2-0"]));
+            let end = Event::TurnEnded(end_of(3, "code", CODE, &["code-3-0"]));
             assert!(matches!(untaken(&mut run, end)[..], [CheckClean { .. }]));
             assert_eq!(clean(&mut run, "code"), [notify(News::Ready, "ready")]);
         }
@@ -3256,8 +3280,8 @@ mod tests {
 
     #[test]
     fn a_message_that_was_not_read_is_told_again() {
-        let mut run = two_for_turn(1);
-        let end = Event::TurnEnded(end_of(1, "code", CODE, &[]));
+        let mut run = two_for_turn(2);
+        let end = Event::TurnEnded(end_of(2, "code", CODE, &[]));
         says(&untaken(&mut run, end), "code", &["Two"]);
         assert_eq!(run.steps["code"].result, None);
     }
@@ -3265,51 +3289,110 @@ mod tests {
     #[test]
     fn a_message_that_waits_is_not_sent_twice() {
         // The turn has failed, and the next one reads the message.
-        let mut run = two_for_turn(1);
+        let mut run = two_for_turn(2);
         let failed = Event::TurnEnded(TurnEnd {
             error: Some(ChatError::new("error", "it failed")),
-            waiting: vec!["code-1-0".into()],
-            ..end_of(1, "code", "", &[])
+            waiting: vec!["code-2-0".into()],
+            ..end_of(2, "code", "", &[])
         });
         assert_eq!(untaken(&mut run, failed), []);
         is(&run, "code", Working, None);
-        let end = Event::TurnEnded(end_of(2, "code", CODE, &["code-1-0"]));
+        let end = Event::TurnEnded(end_of(3, "code", CODE, &["code-2-0"]));
         assert!(matches!(untaken(&mut run, end)[..], [CheckClean { .. }]));
     }
 
     #[test]
     fn a_letter_says_only_the_solution_it_was_written_with() {
-        let mut run = two_for_turn(1);
+        let mut run = two_for_turn(2);
         turn(&mut run, "solution", &proposal("Three"));
         let actions = untaken(&mut run, approved(3));
         says(&actions, "code", &["Three"]);
         // It is lost, and only the one with `Two` was read.
         untaken(&mut run, not_taken("code"));
-        let end = Event::TurnEnded(end_of(1, "code", CODE, &["code-1-0"]));
+        let end = Event::TurnEnded(end_of(2, "code", CODE, &["code-2-0"]));
         says(&untaken(&mut run, end), "code", &["Three"]);
     }
 
     #[test]
     fn a_result_of_the_turn_that_read_the_news_outlives_a_remark() {
-        let mut run = two_for_turn(1);
+        let mut run = two_for_turn(2);
         let end = TurnEnd {
-            answers: vec![read_by(CODE, &["code-1-0"]), read_by("Fine.", &["users"])],
-            ..end_of(1, "code", "", &[])
+            answers: vec![read_by(CODE, &["code-2-0"]), read_by("Fine.", &["users"])],
+            ..end_of(2, "code", "", &[])
         };
         let actions = untaken(&mut run, Event::TurnEnded(end));
         assert!(matches!(actions[..], [CheckClean { .. }]), "{actions:?}");
     }
 
     #[test]
-    fn a_stop_that_comes_too_late_waits_for_nothing() {
-        let mut run = two_for_turn(1);
+    fn a_stop_that_comes_as_the_turn_ends_is_still_a_stop() {
+        // Both the start and the end of the last turn were on their way.
+        let ends = [
+            end_of(3, "code", CODE, &["code-3-0"]),
+            TurnEnd {
+                error: Some(ChatError::new("not_found", "no claude")),
+                ..end_of(3, "code", "", &[])
+            },
+        ];
+        for end in ends {
+            let mut run = two_for_turn(3);
+            untaken(&mut run, Event::TurnEnded(end_of(2, "code", "Hm.", &[])));
+            assert_eq!(untaken(&mut run, Event::Stop), [stop("code")]);
+            stops(&mut run, "code", 3);
+            let (chat, turn) = ("code".to_string(), 3);
+            assert_eq!(untaken(&mut run, Event::TurnStarted { chat, turn }), []);
+            assert_eq!(untaken(&mut run, Event::TurnEnded(end)), []);
+            is(&run, "code", Interrupted, Some(Why::Stopped));
+            assert_eq!(ok(&mut run, Event::Continue).len(), 1);
+            is(&run, "code", Working, None);
+        }
+        // Its end had been applied: there is nothing to wait for.
+        let mut run = two_for_turn(2);
+        let end = end_of(2, "code", QUESTION, &["code-2-0"]);
+        untaken(&mut run, Event::TurnEnded(end));
+        ok(&mut run, started("code"));
         assert_eq!(untaken(&mut run, Event::Stop), [stop("code")]);
-        stops(&mut run, "code", None);
-        // The end that was on its way changes nothing any more.
-        let end = Event::TurnEnded(end_of(1, "code", CODE, &["code-1-0"]));
-        assert_eq!(untaken(&mut run, end), []);
-        is(&run, "code", Interrupted, Some(Why::Stopped));
-        says(&ok(&mut run, Event::Continue), "code", &["Two"]);
+        stops(&mut run, "code", 2);
+        assert_eq!(run.steps["code"].stopping, None);
+        assert_eq!(ok(&mut run, Event::Continue), [go_on("code")]);
+    }
+
+    #[test]
+    fn a_letter_whose_turn_never_starts_does_not_hang_the_step() {
+        let waits = || {
+            let mut run = two_for_turn(2);
+            let failed = TurnEnd {
+                error: Some(ChatError::new("error", "it failed")),
+                waiting: vec!["code-2-0".into()],
+                ..end_of(2, "code", "", &[])
+            };
+            assert_eq!(untaken(&mut run, Event::TurnEnded(failed)), []);
+            run
+        };
+        // The process has died.
+        let mut run = waits();
+        let actions = untaken(&mut run, fail("code", "died", None));
+        assert_eq!(actions, [notify(News::NeedsYou, "code")]);
+        says(&ok(&mut run, retry("code")), "code", &["Two"]);
+        // Or it only says nothing more.
+        let mut run = waits();
+        let step = "code".into();
+        let news = ok(&mut run, Event::Silent { step });
+        assert_eq!(news, [notify(News::Silent, "code")]);
+    }
+
+    #[test]
+    fn a_failed_correction_leaves_nothing_owed_to_a_step_that_is_done() {
+        let mut run = at_approval();
+        turn(&mut run, "solution", BAD);
+        ok(&mut run, started("solution"));
+        ok(&mut run, fail("solution", "limit", Some(500)));
+        is(&run, "solution", Done, None);
+        let actions = ok(&mut run, sent_back());
+        assert_eq!(
+            actions,
+            [send("solution", prompts::sent_back("Smaller, please"))]
+        );
     }
 
     #[test]
@@ -3452,16 +3535,16 @@ mod tests {
     #[test]
     fn a_stop_waits_for_the_end_of_its_own_turn() {
         // The end of the turn before the new solution was still on its way.
-        let mut run = two_for_turn(2);
+        let mut run = two_for_turn(3);
         assert_eq!(untaken(&mut run, Event::Stop), [stop("code")]);
-        stops(&mut run, "code", Some(2));
+        stops(&mut run, "code", 3);
         assert_eq!(untaken(&mut run, Event::Continue), []);
-        let late = Event::TurnEnded(end_of(1, "code", CODE, &[]));
+        let late = Event::TurnEnded(end_of(2, "code", CODE, &[]));
         assert_eq!(untaken(&mut run, late), []);
         is(&run, "code", Working, None);
         let own = Event::TurnEnded(TurnEnd {
             stopped: true,
-            ..end_of(2, "code", "", &["code-2-0"])
+            ..end_of(3, "code", "", &["code-3-0"])
         });
         says(&untaken(&mut run, own), "code", &["Two", TOLD_BEFORE]);
     }

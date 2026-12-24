@@ -402,6 +402,9 @@ struct Chat {
     ended: Option<TurnEnd>,
     /// The host was told of an end with `background`, and of nothing since.
     awaited: bool,
+    /// The host was told of an end with `waiting`, and of nothing since: the turn
+    /// of these messages is to come.
+    promised: bool,
     /// The host was told of a failure though the last answer was good: a message
     /// was lost (`lose_waiting`). For `unheard`, as the phase does not tell.
     lost_after_good: bool,
@@ -490,6 +493,7 @@ impl Chat {
             heard: Vec::new(),
             ended: None,
             awaited: false,
+            promised: false,
             lost_after_good: false,
             issue: None,
             feed: Feed::new(task_dir),
@@ -816,7 +820,12 @@ impl Chat {
     /// The host waits for more: the rest of a turn, what comes of the background
     /// work, or the turn of a waiting message.
     fn owes_more(&self) -> bool {
-        self.phase == Phase::Turn || self.awaited || self.ended.is_some()
+        self.phase == Phase::Turn || self.is_awaited() || self.ended.is_some()
+    }
+
+    /// Between two turns, the host counts on another one.
+    fn is_awaited(&self) -> bool {
+        self.awaited || self.promised
     }
 
     /// Takes note of what ends with the process.
@@ -1047,6 +1056,7 @@ impl Manager {
             if !c.told_start {
                 c.told_start = true;
                 c.awaited = false;
+                c.promised = false;
                 self.host.turn_started(&c.id, c.turn);
             }
             return;
@@ -1065,15 +1075,26 @@ impl Manager {
             end.waiting = if end.stopped { Vec::new() } else { c.waiting() };
             end.turn = c.close_turn();
             c.awaited = end.background;
+            c.promised = !end.waiting.is_empty();
             c.lost_after_good = end.error.is_some() && !end.stopped && c.phase != Phase::Failed;
             self.host.turn_ended(end);
         }
+        // Given back before its turn; the work in the background still brings one,
+        // and the end of the process is told by who ends it.
+        if c.promised && !goes_on && !c.awaited && c.process.is_some() {
+            let why = "The message was given back unread";
+            self.tell_no_turn(c, Some(ChatError::new("error", why)));
+        }
     }
 
-    /// No turn will follow the background work the host was told of: it was
-    /// stopped, or its process died (`error`).
+    /// No turn will follow the background work or the waiting message the host was
+    /// told of: it was stopped, its process died or the message was given back
+    /// (`error`).
     fn tell_no_turn(&self, c: &mut Chat, error: Option<ChatError>) {
-        if std::mem::take(&mut c.awaited) {
+        let awaited = c.is_awaited();
+        c.awaited = false;
+        c.promised = false;
+        if awaited {
             self.host.turn_ended(TurnEnd {
                 chat: c.id.clone(),
                 turn: c.close_turn(),
@@ -2029,14 +2050,17 @@ impl Manager {
     }
 
     /// Interrupts the turn; a process that does not react is killed. Returns the
-    /// turn of an agent's chat whose end is still to be told. What an
+    /// last turn of an agent's chat, begun or awaited: its end may be told already.
+    /// What an
     /// agent of the pipeline runs in the background is stopped too: an interrupt
     /// does not reach it, so its process ends.
-    pub fn stop(&self, id: &str) -> Result<Option<u64>, ChatError> {
+    pub fn stop(&self, id: &str) -> Result<u64, ChatError> {
         let chat = self.get(id)?;
         let mut c = lock(&chat);
-        let ends = (c.told_start || c.awaited).then_some(c.turn);
-        if c.agent.is_some() && c.phase != Phase::Turn && (c.background || c.awaited) {
+        // The next one has not begun.
+        let to_come = c.told_start || c.is_awaited();
+        let last = if to_come { c.turn } else { c.turn - 1 };
+        if c.agent.is_some() && c.phase != Phase::Turn && (c.background || c.is_awaited()) {
             c.stopping = true;
             let closed = self.end_process(&mut c);
             if c.phase == Phase::Finished {
@@ -2045,12 +2069,12 @@ impl Manager {
             self.push(&mut c, closed);
             c.stopping = false;
             self.tell_no_turn(&mut c, None);
-            return Ok(ends);
+            return Ok(last);
         }
         // Between two turns that a waiting message joins it is that message
         // that has to be taken back.
         if !c.at_work() && c.ended.is_none() {
-            return Ok(None);
+            return Ok(last);
         }
         c.stopping = true;
         c.stops_all = true;
@@ -2076,7 +2100,7 @@ impl Manager {
                 }
             }
         });
-        Ok(ends)
+        Ok(last)
     }
 
     /// The user has read the error.
@@ -2292,6 +2316,8 @@ mod tests {
         unreadable: std::sync::atomic::AtomicBool,
         /// `None`: a turn started.
         turns: Mutex<Vec<(String, Option<TurnEnd>)>>,
+        /// The turn that was started and not ended.
+        open: Mutex<Option<u64>>,
         /// `save_mode` fails.
         no_modes: std::sync::atomic::AtomicBool,
         /// `hide` fails.
@@ -2334,10 +2360,17 @@ mod tests {
             lock(&self.agents).insert(id.into(), chat.clone());
             Ok(())
         }
-        fn turn_started(&self, chat: &str, _turn: u64) {
+        fn turn_started(&self, chat: &str, turn: u64) {
+            *lock(&self.open) = Some(turn);
             lock(&self.turns).push((chat.into(), None));
         }
         fn turn_ended(&self, end: TurnEnd) {
+            if let Some(turn) = lock(&self.open).take() {
+                assert_eq!(end.turn, turn);
+            }
+            assert!(lock(&self.turns).iter().all(|(chat, other)| {
+                *chat != end.chat || other.as_ref().is_none_or(|e| e.turn < end.turn)
+            }));
             lock(&self.turns).push((end.chat.clone(), Some(end)));
         }
         fn saved_mode(&self, id: &str) -> Option<SavedMode> {
@@ -2435,6 +2468,7 @@ ask() { printf '{"type":"control_request","request_id":"%s","request":{"subtype"
             agents: Mutex::default(),
             unreadable: Default::default(),
             turns: Mutex::default(),
+            open: Mutex::default(),
             no_modes: Default::default(),
             stuck: Default::default(),
         });
@@ -4725,13 +4759,76 @@ stopped; life $u started; ok; read -r l; ok; read -r l"#,
             Duration::from_millis(100),
         );
         let id = f.agent(Access::Edit);
-        assert_eq!(f.m.stop(&id), Ok(None));
+        assert_eq!(f.m.stop(&id), Ok(0));
         let sent = f.m.send_to_agent(&id, &issue("K-1"), "go").unwrap();
-        assert_eq!(f.m.stop(&id), Ok(Some(sent.turn)));
+        assert_eq!(f.m.stop(&id), Ok(sent.turn));
         f.until_turns(2);
         let end = f.end(1);
         assert_eq!(end.turn, sent.turn);
-        assert_eq!(f.m.stop(&id), Ok(None));
+        assert_eq!(f.m.stop(&id), Ok(sent.turn));
+    }
+
+    /// The first turn of an agent's chat has failed while `two` waited; what
+    /// `claude` does next is `rest`, once the file `go` is there.
+    fn fails_and_waits(rest: &str) -> (Fx, String, Taken) {
+        let f = fx(&format!(
+            r#"{}
+read -r l; uuid_of "$l" uuid; life $u started; read -r l; uuid_of "$l" uuid
+stopped; until [ -f "$OUT/go" ]; do sleep 0.02; done; {rest}"#,
+            queue_lib()
+        ));
+        let id = f.agent(Access::Edit);
+        f.send(&id, "one").unwrap();
+        let two = f.m.send_to_agent(&id, &issue("K-1"), "two").unwrap();
+        assert_eq!(f.until_turns(2), ["start", "error"]);
+        assert_eq!(f.end(1).waiting, std::slice::from_ref(&two.message));
+        (f, id, two)
+    }
+
+    #[test]
+    fn a_turn_that_was_promised_ends_even_if_it_never_starts() {
+        for (rest, how) in [
+            ("exit 1", "died"),
+            ("life $u cancelled; read -r l", "error"),
+        ] {
+            let (f, id, _) = fails_and_waits(rest);
+            assert!(f.m.quiet_for(&id).is_some());
+            std::fs::write(f.host.dir.join("go"), "").unwrap();
+            assert_eq!(f.until_turns(3), ["start", "error", how]);
+            assert_eq!(f.end(2).turn, 2);
+            assert!(f.end(2).waiting.is_empty());
+            assert_eq!(f.queue(&id), [held("two")]);
+            f.m.shutdown(Duration::ZERO);
+            assert_eq!(f.turns().len(), 3);
+        }
+        // One that is stopped, and one that starts after all.
+        let (f, id, _) = fails_and_waits("read -r l");
+        assert_eq!(f.m.stop(&id), Ok(2));
+        assert_eq!(f.turns(), ["start", "error", "stopped"]);
+        let (f, _, two) = fails_and_waits("life $u started; ok; read -r l");
+        std::fs::write(f.host.dir.join("go"), "").unwrap();
+        assert_eq!(f.until_turns(4), ["start", "error", "start", "ok  0"]);
+        assert_eq!(f.end(3).answers[0].read, [two.message]);
+    }
+
+    #[test]
+    fn a_stopped_end_says_of_no_message_that_it_waits() {
+        // The end comes before the word that the message was given back.
+        let f = fx(&format!(
+            r#"{}
+read -r l; uuid_of "$l" uuid; life $u started; read -r l; uuid_of "$l" uuid
+read -r l; stopped; life $u cancelled; read -r l"#,
+            queue_lib()
+        ));
+        let id = f.agent(Access::Edit);
+        f.send(&id, "one").unwrap();
+        let two = f.m.send_to_agent(&id, &issue("K-1"), "two").unwrap();
+        f.m.stop(&id).unwrap();
+        assert_eq!(f.until_turns(2), ["start", "stopped"]);
+        assert!(f.end(1).waiting.is_empty());
+        assert!(!f.end(1).answers[0].read.contains(&two.message));
+        f.eventually("given back", || f.queue(&id) == [held("two")]);
+        assert_eq!(f.turns().len(), 2);
     }
 
     /// An agent's turn has said `done`, and `two` is still in the queue then.
@@ -5335,7 +5432,7 @@ until [ -f "$OUT/end" ]; do sleep 0.02; done; tasks ''; read -r l"#,
         let pid = |f: &Fx| f.file("pid").trim().parse::<i32>().unwrap();
         // Between turns.
         let (f, id) = in_background("read -r l", STOP_TIMEOUT);
-        f.m.stop(&id).unwrap();
+        assert_eq!(f.m.stop(&id), Ok(2));
         assert_eq!(f.turns(), ["start", "on ", "stopped"]);
         assert!(gone(pid(&f)));
         assert_eq!(f.snap(&id).meta.state, ChatState::NotRunning);

@@ -527,9 +527,9 @@ impl World for AppWorld {
         self.chats.send_to_agent(chat, issue, text)
     }
 
-    fn stop_chat(&self, chat: &str) -> Option<u64> {
+    fn stop_chat(&self, chat: &str) -> u64 {
         // One that is gone does not work either.
-        self.chats.stop(chat).ok().flatten()
+        self.chats.stop(chat).unwrap_or(0)
     }
 
     fn unheard(&self, chat: &str, failed: bool) {
@@ -795,8 +795,8 @@ pub(crate) mod tests {
                 turn: 1,
             })
         }
-        fn stop_chat(&self, _: &str) -> Option<u64> {
-            None
+        fn stop_chat(&self, _: &str) -> u64 {
+            0
         }
         fn unheard(&self, _: &str, _: bool) {}
         fn quiet_for(&self, _: &str) -> Option<manager::Quiet> {
@@ -1087,8 +1087,8 @@ pub(crate) mod tests {
             fn send(&self, _: &str, _: &Issue, _: &str) -> Result<Taken, ChatError> {
                 panic!("a message was sent")
             }
-            fn stop_chat(&self, _: &str) -> Option<u64> {
-                None
+            fn stop_chat(&self, _: &str) -> u64 {
+                0
             }
             fn unheard(&self, chat: &str, failed: bool) {
                 lock(&self.0).push((chat.into(), failed));
@@ -1397,8 +1397,8 @@ pub(crate) mod tests {
             fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<Taken, ChatError> {
                 Quiet.send(chat, issue, text)
             }
-            fn stop_chat(&self, _: &str) -> Option<u64> {
-                None
+            fn stop_chat(&self, _: &str) -> u64 {
+                0
             }
             fn unheard(&self, _: &str, _: bool) {}
             fn quiet_for(&self, _: &str) -> Option<manager::Quiet> {

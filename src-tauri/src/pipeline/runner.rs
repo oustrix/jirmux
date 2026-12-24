@@ -65,9 +65,9 @@ pub trait World: Send + Sync + 'static {
     /// still ends by itself, well or not, but there may be none (an agent in the
     /// background is work too). With `gone` there is no such chat.
     fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<Taken, ChatError>;
-    /// The turn whose end is still to come, if any. One that has come may be
-    /// among the events not applied yet.
-    fn stop_chat(&self, chat: &str) -> Option<u64>;
+    /// The last turn of the chat, begun or awaited; 0 when there was none. Its end
+    /// comes as an event, or has come: it may not be applied yet.
+    fn stop_chat(&self, chat: &str) -> u64;
     /// A turn that belongs to no run has ended, `failed` or well: nobody else
     /// tells the user.
     fn unheard(&self, chat: &str, failed: bool);
@@ -662,7 +662,7 @@ impl Worker {
         match action {
             Action::Send { chat, text, what } => Some(self.send(&run, chat, what, || text)),
             Action::StopChat { chat } => {
-                let turn = caught(|| self.world.stop_chat(&chat)).unwrap_or(None);
+                let turn = caught(|| self.world.stop_chat(&chat)).unwrap_or(0);
                 Some(Event::Stopping { chat, turn })
             }
             Action::CheckClean { step, check } => Some(match uncommitted(&run.places) {
@@ -1206,14 +1206,14 @@ mod tests {
             Ok(Taken { message, turn })
         }
 
-        fn stop_chat(&self, chat: &str) -> Option<u64> {
+        fn stop_chat(&self, chat: &str) -> u64 {
             lock(&self.stops).push(chat.into());
             let turn = self.turn(chat);
             let runs = lock(&self.turns).contains(chat);
             if runs && !self.slow_stop.load(SeqCst) {
                 self.end_turn(chat, "", true);
             }
-            runs.then_some(turn)
+            if runs { turn } else { turn - 1 }
         }
 
         fn unheard(&self, chat: &str, failed: bool) {

@@ -63,7 +63,7 @@ impl World for Heard {
     fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<Taken, ChatError> {
         self.app.send(chat, issue, text)
     }
-    fn stop_chat(&self, chat: &str) -> Option<u64> {
+    fn stop_chat(&self, chat: &str) -> u64 {
         self.app.stop_chat(chat)
     }
     fn unheard(&self, chat: &str, failed: bool) {

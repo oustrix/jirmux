@@ -385,9 +385,10 @@ First, what makes the engine simpler before more steps come:
       after it is lost, as the ids tell it, and a message a dying process does not
       take is lost, not refused. A lost message of the user's own is no failure of
       the step: it waits in the chat for the user to send it again
-- [ ] The fields that belong to a running process leave the saved run
-- [ ] The backend alone tells a pipeline's standing and why a step waits, in place
-      of the rules repeated in `src/pipeline.ts`
+- [x] The fields that belong to a running process have left the saved run
+      (`StepRun.live`)
+- [x] The backend alone tells a pipeline's standing and why a step waits
+      (`PipelineView.now`), in place of the rules repeated in `src/pipeline.ts`
 
 Then the checks:
 

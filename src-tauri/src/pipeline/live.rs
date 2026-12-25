@@ -480,7 +480,7 @@ fn live_stop_between_joined_turns() {
     });
     live.analysed(KEY, "Nothing to read here.\n");
     let run = live.until(KEY, "the turn runs", STEP, |run| {
-        run.steps["solution"].turn_since.is_some()
+        run.steps["solution"].live.turn_since.is_some()
     });
     let chat = run.steps["solution"].chat.clone().unwrap();
     let items = || live.chats.snapshot(&chat, 100).unwrap().items;
@@ -559,11 +559,11 @@ fn live_background_work() {
     live.approve(&run);
     let run = live.until(KEY, "the turn is over, the subagent works", STEP, |run| {
         let s = &run.steps["code"];
-        s.background && s.turn_since.is_none()
+        s.live.background && s.live.turn_since.is_none()
     });
     assert!(is(&run, "code", PipeState::Working));
     live.until(KEY, "Claude is woken", STEP, |run| {
-        run.steps["code"].turn_since.is_some()
+        run.steps["code"].live.turn_since.is_some()
     });
     let run = live.until(KEY, "ready", STEP, Run::is_ready);
     std::thread::sleep(Duration::from_secs(3));

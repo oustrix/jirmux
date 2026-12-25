@@ -1,11 +1,13 @@
 import type {
   Agent,
   Issue,
+  Now,
   PipelineView,
   PipeStep,
   PlaceCard,
   Run,
   Solution,
+  StepNow,
   StepRun,
 } from "./api";
 
@@ -79,8 +81,6 @@ export const stepRun = (over: Partial<StepRun> = {}): StepRun => ({
   worked: 0,
   tokens: 0,
   result: null,
-  silent: false,
-  turn_since: null,
   ...over,
 });
 
@@ -187,11 +187,41 @@ export const placeThere = (
   },
 });
 
+export const stepNow = (over: Partial<StepNow> = {}): StepNow => ({
+  turn_since: null,
+  silent: false,
+  waits_for: null,
+  ...over,
+});
+
+/** What the backend tells of a run whose first step at hand works, or else
+ * waits for the user; anything else a test tells itself. */
+const nowOf = (run: Run): Now => {
+  const { steps } = run.scheme;
+  const is = (...states: StepRun["state"][]) =>
+    steps.find((s) => states.includes(run.steps[s.id].state))?.id;
+  const calls =
+    is("needs_you", "interrupted") ?? (run.offered ? "solution" : undefined);
+  const works = is("working");
+  return {
+    standing: calls ? "needs_you" : works ? "working" : "waiting",
+    step: calls ?? works ?? is("waiting") ?? "ready",
+    can_pause: true,
+    can_continue: false,
+    can_stop: works !== undefined,
+    steps: {},
+  };
+};
+
 export const pipeView = (
   run: Run | null,
-  over: Partial<PipelineView> = {},
+  {
+    now,
+    ...over
+  }: Partial<Omit<PipelineView, "now">> & { now?: Partial<Now> } = {},
 ): PipelineView => ({
   run,
+  now: run && { ...nowOf(run), ...now },
   solution_html: run && "<p>The plan</p>",
   offered_html: run?.offered ? "<p>A better plan</p>" : null,
   text_html: {},

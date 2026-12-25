@@ -890,10 +890,11 @@ pub(crate) mod tests {
         });
         host.turn_started("solution", 1);
         until(&st, "a turn", |run| {
-            run.steps["solution"].turn_since.is_some()
+            run.steps["solution"].live.turn_since.is_some()
         });
         let mut end = TurnEnd::saying("solution", "Which of the two?");
         let letters = st.pipelines.run("K-1").unwrap().steps["solution"]
+            .live
             .letters
             .clone();
         end.turn = 1;

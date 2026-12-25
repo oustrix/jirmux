@@ -766,8 +766,8 @@ impl Worker {
         let (_, run, id) = runs
             .iter()
             .flat_map(|run| run.startable().into_iter().map(move |id| (run, id)))
-            // Queued before the task was done: nobody needs its solution.
-            .filter(|(run, id)| run.scheme.past_approval(id) || !run.issue.is_done())
+            // Queued before the task was done.
+            .filter(|(run, id)| !run.held_as_done(id))
             .filter(|(run, id)| has_place(run, id))
             .map(|(run, id)| {
                 let rank = priority_rank(run.issue.priority.as_deref());
@@ -931,8 +931,8 @@ impl Worker {
                     quiet.time >= limit
                 });
                 let event = match silent {
-                    true if !s.silent => Event::Silent { step },
-                    false if s.silent => Event::Heard { step },
+                    true if !s.live.silent => Event::Silent { step },
+                    false if s.live.silent => Event::Heard { step },
                     _ => continue,
                 };
                 self.handle(&run.issue.key, event, None);
@@ -1452,7 +1452,7 @@ mod tests {
         f.pipes.seen("K-1");
         f.settle();
         assert!(f.pipes.run("K-1").unwrap().seen);
-        assert_eq!(f.saved("K-1"), f.pipes.run("K-1").unwrap());
+        assert_eq!(f.saved("K-1"), f.pipes.run("K-1").unwrap().at_rest());
         assert_eq!(f.sent(), []);
     }
 
@@ -1861,7 +1861,7 @@ mod tests {
         assert_eq!(f.pipes.error("K-1"), None);
         let bad = std::fs::read_to_string(dir.join("run.bad")).unwrap();
         assert_eq!(bad, "{");
-        assert_eq!(f.saved("K-1"), f.pipes.run("K-1").unwrap());
+        assert_eq!(f.saved("K-1"), f.pipes.run("K-1").unwrap().at_rest());
     }
 
     #[test]
@@ -2016,7 +2016,7 @@ mod tests {
             let time = Duration::from_secs(min * 60);
             lock(&f.world.quiet).insert(chat.clone(), Quiet { time, beside_work });
             f.tick();
-            f.step("K-1", "solution").silent
+            f.step("K-1", "solution").live.silent
         };
         let quiet = |min: u64| quiet_beside(min, false);
         let silent = [told("K-1", News::Silent, "solution")];
@@ -2036,7 +2036,7 @@ mod tests {
         assert_eq!(f.news(), silent);
         f.is("K-1", "solution", Working, None);
         f.end(&chat, QUESTION);
-        assert!(!f.step("K-1", "solution").silent);
+        assert!(!f.step("K-1", "solution").live.silent);
         assert!(!quiet(13));
     }
 
@@ -2231,7 +2231,7 @@ mod tests {
         // An event that changes nothing.
         f.tick();
         assert_eq!(f.pipes.error("K-1"), None);
-        assert_eq!(f.saved("K-1"), f.pipes.run("K-1").unwrap());
+        assert_eq!(f.saved("K-1"), f.pipes.run("K-1").unwrap().at_rest());
     }
 
     #[test]

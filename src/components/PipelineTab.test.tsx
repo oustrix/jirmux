@@ -7,7 +7,14 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ActiveChat, PipelineView, PlaceCard, Run, StepRun } from "../api";
+import type {
+  ActiveChat,
+  PipelineView,
+  PlaceCard,
+  Run,
+  StepRun,
+  WaitsFor,
+} from "../api";
 import { active } from "../chat.fixture";
 import {
   codeRun,
@@ -17,6 +24,7 @@ import {
   pipeView,
   placeThere,
   solution,
+  stepNow,
 } from "../pipeline.fixture";
 import { forgetKept } from "../useKept";
 
@@ -531,7 +539,8 @@ describe("the steps", () => {
   });
 
   it("continues what jirmux's end interrupted", async () => {
-    show(needs({ kind: "restarted" }, "interrupted"));
+    const run = codeRun({ state: "interrupted", why: { kind: "restarted" } });
+    show(pipeView(run, { now: { can_continue: true } }));
     await screen.findByText(/jirmux was closed/);
     fireEvent.click(screen.getAllByRole("button", { name: "Continue" })[0]);
     expect(api.continuePipeline).toHaveBeenCalledWith("K-1");
@@ -539,30 +548,26 @@ describe("the steps", () => {
   });
 
   it("says what a waiting step waits for", async () => {
-    show(pipeView(codeRun({ state: "waiting", chat: null })));
+    const waits = (code: WaitsFor) => {
+      const ready = stepNow({ waits_for: "before" });
+      const steps = { code: stepNow({ waits_for: code }), ready };
+      const run = codeRun({ state: "waiting", chat: null });
+      return pipeView(run, { now: { steps } });
+    };
+    show(waits("turn"));
     expect(await screen.findByText(/other tasks/)).toBeTruthy();
     click(/^Ready/);
     expect(screen.getByText(/the steps before it are done/)).toBeTruthy();
-    await changes(
-      pipeView(codeRun({ state: "waiting", chat: null }, { paused: true })),
-    );
+    await changes(waits("continue"));
     click(/^Code/);
     expect(screen.getByText(/paused/, { selector: "p" })).toBeTruthy();
-  });
-
-  it("says that a done task's step does not start", async () => {
-    const run = pipeRun({
-      solution: { state: "waiting", chat: null, result: null },
-      approval: { state: "waiting", why: null },
-    });
-    run.issue = { ...run.issue, status_category: "done" };
-    show(pipeView(run));
-    fireEvent.click(await found(/^Solution/));
+    await changes(waits("task_done"));
     expect(screen.getByText(/The task is done in Jira/)).toBeTruthy();
   });
 
   it("shows a silent agent", async () => {
-    show(pipeView(codeRun({ silent: true })));
+    const steps = { code: stepNow({ silent: true }) };
+    show(pipeView(codeRun(), { now: { steps } }));
     expect(await screen.findByText(/for 10 minutes/)).toBeTruthy();
   });
 
@@ -705,6 +710,16 @@ describe("after the approval", () => {
       ),
     ).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Start over" })).toBeNull();
+  });
+
+  it("has only the buttons the backend tells of", async () => {
+    show(
+      pipeView(codeRun(), { now: { standing: "paused", can_pause: false } }),
+    );
+    expect(await found("Stop")).toBeTruthy();
+    expect(screen.getByText("paused")).toBeTruthy();
+    for (const name of ["Pause", "Continue"])
+      expect(screen.queryByRole("button", { name })).toBeNull();
   });
 
   it("pauses and stops", async () => {

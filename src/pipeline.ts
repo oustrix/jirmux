@@ -2,6 +2,7 @@ import type {
   ActiveChat,
   ChatState,
   Issue,
+  Now,
   PipelineSummary,
   PipeStep,
   Place,
@@ -9,6 +10,7 @@ import type {
   PlaceChoice,
   PlaceTree,
   Run,
+  StepNow,
   StepRun,
   WantedRepo,
 } from "./api";
@@ -100,16 +102,22 @@ export function moment(at: number, now: number): string {
 }
 
 /** With the turn that runs. */
-export const workedFor = (s: StepRun, now: number) =>
-  s.worked + (s.turn_since === null ? 0 : Math.max(0, now - s.turn_since));
+export const workedFor = (
+  s: StepRun,
+  live: StepNow | undefined,
+  now: number,
+) => {
+  const since = live?.turn_since ?? null;
+  return s.worked + (since === null ? 0 : Math.max(0, now - since));
+};
 
 /** The state in words. */
-export function stateOf(s: StepRun): string {
+export function stateOf(s: StepRun, live?: StepNow): string {
   switch (s.state) {
     case "waiting":
       return "waiting";
     case "working":
-      return s.silent ? "silent" : "working";
+      return live?.silent ? "silent" : "working";
     case "needs_you":
       return "needs you";
     case "interrupted":
@@ -120,108 +128,37 @@ export function stateOf(s: StepRun): string {
 }
 
 /** The line of a step in the diagram. */
-export function stepLine(s: StepRun, now: number): string {
+export function stepLine(
+  s: StepRun,
+  live: StepNow | undefined,
+  now: number,
+): string {
   if (s.state === "waiting") return "waiting";
-  const time = workedFor(s, now);
+  const time = workedFor(s, live, now);
   const timed = s.state === "working" || s.state === "done";
-  return `${s.state === "done" ? "✓" : "●"} ${stateOf(s)}${
+  return `${s.state === "done" ? "✓" : "●"} ${stateOf(s, live)}${
     timed && time > 0 ? ` · ${spent(time)}` : ""
   }`;
 }
 
-/** Without `now` the turns that run do not count. */
-export function total(run: Run, now = 0): { seconds: number; tokens: number } {
-  const steps = Object.values(run.steps);
+export function total(
+  run: Run,
+  live: Now["steps"],
+  now: number,
+): { seconds: number; tokens: number } {
+  const steps = Object.entries(run.steps);
   return {
-    seconds: steps.reduce((sum, s) => sum + workedFor(s, now), 0),
-    tokens: steps.reduce((sum, s) => sum + s.tokens, 0),
+    seconds: steps.reduce(
+      (sum, [id, s]) => sum + workedFor(s, live[id], now),
+      0,
+    ),
+    tokens: steps.reduce((sum, [, s]) => sum + s.tokens, 0),
   };
 }
 
 /** The step that proposes the solution. */
 export const solutionStep = (run: Run) =>
   run.scheme.steps.find((s) => s.kind === "agent" && s.result === "solution");
-
-const isReady = (run: Run) =>
-  run.scheme.steps.some(
-    (s) => s.kind === "ready" && run.steps[s.id]?.state === "done",
-  );
-
-const isDone = (run: Run) => run.issue.status_category === "done";
-
-/** What the user stopped or a limit holds does not call them. */
-const needsYou = (run: Run, s: StepRun | undefined) =>
-  s?.state === "needs_you" ||
-  (s?.state === "interrupted" && s.why?.kind === "restarted" && !run.paused);
-
-/** The step to show until the user chooses one. */
-export function defaultStep(run: Run): string {
-  const { steps } = run.scheme;
-  const first = (fits: (s: StepRun) => boolean) =>
-    steps.find((s) => run.steps[s.id] && fits(run.steps[s.id]))?.id;
-  return (
-    first((s) => needsYou(run, s)) ??
-    (run.offered ? solutionStep(run)?.id : undefined) ??
-    first((s) => s.state === "working") ??
-    (isReady(run) ? steps.find((s) => s.kind === "ready")?.id : undefined) ??
-    first((s) => s.state === "interrupted") ??
-    first((s) => s.state === "waiting") ??
-    steps[0]?.id ??
-    ""
-  );
-}
-
-export type Standing =
-  "needs_you" | "working" | "ready" | "paused" | "interrupted" | "waiting";
-
-export function standing(run: Run): Standing {
-  const all = Object.values(run.steps);
-  const some = (state: StepRun["state"]) => all.some((s) => s.state === state);
-  // What a paused pipeline of a done task asks for, nobody needs any more.
-  const over = run.paused && isDone(run);
-  if (!over && (run.offered || all.some((s) => needsYou(run, s))))
-    return "needs_you";
-  if (some("working")) return "working";
-  if (isReady(run)) return "ready";
-  if (run.paused) return "paused";
-  return some("interrupted") ? "interrupted" : "waiting";
-}
-
-/** The buttons that would change something. */
-export function controls(run: Run) {
-  const all = Object.values(run.steps);
-  const working = all.some((s) => s.state === "working");
-  const over = isReady(run) && !working;
-  // After a limit it goes on by itself.
-  const stands = all.some(
-    (s) => s.state === "interrupted" && s.why?.kind !== "limit",
-  );
-  return {
-    pause: !run.paused && !over,
-    goOn: (run.paused && !over) || stands,
-    stop: working,
-  };
-}
-
-/** Whether everything before the step is done. */
-export function ledTo(run: Run, id: string): boolean {
-  const after = run.scheme.steps.find((s) => s.id === id)?.after ?? [];
-  return after.every((a) => run.steps[a]?.state === "done" && ledTo(run, a));
-}
-
-const pastApproval = (run: Run, id: string): boolean => {
-  const { steps } = run.scheme;
-  const after = steps.find((s) => s.id === id)?.after ?? [];
-  return after.some(
-    (a) =>
-      steps.find((s) => s.id === a)?.kind === "approval" ||
-      pastApproval(run, a),
-  );
-};
-
-/** Nobody needs the solution of a task that is done. */
-export const heldAsDone = (run: Run, id: string) =>
-  isDone(run) && !pastApproval(run, id);
 
 export function agentName(run: Run, step: PipeStep | undefined): string {
   if (step?.kind !== "agent") return "";

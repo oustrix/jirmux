@@ -12,7 +12,7 @@ use tauri::{AppHandle, Emitter};
 use ts_rs::TS;
 
 use super::agents::{self, Access, Agent, AgentEntry, AgentStore, Skill};
-use super::engine::{Event, News, PipeState, Run, StepRun, Why};
+use super::engine::{Event, News, PipeState, Run, StepRun, WaitsFor, Why};
 use super::places::{self, PlaceCard, PlaceChoice};
 use super::prompts;
 use super::result::{StepResult, WantedRepo};
@@ -41,6 +41,8 @@ const LOCK_WAIT: Duration = Duration::from_secs(3);
 #[ts(export)]
 pub struct PipelineView {
     pub run: Option<Run>,
+    /// What `run` does; there whenever it is.
+    pub now: Option<Now>,
     /// The approved solution, or else the last one proposed.
     pub solution_html: Option<String>,
     pub offered_html: Option<String>,
@@ -53,6 +55,43 @@ pub struct PipelineView {
     pub error: Option<String>,
     /// Why it cannot be started, or started over; `None` when it can.
     pub can_start: Option<String>,
+}
+
+/// What a pipeline does or waits for, and what the user can do about it.
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct Now {
+    pub standing: Standing,
+    /// The step to show until the user chooses one.
+    pub step: String,
+    pub can_pause: bool,
+    pub can_continue: bool,
+    pub can_stop: bool,
+    pub steps: BTreeMap<String, StepNow>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct StepNow {
+    /// Since when a turn runs: not in `StepRun.worked` yet.
+    #[ts(type = "number | null")]
+    pub turn_since: Option<i64>,
+    /// At work, and not heard of for long.
+    pub silent: bool,
+    pub waits_for: Option<WaitsFor>,
+}
+
+/// The first that is true of any step.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum Standing {
+    NeedsYou,
+    Working,
+    Ready,
+    Paused,
+    Interrupted,
+    Waiting,
 }
 
 /// A pipeline among those of all tasks.
@@ -84,14 +123,32 @@ pub struct PipelineScheme {
 
 // ---- plain, Tauri-free logic ----
 
-/// What a run does or waits for.
-struct Standing<'a> {
+impl Standing {
+    /// As one of the states of a chat.
+    fn as_chat(self) -> ChatState {
+        match self {
+            Standing::NeedsYou => ChatState::NeedsYou,
+            Standing::Working => ChatState::Working,
+            Standing::Ready => ChatState::Finished,
+            Standing::Paused | Standing::Interrupted | Standing::Waiting => ChatState::NotRunning,
+        }
+    }
+}
+
+/// A step and what it does or waits for.
+struct Stands<'a> {
     step: &'a PipeStep,
     run: &'a StepRun,
-    state: ChatState,
+    how: Standing,
     label: String,
     /// Before the others of the same state.
     first: bool,
+}
+
+impl Stands<'_> {
+    fn order(&self) -> (ChatState, bool) {
+        (self.how.as_chat(), self.first)
+    }
 }
 
 const PAUSED: &str = "paused";
@@ -108,59 +165,87 @@ fn word(why: Option<&Why>) -> &'static str {
     }
 }
 
-fn standing_of<'a>(run: &Run, step: &'a PipeStep, s: &'a StepRun) -> Option<Standing<'a>> {
+fn stands<'a>(run: &Run, step: &'a PipeStep, s: &'a StepRun) -> Option<Stands<'a>> {
     let named = || format!("pipeline: {}", step.name.to_lowercase());
-    let (state, label, first) = match s.state {
-        PipeState::NeedsYou => (ChatState::NeedsYou, word(s.why.as_ref()).into(), false),
+    let why = || word(s.why.as_ref()).to_string();
+    let (how, label, first) = match s.state {
+        PipeState::NeedsYou => (Standing::NeedsYou, why(), false),
         // It waits for Continue; what the user stopped, and a limit, do not
         // call them.
         PipeState::Interrupted if s.why == Some(Why::Restarted) && !run.paused => {
-            (ChatState::NeedsYou, word(s.why.as_ref()).into(), false)
+            (Standing::NeedsYou, why(), false)
         }
         PipeState::Interrupted | PipeState::Waiting if run.paused => {
-            (ChatState::NotRunning, PAUSED.into(), true)
+            (Standing::Paused, PAUSED.into(), true)
         }
-        PipeState::Interrupted => (ChatState::NotRunning, word(s.why.as_ref()).into(), true),
-        PipeState::Working if s.silent => (ChatState::Working, "silent".into(), true),
-        PipeState::Working => (ChatState::Working, named(), false),
-        PipeState::Waiting => (ChatState::NotRunning, named(), false),
-        PipeState::Done if step.kind == PipeKind::Ready => {
-            (ChatState::Finished, "ready".into(), false)
-        }
+        PipeState::Interrupted => (Standing::Interrupted, why(), true),
+        PipeState::Working if s.live.silent => (Standing::Working, "silent".into(), true),
+        PipeState::Working => (Standing::Working, named(), false),
+        PipeState::Waiting => (Standing::Waiting, named(), false),
+        PipeState::Done if step.kind == PipeKind::Ready => (Standing::Ready, "ready".into(), false),
         PipeState::Done => return None,
     };
-    Some(Standing {
+    Some(Stands {
         step,
         run: s,
-        state,
+        how,
         label,
         first,
     })
 }
 
 /// The most urgent of its steps, the first of equal ones.
-fn standing(run: &Run) -> Option<Standing<'_>> {
+fn most_urgent(run: &Run) -> Option<Stands<'_>> {
     let steps = run.scheme.steps.iter();
-    let steps = steps.filter_map(|step| standing_of(run, step, run.steps.get(&step.id)?));
+    let steps = steps.filter_map(|step| stands(run, step, run.steps.get(&step.id)?));
     let offer = run.offered.as_ref().and_then(|_| run.solution_step());
-    let offer = offer.map(|(step, s)| Standing {
+    let offer = offer.map(|(step, s)| Stands {
         step,
         run: s,
-        state: ChatState::NeedsYou,
+        how: Standing::NeedsYou,
         label: NEW_SOLUTION.into(),
         first: false,
     });
     // What a paused pipeline of a done task asks for, nobody needs any more.
     let over = run.paused && run.issue.is_done();
-    let all = steps.chain(offer).map(|s| match s.state {
-        ChatState::NeedsYou if over => Standing {
-            state: ChatState::NotRunning,
+    let all = steps.chain(offer).map(|s| match s.how {
+        Standing::NeedsYou if over => Stands {
+            how: Standing::Paused,
             label: PAUSED.into(),
+            first: true,
             ..s
         },
         _ => s,
     });
-    all.min_by_key(|s| Reverse((s.state, s.first)))
+    all.min_by_key(|s| Reverse(s.order()))
+}
+
+fn now(run: &Run) -> Now {
+    let urgent = most_urgent(run);
+    let first = || run.scheme.steps.first().map(|s| s.id.clone());
+    let step = urgent.as_ref().map(|s| s.step.id.clone());
+    let any = |fits: fn(&StepRun) -> bool| run.steps.values().any(fits);
+    let working = any(|s| s.state == PipeState::Working);
+    let over = run.is_ready() && !working;
+    // After a limit it goes on by itself.
+    let stopped =
+        any(|s| s.state == PipeState::Interrupted && !matches!(s.why, Some(Why::Limit { .. })));
+    let steps = run.steps.iter().map(|(id, s)| {
+        let now = StepNow {
+            turn_since: s.live.turn_since,
+            silent: s.live.silent && s.state == PipeState::Working,
+            waits_for: run.waits_for(id),
+        };
+        (id.clone(), now)
+    });
+    Now {
+        standing: urgent.map_or(Standing::Waiting, |s| s.how),
+        step: step.or_else(first).unwrap_or_default(),
+        can_pause: !run.paused && !over,
+        can_continue: (run.paused && !over) || stopped,
+        can_stop: working,
+        steps: steps.collect(),
+    }
 }
 
 /// `None`: ready and looked at, with nothing left to say.
@@ -168,23 +253,21 @@ fn summary(run: &Run) -> Option<(bool, PipelineSummary)> {
     if run.is_ready() && run.seen && run.offered.is_none() {
         return None;
     }
-    let now = standing(run)?;
+    let now = most_urgent(run)?;
     let chat = chat_of(run, &now.step.id).map(String::from);
+    let (state, first) = now.order();
     let s = now.run;
-    let silent = s.silent && s.state == PipeState::Working;
+    let silent = s.live.silent && s.state == PipeState::Working;
+    let since = s.live.turn_since.or(s.finished_at).or(s.started_at);
     let summary = PipelineSummary {
         issue: run.issue.clone(),
         step: now.step.name.clone(),
-        state: now.state,
+        state,
         label: now.label,
         chat,
-        since: s
-            .turn_since
-            .or(s.finished_at)
-            .or(s.started_at)
-            .filter(|_| !silent),
+        since: since.filter(|_| !silent),
     };
-    Some((now.first, summary))
+    Some((first, summary))
 }
 
 /// The most urgent first; of equal ones, by key.
@@ -239,6 +322,7 @@ fn view(
 ) -> PipelineView {
     let mut view = PipelineView {
         run: None,
+        now: None,
         solution_html: None,
         offered_html: None,
         text_html: BTreeMap::new(),
@@ -261,6 +345,7 @@ fn view(
     if !asked.is_empty() {
         view.cards = cards(&asked);
     }
+    view.now = Some(now(&run));
     view.run = Some(run);
     view
 }
@@ -908,7 +993,7 @@ pub(crate) mod tests {
         }
 
         let mut run = run_at("code", Working, None);
-        run.steps.get_mut("code").unwrap().silent = true;
+        run.steps.get_mut("code").unwrap().live.silent = true;
         let s = summary(&run).unwrap().1;
         assert_eq!((s.label.as_str(), s.since), ("silent", None));
         // More urgent than the work that goes on.
@@ -959,6 +1044,93 @@ pub(crate) mod tests {
         assert_eq!(summary(&run).unwrap().1.state, C::NotRunning);
     }
 
+    /// How it stands, the step to show, and the buttons there are.
+    fn at(run: &Run) -> (Standing, String, Vec<&'static str>) {
+        let now = now(run);
+        let can = [
+            (now.can_pause, "pause"),
+            (now.can_continue, "continue"),
+            (now.can_stop, "stop"),
+        ];
+        let can = can.into_iter().filter(|(can, _)| *can).map(|(_, b)| b);
+        (now.standing, now.step, can.collect())
+    }
+
+    #[test]
+    fn the_tab_offers_only_what_the_engine_takes() {
+        use PipeState::{Done, Interrupted, NeedsYou, Waiting, Working};
+        let limit = Why::Limit { until: 5, of: None };
+        #[rustfmt::skip]
+        let table = [
+            ("approval", NeedsYou, Some(Why::Approval), Standing::NeedsYou, vec!["pause"]),
+            ("code", Working, None, Standing::Working, vec!["pause", "stop"]),
+            ("code", Interrupted, Some(Why::Restarted), Standing::NeedsYou, vec!["pause", "continue"]),
+            ("code", Interrupted, Some(Why::Stopped), Standing::Interrupted, vec!["pause", "continue"]),
+            // Goes on by itself.
+            ("code", Interrupted, Some(limit), Standing::Interrupted, vec!["pause"]),
+            ("code", Waiting, None, Standing::Waiting, vec!["pause"]),
+            ("ready", Done, None, Standing::Ready, vec![]),
+        ];
+        for (step, state, why, standing, can) in table {
+            let run = run_at(step, state, why);
+            assert_eq!(at(&run), (standing, step.to_string(), can));
+        }
+
+        let paused = |step, state, why| Run {
+            paused: true,
+            ..run_at(step, state, why)
+        };
+        let run = paused("code", Interrupted, Some(Why::Stopped));
+        assert_eq!(
+            at(&run),
+            (Standing::Paused, "code".into(), vec!["continue"])
+        );
+        let run = paused("ready", Done, None);
+        assert_eq!(at(&run), (Standing::Ready, "ready".into(), vec![]));
+        // Its card is still the one to show when the task is done.
+        let mut run = paused("approval", NeedsYou, Some(Why::Approval));
+        assert_eq!(at(&run).0, Standing::NeedsYou);
+        run.issue.status_category = "done".into();
+        assert_eq!(
+            (at(&run).0, at(&run).1),
+            (Standing::Paused, "approval".into())
+        );
+        // A new solution is read at the step that proposes it.
+        let mut run = run_at("code", Working, None);
+        run.offered = Some(solution("Two", &[]));
+        assert_eq!(
+            (at(&run).0, at(&run).1),
+            (Standing::NeedsYou, "solution".into())
+        );
+    }
+
+    #[test]
+    fn a_step_says_what_it_waits_for() {
+        let waits = |run: &Run, step: &str| now(run).steps[step].waits_for;
+        let mut run = run_at("solution", PipeState::Waiting, None);
+        assert_eq!(waits(&run, "analysis"), None);
+        assert_eq!(waits(&run, "solution"), Some(WaitsFor::Turn));
+        assert_eq!(waits(&run, "code"), Some(WaitsFor::Before));
+        run.paused = true;
+        assert_eq!(waits(&run, "solution"), Some(WaitsFor::Continue));
+        run.issue.status_category = "done".into();
+        assert_eq!(waits(&run, "solution"), Some(WaitsFor::TaskDone));
+        // What was approved is still made.
+        let mut run = run_at("code", PipeState::Waiting, None);
+        run.issue.status_category = "done".into();
+        assert_eq!(waits(&run, "code"), Some(WaitsFor::Turn));
+
+        let s = run.steps.get_mut("code").unwrap();
+        s.state = PipeState::Working;
+        (s.live.silent, s.live.turn_since) = (true, Some(7));
+        let code = StepNow {
+            turn_since: Some(7),
+            silent: true,
+            waits_for: None,
+        };
+        assert_eq!(now(&run).steps["code"], code);
+    }
+
     #[test]
     fn news_are_about_a_chat_the_user_may_be_watching() {
         let run = run_at("code", PipeState::Working, None);
@@ -973,7 +1145,7 @@ pub(crate) mod tests {
     fn the_most_urgent_comes_first() {
         use PipeState::{Done, NeedsYou, Waiting, Working};
         let mut silent = run_at("code", Working, None);
-        silent.steps.get_mut("code").unwrap().silent = true;
+        silent.steps.get_mut("code").unwrap().live.silent = true;
         let runs = [
             run_at("code", Waiting, None),
             run_at("code", Working, None),

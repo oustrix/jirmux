@@ -1,15 +1,12 @@
 import { describe, expect, it } from "vitest";
-import type { StepRun } from "./api";
+import type { StepNow, StepRun } from "./api";
 import {
   bounds,
   cardsFor,
   choose,
-  controls,
-  defaultStep,
   edgePath,
   joined,
   spent,
-  standing,
   stepLine,
   total,
 } from "./pipeline";
@@ -18,7 +15,7 @@ import {
   newPlace,
   pipeRun,
   placeThere,
-  solution,
+  stepNow,
   stepRun,
 } from "./pipeline.fixture";
 
@@ -40,17 +37,18 @@ describe("the diagram", () => {
 });
 
 describe("stepLine", () => {
-  const line = (over: Partial<StepRun>) => stepLine(stepRun(over), 10_000);
+  const line = (over: Partial<StepRun>, live: Partial<StepNow> = {}) =>
+    stepLine(stepRun(over), stepNow(live), 10_000);
   it("says the state in words, with the time worked", () => {
     expect(line({})).toBe("waiting");
-    expect(line({ state: "working", worked: 60, turn_since: 9_340 })).toBe(
+    expect(line({ state: "working", worked: 60 }, { turn_since: 9_340 })).toBe(
       "● working · 12m",
     );
     // Between two turns the clock stands.
     expect(line({ state: "working", worked: 60, started_at: 1 })).toBe(
       "● working · 1m",
     );
-    expect(line({ state: "working", silent: true, worked: 660 })).toBe(
+    expect(line({ state: "working", worked: 660 }, { silent: true })).toBe(
       "● silent · 11m",
     );
     expect(line({ state: "needs_you" })).toBe("● needs you");
@@ -69,87 +67,11 @@ it("tells how long", () => {
   expect(spent(4140)).toBe("1h09m");
 });
 
-it("sums the steps", () => {
-  const run = codeRun({ worked: 100, tokens: 5, turn_since: 900 });
-  expect(total(run)).toEqual({ seconds: 340, tokens: 310_005 });
-  expect(total(run, 1000)).toEqual({ seconds: 440, tokens: 310_005 });
-});
-
-describe("defaultStep", () => {
-  it("is the one that needs the user, else the one that works", () => {
-    expect(defaultStep(pipeRun())).toBe("approval");
-    expect(defaultStep(codeRun())).toBe("code");
-    const working = pipeRun({
-      solution: { state: "working" },
-      approval: { state: "waiting", why: null },
-    });
-    expect(defaultStep(working)).toBe("solution");
-  });
-  it("is the solution when a new one is offered, whatever works", () => {
-    expect(defaultStep(codeRun({}, { offered: solution("api") }))).toBe(
-      "solution",
-    );
-  });
-  it("is the ready page, else what stands, else what comes first", () => {
-    expect(defaultStep(codeRun({ state: "done" }, {}, { state: "done" }))).toBe(
-      "ready",
-    );
-    expect(defaultStep(codeRun({ state: "interrupted" }))).toBe("code");
-    expect(defaultStep(codeRun({ state: "waiting" }))).toBe("code");
-  });
-});
-
-describe("standing and controls", () => {
-  const all = { pause: false, goOn: false, stop: false };
-  it("offers only what the engine takes", () => {
-    const waits = pipeRun();
-    expect(standing(waits)).toBe("needs_you");
-    expect(controls(waits)).toEqual({ ...all, pause: true });
-    const works = codeRun();
-    expect(standing(works)).toBe("working");
-    expect(controls(works)).toEqual({ ...all, pause: true, stop: true });
-    const stopped = codeRun(
-      { state: "interrupted", why: { kind: "stopped" } },
-      { paused: true },
-    );
-    expect(standing(stopped)).toBe("paused");
-    expect(controls(stopped)).toEqual({ ...all, goOn: true });
-    const restarted = codeRun({
-      state: "interrupted",
-      why: { kind: "restarted" },
-    });
-    expect(standing(restarted)).toBe("needs_you");
-    expect(controls(restarted)).toEqual({ ...all, pause: true, goOn: true });
-    // Goes on by itself.
-    const limited = codeRun({
-      state: "interrupted",
-      why: { kind: "limit", until: 5 },
-    });
-    expect(standing(limited)).toBe("interrupted");
-    expect(controls(limited)).toEqual({ ...all, pause: true });
-    const ready = codeRun(
-      { state: "done" },
-      { paused: true },
-      { state: "done" },
-    );
-    expect(standing(ready)).toBe("ready");
-    expect(controls(ready)).toEqual(all);
-    expect(standing({ ...ready, offered: solution("api") })).toBe("needs_you");
-    expect(standing(codeRun({ state: "waiting" }))).toBe("waiting");
-  });
-
-  it("does not call the user to a paused pipeline of a done task", () => {
-    const run = pipeRun({}, { paused: true });
-    expect(standing(run)).toBe("needs_you");
-    const issue = { ...run.issue, status_category: "done" };
-    expect(standing({ ...run, issue })).toBe("paused");
-    expect(standing({ ...run, issue, paused: false })).toBe("needs_you");
-    const offered = codeRun(
-      { state: "waiting" },
-      { paused: true, offered: solution("api"), issue },
-    );
-    expect(standing(offered)).toBe("paused");
-  });
+it("sums the steps, with the turn that runs", () => {
+  const run = codeRun({ worked: 100, tokens: 5 });
+  expect(total(run, {}, 1000)).toEqual({ seconds: 340, tokens: 310_005 });
+  const code = stepNow({ turn_since: 900 });
+  expect(total(run, { code }, 1000)).toEqual({ seconds: 440, tokens: 310_005 });
 });
 
 describe("choose", () => {

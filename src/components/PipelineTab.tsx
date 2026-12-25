@@ -13,6 +13,7 @@ import {
   continuePipeline,
   dropOffer,
   type Issue,
+  type Now,
   type PipelineView,
   type PipeStep,
   pausePipeline,
@@ -20,10 +21,13 @@ import {
   type Run,
   refusePipelineRepos,
   retryStep,
+  type Standing,
+  type StepNow,
   type StepRun,
   sendBackSolution,
   startPipeline,
   stopPipeline,
+  type WaitsFor,
   type WantedRepo,
 } from "../api";
 import { tokens } from "../chatStatus";
@@ -31,17 +35,11 @@ import { confirmClosePipeline } from "../dialog";
 import {
   agentName,
   cardsFor,
-  controls,
-  defaultStep,
-  heldAsDone,
   joined,
   keptOf,
-  ledTo,
   moment,
-  type Standing,
   solutionStep,
   spent,
-  standing,
   startsNext,
   stateOf,
   total,
@@ -144,7 +142,7 @@ function Pipeline(props: Props) {
       <div className="tab-pad muted">Loading…</div>
     );
 
-  const { run } = view;
+  const { run, now } = view;
   const start = (again: boolean) => (
     <button
       type="button"
@@ -188,7 +186,7 @@ function Pipeline(props: Props) {
       <AskError ask={answer} />
     </>
   );
-  if (!run)
+  if (!run || !now)
     return (
       <>
         <div className="pl-bar">
@@ -212,11 +210,10 @@ function Pipeline(props: Props) {
 
   const steps = run.scheme.steps;
   const step =
-    steps.find((s) => s.id === chosen) ??
-    steps.find((s) => s.id === defaultStep(run));
+    steps.find((s) => s.id === chosen) ?? steps.find((s) => s.id === now.step);
   return (
     <>
-      <Header run={run} control={control} close={close} />
+      <Header run={run} now={now} control={control} close={close} />
       {errors}
       <Requests run={run} onOpenChat={props.onOpenChat} />
       {run.approved === null && (
@@ -235,6 +232,7 @@ function Pipeline(props: Props) {
       <PipelineGraph
         scheme={run.scheme}
         run={run}
+        now={now}
         selected={step?.id ?? null}
         onSelect={setChosen}
       />
@@ -244,6 +242,7 @@ function Pipeline(props: Props) {
           {...props}
           view={view}
           run={run}
+          live={now.steps[step.id]}
           step={step}
           control={control}
           answer={answer}
@@ -303,17 +302,18 @@ function Requests({
 
 function Header({
   run,
+  now,
   control,
   close,
 }: {
   run: Run;
+  now: Now;
   control: Ask;
   close: ReactNode;
 }) {
   const { key } = run.issue;
-  const state = standing(run);
-  const can = controls(run);
-  const sum = total(run, Date.now() / 1000);
+  const state = now.standing;
+  const sum = total(run, now.steps, Date.now() / 1000);
   const button = (name: string, ask: (key: string) => Promise<void>) => (
     <button
       type="button"
@@ -327,16 +327,16 @@ function Header({
     <div className="pl-bar">
       <b>Pipeline</b>
       <span className={`pl-state ${state}`}>{STANDING[state]}</span>
-      {can.goOn && run.paused && state !== "paused" && (
+      {now.can_continue && run.paused && state !== "paused" && (
         <span className="muted">paused: nothing new starts</span>
       )}
       <span className="pl-space" />
       <span className="muted">
         {spent(sum.seconds)} · {tokens(sum.tokens)} tokens
       </span>
-      {can.pause && button("Pause", pausePipeline)}
-      {can.goOn && button("Continue", continuePipeline)}
-      {can.stop && button("Stop", stopPipeline)}
+      {now.can_pause && button("Pause", pausePipeline)}
+      {now.can_continue && button("Continue", continuePipeline)}
+      {now.can_stop && button("Stop", stopPipeline)}
       {close}
     </div>
   );
@@ -345,6 +345,8 @@ function Header({
 interface StepProps extends Props {
   view: PipelineView;
   run: Run;
+  /** Of this step. */
+  live: StepNow | undefined;
   step: PipeStep;
   control: Ask;
   answer: Ask;
@@ -390,7 +392,7 @@ function StepPanel(p: StepProps) {
         id={card}
         {...seen(card)}
         title={`${agentName(run, architect)} proposes a solution`}
-        meta={effort(proposal)}
+        meta={effort(proposal, view.now?.steps[architect.id])}
         cards={cardsFor(view.cards, proposed?.repos ?? [], run.places)}
         html={view.solution_html}
         questions={proposed?.questions}
@@ -423,7 +425,7 @@ function StepPanel(p: StepProps) {
         key={card}
         id={card}
         title={`${agentName(run, step)} needs ${repos.length > 1 ? "more repositories" : "one more repository"}`}
-        meta={effort(s)}
+        meta={effort(s, p.live)}
         cards={cardsFor(view.cards, repos, run.places)}
         then={`${agentName(run, step)} goes on`}
         busy={answer.busy || p.control.busy}
@@ -482,10 +484,10 @@ function StepPanel(p: StepProps) {
 }
 
 /** "4m · 310k tokens" */
-const effort = (s: StepRun) =>
+const effort = (s: StepRun, live?: StepNow) =>
   [
-    workedFor(s, 0) > 0 || s.turn_since !== null
-      ? spent(workedFor(s, Date.now() / 1000))
+    s.worked > 0 || (live?.turn_since ?? null) !== null
+      ? spent(workedFor(s, live, Date.now() / 1000))
       : "",
     s.tokens > 0 ? `${tokens(s.tokens)} tokens` : "",
   ]
@@ -516,7 +518,7 @@ function OpenChat({
 
 /** A step that asks for no worktrees. */
 function Plain(p: StepProps & { s: StepRun }) {
-  const { run, step, s, view } = p;
+  const { run, step, s, live, view } = p;
   const now = Date.now() / 1000;
   const calls =
     s.state === "needs_you" ||
@@ -524,8 +526,8 @@ function Plain(p: StepProps & { s: StepRun }) {
   const ready = step.kind === "ready" && s.state === "done";
   const meta = [
     agentName(run, step),
-    ready ? "" : stateOf(s),
-    effort(s),
+    ready ? "" : stateOf(s, live),
+    effort(s, live),
     s.finished_at !== null ? `finished ${moment(s.finished_at, now)}` : "",
   ];
   return (
@@ -545,9 +547,16 @@ function Plain(p: StepProps & { s: StepRun }) {
   );
 }
 
+const WAITS_FOR: Record<WaitsFor, string> = {
+  before: "Starts when the steps before it are done.",
+  task_done: "The task is done in Jira: the step does not start.",
+  continue: "The pipeline is paused: the step starts once you continue.",
+  turn: "Waits for its turn: other tasks are at work, or the usage limit is reached.",
+};
+
 /** Why the step stands where it does, and the buttons that lead on. */
 function Situation(p: StepProps & { s: StepRun; now: number }) {
-  const { run, step, s, now } = p;
+  const { run, step, s, live, now } = p;
   const { key } = run.issue;
   const { why } = s;
   const gone = why?.kind === "chat_deleted";
@@ -599,19 +608,10 @@ function Situation(p: StepProps & { s: StepRun; now: number }) {
   );
 
   if (s.state === "waiting")
-    return say(
-      !ledTo(run, step.id)
-        ? "Starts when the steps before it are done."
-        : heldAsDone(run, step.id)
-          ? "The task is done in Jira: the step does not start."
-          : run.paused
-            ? "The pipeline is paused: the step starts once you continue."
-            : "Waits for its turn: other tasks are at work, or the usage limit is reached.",
-      chat(),
-    );
+    return say(live?.waits_for && WAITS_FOR[live.waits_for], chat());
   if (s.state === "working")
     return say(
-      s.silent
+      live?.silent
         ? `Nothing was heard from ${who} for 10 minutes or more: see in its chat what it does.`
         : `${who} is at work. You can write to it at any time.`,
       <>

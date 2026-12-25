@@ -7,8 +7,4 @@ export type StepRun = { state: PipeState, why: Why | null, chat: string | null, 
 /**
  * Seconds in turns; the time between them does not count.
  */
-worked: number, tokens: number, result: StepResult | null, silent: boolean, 
-/**
- * Since when the chat's turn runs: not in `worked` yet.
- */
-turn_since: number | null, };
+worked: number, tokens: number, result: StepResult | null, };

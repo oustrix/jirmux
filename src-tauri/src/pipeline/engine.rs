@@ -109,7 +109,7 @@ impl Owed {
 }
 
 /// A message on its way to a step's chat: the end of its turn settles it.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Letter {
     pub id: String,
     pub turn: u64,
@@ -133,12 +133,6 @@ pub struct StepRun {
     #[ts(type = "number")]
     pub tokens: u64,
     pub result: Option<StepResult>,
-    pub silent: bool,
-
-    /// Since when the chat's turn runs: not in `worked` yet.
-    #[serde(default)]
-    #[ts(type = "number | null")]
-    pub turn_since: Option<i64>,
 
     // Only for the engine. A `run.json` of an earlier version may lack any.
     /// When the last turn that ended had begun.
@@ -155,29 +149,10 @@ pub struct StepRun {
     #[serde(default)]
     #[ts(skip)]
     pub retried: bool,
-    /// The last turn ended while commands or agents of the chat went on. The
-    /// step waits for them when it is `Working`, and a stop has to reach them in
-    /// any state.
-    #[serde(default)]
-    #[ts(skip)]
-    pub background: bool,
-    /// The turn jirmux has stopped: its end says nothing, and until it has come
-    /// a message would be given back unread.
-    #[serde(default)]
-    #[ts(skip)]
-    pub stopping: Option<u64>,
-    /// The last turn of the chat whose end has come.
-    #[serde(default)]
-    #[ts(skip)]
-    pub ended: u64,
-    /// The last question whether everything is committed, and whether its
-    /// answer is still awaited.
+    /// The last question whether everything is committed.
     #[serde(default)]
     #[ts(skip)]
     pub check: u32,
-    #[serde(default)]
-    #[ts(skip)]
-    pub checking: bool,
     /// The user wrote after the step was done: its turns need no block.
     #[serde(default)]
     #[ts(skip)]
@@ -185,14 +160,50 @@ pub struct StepRun {
     #[serde(default)]
     #[ts(skip)]
     pub owed: Vec<Owed>,
-    /// Sent, and not settled by the end of a turn yet.
-    #[serde(default)]
-    #[ts(skip)]
-    pub letters: Vec<Letter>,
     /// What the user answered in this step, for a chat that replaces this one.
     #[serde(default)]
     #[ts(skip)]
     pub said: Vec<Owed>,
+    #[serde(skip)]
+    #[ts(skip)]
+    pub live: Live,
+}
+
+/// What goes on in the chat of a step: nothing of it outlives jirmux, so it is
+/// not saved.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Live {
+    /// Since when a turn runs: not in `StepRun::worked` yet.
+    pub turn_since: Option<i64>,
+    pub silent: bool,
+    /// The last turn ended while commands or agents of the chat went on. The
+    /// step waits for them when it is `Working`, and a stop has to reach them in
+    /// any state.
+    pub background: bool,
+    /// The turn jirmux has stopped: its end says nothing, and until it has come
+    /// a message would be given back unread.
+    pub stopping: Option<u64>,
+    /// The last turn whose end has come: the chat manager counts anew for a new
+    /// chat and after a restart.
+    pub ended: u64,
+    /// Whether the answer to the last `StepRun::check` is still awaited.
+    pub checking: bool,
+    /// Sent, and not settled by the end of a turn yet.
+    pub letters: Vec<Letter>,
+}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum WaitsFor {
+    /// The steps before it.
+    Before,
+    /// Nothing: the task is done in Jira.
+    TaskDone,
+    /// The user's Continue.
+    Continue,
+    /// A place among the agents at work, or the end of a usage limit.
+    Turn,
 }
 
 /// A worktree the pipeline works in.
@@ -363,7 +374,7 @@ impl StepRun {
     fn set(&mut self, state: PipeState, why: Option<Why>) {
         self.state = state;
         self.why = why;
-        self.checking = false;
+        self.live.checking = false;
         if state != PipeState::Done {
             self.finished_at = None;
         }
@@ -379,7 +390,7 @@ impl StepRun {
 
     fn owe(&mut self, what: Owed) {
         // A letter on its way may say an older one, as of the solution.
-        for letter in &mut self.letters {
+        for letter in &mut self.live.letters {
             letter.what.retain(|w| *w != what);
         }
         if !self.owed.contains(&what) {
@@ -392,7 +403,7 @@ impl StepRun {
     }
 
     fn is_told(&self, what: &Owed) -> bool {
-        self.letters.iter().any(|l| l.what.contains(what))
+        self.live.letters.iter().any(|l| l.what.contains(what))
     }
 
     /// What is owed and not on its way.
@@ -403,12 +414,13 @@ impl StepRun {
 
     /// Of the turn that ends, or of one before it, and not going on to the next.
     fn settle_letters(&mut self, end: &TurnEnd) -> Vec<Letter> {
-        for letter in self.letters.iter_mut().filter(|l| l.turn <= end.turn) {
+        for letter in self.live.letters.iter_mut().filter(|l| l.turn <= end.turn) {
             if end.waiting.contains(&letter.id) {
                 letter.turn = end.turn + 1;
             }
         }
-        self.letters
+        self.live
+            .letters
             .extract_if(.., |l| l.turn <= end.turn)
             .collect()
     }
@@ -433,11 +445,11 @@ impl StepRun {
     }
 
     fn close_turn(&mut self, now: i64) {
-        if let Some(since) = self.turn_since.take() {
+        if let Some(since) = self.live.turn_since.take() {
             self.worked += (now - since).max(0);
             self.last_turn = since;
         }
-        self.silent = false;
+        self.live.silent = false;
     }
 
     /// Stops the chat; the step's state is the caller's.
@@ -464,7 +476,7 @@ impl StepRun {
     }
 
     fn awaits(&self, check: u32) -> bool {
-        self.checking && self.check == check
+        self.live.checking && self.check == check
     }
 }
 
@@ -503,6 +515,15 @@ impl Run {
             task_changed: false,
             seen: false,
         }
+    }
+
+    /// As a file has it.
+    #[cfg(test)]
+    pub fn at_rest(mut self) -> Run {
+        for s in self.steps.values_mut() {
+            s.live = Live::default();
+        }
+        self
     }
 
     /// An event that came too late, or is about a chat of nobody here, changes
@@ -565,7 +586,7 @@ impl Run {
             && matches!(step.kind, PipeKind::Agent { .. })
             && self.steps.get(&step.id).is_some_and(|s| {
                 s.state == PipeState::Waiting
-                    && s.stopping.is_none()
+                    && s.live.stopping.is_none()
                     && (s.chat.is_none() || s.owes_task())
             })
             && self.led_to(&step.id)
@@ -578,6 +599,26 @@ impl Run {
             .ancestors(id)
             .iter()
             .all(|id| self.is(id, PipeState::Done))
+    }
+
+    /// Nobody needs the solution of a task that is done.
+    pub fn held_as_done(&self, id: &str) -> bool {
+        self.issue.is_done() && !self.scheme.past_approval(id)
+    }
+
+    /// What a step that is `Waiting` waits for.
+    pub fn waits_for(&self, id: &str) -> Option<WaitsFor> {
+        self.is(id, PipeState::Waiting).then(|| {
+            if !self.led_to(id) {
+                WaitsFor::Before
+            } else if self.held_as_done(id) {
+                WaitsFor::TaskDone
+            } else if self.paused {
+                WaitsFor::Continue
+            } else {
+                WaitsFor::Turn
+            }
+        })
     }
 
     fn edits(&self, id: &str) -> bool {
@@ -653,16 +694,16 @@ impl Run {
             Event::Sent { chat, taken, what } => {
                 if let Some((_, s)) = self.step_of(&chat) {
                     let Taken { message: id, turn } = taken;
-                    s.letters.push(Letter { id, turn, what });
+                    s.live.letters.push(Letter { id, turn, what });
                 }
             }
             Event::Stopping { chat, turn } => {
                 if let Some((_, s)) = self.step_of(&chat) {
-                    if turn > s.ended {
-                        s.stopping = Some(turn);
+                    if turn > s.live.ended {
+                        s.live.stopping = Some(turn);
                     } else {
                         // It was over before the stop: no end will settle these.
-                        let letters = std::mem::take(&mut s.letters);
+                        let letters = std::mem::take(&mut s.live.letters);
                         s.told_in_vain(&letters, false);
                     }
                 }
@@ -755,9 +796,9 @@ impl Run {
                 // A discussion of a step that is done is stopped as well.
                 let runs = |s: &StepRun| {
                     s.state == PipeState::Working
-                        || !s.letters.is_empty()
-                        || s.turn_since.is_some()
-                        || s.background
+                        || !s.live.letters.is_empty()
+                        || s.live.turn_since.is_some()
+                        || s.live.background
                 };
                 for id in self.ids(runs) {
                     let s = self.step_mut(&id)?;
@@ -778,19 +819,19 @@ impl Run {
             }
             Event::Restarted => self.restarted(actions),
             Event::AnalysisRedone { at } => self.analysis_redone(at, actions),
-            Event::Heard { step } => self.step_mut(&step)?.silent = false,
+            Event::Heard { step } => self.step_mut(&step)?.live.silent = false,
             Event::Silent { step } => {
                 let s = self.step_mut(&step)?;
                 if s.state != PipeState::Working {
                     return Ok(());
                 }
-                let to_come = s.turn_since.is_some() || !s.letters.is_empty();
-                if !to_come && s.background {
+                let to_come = s.live.turn_since.is_some() || !s.live.letters.is_empty();
+                if !to_come && s.live.background {
                     // Perhaps a server that never ends: what the agent said last
                     // is for the user to read.
                     s.need(&step, Why::Question, actions);
-                } else if to_come && !s.silent {
-                    s.silent = true;
+                } else if to_come && !s.live.silent {
+                    s.live.silent = true;
                     actions.push(notify(News::Silent, &step));
                 }
             }
@@ -853,7 +894,7 @@ impl Run {
         let Some(s) = self.steps.get_mut(id) else {
             return;
         };
-        if s.stopping.is_some() {
+        if s.live.stopping.is_some() {
             // A message sent now would be given back: `turn_ended` calls again.
             s.set(PipeState::Working, None);
         } else if s.owes_task() {
@@ -878,7 +919,7 @@ impl Run {
         };
         // Told once the stopped turn has ended; and nothing makes sense before the
         // task, which only the runner sends.
-        if s.stopping.is_some() || (s.owes_task() && !s.is_told(&Owed::Task)) {
+        if s.live.stopping.is_some() || (s.owes_task() && !s.is_told(&Owed::Task)) {
             return;
         }
         let untold = s.untold();
@@ -922,13 +963,13 @@ impl Run {
         let Some(s) = self.steps.get_mut(&id) else {
             return;
         };
-        s.turn_since.get_or_insert(now);
+        s.live.turn_since.get_or_insert(now);
         // What was found before this turn no longer holds.
-        s.checking = false;
+        s.live.checking = false;
         // Claude wakes by itself when its background work is over.
-        let woken = std::mem::take(&mut s.background);
-        let by_user = !woken && s.letters.iter().all(|l| l.turn != turn);
-        if s.stopping.is_some() {
+        let woken = std::mem::take(&mut s.live.background);
+        let by_user = !woken && s.live.letters.iter().all(|l| l.turn != turn);
+        if s.live.stopping.is_some() {
             return;
         }
         match s.state {
@@ -966,10 +1007,10 @@ impl Run {
         };
         s.close_turn(now);
         // Also after a request the user denied, which stops only the turn.
-        s.background = end.background;
+        s.live.background = end.background;
         s.tokens += end.tokens;
         let worked = end.tokens > 0;
-        s.ended = end.turn;
+        s.live.ended = end.turn;
         let letters = s.settle_letters(&end);
         let read = |l: &&Letter| end.answers.iter().any(|a| a.read.contains(&l.id));
         if end.stopped || end.error.is_some() {
@@ -982,10 +1023,10 @@ impl Run {
         // One of the user's own is theirs to send again: it is no letter.
         let mut unread = letters.iter().filter(|l| !read(l));
         let lost = unread.any(|l| l.what.iter().any(|w| s.owed.contains(w)));
-        if let Some(turn) = s.stopping {
+        if let Some(turn) = s.live.stopping {
             // One of an earlier turn was on its way when jirmux stopped the chat.
             if turn <= end.turn {
-                s.stopping = None;
+                s.live.stopping = None;
                 // Continue was faster than the end.
                 if s.state == PipeState::Working {
                     self.resume(&id, actions);
@@ -1073,7 +1114,7 @@ impl Run {
         // on its way: the turn that reads it says how things stand. An end that
         // would take the step further has to know all but what it answers itself.
         let further = matches!(block, Block::NeedsRepos(_) | Block::Result(_));
-        if !further && !s.letters.is_empty() {
+        if !further && !s.live.letters.is_empty() {
             return;
         }
         if further {
@@ -1089,7 +1130,7 @@ impl Run {
             // The user's remark is answered, whatever runs beside it.
             Block::None if s.reopened => {}
             // The turn that follows it says how it went.
-            Block::None if s.background => return,
+            Block::None if s.live.background => return,
             Block::None => return s.need(id, Why::Question, actions),
             Block::Bad(e) if s.bad_blocks < SEND_BACK => {
                 s.bad_blocks += 1;
@@ -1112,7 +1153,7 @@ impl Run {
         };
         if edits {
             s.check += 1;
-            s.checking = true;
+            s.live.checking = true;
             actions.push(Action::CheckClean {
                 step: id.to_string(),
                 check: s.check,
@@ -1181,9 +1222,10 @@ impl Run {
     fn chat_gone(&mut self, chat: &str, now: i64) -> Option<String> {
         let (id, s) = self.step_of(chat)?;
         s.close_turn(now);
-        s.letters.clear();
-        s.stopping = None;
-        s.background = false;
+        s.live = Live {
+            ended: s.live.ended,
+            ..Live::default()
+        };
         if s.state == PipeState::Done || s.why == Some(Why::ChatDeleted) {
             return None;
         }
@@ -1290,7 +1332,7 @@ impl Run {
         s.start_counting_again();
         if s.chat.is_none() || s.why == Some(Why::ChatDeleted) {
             s.chat = None;
-            s.ended = 0;
+            s.live = Live::default();
             s.reopened = false;
             // The first message names the analysis, the approved solution and
             // the worktrees by itself.
@@ -1304,17 +1346,14 @@ impl Run {
         Ok(())
     }
 
-    /// No turn has outlived jirmux, and no answer is on its way.
+    /// Nothing that went on in the chats has outlived jirmux. What a message has
+    /// told is not saved: each may have been read.
     fn restarted(&mut self, actions: &mut Vec<Action>) {
         for s in self.steps.values_mut() {
-            s.turn_since = None;
-            s.stopping = None;
-            // The chat manager counts anew, as it does for a new chat.
-            s.ended = 0;
-            s.silent = false;
-            s.background = false;
-            let letters = std::mem::take(&mut s.letters);
-            s.told_in_vain(&letters, false);
+            s.live = Live::default();
+            if s.chat.is_some() && s.state != PipeState::Done && !s.owed.is_empty() {
+                s.owe(Owed::GoOn);
+            }
         }
         for id in self.ids(|s| s.state == PipeState::Working) {
             if self.edits(&id) || self.paused {
@@ -1527,7 +1566,9 @@ mod tests {
                 }
                 StopChat { chat } => {
                     let s = &run.steps[run.chat_step(chat).unwrap()];
-                    let runs = s.turn_since.is_some() || s.background || !s.letters.is_empty();
+                    let runs = s.live.turn_since.is_some()
+                        || s.live.background
+                        || !s.live.letters.is_empty();
                     let last = ended(run, chat) + u64::from(runs);
                     stops(run, chat, last);
                 }
@@ -1549,7 +1590,7 @@ mod tests {
         {
             end.turn = 1 + ended(run, &end.chat);
             let step = run.chat_step(&end.chat).map(|id| &run.steps[id]);
-            let letters = step.map_or(&[][..], |s| &s.letters);
+            let letters = step.map_or(&[][..], |s| &s.live.letters);
             if let Some(last) = end.answers.last_mut() {
                 let read = letters.iter().map(|l| l.id.clone());
                 last.read = read.filter(|id| id != LOST).collect();
@@ -1559,7 +1600,7 @@ mod tests {
     }
 
     fn ended(run: &Run, chat: &str) -> u64 {
-        run.chat_step(chat).map_or(0, |id| run.steps[id].ended)
+        run.chat_step(chat).map_or(0, |id| run.steps[id].live.ended)
     }
 
     /// The chat has taken all that is owed, for this turn.
@@ -1569,7 +1610,7 @@ mod tests {
     }
 
     fn take(run: &mut Run, chat: &str, turn: u64, what: Vec<Owed>) {
-        let letters = &run.steps[run.chat_step(chat).unwrap()].letters;
+        let letters = &run.steps[run.chat_step(chat).unwrap()].live.letters;
         let message = format!("{chat}-{turn}-{}", letters.len());
         let (chat, taken) = (chat.to_string(), Taken { message, turn });
         let sent = Event::Sent { chat, taken, what };
@@ -1674,7 +1715,7 @@ mod tests {
     }
 
     fn check_of(run: &Run, step: &str) -> u32 {
-        assert!(run.steps[step].checking);
+        assert!(run.steps[step].live.checking);
         run.steps[step].check
     }
 
@@ -2618,7 +2659,7 @@ mod tests {
         let actions = ok(&mut run, missing("code"));
         assert_eq!(actions, [notify(News::NeedsYou, "code")]);
         is(&run, "code", NeedsYou, Some(Why::ChatDeleted));
-        assert_eq!(run.steps["code"].turn_since, None);
+        assert_eq!(run.steps["code"].live.turn_since, None);
         // Told once, and not at all to who has deleted it.
         assert_eq!(ok(&mut run, missing("code")), []);
         let mut run = in_code();
@@ -2709,7 +2750,11 @@ mod tests {
         turn(&mut run, "solution", &proposal("Two"));
         ok(&mut run, end("code", NEEDS));
         let json = serde_json::to_string(&run).unwrap();
-        assert_eq!(serde_json::from_str::<Run>(&json).unwrap(), run);
+        assert!(!json.contains("live"));
+        assert_eq!(
+            serde_json::from_str::<Run>(&json).unwrap(),
+            run.clone().at_rest()
+        );
 
         // A file from before a hidden field was there.
         let mut old = serde_json::to_value(&run).unwrap();
@@ -2718,20 +2763,15 @@ mod tests {
             "bad_blocks",
             "dirty",
             "retried",
-            "turn_since",
-            "letters",
             "said",
-            "stopping",
-            "ended",
             "check",
-            "checking",
             "reopened",
             "owed",
         ] {
             assert!(step.remove(hidden).is_some(), "{hidden}");
         }
         // Those of 0.9.0.
-        for gone in ["sent", "told", "cut", "overtaken"] {
+        for gone in ["sent", "told", "cut", "overtaken", "silent", "background"] {
             step.insert(gone.into(), true.into());
         }
         serde_json::from_value::<Run>(old).unwrap();
@@ -2766,10 +2806,10 @@ mod tests {
         };
         let mut run = in_code();
         assert_eq!(ok(&mut run, silent()), [notify(News::Silent, "code")]);
-        assert!(run.steps["code"].silent);
+        assert!(run.steps["code"].live.silent);
         ignored(&mut run, silent());
         ok(&mut run, end("code", QUESTION));
-        assert!(!run.steps["code"].silent);
+        assert!(!run.steps["code"].live.silent);
         ignored(&mut run, silent());
     }
 
@@ -3174,7 +3214,11 @@ mod tests {
         let Send { chat, .. } = &actions[0] else {
             unreachable!()
         };
-        if run.steps[run.chat_step(chat).unwrap()].turn_since.is_some() {
+        if run.steps[run.chat_step(chat).unwrap()]
+            .live
+            .turn_since
+            .is_some()
+        {
             return Vec::new();
         }
         untaken(run, fail(chat, "died", None))
@@ -3403,8 +3447,31 @@ mod tests {
         ok(&mut run, started("code"));
         assert_eq!(untaken(&mut run, Event::Stop), [stop("code")]);
         stops(&mut run, "code", 2);
-        assert_eq!(run.steps["code"].stopping, None);
+        assert_eq!(run.steps["code"].live.stopping, None);
         assert_eq!(ok(&mut run, Event::Continue), [go_on("code")]);
+    }
+
+    #[test]
+    fn what_was_on_its_way_at_a_restart_may_have_been_told() {
+        let after = |run: Run| {
+            let json = serde_json::to_string(&run).unwrap();
+            let mut run: Run = serde_json::from_str(&json).unwrap();
+            assert_eq!(ok(&mut run, Event::Restarted), []);
+            run
+        };
+        let mut run = after(two_for_turn(2));
+        is(&run, "code", Interrupted, Some(Why::Restarted));
+        let told = ["Two", TOLD_BEFORE];
+        says(&ok(&mut run, Event::Continue), "code", &told);
+        // The task too: `claude` may have begun with it.
+        let mut run = after(in_first_code());
+        assert_eq!(ok(&mut run, Event::Continue), []);
+        assert_eq!(run.startable(), ["code"]);
+        assert!(first_message(&run, "code").contains(TOLD_BEFORE));
+        // A step that owes nothing is told nothing more, nor is one that is done.
+        let run = after(in_code());
+        assert_eq!(run.steps["code"].owed, []);
+        assert_eq!(run.steps["solution"].owed, []);
     }
 
     #[test]
@@ -3413,7 +3480,7 @@ mod tests {
         let before = || {
             let mut run = in_code();
             ok(&mut run, end("code", QUESTION));
-            assert_eq!(run.steps["code"].ended, 2);
+            assert_eq!(run.steps["code"].live.ended, 2);
             run
         };
         let mut restarted = before();
@@ -3429,7 +3496,7 @@ mod tests {
             untaken(&mut run, Event::TurnStarted { chat, turn });
             assert_eq!(untaken(&mut run, Event::Stop), [stop("code")]);
             stops(&mut run, "code", 1);
-            assert_eq!(run.steps["code"].stopping, Some(1));
+            assert_eq!(run.steps["code"].live.stopping, Some(1));
             assert_eq!(untaken(&mut run, Event::Continue), []);
         }
     }
@@ -3480,7 +3547,7 @@ mod tests {
         assert_eq!(ok(&mut run, silent()), [notify(News::Silent, "code")]);
         ignored(&mut run, silent());
         assert_eq!(ok(&mut run, Event::Heard { step: step() }), []);
-        assert!(!run.steps["code"].silent);
+        assert!(!run.steps["code"].live.silent);
         assert_eq!(ok(&mut run, silent()), [notify(News::Silent, "code")]);
     }
 
@@ -3494,7 +3561,7 @@ mod tests {
         assert_eq!(ok(&mut run, Event::Stop), [stop("code")]);
         is(&run, "code", Interrupted, Some(Why::Stopped));
         ok(&mut run, stopped("code"));
-        assert!(!run.steps["code"].silent);
+        assert!(!run.steps["code"].live.silent);
         says(&ok(&mut run, Event::Continue), "code", &["Two"]);
         is(&run, "code", Working, None);
     }
@@ -3648,14 +3715,14 @@ mod tests {
     fn a_step_works_on_while_its_background_work_runs() {
         let mut run = in_background();
         is(&run, "code", Working, None);
-        assert_eq!(run.steps["code"].turn_since, None);
+        assert_eq!(run.steps["code"].live.turn_since, None);
         // Claude wakes by itself, more than once.
         assert_eq!(turn_with(&mut run, waits("code", "One is left")), []);
         is(&run, "code", Working, None);
         // Paused, it is waited for as any work.
         ok(&mut run, Event::Pause);
         ok(&mut run, started("code"));
-        assert!(!run.steps["code"].background);
+        assert!(!run.steps["code"].live.background);
         ok(&mut run, end("code", CODE));
         assert_eq!(clean(&mut run, "code"), [notify(News::Ready, "ready")]);
 
@@ -3764,12 +3831,12 @@ mod tests {
         let mut run = in_background();
         assert_eq!(ok(&mut run, Event::Restarted), []);
         is(&run, "code", Interrupted, Some(Why::Restarted));
-        assert!(!run.steps["code"].background);
+        assert!(!run.steps["code"].live.background);
 
         let mut run = in_background();
         let chat = "code".to_string();
         ok(&mut run, Event::ChatGone { chat });
         is(&run, "code", NeedsYou, Some(Why::ChatDeleted));
-        assert!(!run.steps["code"].background);
+        assert!(!run.steps["code"].live.background);
     }
 }

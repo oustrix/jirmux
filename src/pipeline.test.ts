@@ -13,6 +13,7 @@ import {
 import {
   codeRun,
   newPlace,
+  nowOf,
   pipeRun,
   placeThere,
   stepNow,
@@ -69,9 +70,15 @@ it("tells how long", () => {
 
 it("sums the steps, with the turn that runs", () => {
   const run = codeRun({ worked: 100, tokens: 5 });
-  expect(total(run, {}, 1000)).toEqual({ seconds: 340, tokens: 310_005 });
+  expect(total(run, nowOf(run).steps, 1000)).toEqual({
+    seconds: 340,
+    tokens: 310_005,
+  });
   const code = stepNow({ turn_since: 900 });
-  expect(total(run, { code }, 1000)).toEqual({ seconds: 440, tokens: 310_005 });
+  expect(total(run, { ...nowOf(run).steps, code }, 1000)).toEqual({
+    seconds: 440,
+    tokens: 310_005,
+  });
 });
 
 describe("choose", () => {

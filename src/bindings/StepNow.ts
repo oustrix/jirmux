@@ -9,4 +9,4 @@ turn_since: number | null,
 /**
  * At work, and not heard of for long.
  */
-silent: boolean, waits_for: WaitsFor | null, };
+silent: boolean, needs_you: boolean, waits_for: WaitsFor | null, };

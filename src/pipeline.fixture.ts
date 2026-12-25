@@ -190,13 +190,14 @@ export const placeThere = (
 export const stepNow = (over: Partial<StepNow> = {}): StepNow => ({
   turn_since: null,
   silent: false,
+  needs_you: false,
   waits_for: null,
   ...over,
 });
 
 /** What the backend tells of a run whose first step at hand works, or else
  * waits for the user; anything else a test tells itself. */
-const nowOf = (run: Run): Now => {
+export const nowOf = (run: Run): Now => {
   const { steps } = run.scheme;
   const is = (...states: StepRun["state"][]) =>
     steps.find((s) => states.includes(run.steps[s.id].state))?.id;
@@ -209,7 +210,7 @@ const nowOf = (run: Run): Now => {
     can_pause: true,
     can_continue: false,
     can_stop: works !== undefined,
-    steps: {},
+    steps: Object.fromEntries(steps.map((s) => [s.id, stepNow()])),
   };
 };
 
@@ -221,7 +222,11 @@ export const pipeView = (
   }: Partial<Omit<PipelineView, "now">> & { now?: Partial<Now> } = {},
 ): PipelineView => ({
   run,
-  now: run && { ...nowOf(run), ...now },
+  now: run && {
+    ...nowOf(run),
+    ...now,
+    steps: { ...nowOf(run).steps, ...now?.steps },
+  },
   solution_html: run && "<p>The plan</p>",
   offered_html: run?.offered ? "<p>A better plan</p>" : null,
   text_html: {},

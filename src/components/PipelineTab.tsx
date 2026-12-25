@@ -231,8 +231,7 @@ function Pipeline(props: Props) {
       )}
       <PipelineGraph
         scheme={run.scheme}
-        run={run}
-        now={now}
+        at={{ run, now }}
         selected={step?.id ?? null}
         onSelect={setChosen}
       />
@@ -242,7 +241,7 @@ function Pipeline(props: Props) {
           {...props}
           view={view}
           run={run}
-          live={now.steps[step.id]}
+          now={now}
           step={step}
           control={control}
           answer={answer}
@@ -345,8 +344,7 @@ function Header({
 interface StepProps extends Props {
   view: PipelineView;
   run: Run;
-  /** Of this step. */
-  live: StepNow | undefined;
+  now: Now;
   step: PipeStep;
   control: Ask;
   answer: Ask;
@@ -392,7 +390,7 @@ function StepPanel(p: StepProps) {
         id={card}
         {...seen(card)}
         title={`${agentName(run, architect)} proposes a solution`}
-        meta={effort(proposal, view.now?.steps[architect.id])}
+        meta={effort(proposal, p.now.steps[architect.id])}
         cards={cardsFor(view.cards, proposed?.repos ?? [], run.places)}
         html={view.solution_html}
         questions={proposed?.questions}
@@ -425,7 +423,7 @@ function StepPanel(p: StepProps) {
         key={card}
         id={card}
         title={`${agentName(run, step)} needs ${repos.length > 1 ? "more repositories" : "one more repository"}`}
-        meta={effort(s, p.live)}
+        meta={effort(s, p.now.steps[step.id])}
         cards={cardsFor(view.cards, repos, run.places)}
         then={`${agentName(run, step)} goes on`}
         busy={answer.busy || p.control.busy}
@@ -484,9 +482,9 @@ function StepPanel(p: StepProps) {
 }
 
 /** "4m · 310k tokens" */
-const effort = (s: StepRun, live?: StepNow) =>
+const effort = (s: StepRun, live: StepNow) =>
   [
-    s.worked > 0 || (live?.turn_since ?? null) !== null
+    s.worked > 0 || live.turn_since !== null
       ? spent(workedFor(s, live, Date.now() / 1000))
       : "",
     s.tokens > 0 ? `${tokens(s.tokens)} tokens` : "",
@@ -518,28 +516,26 @@ function OpenChat({
 
 /** A step that asks for no worktrees. */
 function Plain(p: StepProps & { s: StepRun }) {
-  const { run, step, s, live, view } = p;
-  const now = Date.now() / 1000;
-  const calls =
-    s.state === "needs_you" ||
-    (s.state === "interrupted" && s.why?.kind !== "limit");
+  const { run, step, s, view } = p;
+  const live = p.now.steps[step.id];
+  const time = Date.now() / 1000;
   const ready = step.kind === "ready" && s.state === "done";
   const meta = [
     agentName(run, step),
     ready ? "" : stateOf(s, live),
     effort(s, live),
-    s.finished_at !== null ? `finished ${moment(s.finished_at, now)}` : "",
+    s.finished_at !== null ? `finished ${moment(s.finished_at, time)}` : "",
   ];
   return (
     <section
-      className={`pl-panel${calls ? " needs_you" : ""}`}
+      className={`pl-panel${live.needs_you ? " needs_you" : ""}`}
       aria-label={step.name}
     >
       <div className="pl-top">
         <h3>{ready ? "Ready for you" : step.name}</h3>
         <span className="muted">{meta.filter(Boolean).join(" · ")}</span>
       </div>
-      <Situation {...p} now={now} />
+      <Situation {...p} time={time} />
       {step.kind === "approval" && s.state === "done" && <Places run={run} />}
       {step.kind === "agent" && <Result view={view} step={step} s={s} />}
       {ready && <Summary run={run} view={view} />}
@@ -555,8 +551,9 @@ const WAITS_FOR: Record<WaitsFor, string> = {
 };
 
 /** Why the step stands where it does, and the buttons that lead on. */
-function Situation(p: StepProps & { s: StepRun; now: number }) {
-  const { run, step, s, live, now } = p;
+function Situation(p: StepProps & { s: StepRun; time: number }) {
+  const { run, step, s, time } = p;
+  const live = p.now.steps[step.id];
   const { key } = run.issue;
   const { why } = s;
   const gone = why?.kind === "chat_deleted";
@@ -608,10 +605,10 @@ function Situation(p: StepProps & { s: StepRun; now: number }) {
   );
 
   if (s.state === "waiting")
-    return say(live?.waits_for && WAITS_FOR[live.waits_for], chat());
+    return say(live.waits_for && WAITS_FOR[live.waits_for], chat());
   if (s.state === "working")
     return say(
-      live?.silent
+      live.silent
         ? `Nothing was heard from ${who} for 10 minutes or more: see in its chat what it does.`
         : `${who} is at work. You can write to it at any time.`,
       <>
@@ -664,7 +661,7 @@ function Situation(p: StepProps & { s: StepRun; now: number }) {
         retry(),
       );
     case "limit": {
-      const at = moment(why.until, now);
+      const at = moment(why.until, time);
       return say(
         run.paused
           ? `The usage limit is reached until ${at}, and the pipeline is paused: it waits for Continue.`

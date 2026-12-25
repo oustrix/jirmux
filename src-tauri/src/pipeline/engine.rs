@@ -370,6 +370,17 @@ pub enum News {
     Silent,
 }
 
+impl Live {
+    /// The end of a turn is still to come.
+    fn turn_to_come(&self) -> bool {
+        self.turn_since.is_some() || !self.letters.is_empty()
+    }
+
+    fn goes_on(&self) -> bool {
+        self.turn_to_come() || self.background
+    }
+}
+
 impl StepRun {
     fn set(&mut self, state: PipeState, why: Option<Why>) {
         self.state = state;
@@ -473,6 +484,18 @@ impl StepRun {
     fn need(&mut self, step: &str, why: Why, actions: &mut Vec<Action>) {
         self.set(PipeState::NeedsYou, Some(why));
         actions.push(notify(News::NeedsYou, step));
+    }
+
+    /// At work, and not heard of for long.
+    pub fn is_silent(&self) -> bool {
+        self.live.silent && self.state == PipeState::Working
+    }
+
+    /// Continue sets it to work. A question is answered in the chat, unless its
+    /// agent was not told all.
+    fn stands(&self) -> bool {
+        self.state == PipeState::Interrupted
+            || self.why == Some(Why::Question) && !self.owed.is_empty()
     }
 
     fn awaits(&self, check: u32) -> bool {
@@ -599,6 +622,27 @@ impl Run {
             .ancestors(id)
             .iter()
             .all(|id| self.is(id, PipeState::Done))
+    }
+
+    pub fn is_at_work(&self) -> bool {
+        self.steps.values().any(|s| s.state == PipeState::Working)
+    }
+
+    /// Nothing is left to do.
+    fn is_over(&self) -> bool {
+        self.is_ready() && !self.is_at_work()
+    }
+
+    /// Whether a Pause would change anything.
+    pub fn can_pause(&self) -> bool {
+        !self.paused && !self.is_over()
+    }
+
+    /// Whether a Continue would; what a limit holds goes on by itself.
+    pub fn can_continue(&self) -> bool {
+        let limited = |s: &StepRun| matches!(s.why, Some(Why::Limit { .. }));
+        let mut steps = self.steps.values();
+        self.paused && !self.is_over() || steps.any(|s| s.stands() && !limited(s))
     }
 
     /// Nobody needs the solution of a task that is done.
@@ -780,13 +824,7 @@ impl Run {
             Event::Pause => self.paused = true,
             Event::Continue => {
                 self.paused = false;
-                // A question is answered in the chat, unless its agent was not
-                // told all.
-                let stands = |s: &StepRun| {
-                    s.state == PipeState::Interrupted
-                        || s.why == Some(Why::Question) && !s.owed.is_empty()
-                };
-                for id in self.ids(stands) {
+                for id in self.ids(StepRun::stands) {
                     self.step_mut(&id)?.start_counting_again();
                     self.resume(&id, actions);
                 }
@@ -794,12 +832,7 @@ impl Run {
             Event::Stop => {
                 self.paused = true;
                 // A discussion of a step that is done is stopped as well.
-                let runs = |s: &StepRun| {
-                    s.state == PipeState::Working
-                        || !s.live.letters.is_empty()
-                        || s.live.turn_since.is_some()
-                        || s.live.background
-                };
+                let runs = |s: &StepRun| s.state == PipeState::Working || s.live.goes_on();
                 for id in self.ids(runs) {
                     let s = self.step_mut(&id)?;
                     s.stop(actions);
@@ -825,7 +858,7 @@ impl Run {
                 if s.state != PipeState::Working {
                     return Ok(());
                 }
-                let to_come = s.live.turn_since.is_some() || !s.live.letters.is_empty();
+                let to_come = s.live.turn_to_come();
                 if !to_come && s.live.background {
                     // Perhaps a server that never ends: what the agent said last
                     // is for the user to read.
@@ -1075,6 +1108,18 @@ impl Run {
         }
     }
 
+    /// Once by itself; then the user is asked.
+    fn try_again(&mut self, id: &str, message: String, actions: &mut Vec<Action>) {
+        let Some(s) = self.steps.get_mut(id) else {
+            return;
+        };
+        if s.retried {
+            return s.need(id, Why::Failed { message }, actions);
+        }
+        s.retried = true;
+        self.resume(id, actions);
+    }
+
     fn failed(&mut self, id: &str, e: ChatError, now: i64, actions: &mut Vec<Action>) {
         let Some(s) = self.steps.get_mut(id) else {
             return;
@@ -1089,10 +1134,7 @@ impl Run {
                     Some(Why::Limit { until, of: e.limit }),
                 );
             }
-            "died" | "error" if !s.retried => {
-                s.retried = true;
-                self.resume(id, actions);
-            }
+            "died" | "error" => self.try_again(id, e.message, actions),
             _ => s.need(id, Why::Failed { message: e.message }, actions),
         }
     }
@@ -1124,7 +1166,7 @@ impl Run {
             }
         } else if lost {
             let why = "The agent did not get a message of jirmux";
-            return self.failed(id, ChatError::new("died", why), now, actions);
+            return self.try_again(id, why.into(), actions);
         }
         match block {
             // The user's remark is answered, whatever runs beside it.
@@ -1566,10 +1608,7 @@ mod tests {
                 }
                 StopChat { chat } => {
                     let s = &run.steps[run.chat_step(chat).unwrap()];
-                    let runs = s.live.turn_since.is_some()
-                        || s.live.background
-                        || !s.live.letters.is_empty();
-                    let last = ended(run, chat) + u64::from(runs);
+                    let last = ended(run, chat) + u64::from(s.live.goes_on());
                     stops(run, chat, last);
                 }
                 _ => {}
@@ -1612,6 +1651,10 @@ mod tests {
     fn take(run: &mut Run, chat: &str, turn: u64, what: Vec<Owed>) {
         let letters = &run.steps[run.chat_step(chat).unwrap()].live.letters;
         let message = format!("{chat}-{turn}-{}", letters.len());
+        sent(run, chat, message, turn, what);
+    }
+
+    fn sent(run: &mut Run, chat: &str, message: String, turn: u64, what: Vec<Owed>) {
         let (chat, taken) = (chat.to_string(), Taken { message, turn });
         let sent = Event::Sent { chat, taken, what };
         assert_eq!(run.apply(sent, 100), Ok(vec![]));
@@ -3204,16 +3247,8 @@ mod tests {
         let [Send { chat, what, .. }] = &actions[..] else {
             panic!("{actions:?}");
         };
-        let taken = Taken {
-            message: LOST.into(),
-            turn: 1 + ended(run, chat),
-        };
-        let (chat, what) = (chat.clone(), what.clone());
-        let sent = Event::Sent { chat, taken, what };
-        assert_eq!(run.apply(sent, 100), Ok(vec![]));
-        let Send { chat, .. } = &actions[0] else {
-            unreachable!()
-        };
+        let turn = 1 + ended(run, chat);
+        sent(run, chat, LOST.into(), turn, what.clone());
         if run.steps[run.chat_step(chat).unwrap()]
             .live
             .turn_since

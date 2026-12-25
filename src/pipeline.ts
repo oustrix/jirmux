@@ -102,22 +102,17 @@ export function moment(at: number, now: number): string {
 }
 
 /** With the turn that runs. */
-export const workedFor = (
-  s: StepRun,
-  live: StepNow | undefined,
-  now: number,
-) => {
-  const since = live?.turn_since ?? null;
-  return s.worked + (since === null ? 0 : Math.max(0, now - since));
-};
+export const workedFor = (s: StepRun, live: StepNow, now: number) =>
+  s.worked +
+  (live.turn_since === null ? 0 : Math.max(0, now - live.turn_since));
 
 /** The state in words. */
-export function stateOf(s: StepRun, live?: StepNow): string {
+export function stateOf(s: StepRun, live: StepNow): string {
   switch (s.state) {
     case "waiting":
       return "waiting";
     case "working":
-      return live?.silent ? "silent" : "working";
+      return live.silent ? "silent" : "working";
     case "needs_you":
       return "needs you";
     case "interrupted":
@@ -128,11 +123,7 @@ export function stateOf(s: StepRun, live?: StepNow): string {
 }
 
 /** The line of a step in the diagram. */
-export function stepLine(
-  s: StepRun,
-  live: StepNow | undefined,
-  now: number,
-): string {
+export function stepLine(s: StepRun, live: StepNow, now: number): string {
   if (s.state === "waiting") return "waiting";
   const time = workedFor(s, live, now);
   const timed = s.state === "working" || s.state === "done";

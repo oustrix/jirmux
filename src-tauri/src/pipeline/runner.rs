@@ -1126,16 +1126,23 @@ mod tests {
         }
 
         fn over(&self, chat: &str, text: &str, error: Option<ChatError>, stopped: bool) {
-            assert!(lock(&self.turns).remove(chat), "{chat} is in no turn");
-            let mut end = TurnEnd {
-                turn: self.turn(chat),
+            assert!(lock(&self.turns).contains(chat), "{chat} is in no turn");
+            let end = TurnEnd {
                 error,
                 stopped,
                 ..TurnEnd::saying(chat, text)
             };
-            end.answers[0].read = lock(&self.unread).remove(chat).unwrap_or_default();
-            *lock(&self.ended).entry(chat.into()).or_default() += 1;
-            self.tell(chat, Event::TurnEnded(end));
+            self.end_with(end);
+        }
+
+        /// Its last answer has read all that was sent.
+        fn end_with(&self, mut end: TurnEnd) {
+            let chat = end.chat.clone();
+            lock(&self.turns).remove(&chat);
+            end.turn = self.turn(&chat);
+            end.answers[0].read = lock(&self.unread).remove(&chat).unwrap_or_default();
+            *lock(&self.ended).entry(chat.clone()).or_default() += 1;
+            self.tell(&chat, Event::TurnEnded(end));
         }
     }
 
@@ -2044,14 +2051,10 @@ mod tests {
     fn background_work_counts_and_does_not_hang() {
         let f = Fixture::started();
         let chat = f.start("K-1");
-        lock(&f.world.turns).remove(&chat);
-        let mut end = TurnEnd {
-            turn: 1,
+        f.world.end_with(TurnEnd {
             background: true,
             ..TurnEnd::saying(&chat, "I wait")
-        };
-        end.answers[0].read = lock(&f.world.unread).remove(&chat).unwrap();
-        f.world.tell(&chat, Event::TurnEnded(end));
+        });
         f.settle();
         f.is("K-1", "solution", Working, None);
         // It has its place in the limits.

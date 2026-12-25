@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { pipeRun, solution } from "../pipeline.fixture";
+import { nowOf, pipeRun, solution } from "../pipeline.fixture";
 import PipelineGraph from "./PipelineGraph";
 
 afterEach(cleanup);
@@ -11,7 +11,7 @@ it("tells the state of every step in words", () => {
   const { container } = render(
     <PipelineGraph
       scheme={run.scheme}
-      run={run}
+      at={{ run, now: nowOf(run) }}
       selected="approval"
       onSelect={onSelect}
     />,
@@ -30,7 +30,7 @@ it("marks the solution when a new one is offered", () => {
   render(
     <PipelineGraph
       scheme={run.scheme}
-      run={{ ...run, offered: solution("api") }}
+      at={{ run: { ...run, offered: solution("api") }, now: nowOf(run) }}
       selected={null}
       onSelect={vi.fn()}
     />,

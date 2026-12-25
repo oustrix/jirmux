@@ -14,8 +14,7 @@ import "./Pipeline.css";
 interface Props {
   scheme: Scheme;
   /** Without one the steps have no states. */
-  run?: Run;
-  now?: Now;
+  at?: { run: Run; now: Now };
   selected?: string | null;
   /** Without it the steps are not to be clicked. */
   onSelect?: (id: string) => void;
@@ -31,8 +30,7 @@ const whoDoes = (step: PipeStep) =>
 /** The steps of a pipeline and the order they go in. */
 export default function PipelineGraph({
   scheme,
-  run,
-  now,
+  at: states,
   selected,
   onSelect,
 }: Props) {
@@ -40,7 +38,8 @@ export default function PipelineGraph({
   const { steps } = scheme;
   const [left, top] = origin(steps);
   const at = (s: PipeStep): Pos => [s.pos[0] - left, s.pos[1] - top];
-  const offers = run?.offered ? solutionStep(run)?.id : undefined;
+  const offers = states?.run.offered ? solutionStep(states.run)?.id : undefined;
+  const { run, now } = states ?? {};
   const time = Date.now() / 1000;
   return (
     <div className="pl-scroll">
@@ -87,8 +86,8 @@ export default function PipelineGraph({
               <small>
                 {offered
                   ? "● new solution"
-                  : s
-                    ? stepLine(s, now?.steps[step.id], time)
+                  : s && now
+                    ? stepLine(s, now.steps[step.id], time)
                     : whoDoes(step)}
               </small>
             </>

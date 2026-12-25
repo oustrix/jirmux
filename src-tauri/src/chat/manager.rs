@@ -226,6 +226,20 @@ pub struct Taken {
     pub turn: u64,
 }
 
+/// A message that was sent. `lost`: the process was dying at work and did not take
+/// it, which the end of its turn tells like one that was not read.
+struct Sending {
+    taken: Taken,
+    lost: Option<ChatError>,
+}
+
+impl Sending {
+    /// For the user, who still has the text.
+    fn arrived(self) -> Result<(), ChatError> {
+        self.lost.map_or(Ok(()), Err)
+    }
+}
+
 /// What Claude said at the end of a turn.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TurnAnswer {
@@ -1426,8 +1440,8 @@ impl Manager {
     /// Starts a turn; while Claude works, the message waits until it reads it.
     pub fn send(self: &Arc<Self>, id: &str, issue: &Issue, text: &str) -> Result<(), ChatError> {
         let chat = self.get(id)?;
-        self.send_to(&chat, &mut lock(&chat), issue, text)?;
-        Ok(())
+        self.send_to(&chat, &mut lock(&chat), issue, text)?
+            .arrived()
     }
 
     /// `send` for the pipeline: a chat that is not known as an agent's would be
@@ -1445,16 +1459,7 @@ impl Manager {
         if c.agent.is_none() {
             return Err(lost_record());
         }
-        let turn = c.turn;
-        let sent = self.send_to(&chat, &mut c, issue, text);
-        let taken = sent.or_else(|e| match e.code.as_str() {
-            // Its process is dying at work: lost, like one it had not read yet.
-            "died" => Ok(Taken {
-                message: uuid::Uuid::new_v4().to_string(),
-                turn,
-            }),
-            _ => Err(e),
-        })?;
+        let taken = self.send_to(&chat, &mut c, issue, text)?.taken;
         // Only a request is open: no turn runs whose end would tell.
         if c.at_work() && !c.told_start {
             c.promised = true;
@@ -1469,7 +1474,8 @@ impl Manager {
         let mut c = lock(&chat);
         while let Some(at) = c.queue.iter().position(|q| q.held) {
             let q = c.queue.remove(at);
-            if let Err(e) = self.send_to(&chat, &mut c, issue, &q.text) {
+            let sent = self.send_to(&chat, &mut c, issue, &q.text);
+            if let Err(e) = sent.and_then(Sending::arrived) {
                 c.queue.insert(at, q);
                 return Err(e);
             }
@@ -1522,7 +1528,7 @@ impl Manager {
         c: &mut MutexGuard<Chat>,
         issue: &Issue,
         text: &str,
-    ) -> Result<Taken, ChatError> {
+    ) -> Result<Sending, ChatError> {
         c.check_alive()?;
         if self.closed.load(Ordering::SeqCst) {
             // Not `died`: nothing of the chat goes on.
@@ -1556,16 +1562,18 @@ impl Manager {
         };
         if c.at_work() {
             let p = c.process.as_ref();
-            p.ok_or_else(|| ChatError::new("busy", "Claude is still working"))?
-                .send(&process::user_message(&uuid, text))
-                .map_err(|e| ChatError::new("died", e))?;
+            let p = p.ok_or_else(|| ChatError::new("busy", "Claude is still working"))?;
+            if let Err(e) = p.send(&process::user_message(&uuid, text)) {
+                let lost = Some(died(e));
+                return Ok(Sending { taken, lost });
+            }
             c.queue.push(QueuedMessage {
                 id: uuid,
                 text: text.into(),
                 held: false,
             });
             self.push(c, Vec::new());
-            return Ok(taken);
+            return Ok(Sending { taken, lost: None });
         }
         if c.stale {
             self.end_process(c);
@@ -1590,7 +1598,7 @@ impl Manager {
             queued: false,
         });
         self.start_turn(chat, c, vec![item]);
-        Ok(taken)
+        Ok(Sending { taken, lost: None })
     }
 
     /// Sends `last`, starting the process when there is none.

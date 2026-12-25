@@ -1389,7 +1389,7 @@ impl Manager {
     /// For how long nothing has come from a turn without an open request. Between
     /// turns, for how long nothing has come of what the host still waits for: the
     /// background work it was told of, or the turn of a waiting message. The end of
-    /// the last one is held for that (`Chat::ended`), or was told with a failure
+    /// the last one is held for that (`Chat::ended`), or was told already
     /// (`Chat::promised`).
     pub fn quiet_for(&self, id: &str) -> Option<Quiet> {
         let chat = lock(&self.chats).get(id).cloned()?;
@@ -1531,7 +1531,7 @@ impl Manager {
     ) -> Result<Sending, ChatError> {
         c.check_alive()?;
         if self.closed.load(Ordering::SeqCst) {
-            // Not `died`: nothing of the chat goes on.
+            // Not `died`, which would be tried again.
             return Err(ChatError::new("quitting", "jirmux is quitting"));
         }
         let text = text.trim();

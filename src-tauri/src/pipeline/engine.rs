@@ -190,6 +190,8 @@ pub struct Live {
     pub checking: bool,
     /// Sent, and not settled by the end of a turn yet.
     pub letters: Vec<Letter>,
+    /// A letter was lost, and what it said was not told again yet.
+    pub lost: bool,
 }
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, TS)]
@@ -1055,7 +1057,7 @@ impl Run {
         }
         // One of the user's own is theirs to send again: it is no letter.
         let mut unread = letters.iter().filter(|l| !read(l));
-        let lost = unread.any(|l| l.what.iter().any(|w| s.owed.contains(w)));
+        s.live.lost |= unread.any(|l| l.what.iter().any(|w| s.owed.contains(w)));
         if let Some(turn) = s.live.stopping {
             // One of an earlier turn was on its way when jirmux stopped the chat.
             if turn <= end.turn {
@@ -1086,7 +1088,7 @@ impl Run {
             }
             PipeState::Working => match end.error {
                 Some(e) => self.failed(&id, e, now, actions),
-                None => self.answered(&id, block, lost, now, actions),
+                None => self.answered(&id, block, now, actions),
             },
             _ if end.stopped => {}
             PipeState::Done => match block {
@@ -1139,15 +1141,8 @@ impl Run {
         }
     }
 
-    /// A turn of a working step ended well. `lost`: it has not read all it was sent.
-    fn answered(
-        &mut self,
-        id: &str,
-        block: Block,
-        lost: bool,
-        now: i64,
-        actions: &mut Vec<Action>,
-    ) {
+    /// A turn of a working step ended well.
+    fn answered(&mut self, id: &str, block: Block, now: i64, actions: &mut Vec<Action>) {
         let edits = self.edits(id);
         let Some(s) = self.steps.get_mut(id) else {
             return;
@@ -1164,7 +1159,7 @@ impl Run {
             if !s.owed.is_empty() {
                 return self.resume(id, actions);
             }
-        } else if lost {
+        } else if std::mem::take(&mut s.live.lost) && !s.untold().is_empty() {
             let why = "The agent did not get a message of jirmux";
             return self.try_again(id, why.into(), actions);
         }
@@ -3290,6 +3285,24 @@ mod tests {
         ok(&mut run, Event::Stop);
         assert_eq!(ok(&mut run, Event::Continue), []);
         says(&ok(&mut run, stopped("code")), "code", &["Two"]);
+    }
+
+    #[test]
+    fn a_lost_message_is_not_forgotten_when_another_is_on_its_way() {
+        let mut run = at_approval();
+        ok(&mut run, started("solution"));
+        assert_eq!(lost(&mut run, sent_back()), []);
+        let turn = 1 + ended(&run, "solution");
+        // Its end is still to be applied when the next message is sent.
+        untaken(&mut run, Event::AnalysisRedone { at: 900 });
+        taken(&mut run, "solution", turn + 1);
+        let id = run.steps["solution"].live.letters[1].id.clone();
+        let end = Event::TurnEnded(end_of(turn, "solution", "Hm.", &[]));
+        assert_eq!(untaken(&mut run, end), []);
+        is(&run, "solution", Working, None);
+        let end = Event::TurnEnded(end_of(turn + 1, "solution", QUESTION, &[&id]));
+        says(&untaken(&mut run, end), "solution", &["Smaller, please"]);
+        is(&run, "solution", Working, None);
     }
 
     #[test]

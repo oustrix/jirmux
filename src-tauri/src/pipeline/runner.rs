@@ -59,11 +59,9 @@ pub trait World: Send + Sync + 'static {
     /// Makes a chat, without a message. `agent` has the access of the step.
     fn start_chat(&self, issue: &Issue, step: &PipeStep, agent: &Agent) -> Result<String, String>;
     /// Once it is `Ok`, the end of the turn it names comes as an event, also when
-    /// the process cannot be started, and tells whether the message was read. An
-    /// error means that the message was not taken, and no event follows from it.
-    /// With `died` the chat was at work and its process is dying: a turn that runs
-    /// still ends by itself, well or not, but there may be none (an agent in the
-    /// background is work too). With `gone` there is no such chat.
+    /// the process cannot be started, and tells whether the message was read: one
+    /// that a dying process did not take was not. An error means that the message was
+    /// refused, and no event follows from it; `gone`: there is no such chat.
     fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<Taken, ChatError>;
     /// The last turn of the chat, begun or awaited; 0 when there was none. Its end
     /// comes as an event, or has come: it may not be applied yet.
@@ -1074,8 +1072,8 @@ mod tests {
         unheard: Mutex<Vec<(String, bool)>>,
         /// How `send` to a chat of this task fails.
         fails: Mutex<HashMap<String, &'static str>>,
-        /// How many messages from now on find a process that is dying: an error,
-        /// and nothing about a turn.
+        /// How many messages from now on are lost, as their process is dying: taken
+        /// and never read. Outside a turn an end tells it (`died`).
         lost: AtomicI64,
         no_chats: AtomicBool,
         /// A whole turn comes before `start_chat` returns.

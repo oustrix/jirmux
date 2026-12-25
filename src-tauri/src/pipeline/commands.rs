@@ -220,13 +220,13 @@ fn most_urgent(run: &Run) -> Option<Stands<'_>> {
         },
         _ => s,
     });
-    all.min_by_key(|s| Reverse(s.order()))
+    // Of what is paused, what the user stopped is more than what waits.
+    all.min_by_key(|s| Reverse((s.order(), s.run.state == PipeState::Interrupted)))
 }
 
 fn now(run: &Run) -> Now {
     let urgent = most_urgent(run);
     let first = || run.scheme.steps.first().map(|s| s.id.clone());
-    let step = urgent.as_ref().map(|s| s.step.id.clone());
     let steps = run.scheme.steps.iter().filter_map(|step| {
         let id = &step.id;
         let s = run.steps.get(id)?;
@@ -239,6 +239,16 @@ fn now(run: &Run) -> Now {
         };
         Some((id.clone(), now))
     });
+    let steps: BTreeMap<String, StepNow> = steps.collect();
+    // What asks is shown also when nobody needs it any more, as in a paused
+    // pipeline of a done task.
+    let mut ids = run.scheme.steps.iter().map(|s| &s.id);
+    let asks = ids.find(|id| steps.get(*id).is_some_and(|s| s.needs_you));
+    let offer = run.offered.as_ref().and_then(|_| run.solution_step());
+    let step = asks
+        .cloned()
+        .or(offer.map(|(step, _)| step.id.clone()))
+        .or(urgent.as_ref().map(|s| s.step.id.clone()));
     Now {
         standing: urgent.map_or(Standing::Waiting, |s| s.how),
         step: step.or_else(first).unwrap_or_default(),
@@ -246,7 +256,7 @@ fn now(run: &Run) -> Now {
         can_continue: run.can_continue(),
         // A discussion alone is stopped in its chat.
         can_stop: run.is_at_work(),
-        steps: steps.collect(),
+        steps,
     }
 }
 
@@ -1114,6 +1124,30 @@ pub(crate) mod tests {
             (at(&run).0, at(&run).1),
             (Standing::NeedsYou, "solution".into())
         );
+    }
+
+    #[test]
+    fn a_paused_pipeline_shows_the_step_that_matters() {
+        use PipeState::{Done, Interrupted, Waiting, Working};
+        // Whatever the order in the file.
+        let mut run = run_at("code", Interrupted, Some(Why::Stopped));
+        run.paused = true;
+        run.scheme.steps.reverse();
+        assert_eq!(at(&run).1, "code");
+        // The card of an offer is only there.
+        let whys = [
+            (Interrupted, Some(Why::Stopped)),
+            (Waiting, None),
+            (Working, None),
+            (Done, None),
+        ];
+        for (state, why) in whys {
+            let mut run = run_at("code", state, why);
+            run.offered = Some(solution("Two", &[]));
+            run.paused = true;
+            run.issue.status_category = "done".into();
+            assert_eq!(at(&run).1, "solution", "{state:?}");
+        }
     }
 
     #[test]

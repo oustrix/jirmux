@@ -892,7 +892,13 @@ pub(crate) mod tests {
         until(&st, "a turn", |run| {
             run.steps["solution"].turn_since.is_some()
         });
-        host.turn_ended(TurnEnd::saying("solution", "Which of the two?"));
+        let mut end = TurnEnd::saying("solution", "Which of the two?");
+        let letters = st.pipelines.run("K-1").unwrap().steps["solution"]
+            .letters
+            .clone();
+        end.turn = 1;
+        end.answers[0].read = letters.into_iter().map(|l| l.id).collect();
+        host.turn_ended(end);
         until(&st, "a question", |run| {
             run.steps["solution"].why == Some(Why::Question)
         });

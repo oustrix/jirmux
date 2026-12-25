@@ -246,10 +246,9 @@ pub struct TurnEnd {
     pub answers: Vec<TurnAnswer>,
     /// Messages not read yet that start the next turn: a `turn_started` or
     /// another `turn_ended` follows, as with `background`. Whatever else was sent
-    /// for this turn and is not in `answers` was given back.
+    /// for this turn and is not in `answers` is lost, also after a good answer:
+    /// it was given back, or the process died before it read it.
     pub waiting: Vec<String>,
-    /// Also after a good answer: the process died before it read a message that
-    /// waited for the turn to end.
     pub error: Option<ChatError>,
     /// The user stopped it or deleted the chat, or jirmux quits.
     pub stopped: bool,
@@ -404,12 +403,9 @@ struct Chat {
     ended: Option<TurnEnd>,
     /// The host was told of an end with `background`, and of nothing since.
     awaited: bool,
-    /// The host was told of an end with `waiting`, and of nothing since: the turn
-    /// of these messages is to come.
+    /// The turn of a waiting message is to come: the host was told of an end with
+    /// `waiting`, or has sent one between two turns, and heard nothing since.
     promised: bool,
-    /// The host was told of a failure though the last answer was good: a message
-    /// was lost (`lose_waiting`). For `unheard`, as the phase does not tell.
-    lost_after_good: bool,
     /// Known once a message is sent from here.
     issue: Option<Issue>,
     feed: Feed,
@@ -496,7 +492,6 @@ impl Chat {
             ended: None,
             awaited: false,
             promised: false,
-            lost_after_good: false,
             issue: None,
             feed: Feed::new(task_dir),
             read: None,
@@ -689,7 +684,6 @@ impl Chat {
         self.phase = Phase::Turn;
         self.heard.clear();
         self.unseen = None;
-        self.lost_after_good = false;
         self.limit = None;
         // A stop that is still on its way ends this turn, not the one before.
         self.stopping = self.interrupting;
@@ -782,17 +776,6 @@ impl Chat {
         !self.waiting().is_empty()
     }
 
-    /// The process is gone. An end that waited for a message is not a good one
-    /// for who sent it: nobody has read it.
-    fn lose_waiting(&mut self, why: &ChatError) {
-        if !self.stopping
-            && self.goes_on()
-            && let Some(held) = &mut self.ended
-        {
-            held.error.get_or_insert_with(|| why.clone());
-        }
-    }
-
     /// The messages that start the next turn.
     fn waiting(&self) -> Vec<String> {
         let queued = self.queue.iter().filter(|q| !q.held).map(|q| &q.id);
@@ -871,12 +854,9 @@ impl Chat {
             // Claude has answered it, whether it said so or not.
             let answered = |l: &&Sent| phase == Phase::Finished && !l.read && !l.queued;
             read.extend(self.last.iter().filter(answered).map(|l| l.uuid.clone()));
-            let (mut answers, mut before, mut lost) = (Vec::new(), 0, None);
-            if let Some(joined) = self.ended.take() {
-                answers = joined.answers;
-                before = joined.tokens;
-                lost = joined.error;
-            }
+            // Only a good end waits for the next turn.
+            let joined = self.ended.take().unwrap_or_default();
+            let mut answers = joined.answers;
             answers.push(TurnAnswer {
                 text: text.into(),
                 read,
@@ -887,9 +867,9 @@ impl Chat {
             self.ended = Some(TurnEnd {
                 chat: self.id.clone(),
                 answers,
-                error: error.or(lost).filter(|_| !stopped),
+                error: error.filter(|_| !stopped),
                 stopped,
-                tokens: before + tokens,
+                tokens: joined.tokens + tokens,
                 background: self.background,
                 ..TurnEnd::default()
             });
@@ -1078,7 +1058,6 @@ impl Manager {
             end.turn = c.close_turn();
             c.awaited = end.background;
             c.promised = !end.waiting.is_empty();
-            c.lost_after_good = end.error.is_some() && !end.stopped && c.phase != Phase::Failed;
             self.host.turn_ended(end);
         }
         // Given back before its turn; the work in the background still brings one,
@@ -1452,7 +1431,8 @@ impl Manager {
     }
 
     /// `send` for the pipeline: a chat that is not known as an agent's would be
-    /// started as the user's own, with all that they may do.
+    /// started as the user's own, with all that they may do. The end of the turn it
+    /// answers with is told in any case, and says whether the message was read.
     pub fn send_to_agent(
         self: &Arc<Self>,
         id: &str,
@@ -1465,7 +1445,22 @@ impl Manager {
         if c.agent.is_none() {
             return Err(lost_record());
         }
-        self.send_to(&chat, &mut c, issue, text)
+        let turn = c.turn;
+        let sent = self.send_to(&chat, &mut c, issue, text);
+        let taken = sent.or_else(|e| match e.code.as_str() {
+            // Its process is dying at work: lost, like one it had not read yet.
+            "died" => Ok(Taken {
+                message: uuid::Uuid::new_v4().to_string(),
+                turn,
+            }),
+            _ => Err(e),
+        })?;
+        // Only a request is open: no turn runs whose end would tell.
+        if c.at_work() && !c.told_start {
+            c.promised = true;
+            self.tell_turn(&mut c);
+        }
+        Ok(taken)
     }
 
     /// Sends the messages Claude Code gave back, in their order.
@@ -1628,7 +1623,6 @@ impl Manager {
                 return Ok(());
             }
             // It died between turns.
-            c.lose_waiting(&died("claude exited"));
             let message = c.last.take();
             self.end_process(c);
             c.last = message;
@@ -1896,7 +1890,6 @@ impl Manager {
         // The next turn was to bring the news; now it will not come.
         let untold = c.how_ended().filter(|_| c.goes_on() && c.agent.is_none());
         let died = died(stderr.unwrap_or_else(|| "claude exited".into()));
-        c.lose_waiting(&died);
         let items = self.end_process(c);
         if c.phase == Phase::Turn && !c.stopping {
             c.error = Some(died.clone());
@@ -2242,7 +2235,6 @@ impl Manager {
         let mut c = lock(&chat);
         let how = match failed {
             true if c.phase == Phase::Failed => ChatState::Failed,
-            true if std::mem::take(&mut c.lost_after_good) => ChatState::Finished,
             // Its process may have gone since.
             false if matches!(c.phase, Phase::Finished | Phase::Idle) => ChatState::Finished,
             // Another turn has begun, or it was only the work in the background.
@@ -4620,8 +4612,8 @@ while read -r l; do case "$l" in *'"type":"user"'*) rec "$l"; started "$l"; done
         let give_back = |f: &Fx, id: &str, state: ChatState| {
             let end = lock(&f.host.turns).last().unwrap().1.clone().unwrap();
             assert_eq!(f.snap(id).meta.state, state);
-            assert!(!end.stopped && end.error.is_some());
-            f.m.unheard(id, true);
+            assert!(!end.stopped);
+            f.m.unheard(id, end.error.is_some());
         };
         // The process died between the turns.
         let (f, id) = waits("exit 1");
@@ -4633,13 +4625,13 @@ while read -r l; do case "$l" in *'"type":"user"'*) rec "$l"; started "$l"; done
         f.m.unheard(&id, true);
         assert_eq!(told(&f).len(), 1);
 
-        // Another process took over, and its turn ended well.
+        // Another process took over, its turn ended well, and it died too.
         let (f, id) = waits(DEAF);
         f.eventually("deaf", || f.host.dir.join("deaf").exists());
         f.send(&id, "three").unwrap();
         f.send(&id, "four").unwrap();
         f.until_turns(2);
-        give_back(&f, &id, ChatState::Finished);
+        give_back(&f, &id, ChatState::NotRunning);
         assert_eq!(told(&f), [(ChatState::Finished, None)]);
 
         // The turn after it died too: that is a failure.
@@ -4653,7 +4645,7 @@ while read -r l; do case "$l" in *'"type":"user"'*) rec "$l"; started "$l"; done
             waits(r#"[ "$(wc -l < "$OUT/starts")" -gt 1 ] || exit 1; while read -r l; do :; done"#);
         f.until_turns(2);
         f.send(&id, "three").unwrap();
-        f.m.unheard(&id, true);
+        f.m.unheard(&id, false);
         assert!(told(&f).is_empty());
 
         // Only the background work died, whose turn was told already; that a
@@ -4849,17 +4841,16 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"done","usa
     }
 
     /// Takes no more messages, though it lives; the process after it reads two
-    /// and one more.
-    const DEAF: &str = r#"if [ "$(wc -l < "$OUT/starts")" -gt 1 ]; then read -r l; exit; fi
+    /// and exits.
+    const DEAF: &str = r#"if [ "$(wc -l < "$OUT/starts")" -gt 1 ]; then exit; fi
 exec 0<&-; touch "$OUT/deaf"; exec sleep 30"#;
 
     #[test]
     fn an_end_does_not_wait_for_a_message_that_never_comes() {
-        // The process dies: the message is lost, whatever the turn has said.
+        // The process dies: the turn was good all the same.
         let (f, id) = waits("exit 1");
-        assert_eq!(f.until_turns(2), ["start", "died"]);
-        let end = f.end(1);
-        assert_eq!((end.text(), end.tokens), ("done", 7));
+        assert_eq!(f.until_turns(2), ["start", "ok done 7"]);
+        assert!(f.end(1).waiting.is_empty());
         assert_eq!(f.queue(&id), [held("two")]);
         assert!(told(&f).is_empty());
 
@@ -4869,15 +4860,18 @@ exec 0<&-; touch "$OUT/deaf"; exec sleep 30"#;
         f.m.stop(&id).unwrap();
         assert_eq!(f.until_turns(2), ["start", "stopped"]);
 
-        // It takes no more messages, and the next one starts another process:
-        // its end is not a good one for who sent `two`.
+        // It takes no more messages, and the next one starts another process: the
+        // end names who has read what, and `two` is nowhere.
         let (f, id) = waits(DEAF);
         f.eventually("deaf", || f.host.dir.join("deaf").exists());
         f.send(&id, "three").unwrap();
         // The new process waits for a second message, as the first one did.
         f.send(&id, "four").unwrap();
-        assert_eq!(f.until_turns(2), ["start", "died"]);
+        assert_eq!(f.until_turns(2), ["start", "ok done 14"]);
         assert_eq!(f.queue(&id)[0], held("two"));
+        let end = f.end(1);
+        assert!(end.waiting.is_empty() && end.answers.len() == 2);
+        assert!(end.answers.iter().all(|a| a.read.len() == 1));
 
         // The message is dropped.
         let (f, id) = waits(
@@ -4900,6 +4894,43 @@ u=${l#*\"uuid\":\"}; echo '{"type":"command_lifecycle","state":"cancelled","comm
         f.until(ChatState::Finished);
         f.m.shutdown(Duration::ZERO);
         assert_eq!(f.turns(), ["start", "ok done 7"]);
+    }
+
+    #[test]
+    fn a_message_a_dying_process_does_not_take_is_lost_not_refused() {
+        // In a turn, whose end is still to come.
+        let f = fx(
+            r#"read -r l; rec "$l"; started "$l"; exec 0<&-; touch "$OUT/deaf"
+until [ -f "$OUT/go" ]; do sleep 0.02; done; ok; exit 3"#,
+        );
+        let id = f.agent(Access::Edit);
+        f.send(&id, "one").unwrap();
+        f.eventually("deaf", || f.host.dir.join("deaf").exists());
+        let two = f.m.send_to_agent(&id, &issue("K-1"), "two").unwrap();
+        assert_eq!((two.turn, f.turns()), (1, vec!["start".to_string()]));
+        // The user is told, and keeps the text.
+        assert_eq!(f.send(&id, "three").unwrap_err().code, "died");
+        std::fs::write(f.host.dir.join("go"), "").unwrap();
+        assert_eq!(f.until_turns(2), ["start", "ok  0"]);
+        let end = f.end(1);
+        assert!(end.waiting.is_empty() && !end.answers[0].read.contains(&two.message));
+        assert!(f.queue(&id).is_empty());
+
+        // Between two turns, while a request is open: no other end would tell.
+        let request = r#"read -r l; rec "$l"; started "$l"; ask r1 Bash t1 '{"command":"x"}'; ok"#;
+        for (rest, how) in [
+            (r#"exec 0<&-; touch "$OUT/ready"; sleep 30"#, "error"),
+            (r#"touch "$OUT/ready"; read -r l; exit 3"#, "died"),
+        ] {
+            let f = fx(&format!("{request}; {rest}"));
+            let id = f.agent(Access::Edit);
+            f.send(&id, "one").unwrap();
+            f.until_turns(2);
+            f.eventually("ready", || f.host.dir.join("ready").exists());
+            let two = f.m.send_to_agent(&id, &issue("K-1"), "two").unwrap();
+            assert_eq!(f.until_turns(3), ["start", "ok  0", how]);
+            assert_eq!((f.end(2).turn, two.turn), (2, 2));
+        }
     }
 
     #[test]

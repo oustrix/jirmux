@@ -1182,21 +1182,30 @@ mod tests {
         fn send(&self, chat: &str, issue: &Issue, text: &str) -> Result<Taken, ChatError> {
             lock(&self.sends).push((chat.into(), text.into()));
             self.wait(&self.hold);
+            let turn = self.turn(chat);
+            let died = ChatError::new("died", "it died");
+            let lost = Taken {
+                message: "lost".into(),
+                turn,
+            };
             if self.lost.fetch_sub(1, SeqCst) > 0 {
-                return Err(ChatError::new("died", "it died"));
+                // In a turn, the chat may still end it well.
+                if !lock(&self.turns).contains(chat) {
+                    self.begin_turn(chat);
+                    self.over(chat, "", Some(died), false);
+                }
+                return Ok(lost);
             }
             match lock(&self.fails).get(&issue.key) {
                 Some(&"panic") => panic!("send"),
                 // Only in a turn, whose end the chat tells by itself.
                 Some(&"died") => {
-                    let died = ChatError::new("died", "it died");
-                    self.over(chat, "", Some(died.clone()), false);
-                    return Err(died);
+                    self.over(chat, "", Some(died), false);
+                    return Ok(lost);
                 }
                 Some(code) => return Err(ChatError::new(code, format!("it {code}"))),
                 None => {}
             }
-            let turn = self.turn(chat);
             let mut unread = lock(&self.unread);
             let unread = unread.entry(chat.into()).or_default();
             let message = format!("{chat}-{turn}-{}", unread.len());
@@ -1774,7 +1783,7 @@ mod tests {
             f.is("K-1", "solution", state, why);
             let sent = f.sent();
             assert_eq!(sent.len(), 2);
-            assert_eq!(sent[0], sent[1]);
+            assert!(sent[1].1.starts_with(&sent[0].1));
         }
     }
 
@@ -2036,10 +2045,12 @@ mod tests {
         let f = Fixture::started();
         let chat = f.start("K-1");
         lock(&f.world.turns).remove(&chat);
-        let end = TurnEnd {
+        let mut end = TurnEnd {
+            turn: 1,
             background: true,
             ..TurnEnd::saying(&chat, "I wait")
         };
+        end.answers[0].read = lock(&f.world.unread).remove(&chat).unwrap();
         f.world.tell(&chat, Event::TurnEnded(end));
         f.settle();
         f.is("K-1", "solution", Working, None);

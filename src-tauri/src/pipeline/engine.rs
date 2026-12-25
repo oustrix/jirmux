@@ -270,8 +270,8 @@ pub enum Event {
     ChatMissing {
         chat: String,
     },
-    /// The chat has not taken the message. With `died` its process was dying: the
-    /// turn it was in, if any, still ends by itself.
+    /// The chat has refused the message. One that was lost on the way is taken, and
+    /// the end of its turn tells.
     NotTaken {
         chat: String,
         error: ChatError,
@@ -979,6 +979,9 @@ impl Run {
                 s.owed.retain(|o| !letter.what.contains(o));
             }
         }
+        // One of the user's own is theirs to send again: it is no letter.
+        let mut unread = letters.iter().filter(|l| !read(l));
+        let lost = unread.any(|l| l.what.iter().any(|w| s.owed.contains(w)));
         if let Some(turn) = s.stopping {
             // One of an earlier turn was on its way when jirmux stopped the chat.
             if turn <= end.turn {
@@ -1009,7 +1012,7 @@ impl Run {
             }
             PipeState::Working => match end.error {
                 Some(e) => self.failed(&id, e, now, actions),
-                None => self.answered(&id, block, now, actions),
+                None => self.answered(&id, block, lost, now, actions),
             },
             _ if end.stopped => {}
             PipeState::Done => match block {
@@ -1053,8 +1056,15 @@ impl Run {
         }
     }
 
-    /// A turn of a working step ended well.
-    fn answered(&mut self, id: &str, block: Block, now: i64, actions: &mut Vec<Action>) {
+    /// A turn of a working step ended well. `lost`: it has not read all it was sent.
+    fn answered(
+        &mut self,
+        id: &str,
+        block: Block,
+        lost: bool,
+        now: i64,
+        actions: &mut Vec<Action>,
+    ) {
         let edits = self.edits(id);
         let Some(s) = self.steps.get_mut(id) else {
             return;
@@ -1071,6 +1081,9 @@ impl Run {
             if !s.owed.is_empty() {
                 return self.resume(id, actions);
             }
+        } else if lost {
+            let why = "The agent did not get a message of jirmux";
+            return self.failed(id, ChatError::new("died", why), now, actions);
         }
         match block {
             // The user's remark is answered, whatever runs beside it.
@@ -1183,10 +1196,6 @@ impl Run {
         let Some((id, s)) = self.step_of(chat) else {
             return;
         };
-        if s.turn_since.is_some() && e.code == "died" {
-            // Its end is still to come, and leads on from there.
-            return;
-        }
         if s.state == PipeState::Working {
             self.failed(&id, e, now, actions);
         }
@@ -1499,7 +1508,7 @@ mod tests {
 
     /// As the runner has it with a chat that takes every message. An event about a
     /// turn is of the one after the last that ended, and its last answer has read
-    /// all that was sent, unless a test numbers them.
+    /// all that was sent, but what was `LOST`, unless a test numbers them.
     fn ok(run: &mut Run, event: Event) -> Vec<Action> {
         let began = match &event {
             Event::Began { chat, .. } => Some(chat.clone()),
@@ -1542,7 +1551,8 @@ mod tests {
             let step = run.chat_step(&end.chat).map(|id| &run.steps[id]);
             let letters = step.map_or(&[][..], |s| &s.letters);
             if let Some(last) = end.answers.last_mut() {
-                last.read = letters.iter().map(|l| l.id.clone()).collect();
+                let read = letters.iter().map(|l| l.id.clone());
+                last.read = read.filter(|id| id != LOST).collect();
             }
         }
         run.apply(event, 100).unwrap()
@@ -3141,17 +3151,33 @@ mod tests {
     fn not_taken(chat: &str) -> Event {
         Event::NotTaken {
             chat: chat.into(),
-            error: ChatError::new("died", "it died"),
+            error: ChatError::new("error", "it died"),
         }
     }
 
+    const LOST: &str = "lost";
+
     /// The process dies as it is sent what the event leads to; what that leads to.
+    /// The end of a turn that runs is still to come.
     fn lost(run: &mut Run, event: Event) -> Vec<Action> {
         let actions = untaken(run, event);
-        let [Send { chat, .. }] = &actions[..] else {
+        let [Send { chat, what, .. }] = &actions[..] else {
             panic!("{actions:?}");
         };
-        untaken(run, not_taken(chat))
+        let taken = Taken {
+            message: LOST.into(),
+            turn: 1 + ended(run, chat),
+        };
+        let (chat, what) = (chat.clone(), what.clone());
+        let sent = Event::Sent { chat, taken, what };
+        assert_eq!(run.apply(sent, 100), Ok(vec![]));
+        let Send { chat, .. } = &actions[0] else {
+            unreachable!()
+        };
+        if run.steps[run.chat_step(chat).unwrap()].turn_since.is_some() {
+            return Vec::new();
+        }
+        untaken(run, fail(chat, "died", None))
     }
 
     /// The code never got the solution that was approved last.
@@ -3165,21 +3191,45 @@ mod tests {
 
     #[test]
     fn a_message_lost_in_a_turn_is_told_after_its_end() {
-        for ended in [end("code", CODE), fail("code", "died", None)] {
+        // A question it asks without having read it is asked too early.
+        for ended in [
+            end("code", CODE),
+            end("code", QUESTION),
+            fail("code", "died", None),
+        ] {
             let mut run = lost_two();
             says(&ok(&mut run, ended), "code", &["Two"]);
             is(&run, "code", Working, None);
         }
-        // A question is still the user's to read first.
+        // Not again and again.
         let mut run = lost_two();
-        ok(&mut run, end("code", QUESTION));
-        is(&run, "code", NeedsYou, Some(Why::Question));
-        says(&ok(&mut run, Event::Continue), "code", &["Two"]);
+        let again = lost(&mut run, end("code", QUESTION));
+        assert_eq!(again, [notify(News::NeedsYou, "code")]);
+        is(&run, "code", NeedsYou, failed("it died"));
         // A stop waits for the end of the turn all the same.
         let mut run = lost_two();
         ok(&mut run, Event::Stop);
         assert_eq!(ok(&mut run, Event::Continue), []);
         says(&ok(&mut run, stopped("code")), "code", &["Two"]);
+    }
+
+    #[test]
+    fn a_lost_message_of_the_users_is_no_failure() {
+        // The process died before it read what the user wrote in the turn: the
+        // chat keeps that, and the answer counts.
+        let in_turn = || {
+            let mut run = in_code();
+            ok(&mut run, started("code"));
+            run
+        };
+        let mut run = in_turn();
+        let actions = untaken(&mut run, end("code", CODE));
+        assert!(matches!(actions[..], [CheckClean { .. }]));
+        let mut run = in_turn();
+        let actions = untaken(&mut run, end("code", QUESTION));
+        assert_eq!(actions, [notify(News::NeedsYou, "code")]);
+        is(&run, "code", NeedsYou, Some(Why::Question));
+        assert!(!run.steps["code"].retried);
     }
 
     #[test]

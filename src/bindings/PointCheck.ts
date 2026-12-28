@@ -9,4 +9,8 @@ id: number, verdict: Verdict,
 /**
  * The name of the test.
  */
-test: string, note: string, };
+test: string, note: string, 
+/**
+ * What the point says, set by jirmux: the plan may be made anew.
+ */
+repo: string, check: string, };

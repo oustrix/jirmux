@@ -7,6 +7,21 @@ use super::engine::Place;
 use super::result::{Solution, TestCheck, TestPlan, Verdict};
 use crate::chat::manager::Ran;
 
+/// Which command counts, for the agent: `test_run` in words.
+pub const COUNTS: &str = "jirmux counts a command only when its exit code tells how the tests \
+     went: `cd <worktree> && <command>`, with the whole path each time, even if you are there \
+     already, in the foreground and with nothing beside it, so no pipe, `;`, `&`, `||`, `>` or \
+     brackets, and no `$` or backticks. A pattern with such characters goes in single quotes.";
+
+/// Keeps a run of a test command, also one that does not count; the last run of
+/// each tells.
+pub fn note(kept: &mut Vec<Ran>, ran: &Ran, commands: &[String]) {
+    if commands.iter().any(|c| ran.command.contains(c.as_str())) {
+        kept.retain(|k| k.command != ran.command);
+        kept.push(ran.clone());
+    }
+}
+
 /// Why the plan cannot be taken.
 pub fn plan_fault(plan: &TestPlan, approved: &Solution) -> Option<String> {
     let repos: Vec<&str> = approved.repos.iter().map(|r| r.name.as_str()).collect();
@@ -22,7 +37,7 @@ pub fn plan_fault(plan: &TestPlan, approved: &Solution) -> Option<String> {
     ))
 }
 
-/// Why the check cannot be taken. `ran`: since the check was asked for, in order;
+/// Why the check cannot be taken. `ran`: noted since the check was asked for;
 /// `commands`: those of the agent.
 pub fn check_fault(
     check: &TestCheck,
@@ -39,14 +54,9 @@ pub fn check_fault(
             return Some(format!("the point {} does not name its `test`", point.id));
         }
     }
-    // The last run of a command tells.
-    let mut tests: Vec<(&str, &Ran)> = Vec::new();
-    for ran in ran {
-        if let Some(repo) = test_run(&ran.command, places, commands) {
-            tests.retain(|(_, r)| r.command != ran.command);
-            tests.push((repo, ran));
-        }
-    }
+    let counts = |ran: &Ran| test_run(&ran.command, places, commands);
+    let tests = ran.iter().filter_map(|r| Some((counts(r)?, r)));
+    let tests: Vec<(&str, &Ran)> = tests.collect();
     for point in &plan.points {
         let mut verdicts = check.points.iter().filter(|p| p.id == point.id);
         let Some(first) = verdicts.next() else {
@@ -56,16 +66,14 @@ pub fn check_fault(
             return Some(format!("the point {} has two verdicts", point.id));
         }
         if first.verdict == Verdict::Passed && !tests.iter().any(|(repo, _)| *repo == point.repo) {
-            let place = places.iter().find(|p| p.repo == point.repo);
-            let dir = place.map(|p| p.path.display().to_string());
             // A shell stays in its folder: without `cd` nobody sees where it ran.
+            let missed = ran.iter().rfind(|r| counts(r).is_none());
+            let missed = missed.map(|r| format!(" This one does not count: `{}`.", r.command));
             return Some(format!(
-                "the point {} is `passed`, but no test command that counts ran in {}. Run one \
-                 again, always with its `cd` and with nothing after it: `cd '{}' && {}`",
+                "the point {} is `passed`, but no test command that counts ran in {}.{} {COUNTS}",
                 point.id,
                 point.repo,
-                dir.unwrap_or_default(),
-                commands.first().map_or("", String::as_str)
+                missed.unwrap_or_default()
             ));
         }
     }
@@ -207,6 +215,8 @@ mod tests {
             verdict,
             test: "TestA".into(),
             note: String::new(),
+            repo: String::new(),
+            check: String::new(),
         };
         TestCheck {
             points: verdicts.iter().map(point).collect(),
@@ -230,8 +240,6 @@ mod tests {
         let all = "api && go test ./...";
         let good = check(&[(1, Passed), (2, Passed)]);
         assert_eq!(fault(&good, &[ran(all, true)]), "");
-        // Whoever fixed a test had it run again.
-        assert_eq!(fault(&good, &[ran(all, false), ran(all, true)]), "");
         for (check, ran, why) in [
             (check(&[(1, Passed)]), vec![ran(all, true)], "2 has no"),
             (
@@ -246,11 +254,7 @@ mod tests {
                 vec![ran("my web && npm test", true)],
                 "ran in api",
             ),
-            (
-                good.clone(),
-                vec![ran(all, true), ran(all, false)],
-                "failed, but no point",
-            ),
+            (good.clone(), vec![ran(all, false)], "failed, but no point"),
             (
                 check(&[(1, Passed), (2, Missing)]),
                 vec![ran(all, false)],
@@ -287,19 +291,40 @@ mod tests {
     }
 
     #[test]
-    fn the_form_asked_for_counts() {
-        let check = check(&[(1, Verdict::Passed), (2, Verdict::Passed)]);
-        let run = |command: &str| Ran {
+    fn a_command_that_does_not_count_is_named() {
+        let run = |command: &str, ok| Ran {
             command: command.into(),
-            ok: true,
+            ok,
         };
-        // The shell was there already.
-        let bare = [run("go test ./...")];
-        let fault = check_fault(&check, &plan(), &bare, &places(), &commands()).unwrap();
-        let form = fault.split('`').nth_back(1).unwrap();
-        assert_eq!(form, "cd '/w/K-1/api' && go test");
-        let ran = [run(form)];
-        let fault = check_fault(&check, &plan(), &ran, &places(), &commands());
-        assert_eq!(fault, None);
+        let check = check(&[(1, Verdict::Passed), (2, Verdict::Passed)]);
+        let quoted = "cd /w/K-1/api && go test -run \"^TestA$\"";
+        let fault = check_fault(
+            &check,
+            &plan(),
+            &[run(quoted, true)],
+            &places(),
+            &commands(),
+        );
+        let fault = fault.unwrap();
+        assert!(fault.contains(quoted) && fault.contains(COUNTS), "{fault}");
+        let single = "cd /w/K-1/api && go test -run '^TestA$'";
+        assert_eq!(test_run(single, &places(), &commands()), Some("api"));
+    }
+
+    #[test]
+    fn the_last_run_of_each_test_command_is_kept() {
+        let mut kept = Vec::new();
+        for (command, ok) in [
+            ("api && go test", false),
+            ("api && git log", true),
+            ("api && npm test", true),
+            ("api && go test", true),
+        ] {
+            note(&mut kept, &ran(command, ok), &commands());
+        }
+        assert_eq!(
+            kept,
+            [ran("api && npm test", true), ran("api && go test", true)]
+        );
     }
 }

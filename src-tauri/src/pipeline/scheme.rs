@@ -337,12 +337,21 @@ impl Scheme {
             if *result == ResultKind::Code && access.unwrap_or(found.access) != Access::Edit {
                 return Err(at(step, "writing code needs `edit` access".into()));
             }
+            if (*result == ResultKind::TestCheck)
+                != (access.unwrap_or(found.access) == Access::Commands)
+            {
+                return Err(at(
+                    step,
+                    "checking tests needs `commands` access, and nothing else may have it".into(),
+                ));
+            }
         }
 
         // A run keeps a single approved solution, and a single test plan.
         let brings = |s: &PipeStep, kind| s.result_kind() == Some(kind);
         let solution = |s: &PipeStep| brings(s, ResultKind::Solution);
         for (kind, name) in [
+            (ResultKind::Solution, "solution"),
             (ResultKind::TestPlan, "test plan"),
             (ResultKind::TestCheck, "test check"),
         ] {
@@ -351,9 +360,6 @@ impl Scheme {
             }
         }
         let approval = |s: &PipeStep| s.kind == PipeKind::Approval;
-        if let Some(second) = self.steps.iter().filter(|s| solution(s)).nth(1) {
-            return Err(at(second, "only one solution step is supported yet".into()));
-        }
         if let Some(second) = self.steps.iter().filter(|s| approval(s)).nth(1) {
             return Err(at(second, "only one approval step is supported yet".into()));
         }
@@ -390,9 +396,6 @@ impl Scheme {
                 }
             }
             if brings(step, ResultKind::TestCheck) {
-                if self.access_of(&step.id, agents) != Some(Access::Commands) {
-                    return Err(at(step, "checking tests needs `commands` access".into()));
-                }
                 let has = |kind| {
                     let mut before = before.iter().filter_map(|id| self.step(id));
                     before.any(|s| brings(s, kind))
@@ -466,12 +469,20 @@ impl Scheme {
             .any(|id| self.step(id).is_some_and(|s| s.kind == PipeKind::Approval))
     }
 
-    /// What an agent step may do; `None` for other steps and unknown agents.
-    pub fn access_of(&self, id: &str, agents: &[Agent]) -> Option<Access> {
-        let PipeKind::Agent { agent, access, .. } = &self.step(id)?.kind else {
+    /// `None` for steps without one and for an unknown one.
+    pub fn agent_of<'a>(&self, id: &str, agents: &'a [Agent]) -> Option<&'a Agent> {
+        let PipeKind::Agent { agent, .. } = &self.step(id)?.kind else {
             return None;
         };
-        let most = agents.iter().find(|a| &a.id == agent)?.access;
+        agents.iter().find(|a| &a.id == agent)
+    }
+
+    /// What an agent step may do; `None` for other steps and unknown agents.
+    pub fn access_of(&self, id: &str, agents: &[Agent]) -> Option<Access> {
+        let most = self.agent_of(id, agents)?.access;
+        let PipeKind::Agent { access, .. } = &self.step(id)?.kind else {
+            return None;
+        };
         Some(access.map_or(most, |access| access.min(most)))
     }
 }
@@ -876,7 +887,7 @@ mod tests {
                 "`receives` is for",
             ),
             (
-                "commands before the approval",
+                "commands for anything but the check",
                 |s| {
                     *s = with_beside(agent_step(
                         "try",
@@ -886,7 +897,7 @@ mod tests {
                     ))
                 },
                 &["try"],
-                "an approval must come before it",
+                "nothing else may have it",
             ),
         ];
         let agents = agents();

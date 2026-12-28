@@ -80,6 +80,8 @@ pub struct StepNow {
     pub silent: bool,
     pub needs_you: bool,
     pub waits_for: Option<WaitsFor>,
+    /// The agent that what the step has found would be sent to.
+    pub findings_to: Option<String>,
 }
 
 /// The first that is true of any step.
@@ -237,6 +239,7 @@ fn now(run: &Run) -> Now {
             silent: s.is_silent(),
             needs_you: how == Some(Standing::NeedsYou),
             waits_for: run.waits_for(id),
+            findings_to: run.findings_to(id).map(String::from),
         };
         Some((id.clone(), now))
     });
@@ -1201,6 +1204,7 @@ pub(crate) mod tests {
             silent: true,
             needs_you: false,
             waits_for: None,
+            findings_to: None,
         };
         assert_eq!(now(&run).steps["code"], code);
     }

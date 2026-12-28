@@ -868,15 +868,26 @@ impl Chat {
     /// one that went to the background tells nothing of how it ends.
     fn note_commands(&mut self, v: &Value) {
         let runs = self.agent.as_ref().map(|a| a.access) == Some(Access::Commands);
-        if !runs || v.get("parent_tool_use_id").is_some_and(|p| !p.is_null()) {
+        if !runs || feed::of_subagent(v) {
             return;
         }
         let blocks = v.pointer("/message/content").and_then(Value::as_array);
         for block in blocks.into_iter().flatten() {
             match str_of(block, "type") {
                 Some("tool_use") if str_of(block, "name") == Some("Bash") => {
-                    let command = block.pointer("/input/command").and_then(Value::as_str);
-                    if let Some((id, command)) = str_of(block, "id").zip(command) {
+                    let Some(id) = str_of(block, "id") else {
+                        continue;
+                    };
+                    // Claude Code takes a `cd` to where the shell is already out of
+                    // the input, and tells what was asked for beside it.
+                    let asked = v.get("wire_tool_inputs").and_then(|w| w.get(id));
+                    let command = asked.and_then(|input| str_of(input, "command"));
+                    let input = || {
+                        block
+                            .get("input")
+                            .and_then(|input| str_of(input, "command"))
+                    };
+                    if let Some(command) = command.or_else(input) {
                         self.running.insert(id.into(), command.into());
                     }
                 }
@@ -885,7 +896,7 @@ impl Chat {
                     let Some(command) = self.running.remove(id) else {
                         continue;
                     };
-                    let failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
+                    let failed = feed::flag(block, "is_error");
                     let text = block.get("content").map(plain_text).unwrap_or_default();
                     let ended = match failed {
                         true => text.starts_with("Exit code "),
@@ -4649,6 +4660,7 @@ read -r l; call a "go test"; back a false ok; call b "go test ./b"; back b true 
 call c rm; back c true "Permission to use Bash has been denied"
 call d "go test ./d"; back d false started '{"backgroundTaskId":"x"}'
 call e "go test ./e" '"t1"'; back e false ok null '"t1"'
+echo '{"type":"assistant","wire_tool_inputs":{"g":{"command":"cd /w && go test"}},"message":{"id":"m","content":[{"type":"tool_use","id":"g","name":"Bash","input":{"command":"go test"}}]}}'; back g false ok
 call f "go test ./f"
 echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'; read -r l"#;
         let ran = |access| {
@@ -4660,7 +4672,12 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'; r
                 .map(|r| (r.command, r.ok))
                 .collect::<Vec<_>>()
         };
-        let known = [("go test".into(), true), ("go test ./b".into(), false)];
+        let known = [
+            ("go test".into(), true),
+            ("go test ./b".into(), false),
+            // As the agent wrote it.
+            ("cd /w && go test".into(), true),
+        ];
         assert_eq!(ran(Access::Commands), known);
         // Nobody asks what the others run.
         assert_eq!(ran(Access::Edit), []);

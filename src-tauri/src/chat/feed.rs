@@ -203,8 +203,12 @@ fn tool_result(record: &Value) -> Option<&Value> {
         .find_map(|k| record.get(k))
 }
 
-fn flag(v: &Value, key: &str) -> bool {
+pub(super) fn flag(v: &Value, key: &str) -> bool {
     v.get(key).and_then(Value::as_bool) == Some(true)
+}
+
+pub(super) fn of_subagent(v: &Value) -> bool {
+    v.get("parent_tool_use_id").is_some_and(|p| !p.is_null())
 }
 
 fn questions(input: &Value) -> Vec<Question> {
@@ -362,8 +366,7 @@ impl Feed {
 
     /// Takes in one record or event; returns the items it changed.
     pub fn apply(&mut self, v: &Value, now: Instant) -> Vec<Item> {
-        let subagent = v.get("parent_tool_use_id").is_some_and(|p| !p.is_null());
-        if subagent || flag(v, "isSidechain") {
+        if of_subagent(v) || flag(v, "isSidechain") {
             return Vec::new();
         }
         match str_of(v, "type") {

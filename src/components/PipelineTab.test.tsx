@@ -20,6 +20,7 @@ import {
   codeRun,
   ISSUE,
   newPlace,
+  nowOf,
   pipeRun,
   pipeView,
   placeThere,
@@ -818,10 +819,20 @@ describe("loading", () => {
 });
 
 describe("the check of the tests", () => {
+  const found_to = (run = testedRun()) =>
+    pipeView(run, {
+      now: {
+        steps: {
+          ...nowOf(run).steps,
+          "test-check": stepNow({ findings_to: "Coder" }),
+        },
+      },
+    });
+
   it("lists what was found and leaves it to the user", async () => {
     api.sendFindings.mockResolvedValue(undefined);
-    show(pipeView(testedRun()));
-    const send = await found("Send to the Implementer");
+    show(found_to());
+    const send = await found("Send to Coder");
     const items = screen.getAllByRole("listitem").map((li) => li.textContent);
     expect(items).toEqual([
       "✓ passed Empty is refused · TestEmpty",
@@ -854,6 +865,14 @@ describe("the check of the tests", () => {
     expect(screen.getByText(/You accepted/)).toBeTruthy();
     expect(screen.getByText("TestEmpty")).toBeTruthy();
     expect(screen.getByText("The look of the form")).toBeTruthy();
+  });
+
+  it("keeps what was found while the plan is made anew", async () => {
+    const run = testedRun();
+    run.steps["test-plan"] = { ...run.steps["test-plan"], result: null };
+    show(found_to(run));
+    expect(await screen.findByText("TestEmpty")).toBeTruthy();
+    expect(screen.queryByText(/nothing to check/)).toBeNull();
   });
 
   it("shows the plan by itself", async () => {

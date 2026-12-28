@@ -665,23 +665,21 @@ impl Worker {
                 Some(Event::Stopping { chat, turn })
             }
             Action::CheckClean { step, check } => {
-                let found = uncommitted(&run.places).and_then(|repos| {
-                    if repos.is_empty() {
-                        let commits = commits(&run.places)?;
-                        return Ok(Event::Clean {
-                            step: step.clone(),
-                            check,
-                            commits,
-                        });
-                    }
-                    let step = step.clone();
-                    Ok(Event::Dirty { step, check, repos })
-                });
-                Some(found.unwrap_or_else(|message| Event::CheckFailed {
-                    step,
-                    check,
-                    message,
-                }))
+                let found =
+                    uncommitted(&run.places).and_then(|repos| Ok((repos, commits(&run.places)?)));
+                Some(match found {
+                    Ok((repos, commits)) if repos.is_empty() => Event::Clean {
+                        step,
+                        check,
+                        commits,
+                    },
+                    Ok((repos, _)) => Event::Dirty { step, check, repos },
+                    Err(message) => Event::CheckFailed {
+                        step,
+                        check,
+                        message,
+                    },
+                })
             }
             // What cannot be read now is told when the step ends.
             Action::ReadCommits => commits(&run.places).ok().map(Event::Commits),
@@ -956,7 +954,7 @@ fn agent_of(run: &Run, step: &PipeStep) -> Result<Agent, String> {
     let PipeKind::Agent { agent: id, .. } = &step.kind else {
         return Err(format!("The step `{}` has no agent", step.id));
     };
-    let agent = run.agents.iter().find(|a| &a.id == id);
+    let agent = run.scheme.agent_of(&step.id, &run.agents);
     let access = run.scheme.access_of(&step.id, &run.agents);
     match (agent, access) {
         (Some(agent), Some(access)) => Ok(Agent {

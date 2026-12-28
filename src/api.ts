@@ -125,8 +125,6 @@ export type { StepResult } from "./bindings/StepResult";
 export type { StepRun } from "./bindings/StepRun";
 export type { TaskBranch } from "./bindings/TaskBranch";
 export type { TaskRepo } from "./bindings/TaskRepo";
-export type { TestCheck } from "./bindings/TestCheck";
-export type { TestPlan } from "./bindings/TestPlan";
 export type { Verdict } from "./bindings/Verdict";
 export type { VoiceModel } from "./bindings/VoiceModel";
 export type { VoiceTake } from "./bindings/VoiceTake";

@@ -80,6 +80,11 @@ pub struct PointCheck {
     pub test: String,
     #[serde(default)]
     pub note: String,
+    /// What the point says, set by jirmux: the plan may be made anew.
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub check: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, TS)]
@@ -93,6 +98,14 @@ pub enum Verdict {
 }
 
 impl TestCheck {
+    pub fn name_points(&mut self, plan: &TestPlan) {
+        for found in &mut self.points {
+            if let Some(point) = plan.points.iter().find(|p| p.id == found.id) {
+                (found.repo, found.check) = (point.repo.clone(), point.check.clone());
+            }
+        }
+    }
+
     /// Nothing is left for the user to decide.
     pub fn is_good(&self) -> bool {
         self.failures.is_empty() && self.points.iter().all(|p| p.verdict == Verdict::Passed)

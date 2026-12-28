@@ -4,7 +4,8 @@ use std::path::Path;
 
 use super::agents::{Access, Agent, Skill};
 use super::engine::{Owed, Place, Run};
-use super::result::{Solution, StepResult, TestCheck, TestPlan, Verdict, WantedRepo};
+use super::evidence;
+use super::result::{PointCheck, Solution, StepResult, TestCheck, TestPlan, Verdict, WantedRepo};
 use super::scheme::{PipeKind, PipeStep, ResultKind};
 
 /// What is added to the note of an agent's chat.
@@ -49,12 +50,10 @@ pub fn fixed_text(access: Access, commands: &[String], kind: Option<ResultKind>)
         let commands: Vec<_> = commands.iter().map(|c| format!("`{c}`")).collect();
         text.push_str(&format!(
             "- Change no files. If something has to be changed, say so in the result.\n\
-             - Besides git that reads you may run only commands that begin with: {}. Run each as \
-             `cd <worktree> && <command>`, with the whole path and nothing after it: behind a \
-             pipe, `;`, `||` or `>`, or in the background, its exit code is not seen, and jirmux \
-             does not count it as run. Write the `cd` each time, even if you are there already. \
-             Give a long one a timeout of up to 600000 ms.\n",
-            commands.join(", ")
+             - Besides git that reads you may run only commands that begin with: {}. {} Give a \
+             long one a timeout of up to 600000 ms.\n",
+            commands.join(", "),
+            evidence::COUNTS
         ));
     }
     if kind == Some(ResultKind::Code) {
@@ -141,7 +140,7 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
     } else if run.scheme.access_of(&step.id, &run.agents) == Some(Access::Commands) {
         let places = run.places.iter();
         let places: Vec<_> = places
-            .map(|p| format!("- {}: {}, from {}", p.repo, p.path.display(), p.start))
+            .map(|p| format!("{}, from {}", place_line(p), p.start))
             .collect();
         parts.push(format!(
             "The worktrees, and the commit the work in each started from:\n{}",
@@ -212,7 +211,7 @@ fn result_text(result: &StepResult) -> String {
         StepResult::TestCheck(check) => check
             .points
             .iter()
-            .map(|p| format!("- {}: {}. {}", p.id, verdict(p.verdict), p.note))
+            .map(found_line)
             .chain(check.failures.iter().map(|f| format!("- fails too: {f}")))
             .collect::<Vec<_>>()
             .join("\n"),
@@ -248,6 +247,17 @@ fn plan_text(plan: &TestPlan) -> String {
     lines.join("\n")
 }
 
+fn found_line(found: &PointCheck) -> String {
+    let (what, said) = (&found.check, verdict(found.verdict));
+    let mut line = format!("- {}. {}: {what}: {said}", found.id, found.repo);
+    for more in [&found.test, &found.note] {
+        if !more.trim().is_empty() {
+            line.push_str(&format!("; {}", more.trim()));
+        }
+    }
+    line
+}
+
 fn verdict(verdict: Verdict) -> &'static str {
     match verdict {
         Verdict::Passed => "passed",
@@ -276,21 +286,9 @@ pub fn recheck(solution: &Solution, plan: &TestPlan) -> String {
     )
 }
 
-pub fn findings(check: &TestCheck, plan: &TestPlan) -> String {
-    let mut lines = Vec::new();
-    for found in check.points.iter().filter(|p| p.verdict != Verdict::Passed) {
-        let Some(point) = plan.points.iter().find(|p| p.id == found.id) else {
-            continue;
-        };
-        let (what, said) = (&point.check, verdict(found.verdict));
-        let mut line = format!("- {}. {}: {what}: {said}", point.id, point.repo);
-        for more in [&found.test, &found.note] {
-            if !more.trim().is_empty() {
-                line.push_str(&format!("; {}", more.trim()));
-            }
-        }
-        lines.push(line);
-    }
+pub fn findings(check: &TestCheck) -> String {
+    let bad = check.points.iter().filter(|p| p.verdict != Verdict::Passed);
+    let mut lines: Vec<_> = bad.map(found_line).collect();
     lines.extend(check.failures.iter().map(|f| format!("- fails too: {f}")));
     format!(
         "The unit tests were checked against the test plan. The user sends you what was \
@@ -334,12 +332,12 @@ pub fn go_on() -> String {
     format!("Go on with the work of this step from where you stopped. {END}")
 }
 
+fn place_line(place: &Place) -> String {
+    format!("- {}: {}", place.repo, place.path.display())
+}
+
 fn places_list(places: &[Place]) -> String {
-    places
-        .iter()
-        .map(|p| format!("- {}: {}", p.repo, p.path.display()))
-        .collect::<Vec<_>>()
-        .join("\n")
+    places.iter().map(place_line).collect::<Vec<_>>().join("\n")
 }
 
 pub fn repos_added(places: &[Place]) -> String {

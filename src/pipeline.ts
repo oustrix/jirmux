@@ -12,7 +12,6 @@ import type {
   Run,
   StepNow,
   StepRun,
-  TestPlan,
   WantedRepo,
 } from "./api";
 import { chatLabel } from "./chats";
@@ -161,15 +160,6 @@ export function total(
 /** The step that proposes the solution. */
 export const solutionStep = (run: Run) =>
   run.scheme.steps.find((s) => s.kind === "agent" && s.result === "solution");
-
-/** What the unit tests must check, once it is known. */
-export function testPlan(run: Run): TestPlan | null {
-  for (const { id } of run.scheme.steps) {
-    const result = run.steps[id]?.result;
-    if (result?.kind === "test_plan") return result;
-  }
-  return null;
-}
 
 export function agentName(run: Run, step: PipeStep | undefined): string {
   if (step?.kind !== "agent") return "";

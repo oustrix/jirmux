@@ -214,8 +214,22 @@ export const testedRun = (check: Partial<StepRun> = {}): Run => {
         result: {
           kind: "test_check",
           points: [
-            { id: 1, verdict: "passed", test: "TestEmpty", note: "" },
-            { id: 2, verdict: "missing", test: "", note: "Only new ones" },
+            {
+              id: 1,
+              verdict: "passed",
+              test: "TestEmpty",
+              note: "",
+              repo: "api",
+              check: "Empty is refused",
+            },
+            {
+              id: 2,
+              verdict: "missing",
+              test: "",
+              note: "Only new ones",
+              repo: "web",
+              check: "Old names stay",
+            },
           ],
           failures: ["TestOld"],
         },
@@ -265,6 +279,7 @@ export const stepNow = (over: Partial<StepNow> = {}): StepNow => ({
   silent: false,
   needs_you: false,
   waits_for: null,
+  findings_to: null,
   ...over,
 });
 

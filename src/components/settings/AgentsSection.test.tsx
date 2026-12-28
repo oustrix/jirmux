@@ -39,6 +39,7 @@ const agent = (id: string, over: Partial<Agent> = {}): Agent => ({
   model: { model: null, effort: null },
   access: "read",
   skills: [],
+  commands: [],
   mcp: [],
   ...over,
 });
@@ -722,6 +723,54 @@ describe("choices", () => {
     expect((input as HTMLInputElement).value).toBe("");
     expect(fireEvent.keyDown(input, { key: "Escape" })).toBe(true);
     fireEvent.blur(input);
+    expect(api.saveAgent).not.toHaveBeenCalled();
+  });
+});
+
+describe("commands", () => {
+  const QA = agent("qa", { access: "commands", commands: ["go test"] });
+  const input = () => field("Add a command");
+  const add = (text: string) => {
+    type("Add a command", text);
+    fireEvent.keyDown(input(), { key: "Enter" });
+  };
+
+  it("are only for an agent that runs tests", async () => {
+    await open();
+    expect(screen.queryByText("Commands that run its tests")).toBeNull();
+    fireEvent.click(button("Run tests"));
+    expect(screen.getByText("Commands that run its tests")).toBeTruthy();
+    await settle();
+    expect(files[0].agent.access).toBe("commands");
+  });
+
+  it("are added and removed", async () => {
+    files.push(entry(QA));
+    await open(/^Qa/);
+    add("go test");
+    expect(api.saveAgent).not.toHaveBeenCalled();
+    add(" make  test ");
+    expect(input().getAttribute("aria-invalid")).toBe("true");
+    expect(api.saveAgent).not.toHaveBeenCalled();
+    add(" npm run test:unit ");
+    fireEvent.click(button("Remove go test"));
+    await settle();
+    expect(files[3].agent.commands).toEqual(["npm run test:unit"]);
+    // What the agent is told names them.
+    const asked = api.agentFixedText.mock.lastCall?.[0] as Agent;
+    expect(asked.commands).toEqual(["npm run test:unit"]);
+  });
+
+  it("one with a meaning for the shell is not saved", async () => {
+    files.push(entry(QA));
+    await open(/^Qa/);
+    for (const bad of ["go test; rm", "a|b", "-x", "$(a)", "go test *"]) {
+      add(bad);
+      expect(screen.getByText(/Plain words only/)).toBeTruthy();
+    }
+    expect(fireEvent.keyDown(input(), { key: "Escape" })).toBe(false);
+    expect(screen.queryByText(/Plain words only/)).toBeNull();
+    fireEvent.blur(input());
     expect(api.saveAgent).not.toHaveBeenCalled();
   });
 });

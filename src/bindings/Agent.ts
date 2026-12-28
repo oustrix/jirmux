@@ -9,6 +9,11 @@ export type Agent = {
  */
 id: string, name: string, prompt: string, model: ModelChoice, access: Access, skills: Array<string>, 
 /**
- * Used with `Read` only: with `Edit` a chat has all of the user's.
+ * How the commands that `Commands` allows begin. Each of them runs tests:
+ * one that succeeds counts as proof.
+ */
+commands: Array<string>, 
+/**
+ * Not used with `Edit`: a chat then has all of the user's.
  */
 mcp: Array<McpServer>, };

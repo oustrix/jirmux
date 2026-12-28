@@ -29,6 +29,7 @@ const agent = (id: string, name: string, access: Agent["access"]): Agent => ({
   model: { model: null, effort: null },
   access,
   skills: [],
+  commands: [],
   mcp: [],
 });
 
@@ -81,6 +82,7 @@ export const stepRun = (over: Partial<StepRun> = {}): StepRun => ({
   worked: 0,
   tokens: 0,
   result: null,
+  accepted: false,
   ...over,
 });
 
@@ -151,6 +153,77 @@ export const codeRun = (
       ...over,
     },
   );
+
+/** With Unit QA: the check of its two points stands as `check` says. */
+export const testedRun = (check: Partial<StepRun> = {}): Run => {
+  const run = codeRun({ ...DONE, chat: "impl" });
+  const qa = {
+    kind: "agent",
+    agent: "unit-qa",
+    task: "",
+    access: null,
+  } as const;
+  const [ready] = run.scheme.steps.slice(-1);
+  const steps: PipeStep[] = [
+    ...run.scheme.steps
+      .slice(0, -1)
+      .map((s) =>
+        s.kind === "agent" && s.id === "code"
+          ? { ...s, receives: ["test-plan"] }
+          : s,
+      ),
+    {
+      ...qa,
+      id: "test-plan",
+      name: "Test plan",
+      after: ["approval"],
+      pos: [384, 80],
+      result: "test_plan",
+    },
+    {
+      ...qa,
+      id: "test-check",
+      name: "Check the tests",
+      after: ["test-plan", "code"],
+      pos: [512, 0],
+      result: "test_check",
+    },
+    { ...ready, after: ["test-check"], pos: [640, 0] },
+  ];
+  return {
+    ...run,
+    scheme: { steps },
+    agents: [...run.agents, agent("unit-qa", "Unit QA", "commands")],
+    steps: {
+      ...run.steps,
+      "test-plan": {
+        ...DONE,
+        result: {
+          kind: "test_plan",
+          points: [
+            { id: 1, repo: "api", check: "Empty is refused", why: "a key" },
+            { id: 2, repo: "web", check: "Old names stay", why: "" },
+          ],
+          text: "The look of the form",
+        },
+      },
+      "test-check": stepRun({
+        state: "needs_you",
+        why: { kind: "tests" },
+        chat: "qa",
+        result: {
+          kind: "test_check",
+          points: [
+            { id: 1, verdict: "passed", test: "TestEmpty", note: "" },
+            { id: 2, verdict: "missing", test: "", note: "Only new ones" },
+          ],
+          failures: ["TestOld"],
+        },
+        ...check,
+      }),
+    },
+  };
+};
 
 export const newPlace = (
   repo: string,

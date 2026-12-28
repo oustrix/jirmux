@@ -10,4 +10,8 @@ task: string,
 /**
  * Only to lower the agent's.
  */
-access: Access | null, result: ResultKind, } | { "kind": "approval" } | { "kind": "ready" };
+access: Access | null, result: ResultKind, 
+/**
+ * The steps whose results it is told while it works.
+ */
+receives?: Array<string>, } | { "kind": "approval" } | { "kind": "ready" };

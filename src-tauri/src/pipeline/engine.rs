@@ -8,10 +8,11 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::agents::{Access, Agent};
+use super::evidence;
 use super::prompts;
-use super::result::{Block, Solution, StepResult, WantedRepo, read_block};
+use super::result::{Block, Solution, StepResult, TestCheck, TestPlan, WantedRepo, read_block};
 use super::scheme::{PipeKind, PipeStep, ResultKind, Scheme};
-use crate::chat::manager::{ChatError, Taken, TurnAnswer, TurnEnd};
+use crate::chat::manager::{ChatError, Ran, Taken, TurnAnswer, TurnEnd};
 use crate::jira::Issue;
 
 /// How often a bad result block, or uncommitted changes, are sent back.
@@ -51,6 +52,8 @@ pub enum Why {
     Repos {
         repos: Vec<WantedRepo>,
     },
+    /// The tests were checked, and not all is well: see the step's result.
+    Tests,
     Restarted,
     Limit {
         #[ts(type = "number")]
@@ -96,6 +99,12 @@ pub enum Owed {
     ReposRefused(String),
     BadBlock(String),
     Uncommitted(Vec<String>),
+    /// `Run::test_plan`, new or changed.
+    TestPlan,
+    /// What was checked has changed.
+    Recheck,
+    /// What the check of the tests has found.
+    Findings(String),
 }
 
 impl Owed {
@@ -164,10 +173,24 @@ pub struct StepRun {
     #[serde(default)]
     #[ts(skip)]
     pub said: Vec<Owed>,
+    /// The commands run since the check was asked for.
+    #[serde(default)]
+    #[ts(skip)]
+    pub ran: Vec<Ran>,
+    /// The commits that `result`, a check, holds for; empty until it is known.
+    #[serde(default)]
+    #[ts(skip)]
+    pub checked: Commits,
+    /// The user has taken what the check found as it is.
+    #[serde(default)]
+    pub accepted: bool,
     #[serde(skip)]
     #[ts(skip)]
     pub live: Live,
 }
+
+/// The commit each repository of the run is at.
+pub type Commits = BTreeMap<String, String>;
 
 /// What goes on in the chat of a step: nothing of it outlives jirmux, so it is
 /// not saved.
@@ -200,6 +223,8 @@ pub struct Live {
 pub enum WaitsFor {
     /// The steps before it.
     Before,
+    /// The test plan: it has finished but for that.
+    TestPlan,
     /// Nothing: the task is done in Jira.
     TaskDone,
     /// The user's Continue.
@@ -241,6 +266,10 @@ pub struct Run {
     #[ts(skip)]
     pub offered_at: i64,
     pub places: Vec<Place>,
+    /// As last seen: when a step that runs commands began, or code was done.
+    #[serde(default)]
+    #[ts(skip)]
+    pub commits: Commits,
     /// The task was analysed again after the approval, and no solution made
     /// since was approved.
     pub task_changed: bool,
@@ -298,7 +327,10 @@ pub enum Event {
     Clean {
         step: String,
         check: u32,
+        commits: Commits,
     },
+    /// The answer to `Action::ReadCommits`, if they can be read.
+    Commits(Commits),
     /// Whether everything is committed could not be found out.
     CheckFailed {
         step: String,
@@ -321,6 +353,14 @@ pub enum Event {
         comment: String,
     },
     OfferDropped,
+    /// What the check of the tests found goes to the one who writes the code.
+    SendFindings {
+        step: String,
+    },
+    /// It is taken as it is.
+    AcceptFindings {
+        step: String,
+    },
     Pause,
     Continue,
     Stop,
@@ -356,6 +396,7 @@ pub enum Action {
         step: String,
         check: u32,
     },
+    ReadCommits,
     Notify {
         news: News,
         step: String,
@@ -500,6 +541,17 @@ impl StepRun {
             || self.why == Some(Why::Question) && !self.owed.is_empty()
     }
 
+    /// Nothing that was found holds any more.
+    fn check_anew(&mut self) {
+        self.result = None;
+        self.checked.clear();
+        self.ran.clear();
+        self.accepted = false;
+        if self.chat.is_some() && !self.owes_task() {
+            self.owe(Owed::Recheck);
+        }
+    }
+
     fn awaits(&self, check: u32) -> bool {
         self.live.checking && self.check == check
     }
@@ -537,6 +589,7 @@ impl Run {
             offered: None,
             offered_at: 0,
             places: Vec::new(),
+            commits: Commits::new(),
             task_changed: false,
             seen: false,
         }
@@ -657,6 +710,8 @@ impl Run {
         self.is(id, PipeState::Waiting).then(|| {
             if !self.led_to(id) {
                 WaitsFor::Before
+            } else if self.awaits_plan(id) {
+                WaitsFor::TestPlan
             } else if self.held_as_done(id) {
                 WaitsFor::TaskDone
             } else if self.paused {
@@ -671,9 +726,54 @@ impl Run {
         self.scheme.access_of(id, &self.agents) == Some(Access::Edit)
     }
 
+    /// It runs commands and changes nothing: what it ends with holds only for the
+    /// commits it began with.
+    fn runs_commands(&self, id: &str) -> bool {
+        self.scheme.access_of(id, &self.agents) == Some(Access::Commands)
+    }
+
+    fn uses_places(&self, id: &str) -> bool {
+        self.edits(id) || self.runs_commands(id)
+    }
+
     fn result_kind(&self, id: &str) -> Option<ResultKind> {
-        match self.scheme.step(id)?.kind {
-            PipeKind::Agent { result, .. } => Some(result),
+        self.scheme.step(id)?.result_kind()
+    }
+
+    /// The scheme has at most one that brings a test plan or checks one.
+    fn step_with(&self, kind: ResultKind) -> Option<String> {
+        let mut steps = self.scheme.steps.iter();
+        let step = steps.find(|s| s.result_kind() == Some(kind))?;
+        Some(step.id.clone())
+    }
+
+    pub fn test_plan(&self) -> Option<&TestPlan> {
+        let id = self.step_with(ResultKind::TestPlan)?;
+        match &self.steps.get(&id)?.result {
+            Some(StepResult::TestPlan(plan)) => Some(plan),
+            _ => None,
+        }
+    }
+
+    /// It has begun, and a plan it has to be told is still being made.
+    fn awaits_plan(&self, id: &str) -> bool {
+        let begun = self.steps.get(id).is_some_and(|s| s.chat.is_some());
+        let receives = self.scheme.step(id).map_or(&[][..], PipeStep::receives);
+        begun && receives.iter().any(|from| !self.is(from, PipeState::Done))
+    }
+
+    /// Why the result cannot be taken, though its form is right.
+    fn fault(&self, id: &str, result: &StepResult) -> Option<String> {
+        match result {
+            StepResult::TestPlan(plan) => evidence::plan_fault(plan, self.approved.as_ref()?),
+            StepResult::TestCheck(check) => {
+                let PipeKind::Agent { agent, .. } = &self.scheme.step(id)?.kind else {
+                    return None;
+                };
+                let agent = self.agents.iter().find(|a| a.id == *agent)?;
+                let (plan, ran) = (self.test_plan()?, &self.steps.get(id)?.ran);
+                evidence::check_fault(check, plan, ran, &self.places, &agent.commands)
+            }
             _ => None,
         }
     }
@@ -730,6 +830,7 @@ impl Run {
                 s.set(PipeState::Working, None);
                 // The first message follows, with all that is owed.
                 s.owe(Owed::Task);
+                self.look_at_commits(&step, actions);
             }
             Event::StartFailed { step, message } => {
                 if self.scheme.step(&step).is_some_and(|s| self.can_start(s)) {
@@ -763,21 +864,33 @@ impl Run {
                 }
             }
             Event::NotTaken { chat, error } => self.not_taken(&chat, error, now, actions),
-            Event::Clean { step, check } => {
-                let s = self.step_mut(&step)?;
-                if s.awaits(check) {
-                    s.finish(now);
+            Event::Clean {
+                step,
+                check,
+                commits,
+            } => {
+                if self.step_mut(&step)?.awaits(check) {
+                    self.clean(&step, commits, now, actions);
                 }
             }
+            Event::Commits(commits) => self.commits = commits,
             Event::Dirty { step, check, repos } => {
+                let edits = self.edits(&step);
                 let s = self.step_mut(&step)?;
                 if !s.awaits(check) {
+                    return Ok(());
+                }
+                if !edits {
+                    let message =
+                        format!("Files changed while it worked, in: {}", repos.join(", "));
+                    s.check_anew();
+                    s.need(&step, Why::Failed { message }, actions);
                     return Ok(());
                 }
                 if s.dirty < SEND_BACK {
                     s.dirty += 1;
                     s.owe(Owed::Uncommitted(repos));
-                    self.resume(&step, actions);
+                    self.resume(&step, now, actions);
                 } else {
                     let message = format!("There are uncommitted changes in: {}", repos.join(", "));
                     s.need(&step, Why::Failed { message }, actions);
@@ -802,7 +915,7 @@ impl Run {
                     .open_approval()
                     .and_then(|_| self.solution_id())
                     .ok_or("No solution waits for an approval")?;
-                self.user_said(&solution, Owed::SentBack(comment), actions)?;
+                self.user_said(&solution, Owed::SentBack(comment), now, actions)?;
             }
             Event::ReposAdded { step, places } => {
                 let asked = self.asked_for_repos(&step)?;
@@ -814,21 +927,28 @@ impl Run {
                 }
                 let repos = places.iter().map(|p| p.repo.clone()).collect();
                 self.add_places(places);
-                self.user_said(&step, Owed::ReposAdded(repos), actions)?;
+                self.user_said(&step, Owed::ReposAdded(repos), now, actions)?;
             }
             Event::ReposRefused { step, comment } => {
                 self.asked_for_repos(&step)?;
-                self.user_said(&step, Owed::ReposRefused(comment), actions)?;
+                self.user_said(&step, Owed::ReposRefused(comment), now, actions)?;
             }
             Event::OfferDropped => {
                 self.offered.take().ok_or("No new solution is offered")?;
+            }
+            Event::SendFindings { step } => self.send_findings(&step, now, actions)?,
+            Event::AcceptFindings { step } => {
+                self.found(&step)?;
+                let s = self.step_mut(&step)?;
+                s.accepted = true;
+                s.finish(now);
             }
             Event::Pause => self.paused = true,
             Event::Continue => {
                 self.paused = false;
                 for id in self.ids(StepRun::stands) {
                     self.step_mut(&id)?.start_counting_again();
-                    self.resume(&id, actions);
+                    self.resume(&id, now, actions);
                 }
             }
             Event::Stop => {
@@ -843,16 +963,16 @@ impl Run {
                     }
                 }
             }
-            Event::Retry { step } => self.retry(&step, actions)?,
+            Event::Retry { step } => self.retry(&step, now, actions)?,
             Event::Tick => {
                 if !self.paused {
                     let over = |s: &StepRun| matches!(s.why, Some(Why::Limit { until, .. }) if until <= now);
                     for id in self.ids(over) {
-                        self.resume(&id, actions);
+                        self.resume(&id, now, actions);
                     }
                 }
             }
-            Event::Restarted => self.restarted(actions),
+            Event::Restarted => self.restarted(now, actions),
             Event::AnalysisRedone { at } => self.analysis_redone(at, actions),
             Event::Heard { step } => self.step_mut(&step)?.live.silent = false,
             Event::Silent { step } => {
@@ -886,12 +1006,13 @@ impl Run {
 
     /// What follows from the states by itself, after every event.
     fn settle(&mut self, now: i64, actions: &mut Vec<Action>) {
+        self.settle_check(now, actions);
         if !self.paused {
             for id in
                 self.ids(|s| s.state == PipeState::Waiting && !s.owed.is_empty() && !s.owes_task())
             {
                 if self.led_to(&id) {
-                    self.resume(&id, actions);
+                    self.resume(&id, now, actions);
                 }
             }
         }
@@ -923,13 +1044,164 @@ impl Run {
         }
     }
 
-    /// Tells a step what it is owed, or else to go on, as soon as it may.
-    fn resume(&mut self, id: &str, actions: &mut Vec<Action>) {
-        let led_to = self.led_to(id);
+    /// The check of the tests is about code and a plan that are done: it is put off
+    /// while a step before it works again.
+    fn settle_check(&mut self, now: i64, actions: &mut Vec<Action>) {
+        let Some(id) = self.step_with(ResultKind::TestCheck) else {
+            return;
+        };
+        let led_to = self.led_to(&id);
+        let nothing = led_to && self.test_plan().is_some_and(|p| p.points.is_empty());
+        let Some(s) = self.steps.get_mut(&id) else {
+            return;
+        };
+        if s.state == PipeState::Waiting {
+            if nothing {
+                s.result = Some(StepResult::TestCheck(TestCheck::default()));
+                s.finish(now);
+            }
+        } else if !led_to && s.why != Some(Why::ChatDeleted) {
+            if s.state == PipeState::Working {
+                s.stop(actions);
+            }
+            s.set(PipeState::Waiting, None);
+            if s.chat.is_some() && !s.owes_task() {
+                s.owe(Owed::Recheck);
+            }
+        }
+    }
+
+    /// The result of a check that is known says how the step stands.
+    fn conclude(&mut self, id: &str, now: i64, actions: &mut Vec<Action>) {
         let Some(s) = self.steps.get_mut(id) else {
             return;
         };
-        if s.live.stopping.is_some() {
+        let good = !matches!(&s.result, Some(StepResult::TestCheck(check)) if !check.is_good());
+        if good || s.accepted {
+            s.finish(now);
+        } else {
+            s.owed.clear();
+            s.reopened = false;
+            s.need(id, Why::Tests, actions);
+        }
+    }
+
+    /// Whether the check still says all it is asked for: nothing has come up since,
+    /// or what has left the commits as they were.
+    fn holds(&self, id: &str) -> bool {
+        self.steps.get(id).is_some_and(|s| {
+            !s.checked.is_empty()
+                && (s.owed.is_empty() || s.owed == [Owed::Recheck] && s.checked == self.commits)
+        })
+    }
+
+    /// A step that works in the worktrees has brought its result, and everything
+    /// is committed.
+    fn clean(&mut self, id: &str, commits: Commits, now: i64, actions: &mut Vec<Action>) {
+        let runs = self.runs_commands(id);
+        let before = std::mem::replace(&mut self.commits, commits.clone());
+        let Some(s) = self.steps.get_mut(id) else {
+            return;
+        };
+        if runs && before != commits {
+            let moved = commits
+                .iter()
+                .filter(|(repo, at)| before.get(*repo) != Some(at));
+            let moved: Vec<_> = moved.map(|(repo, _)| repo.as_str()).collect();
+            let message = format!("New commits came while it worked, in: {}", moved.join(", "));
+            s.check_anew();
+            return s.need(id, Why::Failed { message }, actions);
+        }
+        if self.result_kind(id) == Some(ResultKind::TestCheck) {
+            if let Some(s) = self.steps.get_mut(id) {
+                s.checked = commits;
+            }
+            self.conclude(id, now, actions);
+        } else if let Some(s) = self.steps.get_mut(id) {
+            s.finish(now);
+        }
+    }
+
+    fn look_at_commits(&self, id: &str, actions: &mut Vec<Action>) {
+        if self.runs_commands(id) {
+            actions.push(Action::ReadCommits);
+        }
+    }
+
+    /// What the user has to decide about.
+    fn found(&self, id: &str) -> Result<&TestCheck, String> {
+        match self.steps.get(id).map(|s| (&s.why, &s.result)) {
+            Some((Some(Why::Tests), Some(StepResult::TestCheck(check)))) => Ok(check),
+            _ => Err(format!("The step `{id}` has found nothing to decide about")),
+        }
+    }
+
+    fn send_findings(
+        &mut self,
+        id: &str,
+        now: i64,
+        actions: &mut Vec<Action>,
+    ) -> Result<(), String> {
+        let check = self.found(id)?;
+        let plan = self.test_plan().ok_or("There is no test plan")?;
+        let findings = Owed::Findings(prompts::findings(check, plan));
+        let before = self.scheme.ancestors(id);
+        let mut steps = self.scheme.steps.iter().rev();
+        let code = steps
+            .find(|s| before.contains(&s.id) && s.result_kind() == Some(ResultKind::Code))
+            .ok_or("No step before it writes code")?;
+        let code = code.id.clone();
+        let s = self.step_mut(&code)?;
+        s.start_counting_again();
+        s.owe(findings);
+        self.resume(&code, now, actions);
+        Ok(())
+    }
+
+    /// A step that has begun is told the plan that was just made or changed; the
+    /// first message names it by itself.
+    fn deliver_plan(&mut self, from: &str, actions: &mut Vec<Action>) {
+        if let Some(check) = self.step_with(ResultKind::TestCheck)
+            && let Some(s) = self.steps.get_mut(&check)
+            && s.chat.is_some()
+            && s.why != Some(Why::ChatDeleted)
+        {
+            if s.state == PipeState::Working {
+                s.stop(actions);
+            }
+            s.check_anew();
+            s.set(PipeState::Waiting, None);
+        }
+        for step in self.scheme.steps.clone() {
+            let Some(s) = self.steps.get_mut(&step.id) else {
+                continue;
+            };
+            let told = step.receives().iter().any(|id| id == from);
+            if !told || s.chat.is_none() || s.why == Some(Why::ChatDeleted) {
+                continue;
+            }
+            s.start_counting_again();
+            s.owe(Owed::TestPlan);
+            match s.state {
+                PipeState::Working => self.tell(&step.id, actions),
+                // `settle` tells it.
+                PipeState::Done => s.set(PipeState::Waiting, None),
+                // It has a question, or stands: Continue tells it.
+                _ => {}
+            }
+        }
+    }
+
+    /// Tells a step what it is owed, or else to go on, as soon as it may.
+    fn resume(&mut self, id: &str, now: i64, actions: &mut Vec<Action>) {
+        let (led_to, holds) = (self.led_to(id), self.holds(id));
+        let Some(s) = self.steps.get_mut(id) else {
+            return;
+        };
+        if holds && led_to {
+            // Its agent has nothing to add.
+            self.conclude(id, now, actions);
+        } else if s.live.stopping.is_some() {
             // A message sent now would be given back: `turn_ended` calls again.
             s.set(PipeState::Working, None);
         } else if s.owes_task() {
@@ -960,7 +1232,10 @@ impl Run {
         let untold = s.untold();
         // The turn that reads it is still to come.
         let on_its_way = untold.is_empty() && !s.owed.is_empty();
-        let mut text = prompts::owed(self, &untold);
+        if s.state != PipeState::Working || untold.contains(&Owed::Recheck) {
+            self.look_at_commits(id, actions);
+        }
+        let mut text = prompts::owed(self, id, &untold);
         if text.is_empty() {
             text = prompts::go_on();
         }
@@ -973,7 +1248,13 @@ impl Run {
     }
 
     /// The step goes on with an answer of the user's.
-    fn user_said(&mut self, id: &str, what: Owed, actions: &mut Vec<Action>) -> Result<(), String> {
+    fn user_said(
+        &mut self,
+        id: &str,
+        what: Owed,
+        now: i64,
+        actions: &mut Vec<Action>,
+    ) -> Result<(), String> {
         let s = self.step_mut(id)?;
         s.start_counting_again();
         if matches!(what, Owed::ReposAdded(_)) {
@@ -986,7 +1267,7 @@ impl Run {
             s.said.push(what.clone());
         }
         s.owe(what);
-        self.resume(id, actions);
+        self.resume(id, now, actions);
         Ok(())
     }
 
@@ -994,7 +1275,7 @@ impl Run {
         let Some((id, _)) = self.step_of(chat) else {
             return;
         };
-        let (edits, led_to) = (self.edits(&id), self.led_to(&id));
+        let (reopens, led_to) = (self.uses_places(&id), self.led_to(&id));
         let Some(s) = self.steps.get_mut(&id) else {
             return;
         };
@@ -1011,7 +1292,7 @@ impl Run {
             PipeState::Working => return,
             // It has nothing to do yet, or a step before it works again.
             PipeState::Waiting if s.owed.is_empty() || !led_to => return,
-            PipeState::Done if !edits => {
+            PipeState::Done if !reopens => {
                 // A discussion: the result stays.
                 if by_user {
                     s.start_counting_again();
@@ -1031,7 +1312,9 @@ impl Run {
         }
         // Else it stays owed: what it says would set the step to work beside
         // the one before it.
-        if led_to && !s.owed.is_empty() {
+        let tell = led_to && !s.owed.is_empty();
+        self.look_at_commits(&id, actions);
+        if tell {
             self.tell(&id, actions);
         }
     }
@@ -1064,7 +1347,7 @@ impl Run {
                 s.live.stopping = None;
                 // Continue was faster than the end.
                 if s.state == PipeState::Working {
-                    self.resume(&id, actions);
+                    self.resume(&id, now, actions);
                 }
             }
             return;
@@ -1079,10 +1362,20 @@ impl Run {
         let Some(kind) = self.result_kind(&id) else {
             return;
         };
-        let block = block_of(&end.answers, kind, &news);
+        let mut block = block_of(&end.answers, kind, &news);
+        if state == PipeState::Working && self.runs_commands(&id) {
+            self.note_commands(&id, &end.answers, &news);
+        }
+        if let Block::Result(result) = &block
+            && let Some(fault) = self.fault(&id, result)
+        {
+            block = Block::Bad(fault);
+        }
         match state {
             PipeState::Working if end.stopped => {
-                if let Some(s) = self.steps.get_mut(&id) {
+                if self.holds(&id) {
+                    self.conclude(&id, now, actions);
+                } else if let Some(s) = self.steps.get_mut(&id) {
                     s.set(PipeState::NeedsYou, Some(Why::Stopped));
                 }
             }
@@ -1101,6 +1394,7 @@ impl Run {
             // The user wrote to a step that a step before it holds up.
             PipeState::Waiting => {
                 if block == Block::None
+                    && !self.awaits_plan(&id)
                     && let Some(s) = self.steps.get_mut(&id)
                 {
                     s.need(&id, Why::Question, actions);
@@ -1110,8 +1404,23 @@ impl Run {
         }
     }
 
+    /// Those from before the answer that has read of a change tell nothing.
+    fn note_commands(&mut self, id: &str, answers: &[TurnAnswer], news: &[&str]) {
+        let Some(s) = self.steps.get_mut(id) else {
+            return;
+        };
+        let changed = |a: &TurnAnswer| a.read.iter().any(|id| news.contains(&id.as_str()));
+        let from = answers.iter().rposition(changed);
+        if from.is_some() {
+            s.ran.clear();
+        }
+        let since = &answers[from.unwrap_or(0)..];
+        s.ran
+            .extend(since.iter().flat_map(|a| a.ran.iter().cloned()));
+    }
+
     /// Once by itself; then the user is asked.
-    fn try_again(&mut self, id: &str, message: String, actions: &mut Vec<Action>) {
+    fn try_again(&mut self, id: &str, message: String, now: i64, actions: &mut Vec<Action>) {
         let Some(s) = self.steps.get_mut(id) else {
             return;
         };
@@ -1119,7 +1428,7 @@ impl Run {
             return s.need(id, Why::Failed { message }, actions);
         }
         s.retried = true;
-        self.resume(id, actions);
+        self.resume(id, now, actions);
     }
 
     fn failed(&mut self, id: &str, e: ChatError, now: i64, actions: &mut Vec<Action>) {
@@ -1136,14 +1445,16 @@ impl Run {
                     Some(Why::Limit { until, of: e.limit }),
                 );
             }
-            "died" | "error" => self.try_again(id, e.message, actions),
+            "died" | "error" => self.try_again(id, e.message, now, actions),
             _ => s.need(id, Why::Failed { message: e.message }, actions),
         }
     }
 
     /// A turn of a working step ended well.
     fn answered(&mut self, id: &str, block: Block, now: i64, actions: &mut Vec<Action>) {
-        let edits = self.edits(id);
+        let uses_places = self.uses_places(id);
+        let (awaits_plan, holds) = (self.awaits_plan(id), self.holds(id));
+        let kind = self.result_kind(id);
         let Some(s) = self.steps.get_mut(id) else {
             return;
         };
@@ -1157,13 +1468,15 @@ impl Run {
         if further {
             s.owed.retain(Owed::is_news);
             if !s.owed.is_empty() {
-                return self.resume(id, actions);
+                return self.resume(id, now, actions);
             }
         } else if std::mem::take(&mut s.live.lost) && !s.untold().is_empty() {
             let why = "The agent did not get a message of jirmux";
-            return self.try_again(id, why.into(), actions);
+            return self.try_again(id, why.into(), now, actions);
         }
         match block {
+            // A question about what the check has found changes nothing of it.
+            Block::None if holds => return self.conclude(id, now, actions),
             // The user's remark is answered, whatever runs beside it.
             Block::None if s.reopened => {}
             // The turn that follows it says how it went.
@@ -1172,7 +1485,12 @@ impl Run {
             Block::Bad(e) if s.bad_blocks < SEND_BACK => {
                 s.bad_blocks += 1;
                 s.owe(Owed::BadBlock(e));
-                return self.resume(id, actions);
+                return self.resume(id, now, actions);
+            }
+            // More than its form may be wrong.
+            Block::Bad(e) if matches!(kind, Some(ResultKind::TestPlan | ResultKind::TestCheck)) => {
+                let message = format!("The result cannot be taken: {e}");
+                return s.need(id, Why::Failed { message }, actions);
             }
             Block::Bad(_) => return s.need(id, Why::NoBlock, actions),
             Block::NeedsRepos(repos) => {
@@ -1188,7 +1506,11 @@ impl Run {
         let Some(s) = self.steps.get_mut(id) else {
             return;
         };
-        if edits {
+        if awaits_plan {
+            // It is told the plan, and reports again.
+            s.reopened = false;
+            s.set(PipeState::Waiting, None);
+        } else if uses_places {
             s.check += 1;
             s.live.checking = true;
             actions.push(Action::CheckClean {
@@ -1203,7 +1525,7 @@ impl Run {
     /// A turn in the chat of a step that stays done.
     fn discussed(&mut self, id: &str, block: Block, actions: &mut Vec<Action>) {
         // One that changes files does not stay done: this end came alone.
-        if self.edits(id) {
+        if self.uses_places(id) {
             return;
         }
         let Some(s) = self.steps.get_mut(id) else {
@@ -1230,8 +1552,18 @@ impl Run {
         };
         let last = s.result.replace(result.clone());
         let made_at = s.last_turn;
-        let StepResult::Solution(solution) = result else {
-            return;
+        // Not known to hold until the commits were looked at.
+        s.checked.clear();
+        s.accepted = false;
+        let solution = match result {
+            StepResult::Solution(solution) => solution,
+            StepResult::TestPlan(plan) => {
+                if last != Some(StepResult::TestPlan(plan)) {
+                    self.deliver_plan(id, actions);
+                }
+                return;
+            }
+            _ => return,
         };
         // The same solution said again is not a new one to approve.
         if self.approved.is_none() {
@@ -1301,10 +1633,24 @@ impl Run {
 
     /// Every step that has begun to change files starts from the new solution.
     /// Two may not do so at once, so a later one waits for those before it,
-    /// even when that stops its work. A `read` step past the approval is not
-    /// told and does not run again, neither here nor when a step that writes
-    /// code is opened again.
+    /// even when that stops its work. The test plan is made anew. Another `read`
+    /// step past the approval is not told and does not run again, neither here nor
+    /// when a step that writes code is opened again.
     fn replace_solution(&mut self, actions: &mut Vec<Action>) {
+        if let Some(id) = self.step_with(ResultKind::TestPlan)
+            && let Some(s) = self.steps.get_mut(&id)
+            && s.chat.is_some()
+        {
+            s.result = None;
+            s.start_counting_again();
+            if s.why != Some(Why::ChatDeleted) {
+                s.owe(Owed::Solution);
+                match s.state {
+                    PipeState::Working => self.tell(&id, actions),
+                    _ => s.set(PipeState::Waiting, None),
+                }
+            }
+        }
         let begun = self.ids(|s| s.chat.is_some());
         let begun: Vec<_> = begun.into_iter().filter(|id| self.edits(id)).collect();
         for id in &begun {
@@ -1354,7 +1700,7 @@ impl Run {
         }
     }
 
-    fn retry(&mut self, id: &str, actions: &mut Vec<Action>) -> Result<(), String> {
+    fn retry(&mut self, id: &str, now: i64, actions: &mut Vec<Action>) -> Result<(), String> {
         let s = self.step_mut(id)?;
         match (s.state, &s.why) {
             (PipeState::NeedsYou, Some(Why::Repos { .. })) => {
@@ -1367,25 +1713,31 @@ impl Run {
             _ => return Err(format!("The step `{id}` has nothing to try again")),
         }
         s.start_counting_again();
+        if s.why == Some(Why::Tests) {
+            s.check_anew();
+        }
         if s.chat.is_none() || s.why == Some(Why::ChatDeleted) {
             s.chat = None;
+            s.checked.clear();
+            s.ran.clear();
             s.live = Live::default();
             s.reopened = false;
             // The first message names the analysis, the approved solution and
             // the worktrees by itself.
-            s.owed.retain(|o| matches!(o, Owed::Uncommitted(_)));
+            s.owed
+                .retain(|o| matches!(o, Owed::Uncommitted(_) | Owed::Findings(_)));
             let said = s.said.iter().cloned();
             s.owed.splice(0..0, [Owed::Task].into_iter().chain(said));
             s.set(PipeState::Waiting, None);
         } else {
-            self.resume(id, actions);
+            self.resume(id, now, actions);
         }
         Ok(())
     }
 
     /// Nothing that went on in the chats has outlived jirmux. What a message has
     /// told is not saved: each may have been read.
-    fn restarted(&mut self, actions: &mut Vec<Action>) {
+    fn restarted(&mut self, now: i64, actions: &mut Vec<Action>) {
         for s in self.steps.values_mut() {
             s.live = Live::default();
             if s.chat.is_some() && s.state != PipeState::Done && !s.owed.is_empty() {
@@ -1393,12 +1745,12 @@ impl Run {
             }
         }
         for id in self.ids(|s| s.state == PipeState::Working) {
-            if self.edits(&id) || self.paused {
+            if self.uses_places(&id) || self.paused {
                 if let Some(s) = self.steps.get_mut(&id) {
                     s.set(PipeState::Interrupted, Some(Why::Restarted));
                 }
             } else {
-                self.resume(&id, actions);
+                self.resume(&id, now, actions);
             }
         }
     }
@@ -1459,7 +1811,7 @@ mod tests {
 
     use super::*;
     use crate::pipeline::agents::AgentStore;
-    use Action::{CheckClean, Send, StopChat};
+    use Action::{CheckClean, ReadCommits, Send, StopChat};
     use PipeState::{Done, Interrupted, NeedsYou, Waiting, Working};
 
     const QUESTION: &str = "Which of the two?";
@@ -1495,7 +1847,7 @@ mod tests {
     }
 
     fn new_run() -> Run {
-        run_of(Scheme::default_scheme())
+        run_of(Scheme::plain())
     }
 
     fn agent_step(id: &str, after: &[&str], agent: &str, result: ResultKind) -> PipeStep {
@@ -1509,13 +1861,14 @@ mod tests {
                 task: "Do.".into(),
                 access: None,
                 result,
+                receives: Vec::new(),
             },
         }
     }
 
     /// The default with more steps, `ready` after `last`.
     fn with(steps: Vec<PipeStep>, last: &[&str]) -> Run {
-        let mut scheme = Scheme::default_scheme();
+        let mut scheme = Scheme::plain();
         scheme.steps.extend(steps);
         let ready = scheme.steps.iter_mut().find(|s| s.id == "ready").unwrap();
         ready.after = last.iter().map(|a| a.to_string()).collect();
@@ -1579,6 +1932,7 @@ mod tests {
         TurnAnswer {
             text: text.into(),
             read: read.iter().map(|id| id.to_string()).collect(),
+            ran: Vec::new(),
         }
     }
 
@@ -1760,7 +2114,15 @@ mod tests {
     fn clean(run: &mut Run, step: &str) -> Vec<Action> {
         let check = check_of(run, step);
         let step = step.to_string();
-        ok(run, Event::Clean { step, check })
+        let commits = run.commits.clone();
+        ok(
+            run,
+            Event::Clean {
+                step,
+                check,
+                commits,
+            },
+        )
     }
 
     fn dirty(run: &mut Run, step: &str) -> Vec<Action> {
@@ -1986,6 +2348,7 @@ mod tests {
         let clean_as = |check| Event::Clean {
             step: "code".into(),
             check,
+            commits: Commits::new(),
         };
         ignored(&mut run, clean_as(0));
         ok(&mut run, end("code", CODE));
@@ -2735,7 +3098,7 @@ mod tests {
     fn a_text_from_before_the_approval_is_not_sent_to_an_edit_agent() {
         // research -> solution -> approval -> code -> notes -> last.
         let text = |id, after: &[&str]| agent_step(id, after, "architect", ResultKind::Text);
-        let mut scheme = Scheme::default_scheme();
+        let mut scheme = Scheme::plain();
         for step in &mut scheme.steps {
             match step.id.as_str() {
                 "solution" => step.after = vec!["research".into()],
@@ -3886,5 +4249,394 @@ mod tests {
         ok(&mut run, Event::ChatGone { chat });
         is(&run, "code", NeedsYou, Some(Why::ChatDeleted));
         assert!(!run.steps["code"].live.background);
+    }
+
+    // ---- the test plan and its check ----
+
+    const PLAN: &str = "```jirmux-result\n{\"points\": [{\"repo\": \"api\", \"check\": \"Empty is refused\"}, {\"repo\": \"api\", \"check\": \"Old names stay\"}]}\n```";
+    const OTHER_PLAN: &str = "```jirmux-result\n{\"points\": [{\"repo\": \"api\", \"check\": \"Long is refused\"}]}\n```";
+    const PASSED: &str = "```jirmux-result\n{\"points\": [{\"id\": 1, \"verdict\": \"passed\", \"test\": \"TestA\"}, {\"id\": 2, \"verdict\": \"passed\", \"test\": \"TestB\"}]}\n```";
+    const MISSING: &str = "```jirmux-result\n{\"points\": [{\"id\": 1, \"verdict\": \"passed\", \"test\": \"TestA\"}, {\"id\": 2, \"verdict\": \"missing\", \"note\": \"Only new names\"}]}\n```";
+
+    fn at(commit: &str) -> Commits {
+        Commits::from([("api".into(), commit.into())])
+    }
+
+    /// Approved: Unit QA and the Implementer are both in their second turn.
+    fn in_both() -> Run {
+        let mut run = run_of(Scheme::default_scheme());
+        begin(&mut run, "solution");
+        turn(&mut run, "solution", &proposal("One"));
+        ok(&mut run, approved(1));
+        assert_eq!(run.startable(), ["test-plan", "code"]);
+        begin_told(&mut run, "test-plan");
+        begin_told(&mut run, "code");
+        run
+    }
+
+    /// The step's end, with everything committed at `commit`.
+    fn clean_at(run: &mut Run, step: &str, commit: &str) -> Vec<Action> {
+        let event = Event::Clean {
+            step: step.into(),
+            check: check_of(run, step),
+            commits: at(commit),
+        };
+        ok(run, event)
+    }
+
+    /// A turn of the check that has run the tests, up to the look at the files.
+    fn checks(run: &mut Run, text: &str) {
+        ok(run, started("test-check"));
+        let Event::TurnEnded(mut end) = end("test-check", text) else {
+            unreachable!();
+        };
+        end.answers[0].ran = vec![Ran {
+            command: "cd /w/K-1/api && go test ./...".into(),
+            ok: true,
+        }];
+        let actions = ok(run, Event::TurnEnded(end));
+        assert!(matches!(actions[..], [CheckClean { .. }]), "{actions:?}");
+    }
+
+    /// Code is done at `a`, and the check has begun.
+    fn in_check() -> Run {
+        let mut run = in_both();
+        says(
+            &ok(&mut run, end("test-plan", PLAN)),
+            "code",
+            &["1. api: Empty is refused", "2. api: Old names stay"],
+        );
+        ok(&mut run, end("code", CODE));
+        assert_eq!(clean_at(&mut run, "code", "a"), []);
+        assert_eq!(run.startable(), ["test-check"]);
+        let (step, chat) = ("test-check".to_string(), "test-check".to_string());
+        assert_eq!(ok(&mut run, Event::Began { step, chat }), [ReadCommits]);
+        run
+    }
+
+    /// The check has found that a test is missing.
+    fn with_findings() -> Run {
+        let mut run = in_check();
+        checks(&mut run, MISSING);
+        assert_eq!(
+            clean_at(&mut run, "test-check", "a"),
+            [notify(News::NeedsYou, "test-check")]
+        );
+        is(&run, "test-check", NeedsYou, Some(Why::Tests));
+        run
+    }
+
+    fn of(step: &str) -> String {
+        step.into()
+    }
+
+    #[test]
+    fn a_task_is_ready_once_its_tests_are_checked() {
+        let mut run = in_check();
+        let first = first_message(&run, "test-check");
+        for part in ["api: /w/K-1/api, from abc", "1. api: Empty is refused"] {
+            assert!(first.contains(part), "{first}");
+        }
+        checks(&mut run, PASSED);
+        assert!(!run.is_ready());
+        assert_eq!(
+            clean_at(&mut run, "test-check", "a"),
+            [notify(News::Ready, "ready")]
+        );
+        assert!(run.is_ready() && !run.steps["test-check"].accepted);
+    }
+
+    #[test]
+    fn code_waits_for_the_plan_and_reports_again() {
+        let mut run = in_both();
+        assert_eq!(ok(&mut run, end("code", CODE)), []);
+        is(&run, "code", Waiting, None);
+        assert_eq!(run.waits_for("code"), Some(WaitsFor::TestPlan));
+        assert_eq!(run.startable(), [""; 0]);
+        // A remark of the user's changes nothing of that.
+        assert_eq!(turn(&mut run, "code", "Sure."), []);
+        is(&run, "code", Waiting, None);
+        let actions = ok(&mut run, end("test-plan", PLAN));
+        says(&actions, "code", &["Empty is refused"]);
+        is(&run, "code", Working, None);
+        assert_eq!(turn(&mut run, "code", CODE).len(), 1);
+        clean_at(&mut run, "code", "a");
+        is(&run, "code", Done, None);
+    }
+
+    #[test]
+    fn a_result_from_before_the_plan_was_read_is_asked_for_again() {
+        let mut run = in_both();
+        untaken(&mut run, end("test-plan", PLAN));
+        // The code was done before the plan could be sent.
+        says(
+            &ok(&mut run, end("code", CODE)),
+            "code",
+            &["Empty is refused"],
+        );
+        is(&run, "code", Working, None);
+    }
+
+    #[test]
+    fn a_plan_that_is_ready_first_is_in_the_first_message() {
+        let mut run = run_of(Scheme::default_scheme());
+        begin(&mut run, "solution");
+        turn(&mut run, "solution", &proposal("One"));
+        ok(&mut run, approved(1));
+        begin(&mut run, "test-plan");
+        assert_eq!(turn(&mut run, "test-plan", PLAN), []);
+        let first = first_message(&run, "code");
+        assert_eq!(first.matches("Empty is refused").count(), 1, "{first}");
+        // It has begun, and is told of a change alone.
+        begin_told(&mut run, "code");
+        assert_eq!(turn(&mut run, "test-plan", PLAN), []);
+        let actions = turn(&mut run, "test-plan", OTHER_PLAN);
+        says(&actions, "code", &["Long is refused"]);
+    }
+
+    #[test]
+    fn a_plan_changed_later_reopens_the_code_and_the_check() {
+        let mut run = in_check();
+        checks(&mut run, PASSED);
+        clean_at(&mut run, "test-check", "a");
+        let actions = turn(&mut run, "test-plan", OTHER_PLAN);
+        says(&actions, "code", &["Long is refused"]);
+        is(&run, "test-check", Waiting, None);
+        assert!(!run.is_ready());
+        turn(&mut run, "code", CODE);
+        // At the same commits: the plan is another one all the same.
+        let actions = clean_at(&mut run, "code", "a");
+        assert_eq!(actions[0], ReadCommits);
+        says(
+            &actions[1..],
+            "test-check",
+            &["no longer counts", "Long is"],
+        );
+    }
+
+    #[test]
+    fn a_plan_without_points_needs_no_check() {
+        let mut run = in_both();
+        let none = "```jirmux-result\n{\"points\": [], \"text\": \"Only configs\"}\n```";
+        ok(&mut run, end("test-plan", none));
+        ok(&mut run, end("code", CODE));
+        assert_eq!(
+            clean_at(&mut run, "code", "a"),
+            [notify(News::Ready, "ready")]
+        );
+        assert!(run.steps["test-check"].chat.is_none());
+        // Until it has some.
+        turn(&mut run, "test-plan", PLAN);
+        turn(&mut run, "code", CODE);
+        clean_at(&mut run, "code", "a");
+        assert_eq!(run.startable(), ["test-check"]);
+    }
+
+    #[test]
+    fn a_plan_about_another_repository_is_sent_back() {
+        let mut run = in_both();
+        let bad = PLAN.replace("api", "web");
+        says(
+            &ok(&mut run, end("test-plan", &bad)),
+            "test-plan",
+            &["`web`"],
+        );
+        assert_eq!(run.test_plan(), None);
+        turn(&mut run, "test-plan", &bad);
+        turn(&mut run, "test-plan", &bad);
+        assert!(matches!(
+            &run.steps["test-plan"].why,
+            Some(Why::Failed { message }) if message.contains("`web`")
+        ));
+    }
+
+    #[test]
+    fn a_check_without_proof_is_sent_back() {
+        let mut run = in_check();
+        let actions = turn(&mut run, "test-check", PASSED);
+        assert_eq!(actions.len(), 1);
+        says(&actions, "test-check", &["no test command that counts ran"]);
+        // What ran in a turn before counts too.
+        checks(&mut run, "I ran them.\n```jirmux-result\n{\"points\": []}\n```".replace("[]", "[{\"id\": 1, \"verdict\": \"passed\", \"test\": \"A\"}, {\"id\": 2, \"verdict\": \"passed\", \"test\": \"B\"}]").as_str());
+        clean_at(&mut run, "test-check", "a");
+        assert!(run.is_ready());
+    }
+
+    #[test]
+    fn findings_go_to_the_implementer_and_all_is_checked_again() {
+        let mut run = with_findings();
+        let step = of("test-check");
+        let actions = ok(&mut run, Event::SendFindings { step });
+        let parts = ["2. api: Old names stay: no test checks it; Only new names"];
+        says(&actions, "code", &parts);
+        is(&run, "code", Working, None);
+        is(&run, "test-check", Waiting, None);
+        turn(&mut run, "code", CODE);
+        let actions = clean_at(&mut run, "code", "b");
+        says(&actions[1..], "test-check", &["no longer counts"]);
+        checks(&mut run, PASSED);
+        // What ran before does not count.
+        assert_eq!(run.steps["test-check"].ran.len(), 1);
+        clean_at(&mut run, "test-check", "b");
+        assert!(run.is_ready());
+    }
+
+    #[test]
+    fn an_implementer_who_changes_nothing_leaves_the_findings() {
+        let mut run = with_findings();
+        let step = of("test-check");
+        ok(&mut run, Event::SendFindings { step });
+        turn(&mut run, "code", CODE);
+        assert_eq!(
+            clean_at(&mut run, "code", "a"),
+            [notify(News::NeedsYou, "test-check")]
+        );
+        is(&run, "test-check", NeedsYou, Some(Why::Tests));
+    }
+
+    #[test]
+    fn findings_can_be_accepted_or_checked_again() {
+        let mut run = with_findings();
+        let step = of("test-check");
+        let actions = ok(&mut run, Event::AcceptFindings { step: step.clone() });
+        assert_eq!(actions, [notify(News::Ready, "ready")]);
+        assert!(run.steps["test-check"].accepted);
+        refused(&mut run, Event::SendFindings { step: step.clone() });
+        refused(&mut run, Event::AcceptFindings { step });
+        // A remark to the Implementer that changes nothing leaves it so.
+        turn(&mut run, "code", "You are welcome.");
+        clean_at(&mut run, "code", "a");
+        assert!(run.is_ready() && run.steps["test-check"].accepted);
+        // One that does has all checked again.
+        turn(&mut run, "code", "Done.");
+        let actions = clean_at(&mut run, "code", "b");
+        says(&actions[1..], "test-check", &["no longer counts"]);
+        assert!(!run.is_ready());
+
+        let mut run = with_findings();
+        let step = of("test-check");
+        let actions = ok(&mut run, Event::Retry { step });
+        assert_eq!(actions[0], ReadCommits);
+        says(&actions[1..], "test-check", &["no longer counts"]);
+        assert_eq!(run.steps["test-check"].result, None);
+    }
+
+    #[test]
+    fn a_question_about_the_findings_leaves_them() {
+        let mut run = with_findings();
+        assert_eq!(ok(&mut run, started("test-check")), [ReadCommits]);
+        is(&run, "test-check", Working, None);
+        ok(&mut run, end("test-check", "Because of that."));
+        is(&run, "test-check", NeedsYou, Some(Why::Tests));
+        ok(&mut run, started("test-check"));
+        ok(&mut run, stopped("test-check"));
+        is(&run, "test-check", NeedsYou, Some(Why::Tests));
+        // Stopped here: Continue brings them back, and asks nobody.
+        ok(&mut run, started("test-check"));
+        ok(&mut run, Event::Stop);
+        ok(&mut run, stopped("test-check"));
+        is(&run, "test-check", Interrupted, Some(Why::Stopped));
+        assert_eq!(
+            ok(&mut run, Event::Continue),
+            [notify(News::NeedsYou, "test-check")]
+        );
+        is(&run, "test-check", NeedsYou, Some(Why::Tests));
+    }
+
+    #[test]
+    fn code_that_changed_under_the_check_was_not_checked() {
+        let mut run = in_check();
+        checks(&mut run, PASSED);
+        clean_at(&mut run, "test-check", "b");
+        let failed = |run: &Run, part: &str| match &run.steps["test-check"].why {
+            Some(Why::Failed { message }) => assert!(message.contains(part), "{message}"),
+            why => panic!("{why:?}"),
+        };
+        failed(&run, "New commits came while it worked, in: api");
+        let step = of("test-check");
+        let actions = ok(&mut run, Event::Retry { step: step.clone() });
+        says(&actions[1..], "test-check", &["no longer counts"]);
+        checks(&mut run, PASSED);
+        // It cannot put it right itself.
+        assert_eq!(
+            dirty(&mut run, "test-check"),
+            [notify(News::NeedsYou, "test-check")]
+        );
+        failed(&run, "Files changed while it worked, in: api");
+        ok(&mut run, Event::Retry { step });
+        checks(&mut run, PASSED);
+        clean_at(&mut run, "test-check", "b");
+        assert!(run.is_ready());
+    }
+
+    #[test]
+    fn commits_made_before_the_check_are_checked() {
+        let mut run = in_check();
+        // The answer to `ReadCommits`.
+        ok(&mut run, Event::Commits(at("mine")));
+        checks(&mut run, PASSED);
+        clean_at(&mut run, "test-check", "mine");
+        assert!(run.is_ready());
+    }
+
+    #[test]
+    fn a_remark_to_the_implementer_stops_the_check() {
+        let mut run = in_check();
+        turn(&mut run, "test-check", QUESTION);
+        ok(&mut run, started("test-check"));
+        let actions = ok(&mut run, started("code"));
+        assert!(matches!(&actions[..], [StopChat { chat }] if chat == "test-check"));
+        is(&run, "test-check", Waiting, None);
+        ok(&mut run, stopped("test-check"));
+        assert_eq!(run.startable(), [""; 0]);
+        ok(&mut run, end("code", "Fixed a typo."));
+        let actions = clean_at(&mut run, "code", "b");
+        says(&actions[1..], "test-check", &["no longer counts"]);
+    }
+
+    #[test]
+    fn a_new_solution_has_the_tests_planned_anew() {
+        let mut run = in_check();
+        turn(&mut run, "solution", &proposal("Two"));
+        let actions = ok(&mut run, approved(2));
+        let to = |chat: &str| {
+            let mut sent = actions.iter();
+            sent.any(
+                |a| matches!(a, Send { chat: c, text, .. } if c == chat && text.contains("Two")),
+            )
+        };
+        assert!(to("test-plan") && to("code"), "{actions:?}");
+        is(&run, "test-check", Waiting, None);
+        turn(&mut run, "code", CODE);
+        is(&run, "code", Waiting, None);
+        says(&turn(&mut run, "test-plan", PLAN), "code", &["Empty is"]);
+    }
+
+    #[test]
+    fn a_restart_leaves_the_check_for_continue() {
+        let mut run = with_findings().at_rest();
+        ok(&mut run, Event::Restarted);
+        is(&run, "test-check", NeedsYou, Some(Why::Tests));
+        let mut run = in_check().at_rest();
+        ok(&mut run, Event::Restarted);
+        is(&run, "test-check", Interrupted, Some(Why::Restarted));
+        // What stands in `run.json` is what was there.
+        let json = serde_json::to_string(&run).unwrap();
+        assert_eq!(serde_json::from_str::<Run>(&json).unwrap(), run.at_rest());
+    }
+
+    #[test]
+    fn findings_reach_a_new_chat_of_the_implementer() {
+        let mut run = with_findings();
+        let chat = of("code");
+        ok(&mut run, Event::ChatGone { chat: chat.clone() });
+        let step = of("test-check");
+        untaken(&mut run, Event::SendFindings { step });
+        ok(&mut run, Event::ChatMissing { chat });
+        is(&run, "code", NeedsYou, Some(Why::ChatDeleted));
+        ok(&mut run, Event::Retry { step: of("code") });
+        assert_eq!(run.startable(), ["code"]);
+        let first = first_message(&run, "code");
+        assert!(first.contains("Only new names"), "{first}");
     }
 }

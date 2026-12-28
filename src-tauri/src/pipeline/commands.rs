@@ -166,6 +166,7 @@ fn word(why: Option<&Why>) -> &'static str {
         Some(Why::Approval) => "approve the solution",
         Some(Why::Question) => "question",
         Some(Why::Repos { .. }) => "another repository",
+        Some(Why::Tests) => "tests to look at",
         Some(Why::Stopped | Why::Restarted | Why::Limit { .. }) => "interrupted",
         Some(Why::Failed { .. } | Why::NoBlock | Why::ChatDeleted) | None => "failed",
     }
@@ -475,6 +476,7 @@ fn agent_chat(
         title: step.name.clone(),
         access: agent.access,
         note: prompts::note(agent, skills, *result),
+        commands: agent.commands.clone(),
         mcp: agent.mcp.clone(),
     })
 }
@@ -489,6 +491,7 @@ fn new_agent(agents: &AgentStore, name: &str) -> Result<Agent, String> {
         model: ModelChoice::default(),
         access: Access::Read,
         skills: Vec::new(),
+        commands: Vec::new(),
         mcp: Vec::new(),
     };
     agents.save(&agent)?;
@@ -787,6 +790,18 @@ pub async fn retry_step(state: Shared<'_>, key: String, step: String) -> Result<
     ask(state, key, Event::Retry { step }).await
 }
 
+/// What the check of the tests has found, to the one who writes the code.
+#[tauri::command]
+pub async fn send_findings(state: Shared<'_>, key: String, step: String) -> Result<(), CmdError> {
+    ask(state, key, Event::SendFindings { step }).await
+}
+
+/// It is taken as it is.
+#[tauri::command]
+pub async fn accept_findings(state: Shared<'_>, key: String, step: String) -> Result<(), CmdError> {
+    ask(state, key, Event::AcceptFindings { step }).await
+}
+
 #[tauri::command]
 pub async fn list_agents() -> Result<Vec<AgentEntry>, CmdError> {
     blocking(|| Ok(agent_store().list()?)).await
@@ -883,7 +898,8 @@ pub(crate) mod tests {
             PipelineConfig::default()
         }
         fn plan(&self) -> Result<(Scheme, Vec<Agent>), String> {
-            plan(&nowhere(), Path::new("/nowhere/pipeline.toml"))
+            let (_, agents) = plan(&nowhere(), Path::new("/nowhere/pipeline.toml"))?;
+            Ok((Scheme::plain(), agents))
         }
         fn analysis(&self, _key: &str) -> Option<(i64, PathBuf)> {
             Some((1, "/a.md".into()))
@@ -983,6 +999,7 @@ pub(crate) mod tests {
             ("approval", NeedsYou, Some(Why::Approval), C::NeedsYou, "approve the solution", Some("solution")),
             ("solution", NeedsYou, Some(Why::Question), C::NeedsYou, "question", Some("solution")),
             ("code", NeedsYou, Some(Why::NoBlock), C::NeedsYou, "failed", Some("code")),
+            ("code", NeedsYou, Some(Why::Tests), C::NeedsYou, "tests to look at", Some("code")),
             ("code", NeedsYou, Some(failed), C::NeedsYou, "failed", Some("code")),
             ("code", NeedsYou, Some(Why::ChatDeleted), C::NeedsYou, "failed", Some("code")),
             ("code", NeedsYou, Some(Why::Stopped), C::NeedsYou, "interrupted", Some("code")),
@@ -1390,7 +1407,8 @@ pub(crate) mod tests {
         // Alone it holds the file as long as it lives.
         drop(other);
         let pipes = Pipelines::new(RunStore::new(runs.clone()));
-        load_alone(&pipes, Arc::new(Quiet), &file, Duration::ZERO);
+        // A process that another test is starting has the file open for a moment.
+        load_alone(&pipes, Arc::new(Quiet), &file, Duration::from_secs(5));
         pipes.ask("K-1", Event::Pause).unwrap();
         elsewhere(lock_alone(&file, Duration::ZERO).unwrap_err());
         pipes.shutdown();

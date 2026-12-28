@@ -58,6 +58,10 @@
   stroke: var(--muted);
   stroke-width: 1.5;
 }
+/* Told while both work. */
+.pl-beside {
+  stroke-dasharray: 4 3;
+}
 .pl-stage marker path {
   fill: var(--muted);
 }
@@ -123,6 +127,13 @@
   background: var(--card);
   line-height: 1.5;
   overflow-wrap: anywhere;
+}
+.pl-points b.passed {
+  color: var(--ok);
+}
+.pl-points b.failed,
+.pl-points b.missing {
+  color: var(--err);
 }
 .pl-panel.needs_you {
   border-color: var(--warn);

@@ -392,8 +392,9 @@ First, what makes the engine simpler before more steps come:
 
 Then the checks:
 
-- [ ] Unit QA writes what the unit tests must check, hands it to the Implementer
-      while it works, and afterwards checks every point by running the tests
+- [x] Unit QA writes what the unit tests must check, hands it to the Implementer
+      while it works, and afterwards checks every point by running the tests. What it
+      finds goes back by the user's button, until there is a fix loop
 - [ ] Manual QA writes a test plan for the stand
 - [ ] revmux reviews the Implementer's commits
 - [ ] The fix loop: findings go back, three rounds at most, then the user decides

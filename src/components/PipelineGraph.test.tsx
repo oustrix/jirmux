@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { nowOf, pipeRun, solution } from "../pipeline.fixture";
+import { nowOf, pipeRun, solution, testedRun } from "../pipeline.fixture";
 import PipelineGraph from "./PipelineGraph";
 
 afterEach(cleanup);
@@ -49,4 +49,10 @@ it("shows who does what without a run, and nothing to click", () => {
     "Codeimplementer",
     "Readybuilt in",
   ]);
+});
+
+it("draws what is told while both work apart from the order", () => {
+  const { container } = render(<PipelineGraph scheme={testedRun().scheme} />);
+  expect(container.querySelectorAll(".pl-beside")).toHaveLength(1);
+  expect(container.querySelectorAll(".pl-edge")).toHaveLength(8);
 });

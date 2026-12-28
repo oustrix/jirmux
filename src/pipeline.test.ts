@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { StepNow, StepRun } from "./api";
 import {
+  besidePath,
   bounds,
   cardsFor,
   choose,
@@ -24,6 +25,9 @@ describe("the diagram", () => {
   it("leads an edge from the right side to the left one", () => {
     expect(edgePath([0, 0], [128, 0])).toBe("M112 25C120 25,118 25,126 25");
     expect(edgePath([0, 0], [212, 100])).toBe("M112 25C161 25,161 125,210 125");
+    // One above the other.
+    expect(besidePath([0, 0], [0, 80])).toBe("M56 50L56 78");
+    expect(besidePath([0, 80], [0, 0])).toBe("M56 80L56 52");
   });
 
   it("is as large as its steps need", () => {

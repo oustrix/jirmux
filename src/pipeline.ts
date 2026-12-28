@@ -12,6 +12,7 @@ import type {
   Run,
   StepNow,
   StepRun,
+  TestPlan,
   WantedRepo,
 } from "./api";
 import { chatLabel } from "./chats";
@@ -64,6 +65,16 @@ export function edgePath(from: Pos, to: Pos): string {
   const [x2, y2] = [to[0] - 2, to[1] + NODE.height / 2];
   const bend = Math.max(8, (x2 - x1) / 2);
   return `M${x1} ${y1}C${x1 + bend} ${y1},${x2 - bend} ${y2},${x2} ${y2}`;
+}
+
+/** Between two steps that stand one above the other: from the nearer sides. */
+export function besidePath(from: Pos, to: Pos): string {
+  const down = to[1] >= from[1];
+  const middle = NODE.width / 2;
+  const [y1, y2] = down
+    ? [from[1] + NODE.height, to[1] - 2]
+    : [from[1], to[1] + NODE.height + 2];
+  return `M${from[0] + middle} ${y1}L${to[0] + middle} ${y2}`;
 }
 
 /** The corner everything is drawn from: a position written by hand may be
@@ -150,6 +161,15 @@ export function total(
 /** The step that proposes the solution. */
 export const solutionStep = (run: Run) =>
   run.scheme.steps.find((s) => s.kind === "agent" && s.result === "solution");
+
+/** What the unit tests must check, once it is known. */
+export function testPlan(run: Run): TestPlan | null {
+  for (const { id } of run.scheme.steps) {
+    const result = run.steps[id]?.result;
+    if (result?.kind === "test_plan") return result;
+  }
+  return null;
+}
 
 export function agentName(run: Run, step: PipeStep | undefined): string {
   if (step?.kind !== "agent") return "";

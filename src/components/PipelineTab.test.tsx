@@ -25,6 +25,7 @@ import {
   placeThere,
   solution,
   stepNow,
+  testedRun,
 } from "../pipeline.fixture";
 import { forgetKept } from "../useKept";
 
@@ -41,6 +42,8 @@ const api = vi.hoisted(() => ({
   stopPipeline: vi.fn(),
   closePipeline: vi.fn(),
   retryStep: vi.fn(),
+  sendFindings: vi.fn(),
+  acceptFindings: vi.fn(),
   onPipelineChanged: vi.fn(),
   pipelines: vi.fn(),
   openUrl: vi.fn(),
@@ -811,5 +814,53 @@ describe("loading", () => {
     rerender(tab({ ...ISSUE, key: "K-2" }));
     expect(screen.queryByRole("button", { name: /^Code/ })).toBeNull();
     expect(api.getPipeline).toHaveBeenLastCalledWith("K-2");
+  });
+});
+
+describe("the check of the tests", () => {
+  it("lists what was found and leaves it to the user", async () => {
+    api.sendFindings.mockResolvedValue(undefined);
+    show(pipeView(testedRun()));
+    const send = await found("Send to the Implementer");
+    const items = screen.getAllByRole("listitem").map((li) => li.textContent);
+    expect(items).toEqual([
+      "✓ passed Empty is refused · TestEmpty",
+      "✕ no test Old names stay · Only new ones",
+      "TestOld",
+    ]);
+    expect(button("Open chat")).toBeTruthy();
+    fireEvent.click(send);
+    await settle();
+    expect(api.sendFindings.mock.calls).toEqual([["K-1", "test-check"]]);
+  });
+
+  it("can be made again or accepted", async () => {
+    api.retryStep.mockResolvedValue(undefined);
+    api.acceptFindings.mockResolvedValue(undefined);
+    show(pipeView(testedRun()));
+    fireEvent.click(await found("Check again"));
+    await settle();
+    expect(api.retryStep.mock.calls).toEqual([["K-1", "test-check"]]);
+    click("Accept as it is");
+    await settle();
+    expect(api.acceptFindings.mock.calls).toEqual([["K-1", "test-check"]]);
+  });
+
+  it("is on the page of a ready pipeline", async () => {
+    const run = testedRun({ state: "done", why: null, accepted: true });
+    run.steps.ready = { ...run.steps.ready, state: "done" };
+    show(pipeView(run, { now: { step: "ready" } }));
+    await found("Open Pull requests");
+    expect(screen.getByText(/You accepted/)).toBeTruthy();
+    expect(screen.getByText("TestEmpty")).toBeTruthy();
+    expect(screen.getByText("The look of the form")).toBeTruthy();
+  });
+
+  it("shows the plan by itself", async () => {
+    show(pipeView(testedRun()));
+    fireEvent.click(await found(/^Test plan/));
+    expect(screen.getByText(/Empty is refused/).textContent).toBe(
+      "Empty is refused · a key",
+    );
   });
 });

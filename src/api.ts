@@ -125,6 +125,9 @@ export type { StepResult } from "./bindings/StepResult";
 export type { StepRun } from "./bindings/StepRun";
 export type { TaskBranch } from "./bindings/TaskBranch";
 export type { TaskRepo } from "./bindings/TaskRepo";
+export type { TestCheck } from "./bindings/TestCheck";
+export type { TestPlan } from "./bindings/TestPlan";
+export type { Verdict } from "./bindings/Verdict";
 export type { VoiceModel } from "./bindings/VoiceModel";
 export type { VoiceTake } from "./bindings/VoiceTake";
 export type { WaitsFor } from "./bindings/WaitsFor";
@@ -506,6 +509,14 @@ export const closePipeline = (key: string) =>
 
 export const retryStep = (key: string, step: string) =>
   call<void>("retry_step", { key, step });
+
+/** What the check of the tests has found, to the one who writes the code. */
+export const sendFindings = (key: string, step: string) =>
+  call<void>("send_findings", { key, step });
+
+/** What the check has found is taken as it is. */
+export const acceptFindings = (key: string, step: string) =>
+  call<void>("accept_findings", { key, step });
 
 /** The pipeline of the task with this key has changed. */
 export const onPipelineChanged = (

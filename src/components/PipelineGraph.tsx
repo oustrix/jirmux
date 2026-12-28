@@ -1,6 +1,7 @@
 import { useId } from "react";
 import type { Now, PipeStep, Run, Scheme } from "../api";
 import {
+  besidePath,
   bounds,
   edgePath,
   NODE,
@@ -66,6 +67,20 @@ export default function PipelineGraph({
                   className="pl-edge"
                   key={`${from.id} ${to.id}`}
                   d={edgePath(at(from), at(to))}
+                  markerEnd={`url(#${arrow})`}
+                />
+              )),
+          )}
+          {steps.flatMap((to) =>
+            steps
+              .filter(
+                (from) => to.kind === "agent" && to.receives?.includes(from.id),
+              )
+              .map((from) => (
+                <path
+                  className="pl-edge pl-beside"
+                  key={`${from.id} ${to.id}`}
+                  d={besidePath(at(from), at(to))}
                   markerEnd={`url(#${arrow})`}
                 />
               )),

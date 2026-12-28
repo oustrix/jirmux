@@ -42,6 +42,9 @@ pub enum PipeKind {
         /// Only to lower the agent's.
         access: Option<Access>,
         result: ResultKind,
+        /// The steps whose results it is told while it works.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        receives: Vec<String>,
     },
     Approval,
     Ready,
@@ -53,7 +56,27 @@ pub enum PipeKind {
 pub enum ResultKind {
     Solution,
     Code,
+    /// What the unit tests must check.
+    TestPlan,
+    /// Whether they do.
+    TestCheck,
     Text,
+}
+
+impl PipeStep {
+    pub fn result_kind(&self) -> Option<ResultKind> {
+        match self.kind {
+            PipeKind::Agent { result, .. } => Some(result),
+            _ => None,
+        }
+    }
+
+    pub fn receives(&self) -> &[String] {
+        match &self.kind {
+            PipeKind::Agent { receives, .. } => receives,
+            _ => &[],
+        }
+    }
 }
 
 /// Why a scheme cannot be run, and at which step.
@@ -74,7 +97,7 @@ fn parse_step(number: usize, value: toml::Value) -> Result<PipeStep, String> {
     let step = text("id").map_or_else(|| format!("step {number}"), |id| format!("step `{id}`"));
     let kind = text("kind").ok_or_else(|| format!("{step}: it has no `kind`"))?;
     let of_kind: &[&str] = match kind {
-        "agent" => &["agent", "task", "access", "result"],
+        "agent" => &["agent", "task", "access", "result", "receives"],
         "analysis" | "approval" | "ready" => &[],
         "revmux" | "command" | "loop" => {
             return Err(format!("{step}: kind `{kind}` is not supported yet"));
@@ -82,21 +105,8 @@ fn parse_step(number: usize, value: toml::Value) -> Result<PipeStep, String> {
         _ => return Err(format!("{step}: unknown kind `{kind}`")),
     };
     for key in table.keys().map(String::as_str) {
-        if key == "receives" {
-            return Err(format!("{step}: `receives` is not supported yet"));
-        }
         if !["id", "name", "kind", "after", "pos"].contains(&key) && !of_kind.contains(&key) {
             return Err(format!("{step}: unknown key `{key}`"));
-        }
-    }
-    // Levels and results to come, told better than as unknown words.
-    for (key, value) in [
-        ("access", "commands"),
-        ("result", "test_plan"),
-        ("result", "test_check"),
-    ] {
-        if text(key) == Some(value) {
-            return Err(format!("{step}: {key} `{value}` is not supported yet"));
         }
     }
     toml::Value::Table(table)
@@ -107,11 +117,11 @@ fn parse_step(number: usize, value: toml::Value) -> Result<PipeStep, String> {
 impl Scheme {
     /// What runs until the user writes a file of their own.
     pub fn default_scheme() -> Scheme {
-        let step = |x, id: &str, name: &str, after: &[&str], kind| PipeStep {
+        let step = |pos, id: &str, name: &str, after: &[&str], kind| PipeStep {
             id: id.into(),
             name: name.into(),
             after: after.iter().map(|a| a.to_string()).collect(),
-            pos: [x, 0],
+            pos,
             kind,
         };
         let agent = |agent: &str, task: &str, result| PipeKind::Agent {
@@ -119,38 +129,90 @@ impl Scheme {
             task: task.into(),
             access: None,
             result,
+            receives: Vec::new(),
         };
         Scheme {
             steps: vec![
-                step(0, "analysis", "Analysis", &[], PipeKind::Analysis),
+                step([0, 40], "analysis", "Analysis", &[], PipeKind::Analysis),
                 step(
-                    128,
+                    [128, 40],
                     "solution",
                     "Solution",
                     &["analysis"],
                     agent("architect", "Propose a solution.", ResultKind::Solution),
                 ),
                 step(
-                    256,
+                    [256, 40],
                     "approval",
                     "Approval",
                     &["solution"],
                     PipeKind::Approval,
                 ),
                 step(
-                    384,
+                    [384, 0],
+                    "test-plan",
+                    "Test plan",
+                    &["approval"],
+                    PipeKind::Agent {
+                        agent: "unit-qa".into(),
+                        task: "Plan what the unit tests of this task must check. Its code is \
+                               being written at the same time: do not look for it."
+                            .into(),
+                        // It works beside the one who changes the files.
+                        access: Some(Access::Read),
+                        result: ResultKind::TestPlan,
+                        receives: Vec::new(),
+                    },
+                ),
+                step(
+                    [384, 80],
                     "code",
                     "Code",
                     &["approval"],
+                    PipeKind::Agent {
+                        agent: "implementer".into(),
+                        task: "Implement the approved solution.".into(),
+                        access: None,
+                        result: ResultKind::Code,
+                        receives: vec!["test-plan".into()],
+                    },
+                ),
+                step(
+                    [512, 40],
+                    "test-check",
+                    "Check the tests",
+                    &["test-plan", "code"],
                     agent(
-                        "implementer",
-                        "Implement the approved solution.",
-                        ResultKind::Code,
+                        "unit-qa",
+                        "Check that the unit tests cover every point of the test plan, and run them.",
+                        ResultKind::TestCheck,
                     ),
                 ),
-                step(512, "ready", "Ready", &["code"], PipeKind::Ready),
+                step(
+                    [640, 40],
+                    "ready",
+                    "Ready",
+                    &["test-check"],
+                    PipeKind::Ready,
+                ),
             ],
         }
+    }
+
+    /// Without Unit QA, as the default of 0.9.0 was.
+    #[cfg(test)]
+    pub fn plain() -> Scheme {
+        let mut scheme = Scheme::default_scheme();
+        scheme.steps.retain(|s| !s.id.starts_with("test-"));
+        for step in &mut scheme.steps {
+            if let PipeKind::Agent { receives, .. } = &mut step.kind {
+                receives.clear();
+            }
+            if step.kind == PipeKind::Ready {
+                step.after = vec!["code".into()];
+            }
+        }
+        scheme
     }
 
     /// Reads a file's text; whether the scheme can be run is for `check`.
@@ -277,16 +339,17 @@ impl Scheme {
             }
         }
 
-        // A run keeps a single approved solution.
-        let solution = |s: &PipeStep| {
-            matches!(
-                s.kind,
-                PipeKind::Agent {
-                    result: ResultKind::Solution,
-                    ..
-                }
-            )
-        };
+        // A run keeps a single approved solution, and a single test plan.
+        let brings = |s: &PipeStep, kind| s.result_kind() == Some(kind);
+        let solution = |s: &PipeStep| brings(s, ResultKind::Solution);
+        for (kind, name) in [
+            (ResultKind::TestPlan, "test plan"),
+            (ResultKind::TestCheck, "test check"),
+        ] {
+            if let Some(second) = self.steps.iter().filter(|s| brings(s, kind)).nth(1) {
+                return Err(at(second, format!("only one {name} step is supported yet")));
+            }
+        }
         let approval = |s: &PipeStep| s.kind == PipeKind::Approval;
         if let Some(second) = self.steps.iter().filter(|s| solution(s)).nth(1) {
             return Err(at(second, "only one solution step is supported yet".into()));
@@ -307,17 +370,56 @@ impl Scheme {
             }
         }
 
+        for step in &self.steps {
+            let before = self.ancestors(&step.id);
+            for id in step.receives() {
+                let plan = self
+                    .step(id)
+                    .is_some_and(|s| brings(s, ResultKind::TestPlan));
+                if !brings(step, ResultKind::Code) || !plan {
+                    return Err(at(
+                        step,
+                        "`receives` is for a test plan told to a step that writes code".into(),
+                    ));
+                }
+                if before.contains(id) || self.ancestors(id).contains(&step.id) {
+                    return Err(at(
+                        step,
+                        format!("it receives `{id}` while it works, so neither may come first"),
+                    ));
+                }
+            }
+            if brings(step, ResultKind::TestCheck) {
+                if self.access_of(&step.id, agents) != Some(Access::Commands) {
+                    return Err(at(step, "checking tests needs `commands` access".into()));
+                }
+                let has = |kind| {
+                    let mut before = before.iter().filter_map(|id| self.step(id));
+                    before.any(|s| brings(s, kind))
+                };
+                if !has(ResultKind::TestPlan) || !has(ResultKind::Code) {
+                    return Err(at(
+                        step,
+                        "a test plan and a step that writes code must come before it".into(),
+                    ));
+                }
+            }
+        }
+
         let edits: Vec<(&PipeStep, BTreeSet<String>)> = self
             .steps
             .iter()
-            .filter(|s| self.access_of(&s.id, agents) == Some(Access::Edit))
+            .filter(|s| {
+                self.access_of(&s.id, agents)
+                    .is_some_and(Access::uses_places)
+            })
             .map(|s| (s, self.ancestors(&s.id)))
             .collect();
         for (step, _) in &edits {
             if !self.past_approval(&step.id) {
                 return Err(at(
                     step,
-                    "it may change files, so an approval must come before it".into(),
+                    "it works in the worktrees, so an approval must come before it".into(),
                 ));
             }
         }
@@ -327,7 +429,7 @@ impl Scheme {
                     return Err(at(
                         second,
                         format!(
-                            "it and `{}` could change files at the same time: put one after the other",
+                            "it and `{}` could work in the worktrees at the same time: put one after the other",
                             first.id
                         ),
                     ));
@@ -405,6 +507,7 @@ mod tests {
                 task: "Do.".into(),
                 access: None,
                 result,
+                receives: Vec::new(),
             },
         }
     }
@@ -439,14 +542,40 @@ mod tests {
         *access = Some(to);
     }
 
+    fn set_receives(s: &mut Scheme, id: &str, from: &str) {
+        let PipeKind::Agent { receives, .. } = &mut step(s, id).kind else {
+            panic!("not an agent step");
+        };
+        *receives = vec![from.into()];
+    }
+
+    #[test]
+    fn a_scheme_without_unit_qa_can_be_run() {
+        let plain = Scheme::plain();
+        assert_eq!(plain.check(&agents()), Ok(()));
+        // As a `run.json` of 0.9.0 has it.
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("receives"));
+        assert_eq!(serde_json::from_str::<Scheme>(&json).unwrap(), plain);
+    }
+
     #[test]
     fn default_is_valid_and_round_trips_through_toml() {
         let mut scheme = Scheme::default_scheme();
         assert_eq!(scheme.check(&agents()), Ok(()));
         let ids: Vec<_> = scheme.steps.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, ["analysis", "solution", "approval", "code", "ready"]);
-        let pos: Vec<_> = scheme.steps.iter().map(|s| s.pos).collect();
-        assert_eq!(pos, [[0, 0], [128, 0], [256, 0], [384, 0], [512, 0]]);
+        assert_eq!(
+            ids,
+            [
+                "analysis",
+                "solution",
+                "approval",
+                "test-plan",
+                "code",
+                "test-check",
+                "ready"
+            ]
+        );
         set_access(&mut scheme, "code", Access::Read);
         let text = toml::to_string(&scheme).unwrap();
         // A step is one flat table.
@@ -492,10 +621,6 @@ mod tests {
             "kind = \"revmux\"".to_string(),
             "kind = \"command\"\ncommand = \"make\"".to_string(),
             "kind = \"loop\"".to_string(),
-            format!("{agent}result = \"code\"\nreceives = [\"a\"]"),
-            format!("{agent}result = \"test_plan\""),
-            format!("{agent}result = \"test_check\""),
-            format!("{agent}result = \"code\"\naccess = \"commands\""),
         ] {
             let error = with(&lines);
             assert!(
@@ -538,7 +663,7 @@ mod tests {
     #[test]
     fn check_names_the_step() {
         type Change = fn(&mut Scheme);
-        let table: [(&str, Change, &[&str], &str); 19] = [
+        let table: [(&str, Change, &[&str], &str); 27] = [
             (
                 "two steps `code`",
                 |s| s.steps.push(s.step("code").unwrap().clone()),
@@ -583,6 +708,7 @@ mod tests {
                 |s| {
                     s.steps.retain(|step| step.id != "approval");
                     after(s, "code", &["solution"]);
+                    after(s, "test-plan", &["solution"]);
                 },
                 &["code"],
                 "approval",
@@ -696,6 +822,72 @@ mod tests {
                 &["again"],
                 "only one approval step is supported yet",
             ),
+            (
+                "a second test plan",
+                |s| {
+                    let mut second = s.step("test-plan").unwrap().clone();
+                    second.id = "again".into();
+                    step(s, "ready").after.push("again".into());
+                    s.steps.push(second);
+                },
+                &["again"],
+                "only one test plan step is supported yet",
+            ),
+            (
+                "tests run beside the code being written",
+                |s| {
+                    after(s, "test-check", &["test-plan"]);
+                    step(s, "ready").after.push("code".into());
+                },
+                &["test-check"],
+                "must come before",
+            ),
+            (
+                "tests checked without a plan",
+                |s| {
+                    after(s, "test-check", &["code"]);
+                    step(s, "ready").after.push("test-plan".into());
+                },
+                &["test-check"],
+                "must come before",
+            ),
+            (
+                "tests checked by one who only reads",
+                |s| set_access(s, "test-check", Access::Read),
+                &["test-check"],
+                "`commands`",
+            ),
+            (
+                "a plan received by one who waits for it",
+                |s| after(s, "code", &["approval", "test-plan"]),
+                &["code"],
+                "neither may come first",
+            ),
+            (
+                "a solution received",
+                |s| set_receives(s, "code", "solution"),
+                &["code"],
+                "`receives` is for",
+            ),
+            (
+                "a plan received by a check",
+                |s| set_receives(s, "test-check", "test-plan"),
+                &["test-check"],
+                "`receives` is for",
+            ),
+            (
+                "commands before the approval",
+                |s| {
+                    *s = with_beside(agent_step(
+                        "try",
+                        &["analysis"],
+                        "unit-qa",
+                        ResultKind::Text,
+                    ))
+                },
+                &["try"],
+                "an approval must come before it",
+            ),
         ];
         let agents = agents();
         for (case, change, steps, message) in table {
@@ -715,7 +907,7 @@ mod tests {
         let mut scheme = Scheme::default_scheme();
         scheme.steps.push(agent_step(
             "more",
-            &["code"],
+            &["test-check"],
             "implementer",
             ResultKind::Code,
         ));
@@ -758,7 +950,7 @@ mod tests {
     fn a_cycle_ends() {
         let mut scheme = Scheme::default_scheme();
         after(&mut scheme, "analysis", &["analysis", "ready"]);
-        assert_eq!(scheme.ancestors("code").len(), 5);
+        assert_eq!(scheme.ancestors("code").len(), 7);
         assert!(scheme.past_approval("analysis"));
         assert_eq!(scheme.access_of("code", &agents()), Some(Access::Edit));
         assert!(scheme.check(&agents()).is_err());

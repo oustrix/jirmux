@@ -4,7 +4,7 @@ use std::path::Path;
 
 use super::agents::{Access, Agent, Skill};
 use super::engine::{Owed, Place, Run};
-use super::result::{Solution, StepResult, WantedRepo};
+use super::result::{Solution, StepResult, TestCheck, TestPlan, Verdict, WantedRepo};
 use super::scheme::{PipeKind, PipeStep, ResultKind};
 
 /// What is added to the note of an agent's chat.
@@ -22,13 +22,13 @@ pub fn added(agent: &Agent, skills: &[Skill], kind: Option<ResultKind>) -> Strin
             None => format!("Use the skill {name}."),
         });
     }
-    parts.push(fixed_text(agent.access, kind));
+    parts.push(fixed_text(agent.access, &agent.commands, kind));
     parts.join("\n\n")
 }
 
 /// The part of the note jirmux adds to any prompt; `kind` is unknown where the
 /// agent is shown outside a step.
-pub fn fixed_text(access: Access, kind: Option<ResultKind>) -> String {
+pub fn fixed_text(access: Access, commands: &[String], kind: Option<ResultKind>) -> String {
     let mut text = String::from(
         "You work on one step of a pipeline run by jirmux.\n\
          When the work of the step is done, end your answer with a fenced `jirmux-result` block \
@@ -44,6 +44,18 @@ pub fn fixed_text(access: Access, kind: Option<ResultKind>) -> String {
             "- `git -C <repo> commit` is refused when the message contains words such as push, \
              fetch, pull or worktree: then change into the repository first and commit there.\n",
         );
+    }
+    if access == Access::Commands {
+        let commands: Vec<_> = commands.iter().map(|c| format!("`{c}`")).collect();
+        text.push_str(&format!(
+            "- Change no files. If something has to be changed, say so in the result.\n\
+             - Besides git that reads you may run only commands that begin with: {}. Run each as \
+             `cd <worktree> && <command>`, with the whole path and nothing after it: behind a \
+             pipe, `;`, `||` or `>`, or in the background, its exit code is not seen, and jirmux \
+             does not count it as run. Write the `cd` each time, even if you are there already. \
+             Give a long one a timeout of up to 600000 ms.\n",
+            commands.join(", ")
+        ));
     }
     if kind == Some(ResultKind::Code) {
         text.push_str(
@@ -63,6 +75,19 @@ pub fn fixed_text(access: Access, kind: Option<ResultKind>) -> String {
             "For each repository: what was done and where you left the solution (empty if \
              nowhere).",
             r#"{"repos": [{"repo": "api", "done": "Added the endpoint", "deviations": []}]}"#,
+        ),
+        Some(ResultKind::TestPlan) => (
+            "`points`: each one behaviour that a unit test must check, in the repository `repo` of \
+             the solution, and why. `text`: what unit tests cannot check (may be empty). A \
+             repository without unit tests has no points.",
+            r#"{"points": [{"repo": "api", "check": "An empty name is refused with 400", "why": "The name is a key"}], "text": ""}"#,
+        ),
+        Some(ResultKind::TestCheck) => (
+            "`points`: one for each point of the test plan, by its number. `verdict` is `passed` \
+             (a test checks just that, and passes), `failed` (it does not pass, or does not check \
+             what it should) or `missing` (there is no such test); `test` is the name of the \
+             test. `failures`: what else fails, empty if nothing does.",
+            r#"{"points": [{"id": 1, "verdict": "passed", "test": "TestCreate/empty_name", "note": ""}, {"id": 2, "verdict": "missing", "test": "", "note": "Only the happy path is tested"}], "failures": []}"#,
         ),
         Some(ResultKind::Text) => ("`text` is markdown.", r#"{"text": "What you found"}"#),
     };
@@ -92,7 +117,8 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
     }
     let before = run.scheme.ancestors(&step.id);
     let edits = run.scheme.access_of(&step.id, &run.agents) == Some(Access::Edit);
-    for done in run.scheme.steps.iter().filter(|s| before.contains(&s.id)) {
+    let told = |s: &&PipeStep| before.contains(&s.id) || step.receives().contains(&s.id);
+    for done in run.scheme.steps.iter().filter(told) {
         let text = match run.steps.get(&done.id).and_then(|s| s.result.as_ref()) {
             // The last one proposed may not be the one approved.
             Some(StepResult::Solution(_)) if run.approved.is_some() => continue,
@@ -112,6 +138,15 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
     }
     if edits {
         parts.push(format!("Work in:\n{}", places_list(&run.places)));
+    } else if run.scheme.access_of(&step.id, &run.agents) == Some(Access::Commands) {
+        let places = run.places.iter();
+        let places: Vec<_> = places
+            .map(|p| format!("- {}: {}, from {}", p.repo, p.path.display(), p.start))
+            .collect();
+        parts.push(format!(
+            "The worktrees, and the commit the work in each started from:\n{}",
+            places.join("\n")
+        ));
     }
     if let Some(s) = run.steps.get(&step.id) {
         // What was sent back is known only to the chat that proposed it.
@@ -120,17 +155,18 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
         {
             parts.push(format!("You proposed before:\n\n{}", result_text(result)));
         }
-        // The solution is above.
-        let rest = s.owed.iter().filter(|&o| *o != Owed::Solution).cloned();
-        parts.push(owed(run, &rest.collect::<Vec<_>>()));
+        // These are above.
+        let above = |o: &&Owed| matches!(o, Owed::Solution | Owed::TestPlan);
+        let rest = s.owed.iter().filter(|o| !above(o)).cloned();
+        parts.push(owed(run, &step.id, &rest.collect::<Vec<_>>()));
     }
     parts.push(END.to_string());
     parts.retain(|p| !p.is_empty());
     parts.join("\n\n")
 }
 
-/// One message with all a step's chat is owed, but for its task.
-pub fn owed(run: &Run, owed: &[Owed]) -> String {
+/// One message with all the chat of `step` is owed, but for its task.
+pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
     let mut parts: Vec<String> = owed
         .iter()
         .filter_map(|o| match o {
@@ -138,7 +174,10 @@ pub fn owed(run: &Run, owed: &[Owed]) -> String {
             Owed::Analysis => Some(analysis_redone()),
             Owed::Solution => {
                 let solution = run.approved.as_ref()?;
-                Some(new_solution(solution, &run.places))
+                // Who plans the tests does not look at the code.
+                let edits = run.scheme.access_of(step, &run.agents) == Some(Access::Edit);
+                let places = if edits { &run.places[..] } else { &[] };
+                Some(new_solution(solution, places))
             }
             Owed::SentBack(comment) => Some(sent_back(comment)),
             Owed::ReposAdded(repos) => {
@@ -149,6 +188,9 @@ pub fn owed(run: &Run, owed: &[Owed]) -> String {
             Owed::ReposRefused(comment) => Some(repos_refused(comment)),
             Owed::BadBlock(error) => Some(bad_block(error)),
             Owed::Uncommitted(repos) => Some(uncommitted(repos)),
+            Owed::TestPlan => run.test_plan().map(new_test_plan),
+            Owed::Recheck => Some(recheck(run.approved.as_ref()?, run.test_plan()?)),
+            Owed::Findings(findings) => Some(findings.clone()),
         })
         .collect();
     if owed.contains(&Owed::GoOn) {
@@ -166,6 +208,14 @@ fn result_text(result: &StepResult) -> String {
     match result {
         StepResult::Solution(s) => solution_text(s),
         StepResult::Text { text } => text.clone(),
+        StepResult::TestPlan(plan) => plan_text(plan),
+        StepResult::TestCheck(check) => check
+            .points
+            .iter()
+            .map(|p| format!("- {}: {}. {}", p.id, verdict(p.verdict), p.note))
+            .chain(check.failures.iter().map(|f| format!("- fails too: {f}")))
+            .collect::<Vec<_>>()
+            .join("\n"),
         StepResult::Code { repos } => repos
             .iter()
             .map(|r| {
@@ -178,6 +228,76 @@ fn result_text(result: &StepResult) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
     }
+}
+
+fn plan_text(plan: &TestPlan) -> String {
+    let mut lines = vec!["What the unit tests must check:".to_string()];
+    for p in &plan.points {
+        let why = match p.why.as_str() {
+            "" => String::new(),
+            why => format!(" ({why})"),
+        };
+        lines.push(format!("{}. {}: {}{why}", p.id, p.repo, p.check));
+    }
+    if plan.points.is_empty() {
+        lines = vec!["Unit tests have nothing to check.".into()];
+    }
+    if !plan.text.trim().is_empty() {
+        lines.push(format!("\nWhat they cannot check:\n{}", plan.text.trim()));
+    }
+    lines.join("\n")
+}
+
+fn verdict(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::Passed => "passed",
+        Verdict::Failed => "failed",
+        Verdict::Missing => "no test checks it",
+    }
+}
+
+pub fn new_test_plan(plan: &TestPlan) -> String {
+    format!(
+        "The test plan of this task is ready, or was changed. It replaces an earlier one.\n\n{}\n\n\
+         Have a unit test for each point. If one is wrong, leave it out and say why in \
+         `deviations`. When all is committed, end your answer with the whole `jirmux-result` \
+         block.",
+        plan_text(plan)
+    )
+}
+
+pub fn recheck(solution: &Solution, plan: &TestPlan) -> String {
+    format!(
+        "The code, the solution or the test plan may have changed since you last looked: what you \
+         found then no longer counts, nor do the commands you ran. Check every point anew and \
+         run the tests again, each command with its `cd`.\n\nThe approved solution:\n\n{}\n\n{}\n\n{END}",
+        solution_text(solution),
+        plan_text(plan)
+    )
+}
+
+pub fn findings(check: &TestCheck, plan: &TestPlan) -> String {
+    let mut lines = Vec::new();
+    for found in check.points.iter().filter(|p| p.verdict != Verdict::Passed) {
+        let Some(point) = plan.points.iter().find(|p| p.id == found.id) else {
+            continue;
+        };
+        let (what, said) = (&point.check, verdict(found.verdict));
+        let mut line = format!("- {}. {}: {what}: {said}", point.id, point.repo);
+        for more in [&found.test, &found.note] {
+            if !more.trim().is_empty() {
+                line.push_str(&format!("; {}", more.trim()));
+            }
+        }
+        lines.push(line);
+    }
+    lines.extend(check.failures.iter().map(|f| format!("- fails too: {f}")));
+    format!(
+        "The unit tests were checked against the test plan. The user sends you what was \
+         found:\n{}\n\nPut it right and commit. Then end your answer with the whole \
+         `jirmux-result` block, for all your work in this step.",
+        lines.join("\n")
+    )
 }
 
 pub fn sent_back(comment: &str) -> String {
@@ -263,11 +383,14 @@ fn solution_text(s: &Solution) -> String {
 }
 
 pub fn new_solution(s: &Solution, places: &[Place]) -> String {
+    let places = match places {
+        [] => String::new(),
+        _ => format!("Work in:\n{}\n\n", places_list(places)),
+    };
     format!(
         "The user approved a new solution. It replaces the one you worked from.\n\n{}\n\n\
-         Work in:\n{}\n\n{END}",
-        solution_text(s),
-        places_list(places)
+         {places}{END}",
+        solution_text(s)
     )
 }
 
@@ -285,15 +408,22 @@ mod tests {
             model: ModelChoice::default(),
             access,
             skills: skills.iter().map(|s| s.to_string()).collect(),
+            commands: Vec::new(),
             mcp: Vec::new(),
         }
     }
 
     #[test]
     fn the_example_in_the_note_is_valid() {
-        for access in [Access::Read, Access::Edit] {
-            for kind in [ResultKind::Solution, ResultKind::Code, ResultKind::Text] {
-                let text = fixed_text(access, Some(kind));
+        for access in [Access::Read, Access::Commands, Access::Edit] {
+            for kind in [
+                ResultKind::Solution,
+                ResultKind::Code,
+                ResultKind::TestPlan,
+                ResultKind::TestCheck,
+                ResultKind::Text,
+            ] {
+                let text = fixed_text(access, &[], Some(kind));
                 assert!(
                     matches!(read_block(&text, kind), Block::Result(_)),
                     "{text}"
@@ -301,7 +431,7 @@ mod tests {
             }
             // Without a step there is no form to show.
             assert_eq!(
-                read_block(&fixed_text(access, None), ResultKind::Text),
+                read_block(&fixed_text(access, &[], None), ResultKind::Text),
                 Block::None
             );
         }
@@ -309,9 +439,9 @@ mod tests {
 
     #[test]
     fn rules_follow_the_access_and_the_result() {
-        let read = fixed_text(Access::Read, Some(ResultKind::Solution));
+        let read = fixed_text(Access::Read, &[], Some(ResultKind::Solution));
         assert!(!read.contains("git -C") && !read.contains("needs_repos"));
-        let code = fixed_text(Access::Edit, Some(ResultKind::Code));
+        let code = fixed_text(Access::Edit, &[], Some(ResultKind::Code));
         assert!(code.contains("git -C <repo> commit") && code.contains("needs_repos"));
     }
 
@@ -329,7 +459,7 @@ mod tests {
         let expected = format!(
             "You are A.\n\nBefore you start, read /s/tdd/SKILL.md and follow it.\n\n\
              Use the skill gone.\n\n{}",
-            fixed_text(Access::Read, Some(ResultKind::Text))
+            fixed_text(Access::Read, &[], Some(ResultKind::Text))
         );
         assert_eq!(note, expected);
     }

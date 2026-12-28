@@ -17,7 +17,23 @@ use crate::chat::model::ModelChoice;
 #[ts(export)]
 pub enum Access {
     Read,
+    /// Reads, and runs the agent's commands: tests, which run code.
+    Commands,
     Edit,
+}
+
+impl Access {
+    /// Only what a list allows, for the chat's whole life: no mode, no settings
+    /// and no answer of the user widens it.
+    pub fn is_fixed(self) -> bool {
+        self < Access::Edit
+    }
+
+    /// It works in the worktrees: an approval has to have made them, and nobody
+    /// else may work there at the same time.
+    pub fn uses_places(self) -> bool {
+        self > Access::Read
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, TS)]
@@ -38,7 +54,11 @@ pub struct Agent {
     pub model: ModelChoice,
     pub access: Access,
     pub skills: Vec<String>,
-    /// Used with `Read` only: with `Edit` a chat has all of the user's.
+    /// How the commands that `Commands` allows begin. Each of them runs tests:
+    /// one that succeeds counts as proof.
+    #[serde(default)]
+    pub commands: Vec<String>,
+    /// Not used with `Edit`: a chat then has all of the user's.
     pub mcp: Vec<McpServer>,
 }
 
@@ -53,7 +73,8 @@ pub struct AgentEntry {
     pub error: Option<String>,
 }
 
-const BUILT_IN: [&str; 2] = ["architect", "implementer"];
+const BUILT_IN: [&str; 3] = ["architect", "implementer", "unit-qa"];
+const TEST_COMMANDS: [&str; 4] = ["go test", "make test", "mise run test", "npm test"];
 
 fn built_in(id: &str) -> Option<Agent> {
     let agent = |name: &str, prompt: &str, access| Agent {
@@ -63,6 +84,7 @@ fn built_in(id: &str) -> Option<Agent> {
         model: ModelChoice::default(),
         access,
         skills: Vec::new(),
+        commands: Vec::new(),
         mcp: Vec::new(),
     };
     match id {
@@ -87,6 +109,18 @@ fn built_in(id: &str) -> Option<Agent> {
              Say plainly where you had to leave the solution, and why.",
             Access::Edit,
         )),
+        "unit-qa" => Some(Agent {
+            commands: TEST_COMMANDS.map(String::from).to_vec(),
+            mcp: vec![McpServer::CodebaseMemory, McpServer::Jira],
+            ..agent(
+                "Unit QA",
+                "You answer for the unit tests of a task whose code another agent writes.\n\
+                 Think of what may break: the borders, the errors, the old behaviour that must stay.\n\
+                 Name behaviour, not functions: the code may turn out otherwise than you expect.\n\
+                 Few points that matter are better than many that do not.",
+                Access::Commands,
+            )
+        }),
         _ => None,
     }
 }
@@ -109,6 +143,15 @@ fn check_id(id: &str) -> Result<(), String> {
     }
 }
 
+/// It becomes a permission rule, where some characters have a meaning.
+fn safe_command(command: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._/:@=+-".contains(c);
+    command
+        .split(' ')
+        .all(|word| !word.is_empty() && word.chars().all(plain))
+        && !command.starts_with('-')
+}
+
 /// What both a saved and a hand-written agent must hold.
 fn check(agent: &Agent) -> Result<(), String> {
     check_id(&agent.id)?;
@@ -119,6 +162,11 @@ fn check(agent: &Agent) -> Result<(), String> {
     }
     if !agent.skills.iter().all(|s| one_line(s)) {
         return Err("a skill's name must be one line".into());
+    }
+    if let Some(bad) = agent.commands.iter().find(|c| !safe_command(c)) {
+        return Err(format!(
+            "the command `{bad}` must be plain words, such as `go test`"
+        ));
     }
     if !agent.model.is_valid() {
         return Err("the model and the effort must be single words, not flags".into());
@@ -142,6 +190,8 @@ struct Front {
     access: String,
     #[serde(default)]
     skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    commands: Vec<String>,
     #[serde(default)]
     mcp: Vec<McpServer>,
 }
@@ -153,10 +203,12 @@ fn write(agent: &Agent) -> Result<String, String> {
         effort: agent.model.effort.clone(),
         access: match agent.access {
             Access::Read => "read",
+            Access::Commands => "commands",
             Access::Edit => "edit",
         }
         .to_string(),
         skills: agent.skills.clone(),
+        commands: agent.commands.clone(),
         mcp: agent.mcp.clone(),
     };
     let front = toml::to_string(&front).map_err(|e| e.to_string())?;
@@ -177,8 +229,12 @@ fn parse(id: &str, text: &str) -> Result<Agent, String> {
     let access = match front.access.as_str() {
         "read" => Access::Read,
         "edit" => Access::Edit,
-        "commands" => return Err("access `commands` is not supported yet".into()),
-        other => return Err(format!("access is `read` or `edit`, not `{other}`")),
+        "commands" => Access::Commands,
+        other => {
+            return Err(format!(
+                "access is `read`, `commands` or `edit`, not `{other}`"
+            ));
+        }
     };
     let agent = Agent {
         id: id.to_string(),
@@ -190,6 +246,7 @@ fn parse(id: &str, text: &str) -> Result<Agent, String> {
         },
         access,
         skills: front.skills,
+        commands: front.commands,
         mcp: front.mcp,
     };
     check(&agent)?;
@@ -244,6 +301,7 @@ impl AgentStore {
                     model: ModelChoice::default(),
                     access: Access::Read,
                     skills: Vec::new(),
+                    commands: Vec::new(),
                     mcp: Vec::new(),
                 });
                 (stand_in, Some(e))
@@ -440,6 +498,7 @@ mod tests {
             },
             access: Access::Read,
             skills: vec!["go-tests".into(), "revmux:revmux".into()],
+            commands: vec!["go test".into()],
             mcp: vec![McpServer::CodebaseMemory, McpServer::Jira],
         }
     }
@@ -487,7 +546,7 @@ mod tests {
     fn built_ins_need_no_files() {
         let (_tmp, store) = store();
         let list = store.list().unwrap();
-        assert_eq!(ids(&store), ["architect", "implementer"]);
+        assert_eq!(ids(&store), ["architect", "implementer", "unit-qa"]);
         assert!(
             list.iter()
                 .all(|e| e.builtin && !e.changed && e.error.is_none())
@@ -501,6 +560,43 @@ mod tests {
         assert_eq!(implementer.access, Access::Edit);
         assert_eq!(implementer.model, ModelChoice::default());
         assert!(!store.dir.exists());
+    }
+
+    #[test]
+    fn unit_qa_runs_only_tests() {
+        let unit_qa = built_in("unit-qa").unwrap();
+        assert_eq!(unit_qa.access, Access::Commands);
+        assert_eq!(
+            unit_qa.commands,
+            ["go test", "make test", "mise run test", "npm test"]
+        );
+        assert_eq!(check(&unit_qa), Ok(()));
+    }
+
+    #[test]
+    fn a_command_is_plain_words() {
+        for good in [
+            "go test",
+            "npm run test:unit",
+            "./gradlew test",
+            "make -C a t",
+        ] {
+            assert!(safe_command(good), "{good}");
+        }
+        for bad in [
+            "",
+            " go",
+            "go  test",
+            "go test *",
+            "a,b",
+            "a)",
+            "a;b",
+            "$(a)",
+            "-x",
+            "a\tb",
+        ] {
+            assert!(!safe_command(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -553,7 +649,7 @@ mod tests {
         allow(0o700);
         let error = list.unwrap_err();
         assert!(error.contains(&store.dir.display().to_string()), "{error}");
-        assert_eq!(store.list().unwrap().len(), 3);
+        assert_eq!(store.list().unwrap().len(), 4);
     }
 
     #[test]
@@ -581,7 +677,7 @@ mod tests {
         put(
             &store,
             "shell.md",
-            "---\nname = \"A\"\naccess = \"commands\"\n---\nDo.",
+            "---\nname = \"A\"\naccess = \"commands\"\ncommands = [\"go test; rm\"]\n---\nDo.",
         );
         put(&store, "flag.md", &format!("{ok}model = \"--x\"\n---\nDo."));
         put(&store, "mute.md", &format!("{ok}---\n"));
@@ -595,7 +691,7 @@ mod tests {
         put(&store, "notes.txt", "x");
 
         let list = store.list().unwrap();
-        let custom = &list[2..];
+        let custom = &list[3..];
         let mut names: Vec<_> = custom.iter().map(|e| e.agent.id.as_str()).collect();
         names.sort();
         assert_eq!(
@@ -615,7 +711,7 @@ mod tests {
             entry(&store, "shell")
                 .error
                 .unwrap()
-                .contains("`commands` is not supported yet")
+                .contains("`go test; rm`")
         );
     }
 
@@ -625,7 +721,7 @@ mod tests {
         std::fs::create_dir_all(store.dir.join("architect.md")).unwrap();
         assert!(entry(&store, "architect").error.is_some());
         assert!(store.get("architect").is_err());
-        assert_eq!(ids(&store), ["architect", "implementer"]);
+        assert_eq!(ids(&store), ["architect", "implementer", "unit-qa"]);
     }
 
     #[test]
@@ -640,7 +736,10 @@ mod tests {
                 })
                 .unwrap();
         }
-        assert_eq!(ids(&store), ["architect", "implementer", "b", "c", "a"]);
+        assert_eq!(
+            ids(&store),
+            ["architect", "implementer", "unit-qa", "b", "c", "a"]
+        );
     }
 
     #[test]
@@ -701,14 +800,14 @@ mod tests {
     #[test]
     fn ids_do_not_collide() {
         let (_tmp, store) = store();
-        assert_eq!(store.new_id("Unit QA"), "unit-qa");
+        assert_eq!(store.new_id("Our QA"), "our-qa");
         store
             .save(&Agent {
-                id: "unit-qa".into(),
+                id: "our-qa".into(),
                 ..custom()
             })
             .unwrap();
-        assert_eq!(store.new_id("Unit QA"), "unit-qa-2");
+        assert_eq!(store.new_id("Our QA"), "our-qa-2");
         assert_eq!(store.new_id("Тестер"), "agent");
         assert_eq!(store.new_id("  C++ / Go!  "), "c-go");
         // A built-in takes its id without a file.

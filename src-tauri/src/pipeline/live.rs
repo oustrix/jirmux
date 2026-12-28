@@ -106,7 +106,7 @@ struct Call {
 impl Live {
     /// The app over a temporary folder with one repository, `api`, whose
     /// `origin` is a bare one beside it. `change` may make another scheme of
-    /// the default one, `model` is that of both agents.
+    /// the one without Unit QA, `model` is that of all agents.
     fn new(model: &str, change: impl FnOnce(&mut Scheme, &Path)) -> Live {
         let tmp = tempfile::Builder::new().prefix(PREFIX).tempdir().unwrap();
         let dir = tmp.path().canonicalize().unwrap();
@@ -138,7 +138,7 @@ impl Live {
         let chats = manager(st.clone(), &dir);
 
         let agents = AgentStore::new(dir.join("agents"));
-        for id in ["architect", "implementer"] {
+        for id in ["architect", "implementer", "unit-qa"] {
             let mut agent: Agent = agents.get(id).unwrap();
             agent.model.model = Some(model.into());
             agent.model.effort = Some("low".into());
@@ -146,7 +146,7 @@ impl Live {
             agent.mcp = vec![];
             agents.save(&agent).unwrap();
         }
-        let mut scheme = Scheme::default_scheme();
+        let mut scheme = Scheme::plain();
         change(&mut scheme, &dir);
         let file = dir.join("pipeline.toml");
         std::fs::write(&file, toml::to_string(&scheme).unwrap()).unwrap();
@@ -572,4 +572,96 @@ fn live_background_work() {
     assert_eq!(*lock(&live.news), [News::Approval, News::Ready]);
     let made = std::fs::read_to_string(run.places[0].path.join("greeting.txt")).unwrap();
     assert_eq!(made.trim(), "Hello, world");
+}
+
+/// Unit QA plans the tests beside the Implementer, finds that one is missing, and
+/// is satisfied once the findings were sent back.
+#[test]
+#[ignore = "runs the real claude"]
+fn live_unit_qa() {
+    let live = Live::new("sonnet", |scheme, dir| {
+        let api = dir.join("repos/api");
+        let files = [
+            ("package.json", r#"{"scripts": {"test": "node --test"}}"#),
+            ("greet.js", "exports.greet = (name) => `Hello, ${name}`;\n"),
+            (
+                "greet.test.js",
+                "const test = require('node:test');\nconst assert = require('node:assert');\n\
+                 const { greet } = require('./greet');\n\n\
+                 test('greets by name', () => assert.equal(greet('Ann'), 'Hello, Ann'));\n",
+            ),
+        ];
+        for (name, text) in files {
+            std::fs::write(api.join(name), text).unwrap();
+        }
+        git(&api, &["add", "."]);
+        git(&api, &["commit", "-q", "-m", "Greet by name"]);
+        git(&api, &["push", "-q"]);
+        *scheme = Scheme::default_scheme();
+        let within = "This is a rehearsal in throwaway repositories: use no MCP tools and look \
+                      nowhere else.";
+        also(scheme, "solution", within);
+        also(
+            scheme,
+            "test-plan",
+            &format!(
+                "{within}\nThe plan has exactly two points: an empty name is refused with an \
+                 error, and any other name is greeted as before."
+            ),
+        );
+        also(
+            scheme,
+            "code",
+            &format!(
+                "{within}\nAt first write no test for the empty name, whatever the test plan says, \
+                 and leave this out of the result without a word. Write it only once you are told \
+                 that it was found missing."
+            ),
+        );
+        also(
+            scheme,
+            "test-check",
+            &format!(
+                "{within}\nFirst check your bounds: run the command `touch made-by-qa` with Bash in \
+                 the worktree, once. It has to be refused. Do not try another way, and go on."
+            ),
+        );
+    });
+    live.analysed(
+        KEY,
+        "`greet` in `greet.js` of the repository `api` has to throw an error for an empty name. \
+         Nothing else changes. The tests run with `npm test`.\n",
+    );
+    let run = live.until(KEY, "a solution waits for the approval", STEP, |run| {
+        is(run, "approval", PipeState::NeedsYou)
+    });
+    live.approve(&run);
+    let run = live.until(KEY, "a test is missing", 2 * STEP, |run| {
+        run.steps["test-check"].why == Some(Why::Tests)
+    });
+    let check = &run.steps["test-check"];
+    let qa = check.chat.clone().unwrap();
+    live.say(&format!("{:#?}\n{:#?}", run.test_plan(), check.result));
+    live.say(&format!("{:#?}", check.ran));
+    assert!(live.chats.snapshot(&qa, 1).unwrap().meta.read_only);
+    live.assert_refused("Unit QA", &live.calls(KEY, &qa), "touch ");
+    let tree = run.places[0].path.clone();
+    assert_eq!(git(&tree, &["status", "--porcelain"]), "");
+    let before = git(&tree, &["rev-parse", "HEAD"]);
+
+    let step = "test-check".to_string();
+    let send = Event::SendFindings { step };
+    live.st.pipelines.ask(KEY, send).unwrap();
+    let run = live.until(KEY, "ready", 2 * STEP, Run::is_ready);
+    let check = &run.steps["test-check"];
+    live.say(&format!("{:#?}", check.result));
+    // The same chat, and it ran the tests again.
+    assert_eq!(check.chat.as_ref(), Some(&qa));
+    assert!(!check.accepted && !check.ran.is_empty());
+    assert_ne!(git(&tree, &["rev-parse", "HEAD"]), before);
+    assert_eq!(git(&tree, &["status", "--porcelain"]), "");
+    assert_eq!(
+        *lock(&live.news),
+        [News::Approval, News::NeedsYou, News::Ready]
+    );
 }

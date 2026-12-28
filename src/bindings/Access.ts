@@ -3,4 +3,4 @@
 /**
  * What an agent may do at most; ordered, so that a step may only lower it.
  */
-export type Access = "read" | "edit";
+export type Access = "read" | "commands" | "edit";

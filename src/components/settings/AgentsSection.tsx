@@ -36,16 +36,27 @@ const SKILLS_MS = 60_000;
 
 const ACCESS: [Access, string][] = [
   ["read", "Read"],
+  ["commands", "Run tests"],
   ["edit", "Edit code"],
 ];
 const SERVERS: [McpServer, string][] = [
   ["codebase_memory", "codebase-memory"],
   ["jira", "Jira and Confluence, reading"],
 ];
+/** What the backend takes for a command. */
+const COMMAND = /^(?!-)[\w./:@=+-]+( [\w./:@=+-]+)*$/;
 /** What the backend takes for an id; a file may be called anything. */
 const ID = /^[a-z0-9-]+$/;
 
-const FIELDS = ["name", "prompt", "model", "access", "skills", "mcp"] as const;
+const FIELDS = [
+  "name",
+  "prompt",
+  "model",
+  "access",
+  "commands",
+  "skills",
+  "mcp",
+] as const;
 /** Then the user is told, instead of trying on and on. */
 const MOST_REFUSALS = 3;
 
@@ -55,6 +66,7 @@ const FIELD_NAMES: Record<AgentField, string> = {
   prompt: "Prompt",
   model: "Model and effort",
   access: "Access",
+  commands: "Commands",
   skills: "Skills",
   mcp: "MCP servers",
 };
@@ -264,6 +276,7 @@ function AgentForm({
   const blocking = useRef(false);
   const mounted = useRef(true);
   const [skill, setSkill] = useState("");
+  const [command, setCommand] = useState("");
 
   const block = (on: boolean) => {
     blocking.current = on;
@@ -412,10 +425,20 @@ function AgentForm({
       choose({ skills: [...typed.current.skills, name] });
   };
 
+  const badCommand = command.trim() !== "" && !COMMAND.test(command.trim());
+  const addCommand = () => {
+    const name = command.trim();
+    if (badCommand) return;
+    setCommand("");
+    if (name && !typed.current.commands.includes(name))
+      choose({ commands: [...typed.current.commands, name] });
+  };
+
   // Leaving takes the field away without a blur.
   const leave = useRef(() => {});
   leave.current = () => {
     addSkill();
+    addCommand();
     commit();
   };
   useEffect(() => {
@@ -440,15 +463,17 @@ function AgentForm({
     send(op);
   };
 
-  const onSkillKey = (e: KeyboardEvent) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      addSkill();
-    } else if (e.key === "Escape" && skill) {
-      e.preventDefault();
-      setSkill("");
-    }
-  };
+  const onAddKey =
+    (text: string, set: (text: string) => void, add: () => void) =>
+    (e: KeyboardEvent) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        add();
+      } else if (e.key === "Escape" && text) {
+        e.preventDefault();
+        set("");
+      }
+    };
 
   const acts = (
     <div className="ag-acts">
@@ -525,6 +550,42 @@ function AgentForm({
           ))}
         </div>
       </fieldset>
+      {draft.access === "commands" && (
+        <fieldset className="ag-f">
+          <legend>Commands that run its tests</legend>
+          <div className="ag-chips">
+            {draft.commands.map((name) => (
+              <Chip
+                key={name}
+                name={name}
+                onRemove={() =>
+                  choose({
+                    commands: draft.commands.filter((c) => c !== name),
+                  })
+                }
+              />
+            ))}
+            <input
+              className="ag-in ag-skill"
+              aria-label="Add a command"
+              aria-invalid={badCommand}
+              placeholder="Add a command"
+              value={command}
+              onChange={(e) => setCommand(oneLine(e.target.value))}
+              onKeyDown={onAddKey(command, setCommand, addCommand)}
+              onBlur={addCommand}
+            />
+          </div>
+          {badCommand ? (
+            <div className="err-text">Plain words only, such as go test</div>
+          ) : (
+            <div className="muted">
+              How a command begins; any arguments may follow. One that succeeds
+              proves that tests passed, so list nothing else.
+            </div>
+          )}
+        </fieldset>
+      )}
       <fieldset className="ag-f">
         <legend>Skills it must use</legend>
         <div className="ag-chips">
@@ -545,7 +606,7 @@ function AgentForm({
             list={skills.list}
             value={skill}
             onChange={(e) => setSkill(oneLine(e.target.value))}
-            onKeyDown={onSkillKey}
+            onKeyDown={onAddKey(skill, setSkill, addSkill)}
             onBlur={addSkill}
           />
         </div>
@@ -584,6 +645,8 @@ function Clash({
           .join(" · ");
       case "access":
         return ACCESS.find(([a]) => a === theirs.access)?.[1] ?? "";
+      case "commands":
+        return theirs.commands.join(", ") || "none";
       case "skills":
         return theirs.skills.join(", ") || "none";
       case "mcp":
@@ -699,18 +762,18 @@ function Added({ agent, shown }: { agent: Agent; shown: boolean }) {
   const [added, setAdded] = useState<{ text?: string; error?: string }>({});
   const latest = useRef(agent);
   latest.current = agent;
-  const { access, skills } = agent;
+  const { access, commands, skills } = agent;
   useEffect(() => {
     if (!shown) return;
     let alive = true;
-    agentFixedText({ ...latest.current, access, skills }).then(
+    agentFixedText({ ...latest.current, access, commands, skills }).then(
       (text) => alive && setAdded({ text }),
       (e) => alive && setAdded({ error: toApiError(e).message }),
     );
     return () => {
       alive = false;
     };
-  }, [shown, access, skills]);
+  }, [shown, access, commands, skills]);
   return (
     <div className="ag-added">
       <b>Added by jirmux</b>

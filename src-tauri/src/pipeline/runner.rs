@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::agents::Agent;
-use super::engine::{Action, Event, News, Owed, PipeState, Place, Run, StepRun};
+use super::engine::{Action, Commits, Event, News, Owed, PipeState, Place, Run, StepRun};
 use super::places::{self, PlaceChoice};
 use super::prompts;
 use super::result::WantedRepo;
@@ -27,7 +27,7 @@ use crate::chat::manager::{ChatError, Quiet, Taken, TurnEnd};
 use crate::commands::{CmdError, safe_component};
 use crate::config::{PipelineConfig, lock};
 use crate::jira::Issue;
-use crate::pulls;
+use crate::{git, pulls};
 
 const TICK: Duration = Duration::from_secs(30);
 /// After how long without a word a working chat is called silent.
@@ -664,15 +664,27 @@ impl Worker {
                 let turn = caught(|| self.world.stop_chat(&chat)).unwrap_or(0);
                 Some(Event::Stopping { chat, turn })
             }
-            Action::CheckClean { step, check } => Some(match uncommitted(&run.places) {
-                Ok(repos) if repos.is_empty() => Event::Clean { step, check },
-                Ok(repos) => Event::Dirty { step, check, repos },
-                Err(message) => Event::CheckFailed {
+            Action::CheckClean { step, check } => {
+                let found = uncommitted(&run.places).and_then(|repos| {
+                    if repos.is_empty() {
+                        let commits = commits(&run.places)?;
+                        return Ok(Event::Clean {
+                            step: step.clone(),
+                            check,
+                            commits,
+                        });
+                    }
+                    let step = step.clone();
+                    Ok(Event::Dirty { step, check, repos })
+                });
+                Some(found.unwrap_or_else(|message| Event::CheckFailed {
                     step,
                     check,
                     message,
-                },
-            }),
+                }))
+            }
+            // What cannot be read now is told when the step ends.
+            Action::ReadCommits => commits(&run.places).ok().map(Event::Commits),
             Action::Notify { news, step } => {
                 let _ = caught(|| self.world.notify(&run.issue, news, &step));
                 None
@@ -996,6 +1008,16 @@ fn uncommitted(places: &[Place]) -> Result<Vec<String>, String> {
     Ok(dirty)
 }
 
+/// What each of them has checked out.
+fn commits(places: &[Place]) -> Result<Commits, String> {
+    let read = |place: &Place| {
+        let at = git::line(&place.path, &["rev-parse", "HEAD"]);
+        let at = at.ok_or_else(|| format!("{}: its commit cannot be read", place.repo))?;
+        Ok((place.repo.clone(), at))
+    };
+    places.iter().map(read).collect()
+}
+
 /// The smaller, the sooner.
 fn priority_rank(priority: Option<&str>) -> u8 {
     match priority.unwrap_or_default().to_lowercase().as_str() {
@@ -1020,6 +1042,7 @@ fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::chat::manager::Ran;
     use std::collections::HashSet;
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
@@ -1156,7 +1179,7 @@ mod tests {
             }
             let agents = AgentStore::new("/nowhere".into()).list().unwrap();
             let scheme = lock(&self.scheme).clone();
-            let scheme = scheme.unwrap_or_else(Scheme::default_scheme);
+            let scheme = scheme.unwrap_or_else(Scheme::plain);
             Ok((scheme, agents.into_iter().map(|e| e.agent).collect()))
         }
 
@@ -1462,6 +1485,63 @@ mod tests {
     }
 
     #[test]
+    fn the_tests_are_checked_on_what_is_committed() {
+        let f = Fixture::started();
+        *lock(&f.world.scheme) = Some(Scheme::default_scheme());
+        let api = f.tmp.path().join("api");
+        repo(&api);
+        let commit = || git(&api, &["commit", "-q", "--allow-empty", "-m", "more"]);
+        let head = || git(&api, &["rev-parse", "HEAD"]).trim().to_string();
+        let commits = || f.pipes.run("K-1").unwrap().commits["api"].clone();
+        let chat = f.start("K-1");
+        f.end(&chat, SOLUTION);
+        f.approve("K-1", &api);
+        // Side by side, in one task.
+        let (plan, code) = (f.chat("K-1", "test-plan"), f.chat("K-1", "code"));
+        assert!(lock(&f.world.starts).contains(&(plan.clone(), Access::Read)));
+        f.sent();
+        let points = r#"{"points": [{"repo": "api", "check": "Empty is refused"}]}"#;
+        f.end(&plan, &format!("```jirmux-result\n{points}\n```"));
+        let sent = f.sent();
+        assert_eq!((sent.len(), &sent[0].0), (1, &code));
+        assert!(sent[0].1.contains("Empty is refused"));
+        commit();
+        f.end(&code, CODE);
+        assert_eq!(commits(), head());
+        let check = f.chat("K-1", "test-check");
+        assert!(lock(&f.world.starts).contains(&(check.clone(), Access::Commands)));
+
+        let verdict = r#"{"points": [{"id": 1, "verdict": "passed", "test": "TestEmpty"}]}"#;
+        let ends = || {
+            let mut end = TurnEnd::saying(&check, &format!("```jirmux-result\n{verdict}\n```"));
+            end.answers[0].ran = vec![Ran {
+                command: format!("cd {} && go test ./...", api.display()),
+                ok: true,
+            }];
+            f.world.end_with(end);
+            f.settle();
+        };
+        // The user commits while the tests run.
+        commit();
+        ends();
+        f.is(
+            "K-1",
+            "test-check",
+            NeedsYou,
+            failed("New commits came while it worked, in: api"),
+        );
+        // And once more before they are run again.
+        commit();
+        let step = "test-check".to_string();
+        f.pipes.ask("K-1", Event::Retry { step }).unwrap();
+        f.settle();
+        assert_eq!(commits(), head());
+        ends();
+        assert!(f.pipes.run("K-1").unwrap().is_ready());
+        assert_eq!(f.saved("K-1"), f.pipes.run("K-1").unwrap().at_rest());
+    }
+
+    #[test]
     fn nothing_starts_by_itself_when_off_done_or_unknown() {
         let f = Fixture::started();
         let done = Issue {
@@ -1539,7 +1619,7 @@ mod tests {
     fn a_task_takes_one_place_for_all_its_steps() {
         let f = Fixture::started();
         lock(&f.world.config).tasks = 1;
-        let mut scheme = Scheme::default_scheme();
+        let mut scheme = Scheme::plain();
         for id in ["check", "check2"] {
             let mut step = scheme.step("solution").unwrap().clone();
             (step.id, step.after) = (id.into(), vec!["code".into()]);
@@ -1834,7 +1914,7 @@ mod tests {
     #[test]
     fn a_step_gets_no_more_access_than_the_run_gives_it() {
         let f = Fixture::started();
-        let mut scheme = Scheme::default_scheme();
+        let mut scheme = Scheme::plain();
         let step = scheme.steps.iter_mut().find(|s| s.id == "solution");
         if let PipeKind::Agent { agent, access, .. } = &mut step.unwrap().kind {
             *agent = "implementer".into();

@@ -7,6 +7,7 @@ import {
 } from "react";
 import {
   type Ask as Asks,
+  acceptFindings,
   addPipelineRepos,
   approveSolution,
   closePipeline,
@@ -25,8 +26,12 @@ import {
   type StepNow,
   type StepRun,
   sendBackSolution,
+  sendFindings,
   startPipeline,
   stopPipeline,
+  type TestCheck,
+  type TestPlan,
+  type Verdict,
   type WaitsFor,
   type WantedRepo,
 } from "../api";
@@ -42,6 +47,7 @@ import {
   spent,
   startsNext,
   stateOf,
+  testPlan,
   total,
   workedFor,
 } from "../pipeline";
@@ -198,7 +204,8 @@ function Pipeline(props: Props) {
         <div className="tab-pad">
           <div>
             An Architect proposes a solution from the task's analysis. Once you
-            approve it, an Implementer writes the code in the task's worktrees.
+            approve it, an Implementer writes the code in the task's worktrees,
+            and Unit QA plans what its unit tests must check and checks them.
           </div>
           {start(false)}
           {view.can_start !== null && (
@@ -545,6 +552,8 @@ function Plain(p: StepProps & { s: StepRun }) {
 
 const WAITS_FOR: Record<WaitsFor, string> = {
   before: "Starts when the steps before it are done.",
+  test_plan:
+    "Has finished but for the test plan: goes on by itself once the plan is there.",
   task_done: "The task is done in Jira: the step does not start.",
   continue: "The pipeline is paused: the step starts once you continue.",
   turn: "Waits for its turn: other tasks are at work, or the usage limit is reached.",
@@ -640,9 +649,39 @@ function Situation(p: StepProps & { s: StepRun; time: number }) {
           </button>
         </>,
       );
-    return say(null, chat());
+    return say(s.accepted && "You accepted what was found as it is.", chat());
   }
   switch (why?.kind) {
+    case "tests": {
+      const settle = (
+        name: string,
+        ask: (key: string, step: string) => Promise<void>,
+        primary = false,
+      ) => (
+        <button
+          type="button"
+          className={primary ? "primary" : undefined}
+          disabled={p.answer.busy || p.control.busy}
+          onClick={() =>
+            void p.answer.run(async () => {
+              await ask(key, step.id);
+              p.onAnswered();
+            })
+          }
+        >
+          {name}
+        </button>
+      );
+      return say(
+        "Not every point of the test plan is checked by a test that passes. Once the code is changed, all is checked again.",
+        <>
+          {settle("Send to the Implementer", sendFindings, true)}
+          {retry("Check again")}
+          {settle("Accept as it is", acceptFindings)}
+          {chat()}
+        </>,
+      );
+    }
     case "question":
       return say(
         `${who} has a question, or has stopped without a result. Read its chat and reply there: the step goes on with your answer.`,
@@ -726,9 +765,86 @@ function Result({
       return <JiraHtml html={view.text_html[step.id] ?? ""} />;
     case "code":
       return <Done repos={result.repos} />;
+    case "test_plan":
+      return <Points plan={result} />;
+    case "test_check":
+      return (
+        <Points
+          plan={(view.run && testPlan(view.run)) ?? NO_PLAN}
+          check={result}
+        />
+      );
     default:
       return null;
   }
+}
+
+const NO_PLAN: TestPlan = { points: [], text: "" };
+const VERDICT: Record<Verdict, string> = {
+  passed: "✓ passed",
+  failed: "✕ failed",
+  missing: "✕ no test",
+};
+
+/** What the unit tests must check and, with `check`, whether they do. */
+function Points({ plan, check }: { plan: TestPlan; check?: TestCheck }) {
+  const repos = [...new Set(plan.points.map((p) => p.repo))];
+  return (
+    <>
+      {plan.points.length === 0 && (
+        <p className="muted">Unit tests have nothing to check here.</p>
+      )}
+      {repos.map((repo) => (
+        <section key={repo} className="pl-points">
+          <h4>Unit tests of {repo}</h4>
+          <ol>
+            {plan.points
+              .filter((p) => p.repo === repo)
+              .map((p) => {
+                const found = check?.points.find((c) => c.id === p.id);
+                return (
+                  <li key={p.id} value={p.id}>
+                    {found && (
+                      <b className={found.verdict}>{VERDICT[found.verdict]} </b>
+                    )}
+                    {p.check}
+                    {!found && p.why && (
+                      <span className="muted"> · {p.why}</span>
+                    )}
+                    {found?.test && (
+                      <>
+                        {" "}
+                        · <code>{found.test}</code>
+                      </>
+                    )}
+                    {found?.note && (
+                      <span className="muted"> · {found.note}</span>
+                    )}
+                  </li>
+                );
+              })}
+          </ol>
+        </section>
+      ))}
+      {check && check.failures.length > 0 && (
+        <>
+          <h4>Fails too</h4>
+          <ul>
+            {check.failures.map((f, i) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: an agent may say the same twice
+              <li key={i}>{f}</li>
+            ))}
+          </ul>
+        </>
+      )}
+      {plan.text.trim() && (
+        <>
+          <h4>What unit tests cannot check</h4>
+          <p>{plan.text}</p>
+        </>
+      )}
+    </>
+  );
 }
 
 function Done({ repos }: { repos: RepoDone[] }) {
@@ -768,9 +884,19 @@ function Summary({ run, view }: { run: Run; view: PipelineView }) {
     const result = run.steps[id]?.result;
     return result?.kind === "code" ? result.repos : [];
   });
+  const plan = testPlan(run);
+  const checked = run.scheme.steps
+    .map(({ id }) => run.steps[id])
+    .find((s) => s?.result?.kind === "test_check");
   return (
     <>
       {repos.length > 0 && <Done repos={repos} />}
+      {checked?.accepted && (
+        <p className="pl-warn">You accepted what the check found as it is.</p>
+      )}
+      {plan && checked?.result?.kind === "test_check" && (
+        <Points plan={plan} check={checked.result} />
+      )}
       {view.solution_html !== null && (
         <>
           <h4>The solution</h4>

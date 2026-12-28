@@ -151,6 +151,8 @@ pub fn run() {
             pipeline::commands::stop_pipeline,
             pipeline::commands::close_pipeline,
             pipeline::commands::retry_step,
+            pipeline::commands::send_findings,
+            pipeline::commands::accept_findings,
             pipeline::commands::list_agents,
             pipeline::commands::save_agent,
             pipeline::commands::create_agent,

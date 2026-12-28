@@ -181,7 +181,7 @@ mod tests {
             key: key.into(),
             ..Issue::default()
         };
-        Run::new(issue, Scheme::default_scheme(), agents, 5, 10)
+        Run::new(issue, Scheme::plain(), agents, 5, 10)
     }
 
     #[test]

@@ -443,6 +443,7 @@ pub(crate) mod tests {
             title: "Architect".into(),
             access: Access::Read,
             note: String::new(),
+            commands: Vec::new(),
             mcp: Vec::new(),
         };
         agent::launch(&chat, "{}", "atlassian", &[]).unwrap()

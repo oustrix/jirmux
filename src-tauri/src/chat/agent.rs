@@ -1,6 +1,7 @@
 //! A chat of a pipeline's agent: what is kept about it, and what its `claude`
 //! may do. The boundary of `Read` is that of the analysis, with the pages of
-//! Confluence to read. `Edit` is the user's own
+//! Confluence to read. `Commands` is the same and the agent's test commands,
+//! which is no sandbox: a test runs code. `Edit` is the user's own
 //! chat with a list of bans: it guards against mistakes, not against an agent
 //! that tries to get around it.
 
@@ -60,7 +61,10 @@ pub struct AgentChat {
     pub access: Access,
     /// Added to the chat's note.
     pub note: String,
-    /// Used with `Read` only, see `pipeline::agents::Agent`.
+    /// Used with `Commands` only, see `pipeline::agents::Agent`.
+    #[serde(default)]
+    pub commands: Vec<String>,
+    /// Not used with `Edit`.
     pub mcp: Vec<McpServer>,
 }
 
@@ -129,13 +133,16 @@ pub fn launch(
     repos: &[PathBuf],
 ) -> Result<AgentLaunch, String> {
     match chat.access {
-        Access::Read => read(&chat.mcp, claude_json, jira_server, repos),
+        Access::Read => read(&chat.mcp, &[], claude_json, jira_server, repos),
+        Access::Commands => read(&chat.mcp, &chat.commands, claude_json, jira_server, repos),
         Access::Edit => Ok(edit()),
     }
 }
 
+/// Without `commands`, nothing but reading.
 fn read(
     mcp: &[McpServer],
+    commands: &[String],
     claude_json: &str,
     jira_server: &str,
     repos: &[PathBuf],
@@ -153,6 +160,8 @@ fn read(
         mut allowed,
         denied,
     } = read_tools(has_cbm, jira, &repos);
+    allowed.extend(commands.iter().map(|c| format!("Bash({c})")));
+    allowed.extend(commands.iter().map(|c| format!("Bash({c} *)")));
     if let Some(server) = jira {
         allowed.extend(CONFLUENCE_READ.map(|t| format!("mcp__{server}__{t}")));
     }
@@ -220,6 +229,7 @@ mod tests {
             title: "Architect".into(),
             access,
             note: "Propose one solution.".into(),
+            commands: vec!["go test".into()],
             mcp: mcp.to_vec(),
         }
     }
@@ -289,6 +299,31 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         drop(l);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn commands_adds_only_the_commands_to_read() {
+        let [reads, runs] =
+            [Access::Read, Access::Commands].map(|a| launched(a, &[McpServer::Jira], "atlassian"));
+        assert!(runs.read_only);
+        let allowed = |l| value(l, "--allowedTools").split(',').collect::<Vec<_>>();
+        let mut added = allowed(&runs);
+        added.retain(|rule| !allowed(&reads).contains(rule));
+        assert_eq!(added, ["Bash(go test)", "Bash(go test *)"]);
+        for flag in ["--tools", "--disallowedTools", "--settings"] {
+            assert_eq!(value(&runs, flag), value(&reads, flag));
+        }
+    }
+
+    #[test]
+    fn a_record_of_an_older_jirmux_has_no_commands() {
+        let old = r#"{"key":"K-1","title":"T","access":"read","note":"","mcp":[]}"#;
+        assert!(
+            serde_json::from_str::<AgentChat>(old)
+                .unwrap()
+                .commands
+                .is_empty()
+        );
     }
 
     #[test]
@@ -405,7 +440,7 @@ mod tests {
         let path = dir.path().join("agent-chats.json");
         let good = serde_json::to_value(chat(Access::Read, &[])).unwrap();
         let mut bad = good.clone();
-        bad["access"] = "commands".into();
+        bad["access"] = "all".into();
         let all = serde_json::json!({"good": good, "bad": bad}).to_string();
         std::fs::write(&path, all).unwrap();
         let chats = AgentChats::new(path.clone());

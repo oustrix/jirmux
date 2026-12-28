@@ -14,6 +14,7 @@ use crate::config::lock;
 use crate::jira::Issue;
 use crate::pipeline::agents::Access;
 use crate::proc;
+use crate::sessions::plain_text;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -246,6 +247,16 @@ pub struct TurnAnswer {
     pub text: String,
     /// The messages it read in that turn.
     pub read: Vec<String>,
+    /// The commands that ended in that turn, of an agent that may run some.
+    pub ran: Vec<Ran>,
+}
+
+/// A command Claude Code ran to its end, as the stream tells.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Ran {
+    pub command: String,
+    /// It ended with 0.
+    pub ok: bool,
 }
 
 /// How a turn of an agent's chat ended. Turns that waiting messages join
@@ -286,7 +297,7 @@ impl TurnEnd {
     pub fn saying(chat: &str, text: &str) -> TurnEnd {
         let answer = TurnAnswer {
             text: text.into(),
-            read: Vec::new(),
+            ..TurnAnswer::default()
         };
         TurnEnd {
             turn: 1,
@@ -413,6 +424,10 @@ struct Chat {
     turn: u64,
     /// What Claude has read in this turn, for the host.
     heard: Vec<String>,
+    /// The commands of that turn that run now, by the id of the call, and those
+    /// that have ended.
+    running: HashMap<String, String>,
+    ran: Vec<Ran>,
     /// How that turn ended, until the host is told.
     ended: Option<TurnEnd>,
     /// The host was told of an end with `background`, and of nothing since.
@@ -503,6 +518,8 @@ impl Chat {
             told_start: false,
             turn: 1,
             heard: Vec::new(),
+            running: HashMap::new(),
+            ran: Vec::new(),
             ended: None,
             awaited: false,
             promised: false,
@@ -544,7 +561,7 @@ impl Chat {
 
     /// Makes it a chat of `agent`.
     fn assign(&mut self, agent: AgentChat) {
-        if agent.access == Access::Read {
+        if agent.access.is_fixed() {
             self.mode = READ_MODE.into();
             self.before_plan = READ_MODE.into();
         }
@@ -554,7 +571,7 @@ impl Chat {
     /// What the agent may do is fixed for the chat's whole life.
     fn read_only(&self) -> bool {
         let agent = self.agent.as_ref();
-        agent.is_some_and(|a| a.access == Access::Read)
+        agent.is_some_and(|a| a.access.is_fixed())
     }
 
     fn state(&self) -> ChatState {
@@ -847,6 +864,43 @@ impl Chat {
         }
     }
 
+    /// Which commands an agent that runs some has run. One refused has not, and
+    /// one that went to the background tells nothing of how it ends.
+    fn note_commands(&mut self, v: &Value) {
+        let runs = self.agent.as_ref().map(|a| a.access) == Some(Access::Commands);
+        if !runs || v.get("parent_tool_use_id").is_some_and(|p| !p.is_null()) {
+            return;
+        }
+        let blocks = v.pointer("/message/content").and_then(Value::as_array);
+        for block in blocks.into_iter().flatten() {
+            match str_of(block, "type") {
+                Some("tool_use") if str_of(block, "name") == Some("Bash") => {
+                    let command = block.pointer("/input/command").and_then(Value::as_str);
+                    if let Some((id, command)) = str_of(block, "id").zip(command) {
+                        self.running.insert(id.into(), command.into());
+                    }
+                }
+                Some("tool_result") => {
+                    let id = str_of(block, "tool_use_id").unwrap_or_default();
+                    let Some(command) = self.running.remove(id) else {
+                        continue;
+                    };
+                    let failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
+                    let text = block.get("content").map(plain_text).unwrap_or_default();
+                    let ended = match failed {
+                        true => text.starts_with("Exit code "),
+                        false => v.pointer("/tool_use_result/backgroundTaskId").is_none(),
+                    };
+                    if ended {
+                        let ok = !failed;
+                        self.ran.push(Ran { command, ok });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Not `state()`: a background agent's request may still be open.
     fn how_ended(&self) -> Option<ChatState> {
         match self.phase {
@@ -865,6 +919,7 @@ impl Chat {
     fn end_turn_with(&mut self, phase: Phase, text: &str, tokens: u64) {
         if self.agent.is_some() && self.phase == Phase::Turn {
             let mut read = std::mem::take(&mut self.heard);
+            self.running.clear();
             // Claude has answered it, whether it said so or not.
             let answered = |l: &&Sent| phase == Phase::Finished && !l.read && !l.queued;
             read.extend(self.last.iter().filter(answered).map(|l| l.uuid.clone()));
@@ -874,6 +929,7 @@ impl Chat {
             answers.push(TurnAnswer {
                 text: text.into(),
                 read,
+                ran: std::mem::take(&mut self.ran),
             });
             // `Idle`: cut off by a stop or a quit.
             let stopped = self.stopping || phase == Phase::Idle;
@@ -1706,6 +1762,7 @@ impl Manager {
             c.active = Instant::now();
         }
         c.note_ties(v);
+        c.note_commands(v);
         match kind {
             "control_request" => items.extend(self.on_request(c, v)),
             "control_cancel_request" => {
@@ -4518,6 +4575,7 @@ echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'; echo x
             title: "Architect".into(),
             access,
             note: "Propose.".into(),
+            commands: Vec::new(),
             mcp: Vec::new(),
         }
     }
@@ -4580,6 +4638,32 @@ while read -r l; do case "$l" in *'"type":"user"'*) rec "$l"; started "$l"; done
         f.stop_idle(&id);
         f.m.shutdown(Duration::ZERO);
         assert_eq!(f.turns().len(), 4);
+    }
+
+    #[test]
+    fn a_turn_tells_which_commands_have_ended() {
+        let script = r#"
+call() { echo '{"type":"assistant","parent_tool_use_id":'${3:-null}',"message":{"id":"m","content":[{"type":"tool_use","id":"'$1'","name":"Bash","input":{"command":"'"$2"'"}}]}}'; }
+back() { echo '{"type":"user","parent_tool_use_id":'${5:-null}',"message":{"content":[{"type":"tool_result","tool_use_id":"'$1'","is_error":'$2',"content":"'"$3"'"}]},"tool_use_result":'${4:-null}'}'; }
+read -r l; call a "go test"; back a false ok; call b "go test ./b"; back b true "Exit code 1 FAIL"
+call c rm; back c true "Permission to use Bash has been denied"
+call d "go test ./d"; back d false started '{"backgroundTaskId":"x"}'
+call e "go test ./e" '"t1"'; back e false ok null '"t1"'
+call f "go test ./f"
+echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'; read -r l"#;
+        let ran = |access| {
+            let f = fx(script);
+            f.send(&f.agent(access), "go").unwrap();
+            f.until_turns(2);
+            let ran = f.end(1).answers[0].ran.clone();
+            ran.into_iter()
+                .map(|r| (r.command, r.ok))
+                .collect::<Vec<_>>()
+        };
+        let known = [("go test".into(), true), ("go test ./b".into(), false)];
+        assert_eq!(ran(Access::Commands), known);
+        // Nobody asks what the others run.
+        assert_eq!(ran(Access::Edit), []);
     }
 
     #[test]

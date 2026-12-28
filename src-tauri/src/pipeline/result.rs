@@ -37,12 +37,76 @@ pub struct RepoDone {
     pub deviations: Vec<String>,
 }
 
+/// What the unit tests must check.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, TS)]
+#[ts(export)]
+pub struct TestPlan {
+    pub points: Vec<TestPoint>,
+    /// What unit tests cannot check.
+    pub text: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct TestPoint {
+    /// Given by jirmux: its place in the plan, from 1.
+    #[serde(default)]
+    pub id: u32,
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub check: String,
+    #[serde(default)]
+    pub why: String,
+}
+
+/// Whether they do.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, TS)]
+#[ts(export)]
+pub struct TestCheck {
+    pub points: Vec<PointCheck>,
+    /// What fails and is not of the plan.
+    pub failures: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct PointCheck {
+    /// Of the `TestPoint`.
+    pub id: u32,
+    pub verdict: Verdict,
+    /// The name of the test.
+    #[serde(default)]
+    pub test: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum Verdict {
+    Passed,
+    Failed,
+    /// No test checks it.
+    Missing,
+}
+
+impl TestCheck {
+    /// Nothing is left for the user to decide.
+    pub fn is_good(&self) -> bool {
+        self.failures.is_empty() && self.points.iter().all(|p| p.verdict == Verdict::Passed)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[ts(export)]
 pub enum StepResult {
     Solution(Solution),
     Code { repos: Vec<RepoDone> },
+    TestPlan(TestPlan),
+    TestCheck(TestCheck),
     Text { text: String },
 }
 
@@ -187,6 +251,29 @@ fn read(json: &str, kind: ResultKind) -> Result<Block, String> {
                 repos: done(repos)?,
             }
         }
+        ResultKind::TestPlan => {
+            let mut plan = TestPlan {
+                points: field(&value, "points")?,
+                text: field(&value, "text")?,
+            };
+            if plan.points.is_empty() && plan.text.trim().is_empty() {
+                return Err(
+                    "`points` is empty: then say in `text` why nothing is to be checked".into(),
+                );
+            }
+            for (point, id) in plan.points.iter_mut().zip(1..) {
+                point.id = id;
+                point.repo = repo_name(&point.repo, "repo")?;
+                if point.check.trim().is_empty() {
+                    return Err(format!("the point {id} does not say what to `check`"));
+                }
+            }
+            StepResult::TestPlan(plan)
+        }
+        ResultKind::TestCheck => StepResult::TestCheck(TestCheck {
+            points: field(&value, "points")?,
+            failures: field(&value, "failures")?,
+        }),
         ResultKind::Text => {
             let text: String = field(&value, "text")?;
             filled(&text)?;
@@ -486,5 +573,55 @@ mod tests {
             ("api", "there")
         );
         assert_eq!(s.questions, ["Which?", "ab", "one\ntwo\nthree"]);
+    }
+
+    #[test]
+    fn reads_a_test_plan() {
+        let read = |json: &str| read_block(&block(json), ResultKind::TestPlan);
+        let json = r#"{"points": [{"id": 7, "repo": " api ", "check": "An empty name is refused", "why": "It is a key"}, {"repo": "web", "check": "b"}]}"#;
+        let Block::Result(StepResult::TestPlan(plan)) = read(json) else {
+            panic!("no plan");
+        };
+        // The numbers are jirmux's.
+        let ids: Vec<_> = plan.points.iter().map(|p| (p.id, &*p.repo)).collect();
+        assert_eq!(ids, [(1, "api"), (2, "web")]);
+        assert!(matches!(
+            read(r#"{"points": [], "text": "Only configs"}"#),
+            Block::Result(_)
+        ));
+        for (json, why) in [
+            ("{}", "`points` is empty"),
+            (r#"{"points": [{"repo": "api"}]}"#, "point 1"),
+            (r#"{"points": [{"check": "a"}]}"#, "repository name"),
+        ] {
+            let Block::Bad(error) = read(json) else {
+                panic!("{json}");
+            };
+            assert!(error.contains(why), "{error}");
+        }
+    }
+
+    #[test]
+    fn reads_a_test_check() {
+        let read = |json: &str| read_block(&block(json), ResultKind::TestCheck);
+        let json = r#"{"points": [{"id": 1, "verdict": "passed", "test": "TestA"}, {"id": 2, "verdict": "missing", "note": "n"}]}"#;
+        let Block::Result(StepResult::TestCheck(check)) = read(json) else {
+            panic!("no check");
+        };
+        assert_eq!(check.points[1].verdict, Verdict::Missing);
+        assert!(!check.is_good());
+        let good = TestCheck {
+            points: check.points[..1].to_vec(),
+            failures: Vec::new(),
+        };
+        assert!(good.is_good());
+        let failures = vec!["TestOld".to_string()];
+        assert!(!TestCheck { failures, ..good }.is_good());
+        for json in [
+            r#"{"points": [{"id": 1, "verdict": "fine"}]}"#,
+            r#"{"points": [{"verdict": "passed"}]}"#,
+        ] {
+            assert!(matches!(read(json), Block::Bad(_)), "{json}");
+        }
     }
 }

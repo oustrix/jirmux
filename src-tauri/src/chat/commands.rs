@@ -138,7 +138,7 @@ impl AppHost {
         let work = match agent.map(|a| (a.access, &a.key)) {
             None => Work::All,
             Some((Access::Read, _)) => Work::Nothing,
-            Some((Access::Edit, key)) => {
+            Some((Access::Commands | Access::Edit, key)) => {
                 places_of(&self.state, key, id).map_or(Work::Unknown, Work::In)
             }
         };
@@ -725,6 +725,7 @@ pub(crate) mod tests {
             title: "Architect".into(),
             access: Access::Read,
             note: "Propose one solution.".into(),
+            commands: Vec::new(),
             mcp: vec![McpServer::Jira],
         }
     }

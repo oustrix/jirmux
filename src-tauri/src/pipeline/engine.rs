@@ -1152,8 +1152,9 @@ impl Run {
         let Some(s) = self.steps.get_mut(&id) else {
             return;
         };
-        s.ran.clear();
-        let begins = s.owes_task() || s.owed.contains(&Owed::Recheck);
+        // One that was cut may have read its task already.
+        let begins = s.owes_task() && !s.owed.contains(&Owed::GoOn);
+        let begins = begins || s.owed.contains(&Owed::Recheck);
         if s.chat.is_none() || begins || s.state == PipeState::Done {
             return;
         }
@@ -4349,6 +4350,12 @@ mod tests {
         assert!(matches!(actions[..], [CheckClean { .. }]), "{actions:?}");
     }
 
+    fn begin_check(run: &mut Run) {
+        assert_eq!(run.startable(), ["test-check"]);
+        let (step, chat) = ("test-check".to_string(), "test-check".to_string());
+        assert_eq!(ok(run, Event::Began { step, chat }), [ReadCommits]);
+    }
+
     /// Code is done at `a`, and the check has begun.
     fn in_check() -> Run {
         let mut run = in_both();
@@ -4360,8 +4367,7 @@ mod tests {
         ok(&mut run, end("code", CODE));
         assert_eq!(clean_at(&mut run, "code", "a"), []);
         assert_eq!(run.startable(), ["test-check"]);
-        let (step, chat) = ("test-check".to_string(), "test-check".to_string());
-        assert_eq!(ok(&mut run, Event::Began { step, chat }), [ReadCommits]);
+        begin_check(&mut run);
         run
     }
 
@@ -4753,6 +4759,48 @@ mod tests {
         let first = first_message(&run, "test-check");
         assert!(first.contains("no longer counts"), "{first}");
         assert!(!first.contains("where you stopped"), "{first}");
+    }
+
+    #[test]
+    fn a_check_cut_in_its_first_turn_is_told_of_new_commits() {
+        // By a restart.
+        let mut run = in_check();
+        ok(&mut run, started("test-check"));
+        let mut run = run.at_rest();
+        ok(&mut run, Event::Restarted);
+        ok(&mut run, Event::Continue);
+        begin_check(&mut run);
+        let actions = ok(&mut run, Event::Commits(at("b")));
+        says(&actions[1..], "test-check", &["no longer counts"]);
+
+        // By the death of its process, twice; then the user writes to it.
+        let mut run = in_check();
+        for again in [true, false] {
+            ok(&mut run, started("test-check"));
+            let Event::TurnEnded(mut end) = fail("test-check", "died", None) else {
+                unreachable!();
+            };
+            end.answers = vec![TurnAnswer {
+                ran: vec![Ran {
+                    command: "cd /w/K-1/api && go test".into(),
+                    ok: true,
+                }],
+                ..TurnAnswer::default()
+            }];
+            ok(&mut run, Event::TurnEnded(end));
+            assert_eq!(run.steps["test-check"].ran.len(), 1);
+            if again {
+                begin_check(&mut run);
+            }
+        }
+        ok(&mut run, started("test-check"));
+        ok(&mut run, Event::Commits(at("b")));
+        assert_eq!(run.steps["test-check"].ran, []);
+        let actions = ok(&mut run, end("test-check", PASSED));
+        let looks = |a: &Action| matches!(a, CheckClean { .. });
+        assert!(!actions.iter().any(looks), "{actions:?}");
+        assert!(!run.is_ready());
+        assert!(first_message(&run, "test-check").contains("no longer counts"));
     }
 
     #[test]

@@ -550,6 +550,8 @@ impl StepRun {
 
     /// What was found, and what ran, was of other code or another plan.
     fn forget_check(&mut self) {
+        // It owes a result again, whoever wrote to it.
+        self.reopened = false;
         self.result = None;
         self.checked.clear();
         self.ran.clear();
@@ -1085,8 +1087,10 @@ impl Run {
         let Some(s) = self.steps.get_mut(id) else {
             return;
         };
-        let good = !matches!(&s.result, Some(StepResult::TestCheck(check)) if !check.is_good());
-        if good || s.accepted {
+        let Some(StepResult::TestCheck(check)) = &s.result else {
+            return s.need(id, Why::Question, actions);
+        };
+        if check.is_good() || s.accepted {
             s.finish(now);
         } else {
             s.owed.clear();
@@ -1148,6 +1152,7 @@ impl Run {
         let Some(s) = self.steps.get_mut(&id) else {
             return;
         };
+        s.ran.clear();
         let begins = s.owes_task() || s.owed.contains(&Owed::Recheck);
         if s.chat.is_none() || begins || s.state == PipeState::Done {
             return;
@@ -1317,6 +1322,7 @@ impl Run {
             return;
         };
         let (reopens, led_to) = (self.uses_places(&id), self.led_to(&id));
+        let holds = led_to && self.holds(&id);
         let Some(s) = self.steps.get_mut(&id) else {
             return;
         };
@@ -1348,7 +1354,7 @@ impl Run {
         }
         s.set(PipeState::Working, None);
         // The user has told it to go on.
-        if s.owed == [Owed::GoOn] {
+        if s.owed == [Owed::GoOn] || holds {
             s.owed.clear();
         }
         // Else it stays owed: what it says would set the step to work beside
@@ -4696,6 +4702,60 @@ mod tests {
     }
 
     #[test]
+    fn a_reopened_check_owes_a_result_after_a_change() {
+        for through_code in [false, true] {
+            let mut run = in_check();
+            checks(&mut run, PASSED);
+            clean_at(&mut run, "test-check", "a");
+            ok(&mut run, started("test-check"));
+            if through_code {
+                ok(&mut run, started("code"));
+                ok(&mut run, stopped("test-check"));
+                ok(&mut run, end("code", "Done."));
+                clean_at(&mut run, "code", "b");
+            } else {
+                ok(&mut run, Event::Commits(at("b")));
+                // The one of the user's.
+                ok(&mut run, end("test-check", "Because."));
+                ok(&mut run, started("test-check"));
+            }
+            ok(&mut run, end("test-check", "All is well."));
+            is(&run, "test-check", NeedsYou, Some(Why::Question));
+        }
+    }
+
+    #[test]
+    fn a_question_in_a_paused_run_leaves_what_was_accepted() {
+        let mut run = with_findings();
+        let step = of("test-check");
+        ok(&mut run, Event::AcceptFindings { step });
+        ok(&mut run, started("code"));
+        ok(&mut run, Event::Pause);
+        ok(&mut run, end("code", "Because."));
+        clean_at(&mut run, "code", "a");
+        is(&run, "test-check", Waiting, None);
+        assert_eq!(ok(&mut run, started("test-check")), [ReadCommits]);
+        ok(&mut run, end("test-check", "Because of that."));
+        assert!(run.is_ready() && run.steps["test-check"].accepted);
+    }
+
+    #[test]
+    fn a_check_cut_by_a_restart_is_told_of_the_change() {
+        let mut run = in_check();
+        ok(&mut run, started("test-check"));
+        let mut run = run.at_rest();
+        ok(&mut run, Event::Restarted);
+        ok(&mut run, started("code"));
+        ok(&mut run, Event::Continue);
+        ok(&mut run, end("code", "Done."));
+        clean_at(&mut run, "code", "b");
+        assert_eq!(run.startable(), ["test-check"]);
+        let first = first_message(&run, "test-check");
+        assert!(first.contains("no longer counts"), "{first}");
+        assert!(!first.contains("where you stopped"), "{first}");
+    }
+
+    #[test]
     fn a_check_put_off_in_its_first_turn_is_told_why() {
         for plan_changes in [false, true] {
             let mut run = in_check();
@@ -4716,6 +4776,8 @@ mod tests {
             let actions = clean_at(&mut run, "code", "b");
             let plan = ["Empty is refused", "Long is refused"][usize::from(plan_changes)];
             says(&actions[1..], "test-check", &["no longer counts", plan]);
+            let text = prompts::owed(&run, "test-check", &[Owed::Recheck, Owed::GoOn]);
+            assert!(!text.contains("where you stopped"), "{text}");
         }
     }
 

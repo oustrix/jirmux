@@ -148,9 +148,14 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
             parts.push(format!("You proposed before:\n\n{}", result_text(result)));
         }
         // These are above.
-        let above = |o: &&Owed| matches!(o, Owed::Solution | Owed::TestPlan | Owed::Recheck);
-        let rest = s.owed.iter().filter(|o| !above(o)).cloned();
-        parts.push(owed(run, &step.id, &rest.collect::<Vec<_>>()));
+        let above = |o: &&Owed| matches!(o, Owed::Solution | Owed::TestPlan);
+        let mut rest: Vec<_> = s.owed.iter().filter(|o| !above(o)).cloned().collect();
+        if rest.contains(&Owed::Recheck) {
+            // What it is about is above.
+            rest.retain(|o| !matches!(o, Owed::Recheck | Owed::GoOn));
+            parts.push(LOOK_ANEW.into());
+        }
+        parts.push(owed(run, &step.id, &rest));
     }
     parts.push(END.to_string());
     parts.retain(|p| !p.is_empty());
@@ -189,7 +194,8 @@ pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
             Owed::Findings(findings) => Some(findings.clone()),
         })
         .collect();
-    if owed.contains(&Owed::GoOn) {
+    // A check that is made anew does not go on from anywhere.
+    if owed.contains(&Owed::GoOn) && !owed.contains(&Owed::Recheck) {
         parts.push(match parts.is_empty() && !owed.contains(&Owed::Task) {
             true => go_on(),
             false => {
@@ -273,11 +279,13 @@ pub fn new_test_plan(plan: &TestPlan) -> String {
     )
 }
 
+const LOOK_ANEW: &str = "The code, the solution or the test plan may have changed since you last \
+     looked: what you found then no longer counts, nor do the commands you ran. Check every point \
+     anew and run the tests again, each command with its `cd`.";
+
 pub fn recheck(solution: &Solution, plan: &TestPlan, places: &[Place]) -> String {
     format!(
-        "The code, the solution or the test plan may have changed since you last looked: what you \
-         found then no longer counts, nor do the commands you ran. Check every point anew and \
-         run the tests again, each command with its `cd`.\n\nThe approved solution:\n\n{}\n\n{}\n\n{}\n\n{END}",
+        "{LOOK_ANEW}\n\nThe approved solution:\n\n{}\n\n{}\n\n{}\n\n{END}",
         solution_text(solution),
         plan_text(plan),
         places_to_check(places)

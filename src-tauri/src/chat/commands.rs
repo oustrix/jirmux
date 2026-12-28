@@ -137,8 +137,8 @@ impl AppHost {
         };
         let work = match agent.map(|a| (a.access, &a.key)) {
             None => Work::All,
-            Some((Access::Read, _)) => Work::Nothing,
-            Some((Access::Commands | Access::Edit, key)) => {
+            Some((Access::Read | Access::Commands, _)) => Work::Nothing,
+            Some((Access::Edit, key)) => {
                 places_of(&self.state, key, id).map_or(Work::Unknown, Work::In)
             }
         };

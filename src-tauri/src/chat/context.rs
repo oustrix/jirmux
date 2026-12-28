@@ -67,7 +67,7 @@ pub struct ContextInput<'a> {
 pub enum Work {
     /// The user's own: all of the task.
     All,
-    /// An agent that only reads.
+    /// An agent that changes no files.
     Nothing,
     /// An agent: those its pipeline was given.
     In(Vec<PathBuf>),
@@ -179,7 +179,7 @@ pub fn context_note(c: &ContextInput) -> String {
     }
     out.push_str(match c.work {
         Work::All => "",
-        Work::Nothing => "You only read: change nothing.\n",
+        Work::Nothing => "Change no files.\n",
         Work::In(_) => {
             "Change files only where it says \"work in\", and in a worktree jirmux tells you \
              later that it was added. All else is read only.\n"

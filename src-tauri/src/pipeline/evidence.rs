@@ -10,8 +10,8 @@ use crate::chat::manager::Ran;
 /// Which command counts, for the agent: `test_run` in words.
 pub const COUNTS: &str = "jirmux counts a command only when its exit code tells how the tests \
      went: `cd <worktree> && <command>`, with the whole path each time, even if you are there \
-     already, in the foreground and with nothing beside it, so no pipe, `;`, `&`, `||`, `>` or \
-     brackets, and no `$` or backticks. A pattern with such characters goes in single quotes.";
+     already, in the foreground and with nothing beside it, so no pipe, `;`, `&`, `||`, `<`, \
+     `>`, brackets, comment or second line, and no `$` or backticks. A pattern with such characters goes in single quotes.";
 
 /// Keeps a run of a test command, also one that does not count; the last run of
 /// each tells.
@@ -122,7 +122,11 @@ fn split_cd(command: &str) -> Option<(&str, &str)> {
 fn is_alone(command: &str) -> bool {
     let mut quote = None;
     let mut chars = command.chars();
+    let mut word_begins = true;
     while let Some(c) = chars.next() {
+        // Elsewhere it is a character, as in `TestA/empty#01`.
+        let comment = c == '#' && word_begins;
+        word_begins = c.is_whitespace();
         match (quote, c) {
             (Some('\''), '\'') | (Some('"'), '"') => quote = None,
             (Some('\''), _) => {}
@@ -131,7 +135,8 @@ fn is_alone(command: &str) -> bool {
             (_, '`' | '$') => return false,
             (Some(_), _) => {}
             (None, '\'' | '"') => quote = Some(c),
-            (None, '|' | '&' | ';' | '<' | '>' | '(' | ')' | '\n' | '#') => return false,
+            (None, '|' | '&' | ';' | '<' | '>' | '(' | ')' | '\n') => return false,
+            (None, _) if comment => return false,
             (None, _) => {}
         }
     }
@@ -168,6 +173,7 @@ mod tests {
             "cd \"/w/K-1/api\" &&  go test -run 'TestA|TestB' ./...",
             r#"cd /w/K-1/api && go test -run "^(TestA|TestB)" ./..."#,
             r"cd /w/K-1/api && go test -run TestA\|TestB ./...",
+            "cd /w/K-1/api && go test -run TestA/empty#01 ./...",
         ] {
             assert_eq!(repo(command), Some("api"), "{command}");
         }
@@ -183,6 +189,7 @@ mod tests {
             "cd /w/K-1/api && go test ./... > out",
             "cd /w/K-1/api && go test \"$(true)\"",
             "cd /w/K-1/api && go test 'open",
+            "cd /w/K-1/api && go test # all",
             "cd /w/K-1/api && go testing",
             "cd /w/K-1/api && go vet ./...",
             "cd /w/K-1/api && echo go test",

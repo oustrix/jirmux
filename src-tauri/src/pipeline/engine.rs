@@ -541,11 +541,19 @@ impl StepRun {
             || self.why == Some(Why::Question) && !self.owed.is_empty()
     }
 
-    /// The first message asks for the check by itself.
+    /// Also beside the task: its first turn may have read that already.
     fn owe_recheck(&mut self) {
-        if self.chat.is_some() && !self.owes_task() {
+        if self.chat.is_some() {
             self.owe(Owed::Recheck);
         }
+    }
+
+    /// What was found, and what ran, was of other code or another plan.
+    fn forget_check(&mut self) {
+        self.result = None;
+        self.checked.clear();
+        self.ran.clear();
+        self.accepted = false;
     }
 
     /// A check waits until the steps before it are done again.
@@ -562,10 +570,7 @@ impl StepRun {
 
     /// Nothing that was found holds any more.
     fn check_anew(&mut self) {
-        self.result = None;
-        self.checked.clear();
-        self.ran.clear();
-        self.accepted = false;
+        self.forget_check();
         self.owe_recheck();
     }
 
@@ -727,7 +732,7 @@ impl Run {
         self.is(id, PipeState::Waiting).then(|| {
             if !self.led_to(id) {
                 WaitsFor::Before
-            } else if self.awaits_plan(id) {
+            } else if self.awaits_plan(id) && self.steps[id].owed.is_empty() {
                 WaitsFor::TestPlan
             } else if self.held_as_done(id) {
                 WaitsFor::TaskDone
@@ -835,6 +840,7 @@ impl Run {
                 }
                 let s = self.step_mut(&step)?;
                 s.chat = Some(chat);
+                s.ran.clear();
                 s.started_at.get_or_insert(now);
                 s.set(PipeState::Working, None);
                 // The first message follows, with all that is owed.
@@ -882,7 +888,7 @@ impl Run {
                     self.clean(&step, commits, now, actions);
                 }
             }
-            Event::Commits(commits) => self.commits = commits,
+            Event::Commits(commits) => self.look_from(commits, actions),
             Event::Dirty { step, check, repos } => {
                 let edits = self.edits(&step);
                 let s = self.step_mut(&step)?;
@@ -1093,8 +1099,10 @@ impl Run {
     /// or what has left the commits as they were.
     fn holds(&self, id: &str) -> bool {
         self.steps.get(id).is_some_and(|s| {
+            let mut owed = s.owed.iter();
             !s.checked.is_empty()
-                && (s.owed.is_empty() || s.owed == [Owed::Recheck] && s.checked == self.commits)
+                && s.checked == self.commits
+                && owed.all(|o| matches!(o, Owed::Recheck | Owed::GoOn))
         })
     }
 
@@ -1125,6 +1133,28 @@ impl Run {
     fn look_at_commits(&self, id: &str, actions: &mut Vec<Action>) {
         if self.checks_tests(id) {
             actions.push(Action::ReadCommits);
+        }
+    }
+
+    /// The check goes on, or begins, at these commits. If they are not those it
+    /// has worked on, nothing of that work counts.
+    fn look_from(&mut self, commits: Commits, actions: &mut Vec<Action>) {
+        if std::mem::replace(&mut self.commits, commits.clone()) == commits {
+            return;
+        }
+        let Some(id) = self.step_with(ResultKind::TestCheck) else {
+            return;
+        };
+        let Some(s) = self.steps.get_mut(&id) else {
+            return;
+        };
+        let begins = s.owes_task() || s.owed.contains(&Owed::Recheck);
+        if s.chat.is_none() || begins || s.state == PipeState::Done {
+            return;
+        }
+        s.check_anew();
+        if s.state == PipeState::Working {
+            self.tell(&id, actions);
         }
     }
 
@@ -1175,7 +1205,6 @@ impl Run {
     fn deliver_plan(&mut self, from: &str, actions: &mut Vec<Action>) {
         if let Some(check) = self.step_with(ResultKind::TestCheck)
             && let Some(s) = self.steps.get_mut(&check)
-            && s.chat.is_some()
             && s.why != Some(Why::ChatDeleted)
         {
             s.check_anew();
@@ -1250,6 +1279,9 @@ impl Run {
         }
         if let Some(s) = self.steps.get_mut(id) {
             s.set(PipeState::Working, None);
+            if untold.contains(&Owed::Recheck) {
+                s.forget_check();
+            }
             if !on_its_way {
                 s.message(text, untold, actions);
             }
@@ -1402,8 +1434,10 @@ impl Run {
             _ if end.error.is_some() => {}
             // The user wrote to a step that a step before it holds up.
             PipeState::Waiting => {
+                // A check that is put off goes on by itself.
                 if block == Block::None
                     && !self.awaits_plan(&id)
+                    && !self.checks_tests(&id)
                     && let Some(s) = self.steps.get_mut(&id)
                 {
                     s.need(&id, Why::Question, actions);
@@ -1536,7 +1570,7 @@ impl Run {
 
     /// A turn in the chat of a step that stays done.
     fn discussed(&mut self, id: &str, block: Block, actions: &mut Vec<Action>) {
-        // One that changes files does not stay done: this end came alone.
+        // One that works in the worktrees does not stay done: this end came alone.
         if self.uses_places(id) {
             return;
         }
@@ -3164,6 +3198,9 @@ mod tests {
         let mut old = serde_json::to_value(&run).unwrap();
         let step = old["steps"]["code"].as_object_mut().unwrap();
         for hidden in [
+            "ran",
+            "checked",
+            "accepted",
             "bad_blocks",
             "dirty",
             "retried",
@@ -3177,6 +3214,11 @@ mod tests {
         // Those of 0.9.0.
         for gone in ["sent", "told", "cut", "overtaken", "silent", "background"] {
             step.insert(gone.into(), true.into());
+        }
+        assert!(old.as_object_mut().unwrap().remove("commits").is_some());
+        for agent in old["agents"].as_array_mut().unwrap() {
+            let agent = agent.as_object_mut().unwrap();
+            assert!(agent.remove("commands").is_some());
         }
         serde_json::from_value::<Run>(old).unwrap();
     }
@@ -4479,9 +4521,10 @@ mod tests {
         turn(&mut run, "code", CODE);
         let actions = clean_at(&mut run, "code", "b");
         says(&actions[1..], "test-check", &["no longer counts"]);
-        checks(&mut run, PASSED);
         // What ran before does not count.
-        assert_eq!(run.steps["test-check"].ran.len(), 1);
+        let actions = turn(&mut run, "test-check", PASSED);
+        says(&actions, "test-check", &["no test command that counts ran"]);
+        checks(&mut run, PASSED);
         clean_at(&mut run, "test-check", "b");
         assert!(run.is_ready());
     }
@@ -4615,6 +4658,151 @@ mod tests {
         turn(&mut run, "code", CODE);
         is(&run, "code", Waiting, None);
         says(&turn(&mut run, "test-plan", PLAN), "code", &["Empty is"]);
+    }
+
+    /// Ready at `a`; then the code is changed, and the check is asked for anew.
+    fn in_recheck() -> Run {
+        let mut run = in_check();
+        checks(&mut run, PASSED);
+        clean_at(&mut run, "test-check", "a");
+        assert!(run.is_ready());
+        turn(&mut run, "code", "Done.");
+        let actions = clean_at(&mut run, "code", "b");
+        says(&actions[1..], "test-check", &["no longer counts"]);
+        run
+    }
+
+    #[test]
+    fn an_old_verdict_does_not_outlive_a_change() {
+        let mut run = in_recheck();
+        turn(&mut run, "test-check", "All is well.");
+        is(&run, "test-check", NeedsYou, Some(Why::Question));
+
+        let mut run = in_recheck();
+        for _ in 0..=SEND_BACK {
+            turn(&mut run, "test-check", PASSED);
+        }
+        let why = &run.steps["test-check"].why;
+        assert!(matches!(why, Some(Why::Failed { .. })), "{why:?}");
+        let step = of("test-check");
+        ok(&mut run, Event::Retry { step });
+        is(&run, "test-check", Working, None);
+
+        let mut run = in_recheck();
+        turn(&mut run, "test-check", QUESTION);
+        ok(&mut run, started("test-check"));
+        ok(&mut run, stopped("test-check"));
+        is(&run, "test-check", NeedsYou, Some(Why::Stopped));
+    }
+
+    #[test]
+    fn a_check_put_off_in_its_first_turn_is_told_why() {
+        for plan_changes in [false, true] {
+            let mut run = in_check();
+            ok(&mut run, started("test-check"));
+            if plan_changes {
+                turn(&mut run, "test-plan", OTHER_PLAN);
+            } else {
+                ok(&mut run, started("code"));
+            }
+            is(&run, "test-check", Waiting, None);
+            // It had read its task by then.
+            let Event::TurnEnded(mut end) = stopped("test-check") else {
+                unreachable!();
+            };
+            end.tokens = 10;
+            ok(&mut run, Event::TurnEnded(end));
+            turn(&mut run, "code", CODE);
+            let actions = clean_at(&mut run, "code", "b");
+            let plan = ["Empty is refused", "Long is refused"][usize::from(plan_changes)];
+            says(&actions[1..], "test-check", &["no longer counts", plan]);
+        }
+    }
+
+    #[test]
+    fn commits_made_while_the_check_stood_are_checked() {
+        let mut run = in_check();
+        ok(&mut run, started("test-check"));
+        let Event::TurnEnded(mut end) = fail("test-check", "limit", Some(500)) else {
+            unreachable!();
+        };
+        end.tokens = 10;
+        end.answers = vec![TurnAnswer {
+            ran: vec![Ran {
+                command: "cd /w/K-1/api && go test".into(),
+                ok: true,
+            }],
+            ..TurnAnswer::default()
+        }];
+        ok(&mut run, Event::TurnEnded(end));
+        assert_eq!(run.steps["test-check"].ran.len(), 1);
+        run.apply(Event::Tick, 600).unwrap();
+        is(&run, "test-check", Working, None);
+        // The same ones change nothing.
+        assert_eq!(ok(&mut run, Event::Commits(at("a"))), []);
+        let actions = ok(&mut run, Event::Commits(at("b")));
+        says(&actions[1..], "test-check", &["no longer counts"]);
+        assert_eq!(run.steps["test-check"].ran, []);
+
+        // The user puts right by hand what was found, and says so in the chat.
+        let mut run = with_findings();
+        ok(&mut run, started("test-check"));
+        let actions = ok(&mut run, Event::Commits(at("mine")));
+        says(&actions[1..], "test-check", &["no longer counts"]);
+        assert_eq!(run.steps["test-check"].result, None);
+    }
+
+    #[test]
+    fn an_accepted_check_outlives_a_restart_of_the_code() {
+        let mut run = with_findings();
+        let step = of("test-check");
+        ok(&mut run, Event::AcceptFindings { step });
+        ok(&mut run, started("code"));
+        let mut run = run.at_rest();
+        ok(&mut run, Event::Restarted);
+        ok(&mut run, Event::Continue);
+        turn(&mut run, "code", CODE);
+        clean_at(&mut run, "code", "a");
+        assert!(run.is_ready() && run.steps["test-check"].accepted);
+    }
+
+    #[test]
+    fn an_answer_in_the_chat_of_a_check_put_off_asks_nobody() {
+        let mut run = in_recheck();
+        turn(&mut run, "test-check", QUESTION);
+        ok(&mut run, started("code"));
+        is(&run, "test-check", Waiting, None);
+        assert_eq!(turn(&mut run, "test-check", "Because."), []);
+        is(&run, "test-check", Waiting, None);
+    }
+
+    #[test]
+    fn code_with_a_new_solution_to_make_does_not_wait_for_the_plan() {
+        let mut run = in_both();
+        turn(&mut run, "solution", &proposal("Two"));
+        turn(&mut run, "code", CODE);
+        assert_eq!(run.waits_for("code"), Some(WaitsFor::TestPlan));
+        ok(&mut run, Event::Pause);
+        ok(&mut run, approved(2));
+        assert_eq!(run.waits_for("code"), Some(WaitsFor::Continue));
+    }
+
+    #[test]
+    fn points_added_to_an_empty_plan_are_checked_without_receives() {
+        let mut run = in_both();
+        for step in &mut run.scheme.steps {
+            if let PipeKind::Agent { receives, .. } = &mut step.kind {
+                receives.clear();
+            }
+        }
+        let none = "```jirmux-result\n{\"points\": [], \"text\": \"Only configs\"}\n```";
+        turn(&mut run, "test-plan", none);
+        turn(&mut run, "code", CODE);
+        clean_at(&mut run, "code", "a");
+        assert!(run.is_ready());
+        turn(&mut run, "test-plan", PLAN);
+        assert!(!run.is_ready());
+        assert_eq!(run.startable(), ["test-check"]);
     }
 
     #[test]

@@ -138,14 +138,7 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
     if edits {
         parts.push(format!("Work in:\n{}", places_list(&run.places)));
     } else if run.scheme.access_of(&step.id, &run.agents) == Some(Access::Commands) {
-        let places = run.places.iter();
-        let places: Vec<_> = places
-            .map(|p| format!("{}, from {}", place_line(p), p.start))
-            .collect();
-        parts.push(format!(
-            "The worktrees, and the commit the work in each started from:\n{}",
-            places.join("\n")
-        ));
+        parts.push(places_to_check(&run.places));
     }
     if let Some(s) = run.steps.get(&step.id) {
         // What was sent back is known only to the chat that proposed it.
@@ -155,7 +148,7 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
             parts.push(format!("You proposed before:\n\n{}", result_text(result)));
         }
         // These are above.
-        let above = |o: &&Owed| matches!(o, Owed::Solution | Owed::TestPlan);
+        let above = |o: &&Owed| matches!(o, Owed::Solution | Owed::TestPlan | Owed::Recheck);
         let rest = s.owed.iter().filter(|o| !above(o)).cloned();
         parts.push(owed(run, &step.id, &rest.collect::<Vec<_>>()));
     }
@@ -188,7 +181,11 @@ pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
             Owed::BadBlock(error) => Some(bad_block(error)),
             Owed::Uncommitted(repos) => Some(uncommitted(repos)),
             Owed::TestPlan => run.test_plan().map(new_test_plan),
-            Owed::Recheck => Some(recheck(run.approved.as_ref()?, run.test_plan()?)),
+            Owed::Recheck => Some(recheck(
+                run.approved.as_ref()?,
+                run.test_plan()?,
+                &run.places,
+            )),
             Owed::Findings(findings) => Some(findings.clone()),
         })
         .collect();
@@ -276,13 +273,14 @@ pub fn new_test_plan(plan: &TestPlan) -> String {
     )
 }
 
-pub fn recheck(solution: &Solution, plan: &TestPlan) -> String {
+pub fn recheck(solution: &Solution, plan: &TestPlan, places: &[Place]) -> String {
     format!(
         "The code, the solution or the test plan may have changed since you last looked: what you \
          found then no longer counts, nor do the commands you ran. Check every point anew and \
-         run the tests again, each command with its `cd`.\n\nThe approved solution:\n\n{}\n\n{}\n\n{END}",
+         run the tests again, each command with its `cd`.\n\nThe approved solution:\n\n{}\n\n{}\n\n{}\n\n{END}",
         solution_text(solution),
-        plan_text(plan)
+        plan_text(plan),
+        places_to_check(places)
     )
 }
 
@@ -334,6 +332,17 @@ pub fn go_on() -> String {
 
 fn place_line(place: &Place) -> String {
     format!("- {}: {}", place.repo, place.path.display())
+}
+
+fn places_to_check(places: &[Place]) -> String {
+    let places = places.iter();
+    let places: Vec<_> = places
+        .map(|p| format!("{}, from {}", place_line(p), p.start))
+        .collect();
+    format!(
+        "The worktrees, and the commit the work in each started from:\n{}",
+        places.join("\n")
+    )
 }
 
 fn places_list(places: &[Place]) -> String {

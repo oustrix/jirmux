@@ -8,7 +8,7 @@ import {
 import { useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Settings } from "../../bindings/Settings";
-import { pipeRun } from "../../pipeline.fixture";
+import { pipeRun, researchRun } from "../../pipeline.fixture";
 
 const api = vi.hoisted(() => ({
   setPipelineSettings: vi.fn(),
@@ -42,9 +42,15 @@ function Screen({ active = true }) {
   );
 }
 
+/** What the file of the steps says; those of an analytics task are built in. */
+const ofCode = (told: unknown) =>
+  api.pipelineScheme.mockImplementation(async (kind) =>
+    kind === "analytics" ? { scheme: researchRun().scheme, error: null } : told,
+  );
+
 beforeEach(() => {
   api.setPipelineSettings.mockResolvedValue(undefined);
-  api.pipelineScheme.mockResolvedValue({ scheme, error: null });
+  ofCode({ scheme, error: null });
   api.revmuxFound.mockResolvedValue(true);
 });
 afterEach(() => {
@@ -150,8 +156,14 @@ it("draws the scheme, not to be clicked", async () => {
   ).toBeTruthy();
 });
 
+it("draws the steps of an analytics task too", async () => {
+  await open();
+  screen.getByText("Steps of an analytics task");
+  expect(screen.getByText("Research")).toBeTruthy();
+});
+
 it("shows the scheme's error with its step, and still draws it", async () => {
-  api.pipelineScheme.mockResolvedValue({
+  ofCode({
     scheme,
     error: { step: "code", message: "there is no agent `bob`" },
   });
@@ -161,7 +173,7 @@ it("shows the scheme's error with its step, and still draws it", async () => {
 });
 
 it("a file that cannot be read shows its error alone", async () => {
-  api.pipelineScheme.mockResolvedValue({
+  ofCode({
     scheme: null,
     error: { step: null, message: "expected `=`" },
   });
@@ -173,7 +185,7 @@ it("a file that cannot be read shows its error alone", async () => {
 it("reads the scheme anew when it is shown again", async () => {
   const view = await open();
   view.rerender(<Screen active={false} />);
-  api.pipelineScheme.mockResolvedValue({
+  ofCode({
     scheme: null,
     error: { step: null, message: "broken" },
   });
@@ -202,9 +214,11 @@ it("a change of an agent without an answer does not stop the reading", async () 
 
 it("reads the scheme again when the window gets the focus", async () => {
   await open();
-  const read = api.pipelineScheme.mock.calls.length;
+  const reads = () =>
+    api.pipelineScheme.mock.calls.filter(([kind]) => kind === "dev").length;
+  const read = reads();
   await act(async () => void fireEvent.focus(window));
-  expect(api.pipelineScheme.mock.calls.length).toBe(read + 1);
+  expect(reads()).toBe(read + 1);
 });
 
 it("saves the limits of the reviews", async () => {

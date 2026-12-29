@@ -110,6 +110,7 @@ export const pipeline = (
   asks: null,
   shown: true,
   decisions: null,
+  research: false,
   ...over,
 });
 

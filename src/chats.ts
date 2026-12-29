@@ -28,5 +28,8 @@ export const titleOf = (chat: { title: string | null }) =>
 export const atWork = (state: ChatState) =>
   state === "working" || state === "needs_you";
 
+/** Where `useKept` keeps what is typed in a chat and not sent. */
+export const draftKey = (chat: string) => `draft/${chat}`;
+
 /** Where `useKept` keeps which chat of the task is open. */
 export const openChatKey = (task: string) => `open/${task}`;

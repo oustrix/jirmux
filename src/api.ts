@@ -44,6 +44,7 @@ import type { Settings } from "./bindings/Settings";
 import type { Skill } from "./bindings/Skill";
 import type { Step } from "./bindings/Step";
 import type { TaskBranch } from "./bindings/TaskBranch";
+import type { TaskKind } from "./bindings/TaskKind";
 import type { TaskRepo } from "./bindings/TaskRepo";
 import type { VoiceModel } from "./bindings/VoiceModel";
 import type { VoiceTake } from "./bindings/VoiceTake";
@@ -124,6 +125,9 @@ export type { RepoDone } from "./bindings/RepoDone";
 export type { RepoMeta } from "./bindings/RepoMeta";
 export type { RepoPulls } from "./bindings/RepoPulls";
 export type { Report } from "./bindings/Report";
+export type { Research } from "./bindings/Research";
+export type { ResearchPoint } from "./bindings/ResearchPoint";
+export type { ResearchView } from "./bindings/ResearchView";
 export type { Run } from "./bindings/Run";
 export type { Scheme } from "./bindings/Scheme";
 export type { SchemeError } from "./bindings/SchemeError";
@@ -513,6 +517,10 @@ export const approveSolution = (
 export const sendBackSolution = (key: string, comment: string) =>
   call<void>("send_back_solution", { key, comment });
 
+/** `version` of the research the user saw. */
+export const acceptResearch = (key: string, version: number) =>
+  call<void>("accept_research", { key, version });
+
 /** Keeps the approved solution instead of the offered one. */
 export const dropOffer = (key: string) => call<void>("drop_offer", { key });
 
@@ -607,8 +615,9 @@ export const agentFixedText = (agent: Agent) =>
 export const setPipelineSettings = (settings: PipelineSettings) =>
   call<void>("set_pipeline_settings", { settings });
 
-/** What new pipelines start with, and why it cannot be run. */
-export const pipelineScheme = () => call<PipelineScheme>("pipeline_scheme");
+/** What new pipelines of tasks of a kind start with, and why it cannot be run. */
+export const pipelineScheme = (kind: TaskKind) =>
+  call<PipelineScheme>("pipeline_scheme", { kind });
 
 export const startVoice = () => call<VoiceTake>("start_voice");
 

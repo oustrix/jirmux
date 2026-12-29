@@ -103,7 +103,7 @@ export default function PipelineSection({
         <Row
           id="pipeline.auto"
           label="Prepare solutions by itself"
-          hint="After a successful analysis. Code is written only after To factory"
+          hint="After a successful analysis; for an analytics task its research. Code is written only after To factory"
           highlight={highlight}
         >
           <SaveMark status={status} message={error?.message} />
@@ -139,6 +139,7 @@ export default function PipelineSection({
         </Row>
       </Group>
       <SchemeView active={active} />
+      <AnalyticsView active={active} />
     </>
   );
 }
@@ -152,10 +153,29 @@ function Revmux({ active }: { active: boolean }) {
     : "revmux: not found. Install it to have the code reviewed";
 }
 
+const forCode = () => pipelineScheme("dev");
+const forAnalytics = () => pipelineScheme("analytics");
+
+/** The steps of a task that ends in no code. */
+function AnalyticsView({ active }: { active: boolean }) {
+  const { data, error } = useAgentFiles(forAnalytics, active);
+  const wrong = error ?? data?.error;
+  return (
+    <Group footer="For the type Process task, and for [Аналитика] or [Analytics] in the summary">
+      <div className="ps-head">
+        <b>Steps of an analytics task</b>
+        <span className="muted">Built in</span>
+      </div>
+      {wrong && <p className="ps-error err-text">{wrong.message}</p>}
+      {data?.scheme && <PipelineGraph scheme={data.scheme} />}
+    </Group>
+  );
+}
+
 /** What new pipelines start with, as the file says it now. */
 function SchemeView({ active }: { active: boolean }) {
   // The agents count too: a step is checked against its agent.
-  const { data, error } = useAgentFiles(pipelineScheme, active);
+  const { data, error } = useAgentFiles(forCode, active);
   const wrong = error ?? data?.error;
   const step = data?.error?.step;
   return (

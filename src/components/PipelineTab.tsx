@@ -3,6 +3,7 @@ import {
   type Ask as Asks,
   closePipeline,
   continuePipeline,
+  handOver,
   type Now,
   pausePipeline,
   type Run,
@@ -90,9 +91,14 @@ function Pipeline(props: PanelProps) {
       // The answer on its way may be the approval.
       disabled={control.busy || answer.busy || view.hand_over !== "rule"}
       onClick={() =>
-        void control.run(() =>
-          toFactory(issue, run?.solution_version ?? 0, run === null),
-        )
+        void control.run(async () => {
+          if (view.other_kind) {
+            // What was begun on its card is of steps that go.
+            await handOver(issue, false);
+            return answered(solutionCard(key));
+          }
+          await toFactory(issue, run?.solution_version ?? 0, run === null);
+        })
       }
     >
       To factory
@@ -109,10 +115,9 @@ function Pipeline(props: PanelProps) {
         {errors}
         <div className="tab-pad">
           <div>
-            An Architect proposes a solution from the task's analysis. When it
-            leaves nothing for you to decide, or once you approve it, an
-            Implementer writes the code in the task's worktrees; its tests and
-            the code are checked, and what is found is put right.
+            {issue.kind === "analytics"
+              ? "An Analyst starts from the task's analysis, looks for what is connected and how it is used, and writes the analytics. You talk the open points over in its chat, and copy the text into Jira. No code is written."
+              : "An Architect proposes a solution from the task's analysis. When it leaves nothing for you to decide, or once you approve it, an Implementer writes the code in the task's worktrees; its tests and the code are checked, and what is found is put right."}
           </div>
           <div className="pl-acts">{factory}</div>
           {view.can_start !== null && (
@@ -136,13 +141,18 @@ function Pipeline(props: PanelProps) {
         <div className="pl-line">
           {over}
           <span className="muted">
-            {view.can_start ?? "with the current agents and steps"}
+            {view.can_start ??
+              (view.other_kind
+                ? "the kind of the task has changed: it gets other steps"
+                : "with the current agents and steps")}
           </span>
         </div>
       )}
       {run.task_changed && (
         <div className="pl-line pl-warn">
-          ⚠ The task has changed since the solution was approved
+          {view.research
+            ? "⚠ The task has changed since you accepted the research: start over, or tell the Analyst in its chat"
+            : "⚠ The task has changed since the solution was approved"}
         </div>
       )}
       <PipelineGraph

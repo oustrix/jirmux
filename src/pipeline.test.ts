@@ -62,6 +62,13 @@ describe("factoryLine", () => {
     expect(factoryLine(solved({ decisions: null }))).toBe("Solution ready");
   });
 
+  it("names a research as one", () => {
+    const line = (over: Partial<PipelineSummary>) =>
+      factoryLine(pipeline("A-1", { research: true, ...over }));
+    expect(line({ state: "finished" })).toBe("Analytics is ready");
+    expect(factoryLine(solved({ research: true }))).toBe("Research ready");
+  });
+
   it("says what an Architect wants before the hand-over", () => {
     for (const asks of ["Architect asks", "Architect failed"])
       expect(factoryLine(solved({ asks, agent: "Architect" }))).toBe(asks);

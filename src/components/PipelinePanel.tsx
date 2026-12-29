@@ -1,6 +1,7 @@
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import {
   acceptFindings,
+  acceptResearch,
   addPipelineRepos,
   approveSolution,
   changeDecision,
@@ -15,6 +16,7 @@ import {
   type PipelineView,
   type PipeStep,
   type RepoDone,
+  type ResearchPoint,
   type Run,
   refusePipelineRepos,
   retryStep,
@@ -39,6 +41,7 @@ import {
   joined,
   keptOf,
   moment,
+  researchStep,
   solutionStep,
   spent,
   startsNext,
@@ -46,12 +49,14 @@ import {
   withPicks,
   workedFor,
 } from "../pipeline";
+import { plural } from "../plural";
 import { usePipeline } from "../usePipelines";
 import { useWork } from "../useWork";
 import ApprovalCard, { begun, forgetDraft, Questions } from "./ApprovalCard";
 import { TakenDecisions } from "./Decisions";
 import ErrorBanner from "./ErrorBanner";
 import JiraHtml from "./JiraHtml";
+import ResearchBody, { draftAbout, ForJira } from "./ResearchBody";
 import {
   loopLine,
   Reviewed,
@@ -218,7 +223,64 @@ export function StepPanel(p: StepProps) {
     onOpened: (version: number) => p.onOpened(card, version),
   });
 
-  if (step.kind === "approval" && s.state === "needs_you" && proposal) {
+  const analyst = researchStep(run);
+  const found = analyst && run.steps[analyst.id];
+  if (
+    step.kind === "approval" &&
+    s.state === "needs_you" &&
+    analyst &&
+    found?.result?.kind === "research" &&
+    view.research &&
+    !view.other_kind
+  ) {
+    const card = solutionCard(key);
+    const open = found.result.points.filter((r) => r.agreed === "").length;
+    return (
+      <ApprovalCard
+        key={card}
+        id={card}
+        {...seen(card)}
+        noun="research"
+        title={`${agentName(run, analyst)} has finished the research`}
+        meta={effort(found, p.now.steps[analyst.id])}
+        cards={[]}
+        body={
+          <ResearchBody
+            research={found.result}
+            view={view.research}
+            onDiscuss={discussIn(found.chat, p.onOpenChat)}
+          />
+        }
+        then={
+          open > 0
+            ? `${plural(open, "point")} still open`
+            : "every point is settled"
+        }
+        busy={answer.busy || p.control.busy}
+        approve="Accept"
+        onApprove={() =>
+          send(card, () => acceptResearch(key, run.solution_version))
+        }
+        reply={{
+          label: "Send back",
+          hint: "What should be different?",
+          needed: true,
+          onSend: (text) => send(card, () => sendBackSolution(key, text), true),
+        }}
+      >
+        {found.chat && (
+          <OpenChat id={found.chat} name="Discuss in chat" {...p} />
+        )}
+      </ApprovalCard>
+    );
+  }
+
+  if (
+    step.kind === "approval" &&
+    s.state === "needs_you" &&
+    proposal &&
+    !view.other_kind
+  ) {
     const card = solutionCard(key);
     const { result } = proposal;
     const proposed = result?.kind === "solution" ? result : null;
@@ -332,6 +394,14 @@ export function StepPanel(p: StepProps) {
   );
 }
 
+const discussIn = (chat: string | null, open: (id: string) => void) =>
+  chat === null
+    ? undefined
+    : (point: ResearchPoint) => {
+        draftAbout(chat, point);
+        open(chat);
+      };
+
 /** "4m · 310k tokens" */
 const effort = (s: StepRun, live: StepNow) =>
   [
@@ -415,7 +485,9 @@ function Plain(p: StepProps & { s: StepRun }) {
           }
         />
       )}
-      {step.kind === "agent" && <Result view={view} step={step} s={s} />}
+      {step.kind === "agent" && (
+        <Result view={view} step={step} s={s} onOpenChat={p.onOpenChat} />
+      )}
       {ready && <Summary run={run} view={view} />}
     </section>
   );
@@ -519,6 +591,10 @@ function Situation(p: StepProps & { s: StepRun; time: number }) {
     </>
   );
 
+  if (step.kind === "approval" && p.view.other_kind && why)
+    return say(
+      "The kind of the task has changed, and these steps are not for it. Start over in the Factory tab gives it its own.",
+    );
   if (s.state === "waiting")
     return say(live.waits_for && WAITS_FOR[live.waits_for], chat());
   if (s.state === "found")
@@ -548,6 +624,13 @@ function Situation(p: StepProps & { s: StepRun; time: number }) {
           Open Analysis
         </button>,
       );
+    if (step.kind === "ready" && p.view.research) {
+      const chat = run.steps[researchStep(run)?.id ?? ""]?.chat;
+      return say(
+        null,
+        chat && <OpenChat id={chat} name="Discuss in chat" {...p} />,
+      );
+    }
     if (step.kind === "ready")
       return say(
         p.view.moved.length > 0 && (
@@ -675,11 +758,13 @@ function Places({ run }: { run: Run }) {
 function Result({
   view,
   step,
-  s: { result },
+  s: { result, chat, why },
+  onOpenChat,
 }: {
   view: PipelineView;
   step: PipeStep;
   s: StepRun;
+  onOpenChat: (id: string) => void;
 }) {
   switch (result?.kind) {
     case "solution": {
@@ -694,6 +779,19 @@ function Result({
         </>
       );
     }
+    case "research":
+      return (
+        view.research && (
+          <ResearchBody
+            research={result}
+            view={view.research}
+            onDiscuss={discussIn(
+              why?.kind === "chat_deleted" ? null : chat,
+              onOpenChat,
+            )}
+          />
+        )
+      );
     case "text":
       return <JiraHtml html={view.text_html[step.id] ?? ""} />;
     case "code":
@@ -823,6 +921,7 @@ function Summary({ run, view }: { run: Run; view: PipelineView }) {
   const results = run.scheme.steps.map(({ id }) => run.steps[id]);
   const plan = results.find((s) => s?.result?.kind === "test_plan")?.result;
   const checked = results.find((s) => s?.result?.kind === "test_check");
+  if (view.research) return <ForJira view={view.research} />;
   return (
     <>
       <Reviewed run={run} />

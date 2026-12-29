@@ -162,6 +162,77 @@ export const pipeRun = (
   };
 };
 
+/** Of an analytics task: the research of the chat `ana` waits for the user, with
+ * the point 2 settled. */
+export const researchRun = (
+  steps: Record<string, Partial<StepRun>> = {},
+  over: Partial<Run> = {},
+): Run => {
+  const run = pipeRun({}, over);
+  const [analysis, solution, approval] = run.scheme.steps;
+  const { analysis: done, approval: asks } = run.steps;
+  const point = { known: "", options: [], recommended: "", agreed: "" };
+  const all: Record<string, StepRun> = {
+    analysis: done,
+    research: {
+      ...DONE,
+      chat: "ana",
+      result: {
+        kind: "research",
+        text: "Now",
+        points: [
+          { ...point, id: 2, question: "New API?", agreed: "No" },
+          {
+            id: 3,
+            question: "Per project?",
+            known: "Rows are per resource",
+            options: ["Resource", "Project"],
+            recommended: "Resource",
+            agreed: "",
+          },
+        ],
+        summary: "S",
+      },
+    },
+    approval: asks,
+    ready: stepRun(),
+  };
+  for (const [id, s] of Object.entries(steps)) all[id] = { ...all[id], ...s };
+  return {
+    ...run,
+    issue: { ...ISSUE, kind: "analytics" },
+    scheme: {
+      steps: [
+        analysis,
+        {
+          ...solution,
+          id: "research",
+          name: "Research",
+          agent: "analyst",
+          result: "research",
+        } as PipeStep,
+        { ...approval, after: ["research"] },
+        {
+          id: "ready",
+          name: "Ready",
+          after: ["approval"],
+          pos: [384, 0],
+          kind: "ready",
+        },
+      ],
+    },
+    agents: [agent("analyst", "Analyst", "read")],
+    steps: all,
+    ...over,
+  };
+};
+
+export const RESEARCH_VIEW = {
+  text_html: "<p>How it is</p>",
+  summary_html: "<h2>For all</h2>",
+  summary_wiki: "h2. For all",
+};
+
 /** Approved, with the chat `impl` at work. */
 export const codeRun = (
   code: Partial<StepRun> = {},
@@ -421,6 +492,8 @@ export const pipeView = (
   offered_html: run?.offered ? "<p>A better plan</p>" : null,
   text_html: {},
   carried: null,
+  research: null,
+  other_kind: false,
   hold: run?.factory?.hold ?? null,
   cards: [],
   moved: [],

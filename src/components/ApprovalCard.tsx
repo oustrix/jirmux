@@ -59,6 +59,8 @@ interface Props {
   /** Those that need no worktree any more: the agent is sent them all. */
   kept?: WantedRepo[];
   html?: string | null;
+  /** In place of what a solution consists of. */
+  body?: ReactNode;
   questions?: string[];
   decisions?: Decision[] | null;
   /** The choices the decisions start from, and those that found no place. */
@@ -67,6 +69,8 @@ interface Props {
   hold?: string | null;
   /** What follows once the worktrees are there: "starts Implementer". */
   then: string;
+  /** What is asked about. */
+  noun?: string;
   busy: boolean;
   approve: string;
   onApprove: (choices: PlaceChoice[], picks: Pick[]) => void;
@@ -89,7 +93,7 @@ interface Props {
 /** Asks the user for worktrees: of a solution, an offered one, or a step that
  * needs one more repository. */
 export default function ApprovalCard(p: Props) {
-  const { cards, kept = [], busy, reply } = p;
+  const { cards, kept = [], busy, reply, noun = "solution" } = p;
   const line = useId();
   const [draft, setDraft] = useKept<Draft>(p.id, EMPTY);
   // While an answer is on its way, what was sent stays on the screen.
@@ -159,12 +163,12 @@ export default function ApprovalCard(p: Props) {
         )}
         {p.children}
         <span id={line} className={problem ? "pl-err" : "muted"}>
-          {problem ?? `${placesLine(cards)}, ${p.then}`}
+          {problem ?? (p.body ? p.then : `${placesLine(cards)}, ${p.then}`)}
         </span>
       </div>
       {opened !== undefined && opened !== version && (
         <p className="pl-warn" role="status">
-          The solution has changed since you opened it
+          The {noun} has changed since you opened it
         </p>
       )}
       {dropped && (
@@ -230,6 +234,7 @@ export default function ApprovalCard(p: Props) {
           change({ options: { version, picks: [...others, pick] } });
         }}
       />
+      {p.body}
       {p.html && <JiraHtml html={p.html} />}
       {cards.length + kept.length > 0 && (
         <>

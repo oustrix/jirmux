@@ -104,7 +104,12 @@ it("calls the commands of the pipeline with the names they take", async () => {
       "set_pipeline_settings",
       { settings },
     ],
-    [() => api.pipelineScheme(), "pipeline_scheme"],
+    [() => api.pipelineScheme("dev"), "pipeline_scheme", { kind: "dev" }],
+    [
+      () => api.acceptResearch("K-1", 2),
+      "accept_research",
+      { key: "K-1", version: 2 },
+    ],
   ];
   for (const [run, name, args] of calls) {
     await run();

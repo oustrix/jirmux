@@ -6,7 +6,7 @@ import {
   useState,
 } from "react";
 import type { ChatMeta, ClaudeInfo, CommandInfo, ModelChoice } from "../api";
-import { atWork } from "../chats";
+import { atWork, draftKey } from "../chats";
 import { findCommands, namesOf, slashQuery } from "../slash";
 import { useHoldSpace } from "../useHoldSpace";
 import { useKept } from "../useKept";
@@ -66,7 +66,7 @@ export default function Composer({
   onSlash,
   onModel,
 }: Props) {
-  const [text, setText] = useKept(`draft/${chatId}`, "");
+  const [text, setText] = useKept(draftKey(chatId), "");
   const [sending, setSending] = useState(false);
   // State alone would let a second Enter through before the next render.
   const inFlight = useRef(false);

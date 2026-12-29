@@ -86,7 +86,8 @@ export function cardLine(
 
 /** What the card of a task says about its pipeline. */
 export function factoryLine(p: PipelineSummary): string {
-  if (p.state === "finished") return "Ready for a pull request";
+  if (p.state === "finished")
+    return p.research ? "Analytics is ready" : "Ready for a pull request";
   if (p.factory) return `Factory · ${factoryWork(p)}`;
   if (p.calls || !p.asks) return pipelineLine(p);
   // The step that waits for the approval has no agent.
@@ -101,7 +102,8 @@ function factoryWork({ asks, label, agent, state }: PipelineSummary): string {
   return step === label ? `${agent} is ${label}` : agent;
 }
 
-function solutionLine({ decisions }: PipelineSummary): string {
+function solutionLine({ decisions, research }: PipelineSummary): string {
+  if (research) return "Research ready";
   if (!decisions?.all) return "Solution ready";
   const { all, yours } = decisions;
   const left =
@@ -220,6 +222,10 @@ export function total(
 /** The step that proposes the solution. */
 export const solutionStep = (run: Run) =>
   run.scheme.steps.find((s) => s.kind === "agent" && s.result === "solution");
+
+/** The step whose agent researches the task, in one that ends in analytics. */
+export const researchStep = (run: Run) =>
+  run.scheme.steps.find((s) => s.kind === "agent" && s.result === "research");
 
 export const reviewStep = (run: Run) =>
   run.scheme.steps.find((s) => s.kind === "revmux");

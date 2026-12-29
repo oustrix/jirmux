@@ -31,8 +31,8 @@ src-tauri/gen/schemas
 # personal Claude Code settings
 .claude/settings.local.json
 
-# superpowers specs and plans are local, not in the repository
-docs/superpowers/
+# superpowers plans are local; the specs are in the repository
+docs/superpowers/plans/
 
 # local superpowers artifacts (mockups, plan execution log)
 .superpowers/

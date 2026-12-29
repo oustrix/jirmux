@@ -504,6 +504,8 @@ An agent for failures. It may not approve solutions.
 
 ### Only the factory (done, a real task is to be tried)
 
+The design: `docs/superpowers/specs/2026-12-29-factory-only-design.md`.
+
 - [x] To factory is the only way a task is taken on; with the solution on screen it
       approves it too. Start and Take out of factory are gone
 - [x] The UI says Factory; files, commands and the code keep "pipeline"

@@ -394,10 +394,10 @@ Then the checks:
 
 - [x] Unit QA writes what the unit tests must check, hands it to the Implementer
       while it works, and afterwards checks every point by running the tests. What it
-      finds goes back by the user's button, until there is a fix loop
+      finds goes back by the user's button, or by itself in the factory
 - [ ] Manual QA writes a test plan for the stand
-- [ ] revmux reviews the Implementer's commits
-- [ ] The fix loop: findings go back, three rounds at most, then the user decides
+- [x] revmux reviews the Implementer's commits (stage 6, part 2)
+- [x] The fix loop: findings go back, three rounds at most, then the user decides
 - [ ] Steps that run a command, such as a linter
 
 ### Part 5c: the editor
@@ -458,12 +458,36 @@ Tried with Sonnet (`cargo test live_factory -- --ignored`): a one-line change wa
 without a click, and a migration that deletes rows waited with its decision; both take
 about 20 seconds.
 
-### Part 2: review and the loop (next)
+### Part 2: review and the loop (done, a real task is to be tried)
 
-Code review before the branch is ready, and findings that go back by themselves, three
-rounds at most.
+The design and the plan: `docs/superpowers/specs/2026-12-29-factory-part2-design.md`,
+`docs/superpowers/plans/2026-12-29-factory-part2.md`, not in git, in the worktree
+`factory-part2`.
 
-### Part 3: a foreman
+- [x] revmux reviews the commits beside Unit QA; its reviewers only read
+- [x] In a task that was handed over the findings go back by themselves, three rounds
+      at most; then, and when nothing gets better, the user decides
+- [x] The Implementer may dispute a finding, and the user has the last word
+- [x] A solution that touches stored data waits for the user whatever its decisions
+      say, and so does code that has a migration nobody spoke of
+
+Tried with Sonnet and the real revmux (`cargo test live_ -- --ignored`), three times
+each: a planted bug was found, sent, fixed and reviewed again without a click, in about
+90 seconds; a finding against the approved solution was disputed; a migration the
+solution kept silent about stopped before the checks. On that change of a few lines the
+whole review took 226k to 256k tokens, the one after the fix 52k to 67k.
+
+Known limits:
+
+- Stored data is told by words and file names. A migration under an unusual name that
+  the solution does not mention passes both looks
+- "The same place" is the same file: two bugs in one file may end the loop early, and
+  one that moved to another file passes for progress
+- Text in the code can mislead a reviewer. It cannot act, but what it finds reaches the
+  Implementer
+- After a crash of jirmux a review it had started runs to its end, unheard
+
+### Part 3: a foreman (next)
 
 An agent for failures. It may not approve solutions.
 

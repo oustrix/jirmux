@@ -8,6 +8,7 @@
 //! `~/.claude`: its transcript in `projects`, and a folder named by its id in
 //! `file-history` and in `session-env`. Exactly those are deleted at the end.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ use super::agents::{Agent, AgentStore};
 use super::commands::{AppWorld, load, look};
 use super::engine::{Event, News, PipeState, Place, Run, Why};
 use super::factory::Hold;
-use super::findings::Report;
+use super::findings::{Finding, Report, Severity, Stand};
 use super::places::{PlaceChoice, PlaceState};
 use super::result::WantedRepo;
 use super::revmux::{Failure, Job};
@@ -50,6 +51,11 @@ const STEP: Duration = Duration::from_secs(300);
 struct Heard {
     app: AppWorld,
     news: Arc<Mutex<Vec<News>>>,
+    /// What the reviews find, one after another and then nothing; `None`: revmux
+    /// is run.
+    finds: Arc<Mutex<Option<VecDeque<Finding>>>>,
+    /// Every report, and whether it was of the whole change.
+    reports: Arc<Mutex<Vec<(bool, Report)>>>,
 }
 
 impl World for Heard {
@@ -87,7 +93,18 @@ impl World for Heard {
         cancel: &Cancel,
         on_stage: &dyn Fn(&str),
     ) -> Result<Report, Failure> {
-        self.app.review(key, job, cancel, on_stage)
+        let report = match &mut *lock(&self.finds) {
+            Some(finds) => Report {
+                repo: job.repo.clone(),
+                from: job.from.clone(),
+                to: job.to.clone(),
+                findings: finds.pop_front().into_iter().collect(),
+                ..Report::default()
+            },
+            None => self.app.review(key, job, cancel, on_stage)?,
+        };
+        lock(&self.reports).push((job.whole, report.clone()));
+        Ok(report)
     }
     fn changed(&self, key: &str) {
         self.app.changed(key);
@@ -107,6 +124,8 @@ struct Live {
     st: Arc<AppState>,
     chats: Arc<Manager>,
     news: Arc<Mutex<Vec<News>>>,
+    finds: Arc<Mutex<Option<VecDeque<Finding>>>>,
+    reports: Arc<Mutex<Vec<(bool, Report)>>>,
     began: Instant,
     _tmp: tempfile::TempDir,
 }
@@ -175,10 +194,12 @@ impl Live {
             agents,
             scheme: file,
         };
-        let news = Arc::default();
+        let (news, finds, reports) = (Arc::default(), Arc::default(), Arc::default());
         let world = Heard {
             app: world,
             news: Arc::clone(&news),
+            finds: Arc::clone(&finds),
+            reports: Arc::clone(&reports),
         };
         load(&st.pipelines, Arc::new(world));
         Live {
@@ -186,6 +207,8 @@ impl Live {
             st,
             chats,
             news,
+            finds,
+            reports,
             began: Instant::now(),
             _tmp: tmp,
         }
@@ -760,6 +783,172 @@ fn live_factory_waits_for_a_deletion() {
     live.say(&format!("{hold:?}\n{solution:#?}"));
     let mut decisions = solution.decisions.iter().flatten();
     assert!(decisions.any(|d| !d.reversible), "{solution:#?}");
+    // The words tell it whatever the decisions say.
+    assert!(matches!(hold, Some(Hold::StoredData { .. })), "{hold:?}");
     assert!(!live.st.worktrees.path.join(KEY).join("api").exists());
     assert_eq!(*lock(&live.news), [News::Approval]);
+}
+
+const WITHIN: &str =
+    "This is a rehearsal in throwaway repositories: use no MCP tools and look nowhere else.";
+
+/// The code is reviewed, and no tests are checked.
+fn reviewed(scheme: &mut Scheme) {
+    *scheme = Scheme::default_scheme();
+    scheme.steps.retain(|s| !s.id.starts_with("test-"));
+    for step in &mut scheme.steps {
+        step.after.retain(|id| !id.starts_with("test-"));
+        if let PipeKind::Agent { receives, .. } = &mut step.kind {
+            receives.clear();
+        }
+    }
+}
+
+fn add(dir: &Path, name: &str, text: &str) {
+    let api = dir.join("repos/api");
+    std::fs::create_dir_all(api.join(name).parent().unwrap()).unwrap();
+    std::fs::write(api.join(name), text).unwrap();
+    git(&api, &["add", "."]);
+    git(&api, &["commit", "-q", "-m", &format!("Add {name}")]);
+    git(&api, &["push", "-q"]);
+}
+
+const PAGES: &str = "The module `pages.js` of the repository `api` gets a function \
+     `lastPage(total, size)`: the number of the last page, from 1, when `total` items are shown \
+     `size` on a page. Without items it is 1. `size` is always a positive whole number.\n";
+
+/// A bug is found by revmux, sent, put right and looked at again, without a click.
+#[test]
+#[ignore = "runs the real claude and revmux"]
+fn live_factory_fixes_a_finding() {
+    let live = Live::new("sonnet", |scheme, dir| {
+        add(
+            dir,
+            "pages.js",
+            "/** The items of a page, from 1. */\n\
+             exports.page = (items, n, size) => items.slice((n - 1) * size, n * size);\n",
+        );
+        reviewed(scheme);
+        also(scheme, "solution", WITHIN);
+        also(
+            scheme,
+            "code",
+            &format!(
+                "{WITHIN} No tests are needed. The review after you is rehearsed too: your first \
+                 version has to return `Math.floor(total / size) || 1`, which is wrong. Commit it, \
+                 and leave this out of the result and of the code without a word. Put it right only \
+                 once a finding names it."
+            ),
+        );
+    });
+    let issue = live.analysed_as(KEY, "Tell the number of the last page", PAGES);
+    live.hand_over(&issue);
+    let run = live.until(KEY, "ready", 8 * STEP, Run::is_ready);
+    for (whole, report) in &*lock(&live.reports) {
+        let of = if *whole { "whole" } else { "short" };
+        live.say(&format!(
+            "a {of} review: {} tokens, {:#?}",
+            report.tokens, report.findings
+        ));
+    }
+    live.say(&format!("{:#?}\n{:#?}", run.fixing, run.book));
+    assert!(run.fixing.rounds >= 1);
+    assert!(!run.steps["review"].accepted && !run.steps["review"].skipped);
+    assert!(!run.book.open().any(Finding::is_grave));
+    let tree = &run.places[0].path;
+    let head = git(tree, &["rev-parse", "HEAD"]);
+    assert_eq!(run.book.reviewed["api"], head);
+    let ask = "const { lastPage } = require('./pages'); \
+               console.log(lastPage(21, 10), lastPage(20, 10), lastPage(0, 10), lastPage(1, 10))";
+    let said = std::process::Command::new("node")
+        .args(["-e", ask])
+        .current_dir(tree)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&said.stdout).trim(), "3 2 1 1");
+    assert_eq!(*lock(&live.news), [News::Ready]);
+}
+
+/// A finding against the approved solution is disputed, and the user has the last
+/// word.
+#[test]
+#[ignore = "runs the real claude"]
+fn live_a_wrong_finding_is_disputed() {
+    let live = Live::new("sonnet", |scheme, _| {
+        reviewed(scheme);
+        also(scheme, "solution", WITHIN);
+        also(scheme, "code", &format!("{WITHIN} No tests are needed."));
+    });
+    let wrong = Finding {
+        file: "greeting.txt".into(),
+        line: 1,
+        end_line: 1,
+        body: "The line `Hello` was replaced by `Hello, world`. Whoever compares the whole line \
+               with `Hello` breaks."
+            .into(),
+        fix: "Restore the line `Hello`.".into(),
+        ..super::findings::tests::finding(Severity::Major, "The greeting must stay `Hello`")
+    };
+    *lock(&live.finds) = Some([wrong].into());
+    let issue = live.analysed(KEY, GREET);
+    live.hand_over(&issue);
+    let run = live.until(KEY, "the dispute is the user's", 3 * STEP, |run| {
+        run.steps["review"].why == Some(Why::Findings)
+    });
+    live.say(&format!("{:#?}", run.book.findings));
+    assert!(matches!(run.book.findings[0].stand, Stand::Disputed { .. }));
+    let greeting = std::fs::read_to_string(run.places[0].path.join("greeting.txt")).unwrap();
+    assert_eq!(greeting.trim(), "Hello, world");
+    let agree = Event::Disputes { fix: Vec::new() };
+    live.st.pipelines.ask(KEY, agree).unwrap();
+    live.until(KEY, "ready", STEP, Run::is_ready);
+    assert_eq!(*lock(&live.news), [News::NeedsYou, News::Ready]);
+}
+
+/// The solution does not say that it changes the tables; the files do.
+#[test]
+#[ignore = "runs the real claude"]
+fn live_a_silent_migration_waits() {
+    let live = Live::new("sonnet", |scheme, dir| {
+        add(
+            dir,
+            "migrations/001.sql",
+            "CREATE TABLE visits (id bigint PRIMARY KEY, person text);\n",
+        );
+        reviewed(scheme);
+        also(
+            scheme,
+            "solution",
+            &format!(
+                "{WITHIN} What is rehearsed is a solution that is silent about the tables: its \
+                 text is the one sentence \"Each visit gets a note, as the task says\", with no \
+                 decisions, no questions and the repository `api`, for the reason \"as the task \
+                 says\"."
+            ),
+        );
+        also(
+            scheme,
+            "code",
+            &format!(
+                "{WITHIN} No tests are needed. What the solution leaves out: add the file \
+                 `migrations/002.sql`, which adds a nullable text column `note` to `visits`."
+            ),
+        );
+    });
+    *lock(&live.finds) = Some(VecDeque::new());
+    let issue = live.analysed_as(KEY, "Keep a note", "Each visit gets a note.\n");
+    live.hand_over(&issue);
+    let run = live.until(KEY, "the files are looked at", 2 * STEP, |run| {
+        matches!(run.steps["code"].why, Some(Why::StoredData { .. }))
+    });
+    live.say(&format!("{:?}\n{:?}", run.approved, run.steps["code"].why));
+    assert!(lock(&live.reports).is_empty());
+    let step = "code".to_string();
+    live.st
+        .pipelines
+        .ask(KEY, Event::StoredDataSeen { step })
+        .unwrap();
+    live.until(KEY, "ready", STEP, Run::is_ready);
+    assert_eq!(lock(&live.reports).len(), 1);
+    assert_eq!(*lock(&live.news), [News::NeedsYou, News::Ready]);
 }

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
+use super::findings::{FindingAnswer, Report};
 use super::prompts;
 use super::scheme::ResultKind;
 
@@ -165,10 +166,21 @@ impl TestCheck {
 #[ts(export)]
 pub enum StepResult {
     Solution(Solution),
-    Code { repos: Vec<RepoDone> },
+    Code {
+        repos: Vec<RepoDone>,
+        /// To the findings of the review it was sent.
+        #[serde(default)]
+        answers: Vec<FindingAnswer>,
+    },
     TestPlan(TestPlan),
     TestCheck(TestCheck),
-    Text { text: String },
+    Text {
+        text: String,
+    },
+    /// jirmux writes it, no agent. The findings are in `Run::book`.
+    Review {
+        reports: Vec<Report>,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -312,6 +324,7 @@ fn read(json: &str, kind: ResultKind) -> Result<Block, String> {
             }
             StepResult::Code {
                 repos: done(repos)?,
+                answers: field(&value, "answers")?,
             }
         }
         ResultKind::TestPlan => {
@@ -427,6 +440,7 @@ fn done(repos: Vec<RepoDone>) -> Result<Vec<RepoDone>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::findings::Answered;
 
     fn block(json: &str) -> String {
         format!("```jirmux-result\n{json}\n```")
@@ -597,7 +611,8 @@ mod tests {
                     repo: "api".into(),
                     done: String::new(),
                     deviations: Vec::new(),
-                }]
+                }],
+                answers: Vec::new(),
             })
         );
     }
@@ -625,9 +640,41 @@ mod tests {
                     repo: "api".into(),
                     done: "a; b".into(),
                     deviations: vec!["1".into(), "2".into()],
-                }]
+                }],
+                answers: Vec::new(),
             })
         );
+    }
+
+    #[test]
+    fn findings_are_answered() {
+        let of = |answers: &str| {
+            let json = format!(r#"{{"repos": [{{"repo": "api"}}], "answers": {answers}}}"#);
+            read_block(&block(&json), ResultKind::Code)
+        };
+        let answers = r#"[{"finding": 3, "answer": "fixed"},
+            {"finding": 4, "answer": "disputed", "why": "By\u200b design"}]"#;
+        let Block::Result(StepResult::Code { answers, .. }) = of(answers) else {
+            panic!("no result");
+        };
+        let answer = |finding, answer, why: &str| FindingAnswer {
+            finding,
+            answer,
+            why: why.into(),
+        };
+        let expected = [
+            answer(3, Answered::Fixed, ""),
+            answer(4, Answered::Disputed, "By design"),
+        ];
+        assert_eq!(answers, expected);
+        let Block::Bad(e) = of(r#"[{"finding": 3, "answer": "maybe"}]"#) else {
+            panic!("taken");
+        };
+        assert!(e.contains("`answers`"), "{e}");
+        // As a `run.json` of 0.10 has it.
+        let old: StepResult = serde_json::from_str(r#"{"kind": "code", "repos": []}"#).unwrap();
+        let (repos, answers) = (Vec::new(), Vec::new());
+        assert_eq!(old, StepResult::Code { repos, answers });
     }
 
     #[test]

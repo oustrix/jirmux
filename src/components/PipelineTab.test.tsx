@@ -1075,6 +1075,7 @@ describe("after the approval", () => {
       repos: [
         { repo: "api", done: "Fixed the check", deviations: ["No cache"] },
       ],
+      answers: [],
     };
     show(
       pipeView(

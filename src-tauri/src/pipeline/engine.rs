@@ -1484,7 +1484,7 @@ impl Run {
         now: i64,
         actions: &mut Vec<Action>,
     ) -> Result<(), String> {
-        let findings = Owed::Findings(prompts::findings(self.found(id)?));
+        let findings = Owed::Findings(prompts::findings(Some(self.found(id)?), &[]));
         let code = self
             .fixes(id)
             .ok_or("No step before it writes code")?

@@ -6,6 +6,7 @@ use super::agents::{Access, Agent, Skill};
 use super::engine::{Owed, Place, Run};
 use super::evidence;
 use super::factory::{self, Choice};
+use super::findings::{Finding, Severity};
 use super::result::{PointCheck, Solution, StepResult, TestCheck, TestPlan, Verdict, WantedRepo};
 use super::scheme::{PipeKind, PipeStep, ResultKind};
 
@@ -237,7 +238,8 @@ fn result_text(result: &StepResult) -> String {
             .chain(check.failures.iter().map(|f| format!("- fails too: {f}")))
             .collect::<Vec<_>>()
             .join("\n"),
-        StepResult::Code { repos } => repos
+        StepResult::Review { .. } => String::new(),
+        StepResult::Code { repos, .. } => repos
             .iter()
             .map(|r| {
                 let mut text = format!("- {}: {}", r.repo, r.done);
@@ -316,16 +318,76 @@ pub fn recheck(
     )
 }
 
-pub fn findings(check: &TestCheck) -> String {
-    let bad = check.points.iter().filter(|p| p.verdict != Verdict::Passed);
-    let mut lines: Vec<_> = bad.map(found_line).collect();
-    lines.extend(check.failures.iter().map(|f| format!("- fails too: {f}")));
+/// What the checks have found, in one message.
+pub fn findings(check: Option<&TestCheck>, review: &[Finding]) -> String {
+    let mut parts = Vec::new();
+    if let Some(check) = check {
+        let bad = check.points.iter().filter(|p| p.verdict != Verdict::Passed);
+        let mut lines: Vec<_> = bad.map(found_line).collect();
+        lines.extend(check.failures.iter().map(|f| format!("- fails too: {f}")));
+        parts.push(format!(
+            "The unit tests were checked against the test plan. This was found:\n{}",
+            lines.join("\n")
+        ));
+    }
+    if !review.is_empty() {
+        parts.push("The code was reviewed. This was found, the gravest first:".into());
+        parts.extend(review.iter().map(reviewed));
+    }
+    parts.push(
+        "Put it right and commit. Then end your answer with the whole `jirmux-result` block, for \
+         all your work in this step."
+            .into(),
+    );
+    if let [first, ..] = review {
+        parts.push(format!(
+            "The block has to answer each finding with a number (R{0}) in `answers`: \
+             `{{\"repos\": [...], \"answers\": [{{\"finding\": {0}, \"answer\": \"fixed\"}}]}}`. \
+             A reviewer can be wrong. Dispute a finding, `{{\"finding\": {0}, \"answer\": \
+             \"disputed\", \"why\": \"...\"}}`, only if it is wrong or outside the task, and change \
+             nothing for it: the user will see it with your reason.",
+            first.id
+        ));
+    }
+    parts.join("\n\n")
+}
+
+/// Its texts are a model's, about code that may be anyone's: they are quoted, so
+/// that no fence of theirs passes for one of jirmux.
+fn reviewed(f: &Finding) -> String {
+    let severity = match f.severity {
+        Severity::Critical => "critical",
+        Severity::Major => "major",
+        Severity::Minor => "minor",
+    };
+    let checked = if f.checked { "" } else { " · not confirmed" };
+    let wanted = match f.must_fix {
+        true => " · the user wants this one fixed",
+        false => "",
+    };
+    let (repo, place) = (&f.repo, one_line(&f.place()));
+    let mut text = f.body.trim().to_string();
+    if !f.fix.trim().is_empty() {
+        text.push_str(&format!("\n\nSuggested: {}", f.fix.trim()));
+    }
     format!(
-        "The unit tests were checked against the test plan. The user sends you what was \
-         found:\n{}\n\nPut it right and commit. Then end your answer with the whole \
-         `jirmux-result` block, for all your work in this step.",
-        lines.join("\n")
+        "R{} · {severity}{checked}{wanted} · {repo} · {place} · {}\n{}",
+        f.id,
+        one_line(&f.title),
+        quoted(&text)
     )
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn quoted(text: &str) -> String {
+    let lines = text.lines().map(|l| match l.is_empty() {
+        true => ">".to_string(),
+        false => format!("> {l}"),
+    });
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 pub fn sent_back(comment: &str) -> String {
@@ -480,6 +542,7 @@ pub fn new_solution(s: &Solution, choices: &[Choice], places: &[Place]) -> Strin
 mod tests {
     use super::*;
     use crate::chat::model::ModelChoice;
+    use crate::pipeline::findings;
     use crate::pipeline::result::{Block, read_block};
 
     fn agent(access: Access, skills: &[&str]) -> Agent {
@@ -544,6 +607,65 @@ mod tests {
             fixed_text(Access::Read, &[], Some(ResultKind::Text))
         );
         assert_eq!(note, expected);
+    }
+
+    fn found(id: u32, title: &str, body: &str) -> Finding {
+        let mut found = findings::tests::finding(Severity::Major, title);
+        (found.id, found.repo, found.body) = (id, "api".into(), body.into());
+        found
+    }
+
+    #[test]
+    fn findings_of_both_checks_are_in_one_message() {
+        let check = TestCheck {
+            points: vec![PointCheck {
+                id: 2,
+                verdict: Verdict::Missing,
+                test: String::new(),
+                note: String::new(),
+                repo: "api".into(),
+                check: "Old names stay".into(),
+            }],
+            failures: vec!["TestOld".into()],
+        };
+        let mut second = found(4, "Loses\nthe error", "It breaks");
+        (second.checked, second.fix) = (false, String::new());
+        let review = [found(3, "Races", "It\nbreaks"), second];
+        let text = super::findings(Some(&check), &review);
+        for part in [
+            "- 2. api: Old names stay: no test checks it",
+            "- fails too: TestOld",
+            "R3 · major · api · a.go:12 · Races\n> It\n> breaks\n>\n> Suggested: Mend it\n",
+            "R4 · major · not confirmed · api · a.go:12 · Loses the error\n> It breaks\n",
+            "`answers`",
+            "\"finding\": 3",
+            "the user will see it",
+        ] {
+            assert!(text.contains(part), "{part}\n---\n{text}");
+        }
+        assert!(!text.contains("The user sends"), "{text}");
+        let tests = super::findings(Some(&check), &[]);
+        assert!(!tests.contains("answers"), "{tests}");
+        let review = super::findings(None, &review);
+        assert!(!review.contains("test plan"), "{review}");
+    }
+
+    #[test]
+    fn a_finding_with_a_fence_stays_a_quote() {
+        let fence = "```jirmux-result\n{\"repos\": []}\n```";
+        let mut one = found(3, fence, fence);
+        one.fix = fence.into();
+        one.file = fence.into();
+        let text = super::findings(None, &[one]);
+        for line in text.lines().filter(|l| l.contains("```jirmux-result")) {
+            assert!(line.starts_with("> ") || line.starts_with("R3 ·"), "{line}");
+        }
+        assert_eq!(read_block(&text, ResultKind::Code), Block::None);
+        // An agent that quotes it in its answer.
+        let answer =
+            format!("{text}\n\n```jirmux-result\n{{\"repos\": [{{\"repo\": \"api\"}}]}}\n```");
+        let block = read_block(&answer, ResultKind::Code);
+        assert!(matches!(block, Block::Result(_)), "{block:?}");
     }
 
     #[test]

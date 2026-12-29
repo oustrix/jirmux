@@ -18,4 +18,4 @@ access: Access | null, result: ResultKind,
 /**
  * The steps whose results it is told while it works.
  */
-receives?: Array<string>, } | { "kind": "approval" } | { "kind": "ready" });
+receives?: Array<string>, } | { "kind": "approval" } | { "kind": "revmux" } | { "kind": "ready" });

@@ -47,6 +47,8 @@ pub enum PipeKind {
         receives: Vec<String>,
     },
     Approval,
+    /// The code is reviewed with revmux, which only reads.
+    Revmux,
     Ready,
 }
 
@@ -98,8 +100,8 @@ fn parse_step(number: usize, value: toml::Value) -> Result<PipeStep, String> {
     let kind = text("kind").ok_or_else(|| format!("{step}: it has no `kind`"))?;
     let of_kind: &[&str] = match kind {
         "agent" => &["agent", "task", "access", "result", "receives"],
-        "analysis" | "approval" | "ready" => &[],
-        "revmux" | "command" | "loop" => {
+        "analysis" | "approval" | "revmux" | "ready" => &[],
+        "command" | "loop" => {
             return Err(format!("{step}: kind `{kind}` is not supported yet"));
         }
         _ => return Err(format!("{step}: unknown kind `{kind}`")),
@@ -359,6 +361,21 @@ impl Scheme {
                 return Err(at(second, format!("only one {name} step is supported yet")));
             }
         }
+        let review = |s: &&PipeStep| s.kind == PipeKind::Revmux;
+        if let Some(second) = self.steps.iter().filter(review).nth(1) {
+            return Err(at(second, "only one review step is supported yet".into()));
+        }
+        if let Some(step) = self.steps.iter().find(review) {
+            if !self.past_approval(&step.id) {
+                return Err(at(step, "an approval must come before it".into()));
+            }
+            let before = self.ancestors(&step.id);
+            let mut before = before.iter().filter_map(|id| self.step(id));
+            if !before.any(|s| brings(s, ResultKind::Code)) {
+                let message = "a step that writes code must come before it";
+                return Err(at(step, message.into()));
+            }
+        }
         let approval = |s: &PipeStep| s.kind == PipeKind::Approval;
         if let Some(second) = self.steps.iter().filter(|s| approval(s)).nth(1) {
             return Err(at(second, "only one approval step is supported yet".into()));
@@ -424,6 +441,21 @@ impl Scheme {
                     step,
                     "it works in the worktrees, so an approval must come before it".into(),
                 ));
+            }
+        }
+        if let Some(step) = self.steps.iter().find(review) {
+            let before = self.ancestors(&step.id);
+            let beside = edits.iter().find(|(s, before_it)| {
+                self.access_of(&s.id, agents) == Some(Access::Edit)
+                    && !before.contains(&s.id)
+                    && !before_it.contains(&step.id)
+            });
+            if let Some((beside, _)) = beside {
+                let message = format!(
+                    "`{}` could change the code at the same time: put one after the other",
+                    beside.id
+                );
+                return Err(at(step, message));
             }
         }
         for (i, (second, before_second)) in edits.iter().enumerate() {
@@ -521,6 +553,53 @@ mod tests {
                 receives: Vec::new(),
             },
         }
+    }
+
+    /// After these, and before `ready`.
+    fn review_step(id: &str, before: &[&str]) -> PipeStep {
+        PipeStep {
+            kind: PipeKind::Revmux,
+            ..agent_step(id, before, "", ResultKind::Text)
+        }
+    }
+
+    #[test]
+    fn a_review_step_is_checked() {
+        let with = |id: &str, before: &[&str]| with_beside(review_step(id, before));
+        assert_eq!(with("review", &["code"]).check(&agents()), Ok(()));
+        let fault = |s: Scheme| {
+            let e = s.check(&agents()).unwrap_err();
+            (e.step.unwrap(), e.message)
+        };
+        let (step_id, e) = fault(with("review", &["approval"]));
+        assert!(step_id == "review" && e.contains("writes code"), "{e}");
+        let (_, e) = fault(with("review", &["solution"]));
+        assert!(e.contains("approval"), "{e}");
+        let mut two = with("review", &["code"]);
+        two.steps.push(review_step("again", &["code"]));
+        step(&mut two, "ready").after.push("again".into());
+        let (step_id, e) = fault(two);
+        assert!(step_id == "again" && e.contains("only one"), "{e}");
+        // Neither beside one that changes files; before or after it is fine.
+        let mut beside = with("review", &["code"]);
+        let more = agent_step("more", &["test-check"], "implementer", ResultKind::Code);
+        beside.steps.push(more);
+        after(&mut beside, "ready", &["more", "review"]);
+        let (_, e) = fault(beside.clone());
+        assert!(e.contains("at the same time"), "{e}");
+        after(&mut beside, "more", &["test-check", "review"]);
+        after(&mut beside, "ready", &["more"]);
+        assert_eq!(beside.check(&agents()), Ok(()));
+    }
+
+    #[test]
+    fn a_review_step_is_read_from_a_file() {
+        let text =
+            "[[steps]]\nid = \"review\"\nname = \"Review\"\nkind = \"revmux\"\nafter = [\"code\"]";
+        let scheme = Scheme::parse(text).unwrap();
+        assert_eq!(scheme.steps[0].kind, PipeKind::Revmux);
+        let e = Scheme::parse(&format!("{text}\nagent = \"x\"")).unwrap_err();
+        assert!(e.contains("`agent`"), "{e}");
     }
 
     /// The default with a second step beside `code`, leading to `ready`.
@@ -629,7 +708,6 @@ mod tests {
         let error = with("kind = \"ready\"\ntask = \"Do.\"");
         assert!(error.contains("`task`"), "{error}");
         for lines in [
-            "kind = \"revmux\"".to_string(),
             "kind = \"command\"\ncommand = \"make\"".to_string(),
             "kind = \"loop\"".to_string(),
         ] {

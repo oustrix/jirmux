@@ -1,0 +1,531 @@
+//! What the reviews of a task have found, and what became of each finding. Pure.
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use super::engine::Commits;
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum Severity {
+    Critical,
+    Major,
+    Minor,
+}
+
+/// How a finding stands with the one who writes the code.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export)]
+pub enum Stand {
+    Open,
+    /// Sent, and not answered yet.
+    Sent,
+    /// Called so; the next review tells.
+    Fixed,
+    Disputed {
+        why: String,
+        /// A later review has raised it again.
+        insists: bool,
+    },
+    /// The user agrees with the reason.
+    Agreed {
+        why: String,
+    },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct Finding {
+    /// Given by the `Book`, through the whole run; 0 before that.
+    pub id: u32,
+    pub repo: String,
+    pub file: String,
+    pub line: u32,
+    pub end_line: u32,
+    pub severity: Severity,
+    pub title: String,
+    pub body: String,
+    /// What the reviewer suggests; may be empty.
+    pub fix: String,
+    /// Whether revmux could confirm it.
+    pub checked: bool,
+    pub stand: Stand,
+    /// The user wants it done: it cannot be disputed any more.
+    #[serde(default)]
+    pub must_fix: bool,
+}
+
+/// The review of one repository.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, TS)]
+#[ts(export)]
+pub struct Report {
+    pub repo: String,
+    /// The commits it looked at; the same one twice: there was nothing to review.
+    pub from: String,
+    pub to: String,
+    /// Empty once the `Book` has taken them.
+    pub findings: Vec<Finding>,
+    /// Older than the task, or of no weight: only shown.
+    pub notes: Vec<Finding>,
+    pub questions: Vec<String>,
+    #[ts(type = "number")]
+    pub tokens: u64,
+}
+
+/// Those of all reviews of a run.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, TS)]
+#[ts(export)]
+pub struct Book {
+    pub findings: Vec<Finding>,
+    pub last_id: u32,
+    /// The commit each repository was reviewed at last.
+    #[ts(skip)]
+    pub reviewed: Commits,
+    /// The next review is of all the code, not of what came since the last one.
+    #[ts(skip)]
+    pub whole: bool,
+    #[ts(type = "number")]
+    pub tokens: u64,
+}
+
+/// What the one who writes the code says to a finding.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct FindingAnswer {
+    /// Its number.
+    pub finding: u32,
+    pub answer: Answered,
+    #[serde(default)]
+    pub why: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum Answered {
+    Fixed,
+    Disputed,
+}
+
+impl Finding {
+    /// Worth another round by itself.
+    pub fn is_grave(&self) -> bool {
+        self.severity != Severity::Minor
+    }
+
+    /// "api.go:12"
+    pub fn place(&self) -> String {
+        match self.line {
+            0 => self.file.clone(),
+            line => format!("{}:{line}", self.file),
+        }
+    }
+}
+
+impl Book {
+    /// The findings of a review, taken out of its reports. A repository without a
+    /// report, or with nothing to review, has no new commits: what was called fixed
+    /// there cannot be.
+    pub fn take(&mut self, reports: &mut [Report]) {
+        let mut reviewed = Vec::new();
+        for report in reports {
+            self.tokens += report.tokens;
+            if report.from == report.to {
+                continue;
+            }
+            self.reviewed.insert(report.repo.clone(), report.to.clone());
+            let mut named = Vec::new();
+            for mut new in std::mem::take(&mut report.findings) {
+                new.repo = report.repo.clone();
+                let (id, title) = numbered(&new.title);
+                let old = self
+                    .findings
+                    .iter_mut()
+                    .find(|f| Some(f.id) == id && f.repo == report.repo && !named.contains(&f.id));
+                if let Some(old) = old {
+                    new.title = title.to_string();
+                    new.id = old.id;
+                    new.must_fix = old.must_fix;
+                    new.stand = match &old.stand {
+                        Stand::Disputed { why, .. } => Stand::Disputed {
+                            why: why.clone(),
+                            insists: true,
+                        },
+                        agreed @ Stand::Agreed { .. } => agreed.clone(),
+                        _ => Stand::Open,
+                    };
+                    named.push(new.id);
+                    *old = new;
+                } else {
+                    self.last_id += 1;
+                    new.id = self.last_id;
+                    new.stand = Stand::Open;
+                    named.push(new.id);
+                    self.findings.push(new);
+                }
+            }
+            // The review stands in place of the one before it.
+            self.findings.retain(|f| {
+                f.repo != report.repo
+                    || named.contains(&f.id)
+                    || match f.stand {
+                        Stand::Open => !f.is_grave(),
+                        Stand::Sent | Stand::Fixed => false,
+                        Stand::Disputed { .. } | Stand::Agreed { .. } => true,
+                    }
+            });
+            reviewed.push(report.repo.clone());
+        }
+        self.reopen(|f| !reviewed.contains(&f.repo));
+        self.findings.sort_by_key(|f| f.id);
+    }
+
+    /// Those called fixed, or sent and never answered, are open again.
+    pub fn reopen(&mut self, which: impl Fn(&Finding) -> bool) {
+        for f in self.findings.iter_mut().filter(|f| which(f)) {
+            if matches!(f.stand, Stand::Sent | Stand::Fixed) {
+                f.stand = Stand::Open;
+            }
+        }
+    }
+
+    /// Those to send now, the gravest first.
+    pub fn send(&mut self) -> Vec<Finding> {
+        let open = self.findings.iter_mut().filter(|f| f.stand == Stand::Open);
+        let mut sent: Vec<_> = open
+            .map(|f| {
+                f.stand = Stand::Sent;
+                f.clone()
+            })
+            .collect();
+        sent.sort_by_key(|f| f.severity);
+        sent
+    }
+
+    /// Why the answers cannot be taken. The agent repeats its whole block now and
+    /// then: what was answered before may stand there again.
+    pub fn fault(&self, answers: &[FindingAnswer]) -> Option<String> {
+        let of = |f: &Finding| answers.iter().find(|a| a.finding == f.id);
+        let unanswered = |f: &&Finding| f.stand == Stand::Sent && of(f).is_none();
+        let left: Vec<_> = self.findings.iter().filter(unanswered).collect();
+        if !left.is_empty() {
+            let left: Vec<_> = left.iter().map(|f| format!("R{}", f.id)).collect();
+            return Some(format!("`answers` says nothing about {}", left.join(", ")));
+        }
+        answers.iter().find_map(|a| {
+            let id = a.finding;
+            if id == 0 || id > self.last_id {
+                return Some(format!("`answers`: there is no finding R{id}"));
+            }
+            if a.answer == Answered::Fixed {
+                return None;
+            }
+            if a.why.trim().is_empty() {
+                return Some(format!("`answers`: R{id} is disputed without a `why`"));
+            }
+            let must = self.findings.iter().any(|f| f.id == id && f.must_fix);
+            must.then(|| {
+                format!(
+                    "`answers`: the user wants R{id} fixed, it cannot be disputed again. If you cannot fix it, say so in plain text, without the block"
+                )
+            })
+        })
+    }
+
+    pub fn answer(&mut self, answers: &[FindingAnswer]) {
+        for f in &mut self.findings {
+            let Some(a) = answers.iter().find(|a| a.finding == f.id) else {
+                continue;
+            };
+            let insists = match f.stand {
+                Stand::Sent | Stand::Fixed => false,
+                Stand::Disputed { insists, .. } => insists,
+                Stand::Open | Stand::Agreed { .. } => continue,
+            };
+            f.stand = match a.answer {
+                Answered::Fixed => Stand::Fixed,
+                Answered::Disputed => Stand::Disputed {
+                    why: a.why.trim().to_string(),
+                    insists,
+                },
+            };
+        }
+    }
+
+    /// Those in `fix` have to be done and are open again; the user agrees with
+    /// the reasons of the others.
+    pub fn settle_disputes(&mut self, fix: &[u32]) -> Result<(), String> {
+        if let Some(id) = fix.iter().find(|id| !self.disputes().any(|f| f.id == **id)) {
+            return Err(format!("R{id} is not disputed"));
+        }
+        for f in &mut self.findings {
+            let Stand::Disputed { why, .. } = &f.stand else {
+                continue;
+            };
+            if fix.contains(&f.id) {
+                f.must_fix = true;
+                f.stand = Stand::Open;
+            } else {
+                f.stand = Stand::Agreed { why: why.clone() };
+            }
+        }
+        Ok(())
+    }
+
+    pub fn open(&self) -> impl Iterator<Item = &Finding> {
+        self.findings.iter().filter(|f| f.stand == Stand::Open)
+    }
+
+    pub fn disputes(&self) -> impl Iterator<Item = &Finding> {
+        let disputed = |f: &&Finding| matches!(f.stand, Stand::Disputed { .. });
+        self.findings.iter().filter(disputed)
+    }
+}
+
+/// "R3: Title", as a later review names an earlier finding.
+fn numbered(title: &str) -> (Option<u32>, &str) {
+    let read = || {
+        let rest = title.trim_start().trim_start_matches(['[', '(']);
+        let rest = rest.strip_prefix('R')?;
+        let end = rest.find(|c: char| !c.is_ascii_digit())?;
+        let rest_of = rest[end..].trim_start_matches([']', ')']).trim_start();
+        let after = rest_of.trim_start_matches([':', '.', '-', '–', '—', '·']);
+        // "R2D2 is lost" is a title.
+        let parted = after.len() < rest_of.len() || rest[end..].starts_with([']', ')', ' ']);
+        let after = after.trim_start();
+        (parted && !after.is_empty()).then_some((rest[..end].parse().ok()?, after))
+    };
+    read().map_or((None, title), |(id, title)| (Some(id), title))
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    pub fn finding(severity: Severity, title: &str) -> Finding {
+        Finding {
+            id: 0,
+            repo: String::new(),
+            file: "a.go".into(),
+            line: 12,
+            end_line: 14,
+            severity,
+            title: title.into(),
+            body: "It breaks".into(),
+            fix: "Mend it".into(),
+            checked: true,
+            stand: Stand::Open,
+            must_fix: false,
+        }
+    }
+
+    pub fn report(repo: &str, to: &str, findings: Vec<Finding>) -> Report {
+        Report {
+            repo: repo.into(),
+            from: "0".into(),
+            to: to.into(),
+            findings,
+            tokens: 10,
+            ..Report::default()
+        }
+    }
+
+    fn answer(finding: u32, answer: Answered, why: &str) -> FindingAnswer {
+        FindingAnswer {
+            finding,
+            answer,
+            why: why.into(),
+        }
+    }
+
+    use Answered::{Disputed, Fixed};
+    use Severity::{Critical, Major, Minor};
+
+    /// R1 and R2 of `api`, R3 of `web`.
+    fn book() -> Book {
+        let mut book = Book::default();
+        let api = vec![finding(Minor, "One"), finding(Major, "Two")];
+        let web = vec![finding(Critical, "Three")];
+        book.take(&mut [report("api", "a", api), report("web", "a", web)]);
+        book
+    }
+
+    fn all(book: &Book) -> Vec<(u32, &str, &Stand)> {
+        let all = book.findings.iter();
+        all.map(|f| (f.id, f.title.as_str(), &f.stand)).collect()
+    }
+
+    fn disputed(insists: bool) -> Stand {
+        Stand::Disputed {
+            why: "Wrong".into(),
+            insists,
+        }
+    }
+
+    #[test]
+    fn they_are_numbered_through_the_run() {
+        let mut book = book();
+        let open = &Stand::Open;
+        assert_eq!(
+            all(&book),
+            [(1, "One", open), (2, "Two", open), (3, "Three", open)]
+        );
+        assert_eq!(book.findings[2].repo, "web");
+        assert_eq!(book.tokens, 20);
+        assert_eq!(book.reviewed["web"], "a");
+
+        book.send();
+        let findings = vec![
+            finding(Major, "R2: Two still"),
+            finding(Major, "R3: not of this repository"),
+            finding(Major, "R2 — said twice"),
+            finding(Major, "R2D2 is lost"),
+        ];
+        let mut reports = [report("api", "b", findings)];
+        book.take(&mut reports);
+        assert_eq!(reports[0].findings, []);
+        // R1 was sent and is not named; R3 stands, as `web` was not looked at.
+        assert_eq!(
+            all(&book),
+            [
+                (2, "Two still", open),
+                (3, "Three", open),
+                (4, "R3: not of this repository", open),
+                (5, "R2 — said twice", open),
+                (6, "R2D2 is lost", open),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_number_is_read_in_the_ways_models_write_it() {
+        for title in [
+            "R7: Two",
+            "[R7] Two",
+            "R7 Two",
+            "R7 · Two",
+            " (R7) - Two",
+            "R7. Two",
+        ] {
+            assert_eq!(numbered(title), (Some(7), "Two"), "{title}");
+        }
+        for title in ["R7", "R: Two", "Race: two", "R7x", ""] {
+            assert_eq!(numbered(title), (None, title), "{title}");
+        }
+    }
+
+    #[test]
+    fn what_a_later_review_does_not_name() {
+        let mut book = Book::default();
+        let new = |n| (0..n).map(|_| finding(Minor, "x")).collect::<Vec<_>>();
+        book.take(&mut [report("api", "a", new(5))]);
+        book.findings[1].stand = Stand::Sent;
+        book.findings[2].stand = Stand::Fixed;
+        book.findings[3].stand = disputed(false);
+        book.findings[4].stand = Stand::Agreed { why: "Yes".into() };
+        let mut grave = finding(Major, "x");
+        (grave.id, grave.repo) = (6, "api".into());
+        book.findings.push(grave);
+        book.last_id = 6;
+        book.take(&mut [report("api", "b", vec![])]);
+        let ids: Vec<_> = book.findings.iter().map(|f| f.id).collect();
+        assert_eq!(ids, [1, 4, 5]);
+    }
+
+    #[test]
+    fn without_new_commits_nothing_is_fixed() {
+        let mut book = book();
+        book.send();
+        let answers = [1, 2, 3].map(|id| answer(id, Fixed, ""));
+        book.answer(&answers);
+        let mut nothing = report("web", "0", vec![]);
+        nothing.tokens = 0;
+        book.take(&mut [report("api", "b", vec![]), nothing]);
+        assert_eq!(all(&book), [(3, "Three", &Stand::Open)]);
+        assert_eq!(book.reviewed["web"], "a");
+    }
+
+    #[test]
+    fn the_reviewer_insists() {
+        let mut book = book();
+        book.send();
+        book.answer(&[
+            answer(1, Fixed, ""),
+            answer(2, Disputed, " Wrong "),
+            answer(3, Fixed, ""),
+        ]);
+        assert_eq!(book.findings[1].stand, disputed(false));
+        book.take(&mut [report("api", "b", vec![finding(Major, "R2: Two")])]);
+        assert_eq!(book.findings[0].stand, disputed(true));
+        assert_eq!(book.disputes().count(), 1);
+        // The block is sent again as a whole.
+        book.answer(&[answer(2, Disputed, "Wrong")]);
+        assert_eq!(book.findings[0].stand, disputed(true));
+        // What the user agreed with is over.
+        book.settle_disputes(&[]).unwrap();
+        book.take(&mut [report("api", "c", vec![finding(Major, "R2: Two")])]);
+        let agreed = Stand::Agreed {
+            why: "Wrong".into(),
+        };
+        assert_eq!(book.findings[0].stand, agreed);
+        assert!(book.open().all(|f| f.repo == "web"));
+    }
+
+    #[test]
+    fn the_gravest_are_sent_first() {
+        let mut book = book();
+        let sent: Vec<_> = book.send().iter().map(|f| f.id).collect();
+        assert_eq!(sent, [3, 2, 1]);
+        assert_eq!(book.send(), []);
+        assert_eq!(book.open().count(), 0);
+        book.reopen(|f| f.id == 1);
+        assert_eq!(book.open().count(), 1);
+    }
+
+    #[test]
+    fn every_finding_sent_is_answered() {
+        let mut book = book();
+        // Nothing was sent yet.
+        assert_eq!(book.fault(&[]), None);
+        book.send();
+        let fault =
+            |book: &Book, answers: &[FindingAnswer]| book.fault(answers).unwrap_or_default();
+        let all = |a: Answered, why| [1, 2, 3].map(|id| answer(id, a, why));
+        let e = fault(&book, &all(Fixed, "")[..1]);
+        assert!(e.contains("R2, R3"), "{e}");
+        let mut unknown = all(Fixed, "").to_vec();
+        unknown.push(answer(4, Fixed, ""));
+        assert!(fault(&book, &unknown).contains("no finding R4"));
+        assert!(fault(&book, &all(Disputed, " ")).contains("without a `why`"));
+        assert_eq!(book.fault(&all(Disputed, "No")), None);
+        book.answer(&all(Disputed, "No"));
+        // Those of another number are not touched.
+        assert!(book.settle_disputes(&[1, 9]).unwrap_err().contains("R9"));
+        assert_eq!(book.disputes().count(), 3);
+        book.settle_disputes(&[2]).unwrap();
+        assert_eq!(book.disputes().count(), 0);
+        assert_eq!(book.send()[0].id, 2);
+        assert!(fault(&book, &all(Disputed, "No")).contains("the user wants R2 fixed"));
+        // Also when a later review raises it again.
+        book.answer(&all(Fixed, ""));
+        book.take(&mut [report("api", "b", vec![finding(Major, "R2: Two")])]);
+        book.send();
+        assert!(book.fault(&[answer(2, Disputed, "No")]).is_some());
+        // One that is gone from the book is known.
+        assert_eq!(
+            book.fault(&[answer(1, Fixed, ""), answer(2, Fixed, "")]),
+            None
+        );
+    }
+
+    #[test]
+    fn where_it_is() {
+        let mut one = finding(Minor, "One");
+        assert_eq!(one.place(), "a.go:12");
+        one.line = 0;
+        assert_eq!(one.place(), "a.go");
+        assert!(!one.is_grave() && finding(Major, "Two").is_grave());
+    }
+}

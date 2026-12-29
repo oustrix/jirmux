@@ -13,7 +13,7 @@ pub(super) fn in_code_of_both() -> Run {
     let mut run = run_of(Scheme::default_scheme());
     begin(&mut run, "solution");
     turn(&mut run, "solution", &proposal("One"));
-    ok(&mut run, approved(1));
+    approve_alone(&mut run);
     begin_told(&mut run, "test-plan");
     ok(&mut run, end("test-plan", PLAN));
     begin(&mut run, "code");

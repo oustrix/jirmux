@@ -486,7 +486,7 @@ impl Run {
         now: i64,
         actions: &mut Vec<Action>,
     ) -> Result<(), String> {
-        let id = self.review_step().ok_or("The pipeline has no review")?;
+        let id = self.review_step().ok_or("The factory has no review")?;
         if !self.can_settle() {
             return Err("There is no dispute to decide about now".into());
         }

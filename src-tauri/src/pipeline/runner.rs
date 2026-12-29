@@ -46,10 +46,10 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
 /// How often a call that waits for the worker looks whether jirmux quits.
 const ANSWER_POLL: Duration = Duration::from_millis(100);
 
-const NOT_STARTED: &str = "The pipelines are not loaded yet";
+const NOT_STARTED: &str = "The factory is not loaded yet";
 const QUITTING: &str = "jirmux is quitting";
 pub(super) const NOT_ANALYSED: &str = "The task has to be analysed first";
-const WORKER_FAILED: &str = "The pipeline could not do this: see its state and try again";
+const WORKER_FAILED: &str = "The factory could not do this: see its state and try again";
 
 /// The rest of the app, as the pipelines see it. Called on the worker's thread
 /// with nothing locked, but for `make_places` and `review`. The calls may be slow and may lead to `chat_event` or
@@ -345,11 +345,12 @@ impl Pipelines {
         })
     }
 
-    /// The user hands the task over, whose pipeline is started if there is none.
-    pub fn hand_over(&self, issue: &Issue) -> Result<(), String> {
+    /// The user hands the task over, whose pipeline is started if there is none;
+    /// `again`: also in place of one that cannot be read.
+    pub fn hand_over(&self, issue: &Issue, again: bool) -> Result<(), String> {
         self.wait_for(|answer| Message::Start {
             issue: Box::new(issue.clone()),
-            again: false,
+            again,
             hand_over: true,
             answer,
         })
@@ -441,7 +442,7 @@ impl Pipelines {
         if let Some(other) = claims.get(key) {
             let e = match other {
                 Doing::Making => format!("The worktrees of {key} are being made"),
-                Doing::Closing => format!("The pipeline of {key} is being closed"),
+                Doing::Closing => format!("The factory is closing {key}"),
             };
             return Err(CmdError::new("busy", e));
         }
@@ -730,7 +731,7 @@ impl Worker {
         match saved {
             Ok(()) => lock(&self.pipes.troubles).remove(&key),
             Err(e) => {
-                let e = format!("Cannot save the pipeline: {e}");
+                let e = format!("Cannot save the state of the task: {e}");
                 lock(&self.pipes.troubles).insert(key.clone(), Trouble::Unsaved(e))
             }
         };
@@ -1011,16 +1012,16 @@ impl Worker {
         let old = self.pipes.run(&key);
         if let Some(run) = &old {
             if !again {
-                return Err(format!("The pipeline of {key} is already started"));
+                return Err(format!("The factory has already started {key}"));
             }
             if run.approved.is_some() {
                 return Err(APPROVED.into());
             }
         }
-        if hand_over && old.is_none() && self.pipes.store.has(&key) {
+        if hand_over && !again && old.is_none() && self.pipes.store.has(&key) {
             // The click may be on a card, which does not tell of it.
             return Err(format!(
-                "The pipeline of {key} cannot be read. Look at its Pipeline tab: Start begins a new one"
+                "The state of {key} cannot be read. Look at its Factory tab: To factory there begins anew"
             ));
         }
         let mut run = {
@@ -1072,7 +1073,7 @@ impl Worker {
             // The file may lag behind, or there is none yet.
             if self.unsaved(key) || !store.has(key) {
                 let saved = store.save(run);
-                saved.map_err(|e| format!("Cannot save the pipeline: {e}"))?;
+                saved.map_err(|e| format!("Cannot save the state of the task: {e}"))?;
             }
         } else if !store.has(key) {
             return Err(no_pipeline(key));
@@ -1181,7 +1182,7 @@ fn agent_of(run: &Run, step: &PipeStep) -> Result<Agent, String> {
 }
 
 fn no_pipeline(key: &str) -> String {
-    format!("{key} has no pipeline")
+    format!("{key} is not in the factory")
 }
 
 /// The worktrees of `wanted`: those the run has as they are, the others by the
@@ -1691,7 +1692,7 @@ mod tests {
         /// The same, of a task handed over.
         fn start_handed(&self, key: &str) -> String {
             self.analysed(key);
-            self.pipes.hand_over(&issue(key, None)).unwrap();
+            self.pipes.hand_over(&issue(key, None), false).unwrap();
             self.settle();
             self.chat(key, "solution")
         }
@@ -1728,7 +1729,8 @@ mod tests {
         }
 
         fn ask_approval(&self, key: &str, place: &Path) {
-            self.ask_approval_from(key, place, "abc");
+            let start = crate::git::line(place, &["rev-parse", "HEAD"]);
+            self.ask_approval_from(key, place, start.as_deref().unwrap_or("abc"));
         }
 
         fn ask_approval_from(&self, key: &str, place: &Path, start: &str) {
@@ -2401,10 +2403,12 @@ mod tests {
         f.settle();
         assert_eq!(f.pipes.run("K-1"), None);
         // Nor by a hand-over, which may be a click on a card that does not tell it.
-        let error = f.pipes.hand_over(&issue("K-1", None)).unwrap_err();
+        let error = f.pipes.hand_over(&issue("K-1", None), false).unwrap_err();
         assert!(error.contains("cannot be read"), "{error}");
         assert!(dir.join("run.json").exists());
-        f.start("K-1");
+        f.pipes.hand_over(&issue("K-1", None), true).unwrap();
+        f.settle();
+        assert!(f.pipes.run("K-1").unwrap().factory.is_some());
         assert_eq!(f.pipes.error("K-1"), None);
         let bad = std::fs::read_to_string(dir.join("run.bad")).unwrap();
         assert_eq!(bad, "{");
@@ -2504,7 +2508,7 @@ mod tests {
         let approved = f.pipes.approve("K-1", 1, &[], &[], None, &f.trees());
         for e in [f.pipes.close("K-1"), approved] {
             let e = e.unwrap_err();
-            assert_eq!(e.message, "The pipeline of K-1 is being closed");
+            assert_eq!(e.message, "The factory is closing K-1");
         }
         drop(claim);
         f.pipes.close("K-1").unwrap();
@@ -2769,7 +2773,10 @@ mod tests {
         f.end(&chat, SOLUTION);
         f.is("K-1", "approval", NeedsYou, Some(Why::Approval));
         let error = f.pipes.error("K-1").unwrap();
-        assert!(error.starts_with("Cannot save the pipeline: "), "{error}");
+        assert!(
+            error.starts_with("Cannot save the state of the task: "),
+            "{error}"
+        );
         std::fs::remove_file(&dir).unwrap();
         // An event that changes nothing.
         f.tick();
@@ -3271,7 +3278,7 @@ mod tests {
         f.start("K-1");
         f.pipes.start(&issue("K-1", None), true).unwrap();
         assert_eq!(f.pipes.run("K-1").unwrap().factory, None);
-        f.pipes.hand_over(&issue("K-1", None)).unwrap();
+        f.pipes.hand_over(&issue("K-1", None), false).unwrap();
         // Of the analysis there is now, and with nothing held.
         lock(&f.world.analyses).insert("K-1".into(), 6);
         f.pipes.start(&issue("K-1", None), true).unwrap();
@@ -3282,7 +3289,7 @@ mod tests {
     #[test]
     fn a_hand_over_starts_what_can_be_started() {
         let f = Fixture::started();
-        let hand = |key| f.pipes.hand_over(&issue(key, None));
+        let hand = |key| f.pipes.hand_over(&issue(key, None), false);
         assert_eq!(hand("K-1"), Err(NOT_ANALYSED.into()));
         assert_eq!(f.pipes.run("K-1"), None);
         // Nothing to approve in it.
@@ -3400,18 +3407,15 @@ mod tests {
         lock(&f.world.reviewed).push_back(Ok(vec![found]));
         let api = f.coded("K-1");
         let start = git(&api, &["rev-parse", "HEAD~1"]).trim().to_string();
-        f.until("K-1", |run| run.steps["review"].state == NeedsYou);
+        // What is found goes back by itself.
+        f.until("K-1", |run| run.fixing.rounds == 1);
         let first = head(&api);
         let (_, job) = f.jobs().remove(0);
         assert_eq!((&job.from, &job.to, job.whole), (&start, &first, true));
         assert_eq!((job.repo.as_str(), &job.tree), ("api", &api));
         assert!(job.scope.contains(&format!("git diff {start} {first}")));
         assert!(job.goal.contains("One"), "{}", job.goal);
-        assert_eq!(f.step("K-1", "review").why, Some(Why::Findings));
 
-        let step = "review".to_string();
-        f.pipes.ask("K-1", Event::SendFindings { step }).unwrap();
-        f.settle();
         commit(&api);
         let answer = r#"{"repos": [{"repo": "api", "done": "All"}], "answers": [{"finding": 1, "answer": "fixed"}]}"#;
         f.end(

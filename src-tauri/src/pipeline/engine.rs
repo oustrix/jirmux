@@ -471,7 +471,6 @@ pub enum Event {
     },
     /// The user hands the task over, or lets one that was go on.
     HandOver,
-    TakeOut,
     /// The answers to `Action::Accept`, with its `version` and `check`.
     Accepted {
         version: u32,
@@ -1181,7 +1180,7 @@ impl Run {
             Event::SkipReview { step } => self.skip_review(&step, now, actions)?,
             Event::CheckAgain => {
                 if !self.is_ready() {
-                    return Err("The pipeline is not ready".into());
+                    return Err("The task is not ready".into());
                 }
                 // Other commits make the checks anew: see `settle_checks`.
                 actions.push(Action::ReadCommits);
@@ -1257,15 +1256,13 @@ impl Run {
                 picks,
             } => {
                 let solution = self.to_approve(version)?.clone();
+                let first = self.approved.is_none();
                 self.approve(solution, places, &picks, now, actions)?;
+                if first {
+                    self.take_on(now, actions)?;
+                }
             }
             Event::HandOver => self.hand_over(now, actions)?,
-            Event::TakeOut => {
-                if self.approved.is_some() {
-                    return Err(APPROVED.into());
-                }
-                self.factory = None;
-            }
             Event::Accepted {
                 version,
                 check,
@@ -1335,7 +1332,7 @@ impl Run {
             }
             Event::File => {
                 if !self.is_ready() {
-                    return Err("The pipeline has not ended".into());
+                    return Err("The task is not ready".into());
                 }
                 self.filed = Some(true);
             }
@@ -1397,21 +1394,37 @@ impl Run {
         Ok(())
     }
 
+    /// The user's first approval is a hand-over too: there is no other way to have
+    /// the code written.
+    fn take_on(&mut self, now: i64, actions: &mut Vec<Action>) -> Result<(), String> {
+        if let Some(handed) = &mut self.factory {
+            // Not in one handed over before there was a loop.
+            handed.fixes = true;
+            return Ok(());
+        }
+        self.factory = Some(self.handed(now));
+        self.go_on(now, actions)
+    }
+
+    fn handed(&self, now: i64) -> HandOver {
+        HandOver {
+            at: now,
+            analysis_at: self.analysis_at,
+            hold: None,
+            fixes: true,
+        }
+    }
+
     fn hand_over(&mut self, now: i64, actions: &mut Vec<Action>) -> Result<(), String> {
         if self.approved.is_some() {
             return Err(APPROVED.into());
         }
         if self.approval_step().is_none() {
-            return Err("The pipeline has no approval step".into());
+            return Err("The factory has no approval step".into());
         }
         let first = self.factory.is_none();
         if first {
-            self.factory = Some(HandOver {
-                at: now,
-                analysis_at: self.analysis_at,
-                hold: None,
-                fixes: true,
-            });
+            self.factory = Some(self.handed(now));
             if let Some(approval) = self.open_approval() {
                 // The rule looks at it first.
                 self.step_mut(&approval)?.set(PipeState::Waiting, None);
@@ -2095,7 +2108,7 @@ impl Run {
         self.add_places(places);
         if first {
             let approval = self.approval_step().map(|s| s.id.clone());
-            let approval = approval.ok_or("The pipeline has no approval step")?;
+            let approval = approval.ok_or("The factory has no approval step")?;
             self.step_mut(&approval)?.finish(now);
         } else {
             self.offered = None;
@@ -2580,10 +2593,16 @@ mod tests {
         }
     }
 
+    /// As approved before that was a hand-over: what is found is the user's.
+    fn approve_alone(run: &mut Run) {
+        ok(run, approved(1));
+        run.factory = None;
+    }
+
     fn approve_first(run: &mut Run) {
         begin(run, "solution");
         turn(run, "solution", &proposal("One"));
-        ok(run, approved(1));
+        approve_alone(run);
         begin_told(run, "code");
     }
 
@@ -3257,7 +3276,10 @@ mod tests {
         ok(&mut run, Event::Pause);
         let actions = turn(&mut run, "solution", &proposal("One"));
         assert_eq!(actions, [notify(News::Approval, "approval")]);
+        // The approval is a hand-over, which goes on.
         ok(&mut run, approved(1));
+        assert_eq!(run.startable(), ["code"]);
+        ok(&mut run, Event::Pause);
         assert!(run.startable().is_empty());
         assert_eq!(ok(&mut run, Event::Continue), []);
         assert_eq!(run.startable(), ["code"]);
@@ -4811,7 +4833,7 @@ mod tests {
         let mut run = run_of(Scheme::without_review());
         begin(&mut run, "solution");
         turn(&mut run, "solution", &proposal("One"));
-        ok(&mut run, approved(1));
+        approve_alone(&mut run);
         assert_eq!(run.startable(), ["test-plan", "code"]);
         begin_told(&mut run, "test-plan");
         begin_told(&mut run, "code");
@@ -5664,9 +5686,6 @@ mod tests {
             assert_eq!(ok(&mut run, event), []);
             is(&run, "approval", NeedsYou, Some(Why::Approval));
         }
-        // Handed over anew, the rule decides anew.
-        ok(&mut run, Event::TakeOut);
-        assert_eq!(ok(&mut run, Event::HandOver), [accept(3, 1)]);
     }
 
     #[test]
@@ -5944,13 +5963,10 @@ mod tests {
 
     #[test]
     fn not_once_approved() {
-        for event in [Event::HandOver, Event::TakeOut] {
-            refused(&mut in_code(), event);
-        }
+        refused(&mut in_code(), Event::HandOver);
         let mut run = checking();
         ok(&mut run, accepted(1, 1));
         refused(&mut run, Event::HandOver);
-        refused(&mut run, Event::TakeOut);
 
         // Nor where nothing is approved.
         let mut scheme = Scheme::plain();
@@ -5981,15 +5997,35 @@ mod tests {
     }
 
     #[test]
-    fn taken_out_the_user_approves() {
-        let mut run = checking();
-        let actions = ok(&mut run, Event::TakeOut);
-        assert_eq!(actions, [notify(News::Approval, "approval")]);
+    fn the_users_approval_hands_over() {
+        let mut run = at_approval();
+        ok(&mut run, Event::Pause);
         assert!(!run.counts_for_user());
-        ignored(&mut run, accepted(1, 1));
         ok(&mut run, approved(1));
-        is(&run, "approval", Done, None);
-        assert!(run.counts_for_user());
+        let handed = run.factory.clone().unwrap();
+        assert_eq!((handed.at, handed.analysis_at), (100, 5));
+        assert!(handed.fixes && handed.hold.is_none() && !run.paused);
+        assert_eq!(run.startable(), ["code"]);
+
+        // One handed over before there was a loop has it from now on, and what
+        // held its solution stays known.
+        let mut run = handed_over();
+        run.factory.as_mut().unwrap().fixes = false;
+        turn(&mut run, "solution", &choosing("One", false));
+        ok(&mut run, Event::Pause);
+        ok(&mut run, approved(1));
+        let handed = run.factory.as_ref().unwrap();
+        assert!(handed.fixes && handed.hold.is_some() && run.paused);
+    }
+
+    #[test]
+    fn an_older_run_is_not_handed_over_by_an_offer() {
+        let mut run = in_code();
+        run.factory = None;
+        turn(&mut run, "solution", &proposal("Two"));
+        ok(&mut run, approved(2));
+        assert_eq!(run.solution_version, 2);
+        assert_eq!((run.offered.is_some(), run.factory), (false, None));
     }
 
     #[test]

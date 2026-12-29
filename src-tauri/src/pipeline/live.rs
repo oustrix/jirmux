@@ -247,7 +247,7 @@ impl Live {
 
     /// As the user's click on To factory.
     fn hand_over(&self, issue: &Issue) {
-        self.st.pipelines.hand_over(issue).unwrap();
+        self.st.pipelines.hand_over(issue, false).unwrap();
         self.say("handed over");
     }
 

@@ -230,7 +230,15 @@ pub(super) fn word(why: Option<&Why>) -> &'static str {
 }
 
 fn stands<'a>(run: &Run, step: &'a PipeStep, s: &'a StepRun) -> Option<Stands<'a>> {
-    let named = || format!("pipeline: {}", step.name.to_lowercase());
+    let named = || {
+        // Until the user hands it over, a solution is only prepared.
+        let what = if run.counts_for_user() {
+            "factory"
+        } else {
+            "preparing"
+        };
+        format!("{what}: {}", step.name.to_lowercase())
+    };
     let why = || word(s.why.as_ref()).to_string();
     let (how, label) = match s.state {
         PipeState::NeedsYou => (Standing::NeedsYou, why()),
@@ -423,8 +431,7 @@ fn view(
         text_html: BTreeMap::new(),
         cards: Vec::new(),
         moved: Vec::new(),
-        // Only Start sets a run aside that cannot be read.
-        can_hand_over: can_start.is_none() && error.is_none(),
+        can_hand_over: can_start.is_none(),
         error,
         can_start,
     };
@@ -549,8 +556,8 @@ fn read_plan(
 
 fn plan(agents: &AgentStore, scheme: &Path) -> Result<(Scheme, Vec<Agent>), String> {
     read_plan(agents, scheme).map_err(|(_, SchemeError { step, message })| match step {
-        Some(step) => format!("The pipeline's step `{step}`: {message}"),
-        None => format!("The pipeline cannot be run: {message}"),
+        Some(step) => format!("The factory's step `{step}`: {message}"),
+        None => format!("The factory cannot be run: {message}"),
     })
 }
 
@@ -616,11 +623,11 @@ fn new_agent(agents: &AgentStore, name: &str) -> Result<Agent, String> {
 /// Refuses an agent the scheme uses, and any while that cannot be told.
 fn delete_unused(agents: &AgentStore, scheme: &Path, id: &str) -> Result<(), String> {
     let scheme = Scheme::load(scheme)
-        .map_err(|e| format!("Cannot tell whether the pipeline uses this agent: {e}"))?;
+        .map_err(|e| format!("Cannot tell whether the factory uses this agent: {e}"))?;
     let uses = |s: &&PipeStep| matches!(&s.kind, PipeKind::Agent { agent, .. } if agent == id);
     if let Some(step) = scheme.steps.iter().find(uses) {
         return Err(format!(
-            "The pipeline's step `{}` uses this agent",
+            "The factory's step `{}` uses this agent",
             step.name
         ));
     }
@@ -834,22 +841,18 @@ pub async fn inbox(state: Shared<'_>, chats: SharedChats<'_>) -> Result<Inbox, C
 }
 
 /// Only behind the user's click, which stands for the approval of a solution
-/// that leaves nothing to decide.
+/// that leaves nothing to decide. `again`: the user has seen that the run there
+/// is cannot be read, and begins anew.
 #[tauri::command]
-pub async fn hand_over(state: Shared<'_>, issue: Issue) -> Result<(), CmdError> {
+pub async fn hand_over(state: Shared<'_>, issue: Issue, again: bool) -> Result<(), CmdError> {
     let st = state.inner().clone();
     blocking(move || {
         if issue.is_done() {
             return Err(DONE.to_string().into());
         }
-        Ok(st.pipelines.hand_over(&issue)?)
+        Ok(st.pipelines.hand_over(&issue, again)?)
     })
     .await
-}
-
-#[tauri::command]
-pub async fn take_out(state: Shared<'_>, key: String) -> Result<(), CmdError> {
-    ask(state, key, Event::TakeOut).await
 }
 
 /// Another option of a decision of the approved solution.
@@ -875,15 +878,15 @@ pub async fn file_ready(state: Shared<'_>, key: String) -> Result<(), CmdError> 
     ask(state, key, Event::File).await
 }
 
-/// `again`: anew, while no solution is approved.
+/// Anew, while no solution is approved.
 #[tauri::command]
-pub async fn start_pipeline(state: Shared<'_>, issue: Issue, again: bool) -> Result<(), CmdError> {
+pub async fn start_over(state: Shared<'_>, issue: Issue) -> Result<(), CmdError> {
     let st = state.inner().clone();
     blocking(move || {
         if issue.is_done() {
             return Err(DONE.to_string().into());
         }
-        Ok(st.pipelines.start(&issue, again)?)
+        Ok(st.pipelines.start(&issue, true)?)
     })
     .await
 }
@@ -1257,8 +1260,8 @@ pub(crate) mod tests {
             ("code", Interrupted, Some(Why::Restarted), C::NeedsYou, "interrupted", Some("code")),
             ("code", Interrupted, Some(Why::Stopped), C::NotRunning, "interrupted", Some("code")),
             ("code", Interrupted, Some(limit), C::NotRunning, "interrupted", Some("code")),
-            ("solution", Working, None, C::Working, "pipeline: solution", Some("solution")),
-            ("code", Waiting, None, C::NotRunning, "pipeline: code", Some("code")),
+            ("solution", Working, None, C::Working, "preparing: solution", Some("solution")),
+            ("code", Waiting, None, C::NotRunning, "preparing: code", Some("code")),
             ("ready", Done, None, C::Finished, "ready", None),
         ];
         for (step, state, why, shown, label, chat) in table {
@@ -1280,6 +1283,9 @@ pub(crate) mod tests {
         run.steps.get_mut("code").unwrap().live.silent = true;
         let s = summary(&run).unwrap().1;
         assert_eq!((s.label.as_str(), s.since), ("silent", None));
+        let mut handed = run_at("code", Working, None);
+        handed.approved = Some(solution("One", &[]));
+        assert_eq!(summary(&handed).unwrap().1.label, "factory: code");
         // More urgent than the work that goes on.
         run.offered = Some(solution("Two", &[]));
         let s = summary(&run).unwrap().1;
@@ -1311,7 +1317,7 @@ pub(crate) mod tests {
         }
         assert_eq!(shown("code", Waiting, None, false), paused);
         let works = shown("code", Working, None, false);
-        assert_eq!(works, (C::Working, "pipeline: code".into()));
+        assert_eq!(works, (C::Working, "preparing: code".into()));
         let approval = || Some(Why::Approval);
         assert_eq!(
             shown("approval", NeedsYou, approval(), false).0,

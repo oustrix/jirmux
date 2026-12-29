@@ -24,7 +24,7 @@ const ELSEWHERE: &str = "Another jirmux is running, and pipelines work there. \
 pub fn lock_alone(path: &Path, wait: Duration) -> Result<File, String> {
     let cannot = |e: io::Error| {
         format!(
-            "Pipelines do not work, as {} cannot be locked: {e}",
+            "The factory does not work, as {} cannot be locked: {e}",
             path.display()
         )
     };

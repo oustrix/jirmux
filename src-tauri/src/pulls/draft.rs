@@ -56,13 +56,20 @@ pub fn text(
                 lines.splice(0..0, [keys.join(", "), String::new()]);
             }
             // As Bitbucket itself would name it.
-            let mut name = from.chars();
-            name.next()
-                .map(|c| c.to_uppercase().chain(name).collect())
-                .unwrap_or_default()
+            capitalized(from)
         }
     };
     Ok((one_line(&title, TITLE_MAX), lines.join("\n")))
+}
+
+pub(crate) fn capitalized(text: &str) -> String {
+    let mut rest = text.chars();
+    let first = rest.next();
+    first
+        .into_iter()
+        .flat_map(char::to_uppercase)
+        .chain(rest)
+        .collect()
 }
 
 /// Keys like `ABC-12` in a text, each once, in its order.

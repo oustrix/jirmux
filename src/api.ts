@@ -125,7 +125,6 @@ export type { RepoDone } from "./bindings/RepoDone";
 export type { RepoMeta } from "./bindings/RepoMeta";
 export type { RepoPulls } from "./bindings/RepoPulls";
 export type { Report } from "./bindings/Report";
-export type { Research } from "./bindings/Research";
 export type { ResearchPoint } from "./bindings/ResearchPoint";
 export type { ResearchView } from "./bindings/ResearchView";
 export type { Run } from "./bindings/Run";

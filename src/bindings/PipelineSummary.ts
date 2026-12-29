@@ -46,6 +46,10 @@ shown: boolean,
  */
 research: boolean, 
 /**
+ * Its steps are not for the task as it is now: To factory makes it anew.
+ */
+other_kind: boolean, 
+/**
  * Those of a solution that is not approved yet.
  */
 decisions: Decisions | null, };

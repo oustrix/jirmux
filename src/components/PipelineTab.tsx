@@ -3,7 +3,6 @@ import {
   type Ask as Asks,
   closePipeline,
   continuePipeline,
-  handOver,
   type Now,
   pausePipeline,
   type Run,
@@ -96,12 +95,10 @@ function Pipeline(props: PanelProps) {
       disabled={control.busy || answer.busy || view.hand_over !== "rule"}
       onClick={() =>
         void control.run(async () => {
-          if (view.other_kind) {
-            // What was begun on its card is of steps that go.
-            await handOver(issue, false);
-            return answered(solutionCard(key));
-          }
-          await toFactory(issue, run?.solution_version ?? 0, run === null);
+          const seen = run && { ...run, other_kind: view.other_kind };
+          await toFactory(issue, seen ?? undefined, run === null);
+          // The version it was opened with is of the run that has gone.
+          if (view.other_kind) answered(solutionCard(key));
         })
       }
     >

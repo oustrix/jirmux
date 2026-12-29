@@ -1022,8 +1022,8 @@ impl Worker {
         safe_component(&key)?;
         let old = self.pipes.run(&key);
         if let Some(run) = &old {
-            let replaces = matches!(how, Begin::HandOver { .. }) && run.is_not_for(issue.kind);
-            if how != Begin::Over && !replaces {
+            // A hand-over comes here only when the run is for another kind of task.
+            if how == Begin::Prepare {
                 return Err(format!("The factory has already started {key}"));
             }
             if run.approved.is_some() {
@@ -1501,9 +1501,9 @@ mod tests {
             }
             let agents = AgentStore::new("/nowhere".into()).list().unwrap();
             let scheme = lock(&self.scheme).clone();
-            let scheme = match kind {
-                TaskKind::Analytics => Scheme::analytics(),
-                _ => scheme.unwrap_or_else(Scheme::plain),
+            let scheme = match kind.ends_in_research() {
+                true => Scheme::analytics(),
+                false => scheme.unwrap_or_else(Scheme::plain),
             };
             Ok((scheme, agents.into_iter().map(|e| e.agent).collect()))
         }
@@ -2352,7 +2352,7 @@ mod tests {
         f.is("K-1", "solution", Working, None);
         let sent = f.sent();
         assert_eq!(sent.len(), 2);
-        assert!(sent[1].1.contains(&prompts::analysis_redone()));
+        assert!(sent[1].1.contains(&prompts::analysis_redone(false)));
         assert_eq!(f.news(), []);
     }
 
@@ -2385,7 +2385,7 @@ mod tests {
         lock(&f.world.analyses).insert("K-1".into(), 6);
         f.pipes.analysis_done("K-1");
         f.settle();
-        let told = (chat.clone(), prompts::analysis_redone());
+        let told = (chat.clone(), prompts::analysis_redone(false));
         assert_eq!(f.sent(), std::slice::from_ref(&told));
         f.end(&chat, SOLUTION);
         assert_eq!(f.sent(), [told]);
@@ -3193,7 +3193,7 @@ mod tests {
         lock(&f.world.analyses).insert("K-1".into(), 6);
         f.pipes.analysis_done("K-1");
         f.settle();
-        assert_eq!(f.sent(), [(chat, prompts::analysis_redone())]);
+        assert_eq!(f.sent(), [(chat, prompts::analysis_redone(false))]);
     }
 
     #[test]

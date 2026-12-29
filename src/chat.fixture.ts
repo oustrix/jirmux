@@ -111,6 +111,7 @@ export const pipeline = (
   shown: true,
   decisions: null,
   research: false,
+  other_kind: false,
   ...over,
 });
 

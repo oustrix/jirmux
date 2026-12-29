@@ -55,7 +55,8 @@ interface Props {
   id: string;
   title: string;
   meta?: string;
-  cards: PlaceCard[];
+  /** Left out by what makes no worktrees. */
+  cards?: PlaceCard[];
   /** Those that need no worktree any more: the agent is sent them all. */
   kept?: WantedRepo[];
   html?: string | null;
@@ -93,7 +94,7 @@ interface Props {
 /** Asks the user for worktrees: of a solution, an offered one, or a step that
  * needs one more repository. */
 export default function ApprovalCard(p: Props) {
-  const { cards, kept = [], busy, reply, noun = "solution" } = p;
+  const { cards = [], kept = [], busy, reply, noun = "solution" } = p;
   const line = useId();
   const [draft, setDraft] = useKept<Draft>(p.id, EMPTY);
   // While an answer is on its way, what was sent stays on the screen.
@@ -163,7 +164,7 @@ export default function ApprovalCard(p: Props) {
         )}
         {p.children}
         <span id={line} className={problem ? "pl-err" : "muted"}>
-          {problem ?? (p.body ? p.then : `${placesLine(cards)}, ${p.then}`)}
+          {problem ?? (p.cards ? `${placesLine(p.cards)}, ${p.then}` : p.then)}
         </span>
       </div>
       {opened !== undefined && opened !== version && (

@@ -91,7 +91,7 @@ export function factoryLine(p: PipelineSummary): string {
   if (p.factory) return `Factory · ${factoryWork(p)}`;
   if (p.calls || !p.asks) return pipelineLine(p);
   // The step that waits for the approval has no agent.
-  return p.agent === null ? solutionLine(p) : p.asks;
+  return p.agent === null && !p.other_kind ? solutionLine(p) : p.asks;
 }
 
 function factoryWork({ asks, label, agent, state }: PipelineSummary): string {

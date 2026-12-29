@@ -95,12 +95,12 @@ fn context_of(st: &AppState, issue: &Issue, cwd: &Path, work: Work) -> ChatConte
 }
 
 /// Where an agent may use git that reads.
-fn repos_for(st: &AppState, agent: &AgentChat) -> Vec<PathBuf> {
+fn git_repos_of(st: &AppState, agent: &AgentChat) -> Vec<PathBuf> {
     let mut repos = repos_of(st, &agent.key);
     if agent.all_repos {
-        let root = lock(&st.config).root();
-        let all = root.iter().flat_map(|root| worktree::list_repos(root));
-        repos.extend(all.map(|r| r.path));
+        let config = lock(&st.config).clone();
+        let all = crate::commands::repos_for(&config);
+        repos.extend(all.into_iter().map(|r| r.path));
         repos.sort();
         repos.dedup();
     }
@@ -160,7 +160,7 @@ impl AppHost {
             None => None,
             Some(a) => {
                 context.note = format!("{}\n{}", context.note, a.note);
-                let repos = repos_for(&self.state, a);
+                let repos = git_repos_of(&self.state, a);
                 let launch = agent::launch(a, claude_json, &jira, &repos);
                 Some(launch.map_err(|e| ChatError::new("error", e))?)
             }
@@ -754,10 +754,10 @@ pub(crate) mod tests {
         }
         lock(&state.config).repo_root = Some(root.clone());
         let mut agent = architect();
-        assert_eq!(repos_for(&state, &agent), [] as [PathBuf; 0]);
+        assert_eq!(git_repos_of(&state, &agent), [] as [PathBuf; 0]);
         agent.all_repos = true;
         let all = ["api", "web"].map(|r| root.join(r));
-        assert_eq!(repos_for(&state, &agent), all);
+        assert_eq!(git_repos_of(&state, &agent), all);
     }
 
     #[test]

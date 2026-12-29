@@ -56,8 +56,7 @@ export default function Board(p: Props) {
   const give = useCallback(async (issue: Issue) => {
     setFailure(null);
     try {
-      const run = latest.current.get(issue.key);
-      await toFactory(issue, run?.solution_version ?? 0);
+      await toFactory(issue, latest.current.get(issue.key));
     } catch (e) {
       setFailure(`${issue.key}: ${(e as ApiError).message}`);
     }

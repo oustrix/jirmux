@@ -195,7 +195,8 @@ pub(super) fn agent_name<'a>(run: &'a Run, step: &str) -> Option<&'a str> {
 
 /// Why the rule did not hold; without one, the user approves.
 fn approval_label(run: &Run) -> String {
-    match run.hold() {
+    // Why it would be the user's does not matter: it cannot be approved.
+    match run.hold().filter(|_| !run.is_other_kind()) {
         Some(Hold::Decisions) => match run.proposed().map_or(0, Solution::yours) {
             1 => "1 decision is yours".into(),
             n => format!("{n} decisions are yours"),

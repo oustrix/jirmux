@@ -19,7 +19,7 @@ use super::fixing::{LoopHold, ROUNDS};
 use super::inbox::{self, Inbox};
 use super::places::{self, PlaceCard, PlaceChoice};
 use super::prompts;
-use super::result::{StepResult, WantedRepo};
+use super::result::{ResearchPoint, StepResult, WantedRepo};
 use super::revmux::{self, Failure, Job, Reviewer};
 use super::runner::{self, APPROVED, NOT_ANALYSED, Pipelines, World};
 use super::scheme::{PipeKind, PipeStep, ResultKind, Scheme, SchemeError};
@@ -55,10 +55,11 @@ pub enum HandOverBy {
     Approval,
 }
 
-/// The parts of a research that are Markdown, as they are shown and copied.
+/// A research as it is shown and copied.
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
 pub struct ResearchView {
+    pub points: Vec<ResearchPoint>,
     pub text_html: String,
     pub summary_html: String,
     /// In the markup of Jira.
@@ -175,6 +176,8 @@ pub struct PipelineSummary {
     pub shown: bool,
     /// It ends in analytics, not in code.
     pub research: bool,
+    /// Its steps are not for the task as it is now: To factory makes it anew.
+    pub other_kind: bool,
     /// Those of a solution that is not approved yet.
     pub decisions: Option<Decisions>,
 }
@@ -259,6 +262,7 @@ pub(super) fn word(why: Option<&Why>) -> &'static str {
 /// `word`, of what the run asks about.
 pub(super) fn word_of(run: &Run, why: Option<&Why>) -> &'static str {
     match why {
+        Some(Why::Approval) if run.is_other_kind() => "the kind of the task has changed",
         Some(Why::Approval) if run.research_step().is_some() => "research to discuss",
         why => word(why),
     }
@@ -381,7 +385,9 @@ fn hand_over_by(run: &Run) -> Option<HandOverBy> {
 }
 
 fn decisions(run: &Run) -> Option<Decisions> {
-    let solution = run.proposed().filter(|_| run.approved.is_none())?;
+    let solution = run
+        .proposed()
+        .filter(|_| run.approved.is_none() && !run.is_other_kind())?;
     let all = solution.decisions.as_ref()?;
     Some(Decisions {
         all: all.len() as u32,
@@ -411,6 +417,7 @@ fn summary(run: &Run) -> Option<(bool, PipelineSummary)> {
         asks,
         shown: !(run.is_ready() && run.seen && run.offered.is_none()),
         research: run.research_step().is_some(),
+        other_kind: run.is_other_kind(),
         decisions: decisions(run),
     };
     Some((first, summary))
@@ -489,6 +496,7 @@ fn view(
     view.hold = run.hold();
     view.other_kind = run.is_other_kind();
     view.research = run.research().map(|r| ResearchView {
+        points: r.points.clone(),
         text_html: to_shown_html(&r.text),
         summary_html: to_shown_html(&r.summary),
         summary_wiki: to_wiki(&r.summary),
@@ -580,9 +588,9 @@ fn read_plan(
     scheme: &Path,
     kind: TaskKind,
 ) -> Result<(Scheme, Vec<Agent>), (Option<Scheme>, SchemeError)> {
-    let scheme = match kind {
-        TaskKind::Analytics => Scheme::analytics(),
-        _ => Scheme::load(scheme).map_err(|message| {
+    let scheme = match kind.ends_in_research() {
+        true => Scheme::analytics(),
+        false => Scheme::load(scheme).map_err(|message| {
             let step = None;
             (None, SchemeError { step, message })
         })?,
@@ -1209,12 +1217,9 @@ pub(crate) mod tests {
             PipelineConfig::default()
         }
         fn plan(&self, kind: TaskKind) -> Result<(Scheme, Vec<Agent>), String> {
-            let (_, agents) = plan(&nowhere(), Path::new("/nowhere/pipeline.toml"), kind)?;
-            let scheme = match kind {
-                TaskKind::Analytics => Scheme::analytics(),
-                _ => Scheme::plain(),
-            };
-            Ok((scheme, agents))
+            let (scheme, agents) = plan(&nowhere(), Path::new("/nowhere/pipeline.toml"), kind)?;
+            let research = kind.ends_in_research();
+            Ok((if research { scheme } else { Scheme::plain() }, agents))
         }
         fn analysis(&self, _key: &str) -> Option<(i64, PathBuf)> {
             Some((1, "/a.md".into()))
@@ -1360,6 +1365,12 @@ pub(crate) mod tests {
         run.issue.kind = TaskKind::Analytics;
         let shown = view(Some(run), None, None, |_| panic!("no worktrees"));
         assert!(shown.other_kind);
+        let told = summary(shown.run.as_ref().unwrap()).unwrap().1;
+        assert!(told.other_kind && told.can_hand_over && told.decisions.is_none());
+        assert_eq!(
+            told.asks.as_deref(),
+            Some("the kind of the task has changed")
+        );
         assert_eq!(shown.hand_over, Some(HandOverBy::Rule));
     }
 

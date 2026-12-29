@@ -353,7 +353,7 @@ fn env_map(vars: Vec<EnvVar>) -> Result<BTreeMap<String, String>, CmdError> {
     Ok(map)
 }
 
-fn repos_for(cfg: &Config) -> Vec<Repo> {
+pub(crate) fn repos_for(cfg: &Config) -> Vec<Repo> {
     cfg.root()
         .map(|root| worktree::list_repos(&root))
         .unwrap_or_default()

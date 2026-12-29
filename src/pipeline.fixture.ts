@@ -162,6 +162,19 @@ export const pipeRun = (
   };
 };
 
+const point = { known: "", options: [], recommended: "", agreed: "" };
+const RESEARCH_POINTS = [
+  { ...point, id: 2, question: "New API?", agreed: "No" },
+  {
+    id: 3,
+    question: "Per project?",
+    known: "Rows of `quota` are per resource",
+    options: ["Resource", "Project"],
+    recommended: "Resource",
+    agreed: "",
+  },
+];
+
 /** Of an analytics task: the research of the chat `ana` waits for the user, with
  * the point 2 settled. */
 export const researchRun = (
@@ -171,7 +184,6 @@ export const researchRun = (
   const run = pipeRun({}, over);
   const [analysis, solution, approval] = run.scheme.steps;
   const { analysis: done, approval: asks } = run.steps;
-  const point = { known: "", options: [], recommended: "", agreed: "" };
   const all: Record<string, StepRun> = {
     analysis: done,
     research: {
@@ -180,17 +192,7 @@ export const researchRun = (
       result: {
         kind: "research",
         text: "Now",
-        points: [
-          { ...point, id: 2, question: "New API?", agreed: "No" },
-          {
-            id: 3,
-            question: "Per project?",
-            known: "Rows of `quota` are per resource",
-            options: ["Resource", "Project"],
-            recommended: "Resource",
-            agreed: "",
-          },
-        ],
+        points: RESEARCH_POINTS,
         summary: "S",
       },
     },
@@ -228,6 +230,7 @@ export const researchRun = (
 };
 
 export const RESEARCH_VIEW = {
+  points: RESEARCH_POINTS,
   text_html: "<p>How it is</p>",
   summary_html: "<h2>For all</h2>",
   summary_wiki: "h2. For all",

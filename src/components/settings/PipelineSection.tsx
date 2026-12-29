@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import {
+  type PipelineScheme,
   type PipelineSettings,
   pipelineScheme,
   revmuxFound,
@@ -138,8 +139,23 @@ export default function PipelineSection({
           {field(TOKENS, "Tokens for the reviews of a task, in millions")}
         </Row>
       </Group>
-      <SchemeView active={active} />
-      <AnalyticsView active={active} />
+      <SchemeView
+        active={active}
+        read={forCode}
+        footer="Tasks already started keep their steps"
+      >
+        <b>Steps</b>
+        <code>~/.jirmux/pipeline.toml</code>
+        <span className="muted">Edited by hand for now</span>
+      </SchemeView>
+      <SchemeView
+        active={active}
+        read={forAnalytics}
+        footer="For the type Process task, and for [Аналитика] or [Analytics] in the summary"
+      >
+        <b>Steps of an analytics task</b>
+        <span className="muted">Built in</span>
+      </SchemeView>
     </>
   );
 }
@@ -156,35 +172,27 @@ function Revmux({ active }: { active: boolean }) {
 const forCode = () => pipelineScheme("dev");
 const forAnalytics = () => pipelineScheme("analytics");
 
-/** The steps of a task that ends in no code. */
-function AnalyticsView({ active }: { active: boolean }) {
-  const { data, error } = useAgentFiles(forAnalytics, active);
-  const wrong = error ?? data?.error;
-  return (
-    <Group footer="For the type Process task, and for [Аналитика] or [Analytics] in the summary">
-      <div className="ps-head">
-        <b>Steps of an analytics task</b>
-        <span className="muted">Built in</span>
-      </div>
-      {wrong && <p className="ps-error err-text">{wrong.message}</p>}
-      {data?.scheme && <PipelineGraph scheme={data.scheme} />}
-    </Group>
-  );
-}
-
-/** What new pipelines start with, as the file says it now. */
-function SchemeView({ active }: { active: boolean }) {
+/** What new pipelines start with, as `read` tells it now. */
+function SchemeView({
+  active,
+  read,
+  footer,
+  children,
+}: {
+  active: boolean;
+  /** The same one at each render. */
+  read: () => Promise<PipelineScheme>;
+  footer: string;
+  /** What it is the scheme of. */
+  children: ReactNode;
+}) {
   // The agents count too: a step is checked against its agent.
-  const { data, error } = useAgentFiles(forCode, active);
+  const { data, error } = useAgentFiles(read, active);
   const wrong = error ?? data?.error;
   const step = data?.error?.step;
   return (
-    <Group footer="Tasks already started keep their steps">
-      <div className="ps-head">
-        <b>Steps</b>
-        <code>~/.jirmux/pipeline.toml</code>
-        <span className="muted">Edited by hand for now</span>
-      </div>
+    <Group footer={footer}>
+      <div className="ps-head">{children}</div>
       {wrong && (
         <p className="ps-error err-text">
           {!error && step

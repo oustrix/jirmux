@@ -76,15 +76,22 @@ export interface PanelProps {
 
 /** The card of the solution to approve. */
 export const solutionCard = (key: string) => `pipeline-solution/${key}`;
+/** Where the run stands, as the board and the tab both know it. */
+interface Seen {
+  solution_version: number;
+  other_kind: boolean;
+}
 /** Hands the task over, unless jirmux would pass over what the user has chosen
  * or written on the card of its solution. Without one, a draft is of a closed
- * pipeline. `replaceBroken`: also in place of a run that cannot be read. */
+ * pipeline, and one of a run of another kind goes with it. `replaceBroken`: also in place of a run that cannot be read. */
 export async function toFactory(
   issue: Issue,
-  version: number,
+  seen: Seen | undefined,
   replaceBroken = false,
 ): Promise<void> {
-  const left = version > 0 ? begun(solutionCard(issue.key)) : null;
+  const card = solutionCard(issue.key);
+  const counts = seen && seen.solution_version > 0 && !seen.other_kind;
+  const left = counts ? begun(card) : null;
   if (left) {
     const message =
       left === "answer"
@@ -93,6 +100,7 @@ export async function toFactory(
     throw { code: "error", message } satisfies ApiError;
   }
   await handOver(issue, replaceBroken);
+  if (seen?.other_kind) forgetDraft(card);
 }
 export const offerCard = (key: string) => `pipeline-offer/${key}`;
 /** The card of the repositories a step asks for. */
@@ -223,18 +231,18 @@ export function StepPanel(p: StepProps) {
     onOpened: (version: number) => p.onOpened(card, version),
   });
 
+  const { research } = view;
   const analyst = researchStep(run);
   const found = analyst && run.steps[analyst.id];
   if (
     step.kind === "approval" &&
     s.state === "needs_you" &&
-    analyst &&
-    found?.result?.kind === "research" &&
-    view.research &&
+    found &&
+    research &&
     !view.other_kind
   ) {
     const card = solutionCard(key);
-    const open = found.result.points.filter((r) => r.agreed === "").length;
+    const open = research.points.filter((r) => r.agreed === "").length;
     return (
       <ApprovalCard
         key={card}
@@ -243,11 +251,9 @@ export function StepPanel(p: StepProps) {
         noun="research"
         title={`${agentName(run, analyst)} has finished the research`}
         meta={effort(found, p.now.steps[analyst.id])}
-        cards={[]}
         body={
           <ResearchBody
-            research={found.result}
-            view={view.research}
+            research={research}
             onDiscuss={discussIn(found.chat, p.onOpenChat)}
           />
         }
@@ -783,8 +789,7 @@ function Result({
       return (
         view.research && (
           <ResearchBody
-            research={result}
-            view={view.research}
+            research={view.research}
             onDiscuss={discussIn(
               why?.kind === "chat_deleted" ? null : chat,
               onOpenChat,
@@ -921,7 +926,7 @@ function Summary({ run, view }: { run: Run; view: PipelineView }) {
   const results = run.scheme.steps.map(({ id }) => run.steps[id]);
   const plan = results.find((s) => s?.result?.kind === "test_plan")?.result;
   const checked = results.find((s) => s?.result?.kind === "test_check");
-  if (view.research) return <ForJira view={view.research} />;
+  if (view.research) return <ForJira research={view.research} />;
   return (
     <>
       <Reviewed run={run} />

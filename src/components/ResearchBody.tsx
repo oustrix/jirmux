@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { Research, ResearchPoint, ResearchView } from "../api";
+import type { ResearchPoint, ResearchView } from "../api";
 import { draftKey } from "../chats";
 import { copyRich } from "../clipboard";
 import { toApiError } from "../errors";
@@ -23,15 +23,14 @@ function Line({ text }: { text: string }) {
 
 /** What an Analyst has found, the open points first. */
 export default function ResearchBody({
-  research: { points },
-  view,
+  research,
   onDiscuss,
 }: {
-  research: Research;
-  view: ResearchView;
+  research: ResearchView;
   /** Without it there is no chat to talk in. */
   onDiscuss?: (point: ResearchPoint) => void;
 }) {
+  const { points, text_html } = research;
   const open = points.filter((p) => p.agreed === "");
   const settled = points.filter((p) => p.agreed !== "");
   return (
@@ -93,15 +92,15 @@ export default function ResearchBody({
         </>
       )}
       <h4>How it works now</h4>
-      <JiraHtml html={view.text_html} />
-      <ForJira view={view} />
+      <JiraHtml html={text_html} />
+      <ForJira research={research} />
     </>
   );
 }
 
 /** The text of the issue, to be pasted there by hand. */
-export function ForJira({ view }: { view: ResearchView }) {
-  const { summary_html, summary_wiki } = view;
+export function ForJira({ research }: { research: ResearchView }) {
+  const { summary_html, summary_wiki } = research;
   // What was copied: another text is not on the clipboard yet.
   const [copied, setCopied] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);

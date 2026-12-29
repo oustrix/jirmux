@@ -222,8 +222,7 @@ pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
         .iter()
         .filter_map(|o| match o {
             Owed::Task | Owed::GoOn => None,
-            Owed::Analysis if researches => Some(analysis_redone_for_research()),
-            Owed::Analysis => Some(analysis_redone()),
+            Owed::Analysis => Some(analysis_redone(researches)),
             Owed::Solution => {
                 let solution = run.approved.as_ref()?;
                 // Who plans the tests does not look at the code.
@@ -231,8 +230,7 @@ pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
                 let places = if edits { &run.places[..] } else { &[] };
                 Some(new_solution(solution, &run.choices, places))
             }
-            Owed::SentBack(comment) if researches => Some(research_sent_back(comment)),
-            Owed::SentBack(comment) => Some(sent_back(comment)),
+            Owed::SentBack(comment) => Some(sent_back(comment, researches)),
             Owed::ReposAdded(repos) => {
                 let mut places = run.places.clone();
                 places.retain(|p| repos.contains(&p.repo));
@@ -521,33 +519,31 @@ fn quoted(text: &str) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
-pub fn sent_back(comment: &str) -> String {
+/// `research`: what the user has seen is one, not a solution.
+pub fn sent_back(comment: &str, research: bool) -> String {
+    let (what, next) = match research {
+        true => (
+            "accept the research",
+            "Go on with it, every point keeping its number",
+        ),
+        false => ("approve the solution", "Propose it anew"),
+    };
     format!(
-        "The user did not approve the solution and says:\n{}\n\nPropose it anew, ending your \
-         answer with the whole `jirmux-result` block.",
+        "The user did not {what} and says:\n{}\n\n{next}, ending your answer with the whole \
+         `jirmux-result` block.",
         comment.trim()
     )
 }
 
-pub fn research_sent_back(comment: &str) -> String {
+pub fn analysis_redone(research: bool) -> String {
+    let next = match research {
+        true => "bring the research in line with it, every point keeping its number",
+        false => "propose the solution anew",
+    };
     format!(
-        "The user did not accept the research and says:\n{}\n\nGo on with it, and end your answer \
-         with the whole `jirmux-result` block. The points keep their numbers.",
-        comment.trim()
+        "The task has changed and was analysed again: read the new analysis. Then {next}, ending \
+         your answer with the whole `jirmux-result` block."
     )
-}
-
-pub fn analysis_redone_for_research() -> String {
-    "The task has changed and was analysed again: read the new analysis. Then bring the research \
-     in line with it, ending your answer with the whole `jirmux-result` block. The points keep \
-     their numbers."
-        .to_string()
-}
-
-pub fn analysis_redone() -> String {
-    "The task has changed and was analysed again: read the new analysis. Then propose the \
-     solution anew, ending your answer with the whole `jirmux-result` block."
-        .to_string()
 }
 
 pub fn list_decisions() -> String {

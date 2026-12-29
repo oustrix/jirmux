@@ -1016,8 +1016,7 @@ impl Run {
     }
 
     pub fn test_plan(&self) -> Option<&TestPlan> {
-        let id = self.step_with(ResultKind::TestPlan)?;
-        match &self.steps.get(&id)?.result {
+        match &self.run_with(ResultKind::TestPlan)?.1.result {
             Some(StepResult::TestPlan(plan)) => Some(plan),
             _ => None,
         }
@@ -1055,16 +1054,19 @@ impl Run {
         }
     }
 
+    fn run_with(&self, kind: ResultKind) -> Option<(&PipeStep, &StepRun)> {
+        let id = self.step_with(kind)?;
+        Some((self.scheme.step(&id)?, self.steps.get(&id)?))
+    }
+
     /// The step that proposes the solution.
     pub fn solution_step(&self) -> Option<(&PipeStep, &StepRun)> {
-        let id = self.step_with(ResultKind::Solution)?;
-        Some((self.scheme.step(&id)?, self.steps.get(&id)?))
+        self.run_with(ResultKind::Solution)
     }
 
     /// The step that brings the analytics, in a task that ends in them.
     pub fn research_step(&self) -> Option<(&PipeStep, &StepRun)> {
-        let id = self.step_with(ResultKind::Research)?;
-        Some((self.scheme.step(&id)?, self.steps.get(&id)?))
+        self.run_with(ResultKind::Research)
     }
 
     pub fn research(&self) -> Option<&Research> {
@@ -1084,7 +1086,7 @@ impl Run {
     pub fn is_not_for(&self, kind: TaskKind) -> bool {
         let approval = self.approval_step();
         !approval.is_some_and(|s| self.is(&s.id, PipeState::Done))
-            && (kind == TaskKind::Analytics) != self.research_step().is_some()
+            && kind.ends_in_research() != self.research_step().is_some()
     }
 
     /// The step whose result the user approves.
@@ -2931,9 +2933,12 @@ mod tests {
         let actions = ok(&mut run, comment());
         assert_eq!(
             actions,
-            [send("solution", prompts::sent_back("Smaller, please"))]
+            [send(
+                "solution",
+                prompts::sent_back("Smaller, please", false)
+            )]
         );
-        assert!(prompts::sent_back("Smaller, please").contains("Smaller, please"));
+        assert!(prompts::sent_back("Smaller, please", false).contains("Smaller, please"));
         is(&run, "solution", Working, None);
         is(&run, "approval", Waiting, None);
         refused(&mut run, comment());
@@ -3636,7 +3641,7 @@ mod tests {
     #[test]
     fn a_new_analysis() {
         let redone = |at| Event::AnalysisRedone { at };
-        let told = || send("solution", prompts::analysis_redone());
+        let told = || send("solution", prompts::analysis_redone(false));
         let mut run = new_run();
         assert_eq!(ok(&mut run, redone(6)), []);
         assert_eq!(run.analysis_at, 6);
@@ -4615,7 +4620,10 @@ mod tests {
         let actions = ok(&mut run, sent_back());
         assert_eq!(
             actions,
-            [send("solution", prompts::sent_back("Smaller, please"))]
+            [send(
+                "solution",
+                prompts::sent_back("Smaller, please", false)
+            )]
         );
     }
 
@@ -5775,7 +5783,7 @@ mod tests {
     fn a_research_is_sent_back() {
         let mut run = researched();
         let actions = ok(&mut run, sent_back());
-        let told = prompts::research_sent_back("Smaller, please");
+        let told = prompts::sent_back("Smaller, please", true);
         assert_eq!(actions, [send("research", told)]);
         is(&run, "approval", Waiting, None);
     }
@@ -5811,7 +5819,7 @@ mod tests {
     fn a_new_analysis_reaches_the_research_until_it_is_accepted() {
         let mut run = researched();
         let actions = ok(&mut run, Event::AnalysisRedone { at: 20 });
-        let told = prompts::analysis_redone_for_research();
+        let told = prompts::analysis_redone(true);
         assert_eq!(actions, [send("research", told)]);
         let mut run = accepted_research();
         assert_eq!(ok(&mut run, Event::AnalysisRedone { at: 20 }), []);
@@ -6312,7 +6320,7 @@ mod tests {
         is(&run, "solution", NeedsYou, Some(Why::Question));
         // The task has changed since: then all is asked for anew.
         let actions = ok(&mut run, Event::AnalysisRedone { at: 50 });
-        assert_eq!(actions, [send("solution", prompts::analysis_redone())]);
+        assert_eq!(actions, [send("solution", prompts::analysis_redone(false))]);
     }
 
     #[test]

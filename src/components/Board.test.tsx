@@ -15,6 +15,7 @@ import type {
 } from "../api";
 import { pipeline } from "../chat.fixture";
 import { forgetKept, keep } from "../useKept";
+import { begun } from "./ApprovalCard";
 import Board from "./Board";
 import { solutionCard } from "./PipelinePanel";
 
@@ -338,5 +339,14 @@ describe("To factory", () => {
     show({}, { can_hand_over: true, solution_version: 0 });
     fireEvent.click(button() as Element);
     await waitFor(() => expect(api.handOver).toHaveBeenCalledOnce());
+    cleanup();
+    api.handOver.mockClear();
+    act(() => keep(solutionCard("A-1"), draft));
+    // Of steps that are not for the task any more: they go, with the card.
+    const gone = { solution_version: 2, other_kind: true };
+    show({}, { can_hand_over: true, ...gone });
+    fireEvent.click(button() as Element);
+    await waitFor(() => expect(begun(solutionCard("A-1"))).toBeNull());
+    expect(api.handOver).toHaveBeenCalledOnce();
   });
 });

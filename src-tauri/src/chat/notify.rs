@@ -5,6 +5,7 @@ use super::manager::{ActiveChat, Ask, ChatState};
 use crate::jira::Issue;
 use crate::menu;
 use crate::pipeline::engine::News;
+use crate::pulls::draft::capitalized;
 use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
@@ -50,10 +51,7 @@ fn text(chat: &ActiveChat) -> (String, String) {
 /// `label`: what the pipeline waits for, with `NeedsYou`.
 fn pipeline_text(issue: &Issue, news: News, label: &str) -> (String, String) {
     let what = match news {
-        News::Approval => {
-            let (first, rest) = label.split_at_checked(1).unwrap_or_default();
-            first.to_uppercase() + rest
-        }
+        News::Approval => capitalized(label),
         News::NeedsYou => format!("Needs you: {label}"),
         News::Ready => "Ready".into(),
         News::Silent => "Silent for 10 minutes or more".to_string(),

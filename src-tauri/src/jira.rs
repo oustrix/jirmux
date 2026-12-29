@@ -46,6 +46,11 @@ pub enum TaskKind {
 }
 
 impl TaskKind {
+    /// What it has to bring is a text, not code.
+    pub fn ends_in_research(self) -> bool {
+        self == TaskKind::Analytics
+    }
+
     /// An analytics tag in the summary wins over the issue type.
     pub fn of(issue_type: &str, summary: &str) -> TaskKind {
         let is_tag = |tag: &str| ["аналитика", "analytics"].contains(&tag.trim());

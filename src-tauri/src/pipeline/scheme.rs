@@ -124,23 +124,30 @@ fn parse_step(number: usize, value: toml::Value) -> Result<PipeStep, String> {
     Ok(read)
 }
 
+fn step(pos: [i32; 2], id: &str, name: &str, after: &[&str], kind: PipeKind) -> PipeStep {
+    PipeStep {
+        id: id.into(),
+        name: name.into(),
+        after: after.iter().map(|a| a.to_string()).collect(),
+        pos,
+        kind,
+    }
+}
+
+/// With its agent's own access, told no other step's result while it works.
+fn agent(agent: &str, task: &str, result: ResultKind) -> PipeKind {
+    PipeKind::Agent {
+        agent: agent.into(),
+        task: task.into(),
+        access: None,
+        result,
+        receives: Vec::new(),
+    }
+}
+
 impl Scheme {
     /// What runs until the user writes a file of their own.
     pub fn default_scheme() -> Scheme {
-        let step = |pos, id: &str, name: &str, after: &[&str], kind| PipeStep {
-            id: id.into(),
-            name: name.into(),
-            after: after.iter().map(|a| a.to_string()).collect(),
-            pos,
-            kind,
-        };
-        let agent = |agent: &str, task: &str, result| PipeKind::Agent {
-            agent: agent.into(),
-            task: task.into(),
-            access: None,
-            result,
-            receives: Vec::new(),
-        };
         Scheme {
             steps: vec![
                 step([0, 40], "analysis", "Analysis", &[], PipeKind::Analysis),
@@ -212,32 +219,28 @@ impl Scheme {
 
     /// Of a task that has to end in analytics. No file changes it.
     pub fn analytics() -> Scheme {
-        let step = |x, id: &str, name: &str, after: &[&str], kind| PipeStep {
-            id: id.into(),
-            name: name.into(),
-            after: after.iter().map(|a| a.to_string()).collect(),
-            pos: [x, 0],
-            kind,
-        };
-        let research = PipeKind::Agent {
-            agent: "analyst".into(),
-            task: "Research the task and write its analytics.".into(),
-            access: None,
-            result: ResultKind::Research,
-            receives: Vec::new(),
-        };
         Scheme {
             steps: vec![
-                step(0, "analysis", "Analysis", &[], PipeKind::Analysis),
-                step(128, "research", "Research", &["analysis"], research),
+                step([0, 0], "analysis", "Analysis", &[], PipeKind::Analysis),
                 step(
-                    256,
+                    [128, 0],
+                    "research",
+                    "Research",
+                    &["analysis"],
+                    agent(
+                        "analyst",
+                        "Research the task and write its analytics.",
+                        ResultKind::Research,
+                    ),
+                ),
+                step(
+                    [256, 0],
                     "approval",
                     "Approval",
                     &["research"],
                     PipeKind::Approval,
                 ),
-                step(384, "ready", "Ready", &["approval"], PipeKind::Ready),
+                step([384, 0], "ready", "Ready", &["approval"], PipeKind::Ready),
             ],
         }
     }

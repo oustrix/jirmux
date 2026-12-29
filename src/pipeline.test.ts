@@ -69,6 +69,11 @@ describe("factoryLine", () => {
     expect(factoryLine(solved({ research: true }))).toBe("Research ready");
   });
 
+  it("says why a solution of another kind is not one", () => {
+    const asks = "the kind of the task has changed";
+    expect(factoryLine(solved({ asks, other_kind: true }))).toBe(asks);
+  });
+
   it("says what an Architect wants before the hand-over", () => {
     for (const asks of ["Architect asks", "Architect failed"])
       expect(factoryLine(solved({ asks, agent: "Architect" }))).toBe(asks);

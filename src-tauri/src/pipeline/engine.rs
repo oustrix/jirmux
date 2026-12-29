@@ -1422,9 +1422,6 @@ impl Run {
         if self.approved.is_some() {
             return Err(APPROVED.into());
         }
-        if self.approval_step().is_none() {
-            return Err("The factory has no approval step".into());
-        }
         let first = self.enter_factory(now);
         if first && let Some(approval) = self.open_approval() {
             // The rule looks at it first.
@@ -5966,12 +5963,6 @@ mod tests {
         refused(&mut in_code(), Event::HandOver);
         let mut run = checking();
         ok(&mut run, accepted(1, 1));
-        refused(&mut run, Event::HandOver);
-
-        // Nor where nothing is approved.
-        let mut scheme = Scheme::plain();
-        scheme.steps.retain(|s| s.kind != PipeKind::Approval);
-        let mut run = Run::new(Issue::default(), scheme, agents(), 5, 10);
         refused(&mut run, Event::HandOver);
     }
 

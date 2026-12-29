@@ -343,7 +343,7 @@ pub(super) fn now(run: &Run) -> Now {
 }
 
 fn can_hand_over(run: &Run) -> bool {
-    !run.counts_for_user() && !run.issue.is_done() && run.approval_step().is_some()
+    !run.counts_for_user() && !run.issue.is_done() && !run.is_ready()
 }
 
 fn hand_over_by(run: &Run) -> Option<HandOverBy> {

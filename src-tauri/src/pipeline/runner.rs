@@ -1052,9 +1052,8 @@ impl Worker {
         // Nothing follows from it: the run has done nothing yet.
         let handed = old.as_ref().is_some_and(|old| old.factory.is_some());
         if handed || matches!(how, Begin::HandOver { .. }) {
-            // The user looks at the task as it is now. Refused only without an
-            // approval in the scheme, which then writes no code: it just runs.
-            let _ = run.apply(Event::HandOver, self.world.now());
+            // The user looks at the task as it is now.
+            run.apply(Event::HandOver, self.world.now())?;
         }
         {
             // Asked again: `shutdown` does not wait for a slow plan for ever.
@@ -3324,8 +3323,11 @@ mod tests {
         scheme.steps.retain(|s| left.contains(&s.id.as_str()));
         scheme.steps[2].after = vec!["solution".into()];
         *lock(&f.world.scheme) = Some(scheme);
+        // It writes no code, and calls the user as any other.
         hand("K-1").unwrap();
-        assert_eq!(f.saved("K-1").factory, None);
+        f.settle();
+        f.end(&f.chat("K-1", "solution"), QUESTION);
+        assert_eq!(f.news(), [told("K-1", News::NeedsYou, "solution")]);
         *lock(&f.world.scheme) = None;
         f.analysed("K-2");
         hand("K-2").unwrap();

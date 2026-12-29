@@ -910,10 +910,21 @@ impl Run {
     /// Everything before the step is done: not only its `after`, as a step
     /// further back may have been opened again.
     fn led_to(&self, id: &str) -> bool {
-        self.scheme
-            .ancestors(id)
-            .iter()
-            .all(|id| self.is(id, PipeState::Done))
+        let mut before = self.scheme.ancestors(id).into_iter();
+        let is_check = self.checks_tests(id) || self.is_review(id);
+        before.all(|id| self.is(&id, PipeState::Done)) && !(is_check && self.asks_about_data())
+    }
+
+    /// The user looks at what changes stored data, or talks about it. It holds the
+    /// checks wherever that step stands: they run the code of all.
+    fn asks_about_data(&self) -> bool {
+        let asks = |s: &StepRun| match s.state {
+            PipeState::NeedsYou => s.reopened || matches!(s.why, Some(Why::StoredData { .. })),
+            PipeState::Working | PipeState::Interrupted => s.reopened,
+            _ => false,
+        };
+        let mut steps = self.steps.iter();
+        steps.any(|(id, s)| asks(s) && self.looks_for_data(id))
     }
 
     /// Before that it holds no work: only the user looks at it when they want.

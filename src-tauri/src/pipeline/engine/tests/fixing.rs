@@ -588,3 +588,67 @@ fn a_diff_that_cannot_be_read_calls_the_user() {
     is(&run, "code", NeedsYou, Some(Why::Failed { message }));
     is(&run, "test-check", Waiting, None);
 }
+
+#[test]
+fn stored_data_of_a_step_after_the_checks_holds_them_too() {
+    let mut scheme = Scheme::default_scheme();
+    let mut more = scheme.step("code").unwrap().clone();
+    more.id = of("more");
+    more.after = vec![of("test-check"), of("review")];
+    let PipeKind::Agent {
+        receives, result, ..
+    } = &mut more.kind
+    else {
+        panic!();
+    };
+    receives.clear();
+    *result = ResultKind::Text;
+    scheme.steps.push(more);
+    let ready = scheme.steps.iter_mut().find(|s| s.id == "ready").unwrap();
+    ready.after = vec![of("more")];
+
+    let mut run = run_of(scheme);
+    begin(&mut run, "solution");
+    turn(&mut run, "solution", &proposal("One"));
+    ok(&mut run, approved(1));
+    hand(&mut run);
+    begin_told(&mut run, "test-plan");
+    ok(&mut run, end("test-plan", PLAN));
+    begin(&mut run, "code");
+    turn(&mut run, "code", CODE);
+    clean_at(&mut run, "code", "a");
+    super::checks::begin_check(&mut run);
+    begin_review(&mut run);
+    tests_end(&mut run, PASSED, "a");
+    review(&mut run, "a", vec![]);
+    begin(&mut run, "more");
+    let asked = |run: &mut Run| {
+        let touched = vec![crate::pipeline::stored::Touched {
+            repo: "api".into(),
+            file: "m.sql".into(),
+            sign: "x".into(),
+        }];
+        let clean = Event::Clean {
+            step: of("more"),
+            check: check_of(run, "more"),
+            commits: at("b"),
+            touched,
+        };
+        assert_eq!(ok(run, clean), [notify(News::NeedsYou, "more")]);
+        is(run, "test-check", Waiting, None);
+        assert_eq!(run.startable(), [""; 0]);
+    };
+    ok(&mut run, end("more", TEXT));
+    asked(&mut run);
+    // Nor while the user talks about it.
+    assert_eq!(ok(&mut run, started("more")), []);
+    is(&run, "test-check", Waiting, None);
+    ok(&mut run, end("more", "Nothing is lost."));
+    asked(&mut run);
+    let actions = ok(&mut run, Event::StoredDataSeen { step: of("more") });
+    says(&actions[1..], "test-check", &["no longer counts"]);
+    begin_review(&mut run);
+    tests_end(&mut run, PASSED, "b");
+    review(&mut run, "b", vec![]);
+    assert!(run.is_ready());
+}

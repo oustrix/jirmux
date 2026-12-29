@@ -432,6 +432,52 @@ Then the checks:
 Done when: a task gets from its analysis to a reviewed branch, and the user has only
 approved the solution and looked at the result.
 
+## Stage 6: The factory
+
+After one click a task goes from its solution to a branch that is ready for a pull
+request. The user gets only what holds it, in one place.
+
+The design and the plan of part 1 were approved on 2026-12-29. They are not in git:
+`docs/superpowers/specs/2026-12-29-factory-part1-design.md`,
+`docs/superpowers/plans/2026-12-29-factory-part1.md` and the mockup
+`factory-inbox.html` in `.superpowers/brainstorm/`, all in the worktree
+`agent-factory`. Copy them out before that worktree is removed.
+
+### Part 1: hand-over, decisions, Inbox (done, a real task is to be tried)
+
+- [x] A solution lists its decisions; one is clear when it has a recommendation, can
+      be undone and stays inside the task
+- [x] To factory on a card and in the Pipeline tab; the first solution of such a task
+      is accepted by rule, with new worktrees only, or waits for the user and says why
+- [x] The decisions taken, by whom, and Change… also after the approval
+- [x] The Inbox, the first page: one row for each task that waits for the user, with
+      all that is needed to deal with it
+- [x] A pipeline that is not handed over calls nobody
+
+Tried with Sonnet (`cargo test live_factory -- --ignored`): a one-line change was ready
+without a click, and a migration that deletes rows waited with its decision; both take
+about 20 seconds.
+
+### Part 2: review and the loop (next)
+
+Code review before the branch is ready, and findings that go back by themselves, three
+rounds at most.
+
+### Part 3: a foreman
+
+An agent for failures. It may not approve solutions.
+
+### Part 4: Today and the project memory
+
+### Decisions
+
+- The rules are code in the engine. A model that presses the buttons would make the
+  prompt the boundary, and a daemon would need a rewrite of processes and chats first
+- The factory ends with a branch on this Mac; push and pull request stay behind the
+  user's click
+- Once the approval has called the user, it is theirs until they start over or hand the
+  task over anew
+
 ## Project rules to revisit
 
 `AGENTS.md` describes today's app. Change each rule with the stage that needs it:

@@ -13,7 +13,8 @@ use ts_rs::TS;
 
 use super::agents::{self, Access, Agent, AgentEntry, AgentStore, Skill};
 use super::engine::{Event, News, PipeState, Place, Run, StepRun, WaitsFor, Why};
-use super::factory::Hold;
+use super::factory::{self, Carried, Hold, Pick};
+use super::inbox::{self, Inbox};
 use super::places::{self, PlaceCard, PlaceChoice};
 use super::prompts;
 use super::result::{StepResult, WantedRepo};
@@ -23,7 +24,7 @@ use super::store::lock_alone;
 use crate::analysis::render::to_full_html;
 use crate::analysis::store::Store;
 use crate::chat::agent::AgentChat;
-use crate::chat::commands::{Chats, check_start};
+use crate::chat::commands::{Chats, SharedChats, check_start};
 use crate::chat::manager::{ChatError, ChatState, Manager, Quiet, Taken};
 use crate::chat::model::ModelChoice;
 use crate::chat::notify;
@@ -47,6 +48,8 @@ pub struct PipelineView {
     /// The approved solution, or else the last one proposed.
     pub solution_html: Option<String>,
     pub offered_html: Option<String>,
+    /// What of the user's choices the offered solution keeps.
+    pub carried: Option<Carried>,
     /// The results that are text, by step.
     pub text_html: BTreeMap<String, String>,
     /// The repositories the user is asked about and the run has no worktree of:
@@ -56,6 +59,8 @@ pub struct PipelineView {
     pub error: Option<String>,
     /// Why it cannot be started, or started over; `None` when it can.
     pub can_start: Option<String>,
+    /// To the factory, from the start or as it is.
+    pub can_hand_over: bool,
 }
 
 /// What a pipeline does or waits for, and what the user can do about it.
@@ -113,6 +118,28 @@ pub struct PipelineSummary {
     /// for a silent step, whose time tells nothing.
     #[ts(type = "number | null")]
     pub since: Option<i64>,
+    /// The agent of the step.
+    pub agent: Option<String>,
+    /// Handed over.
+    pub factory: bool,
+    pub can_hand_over: bool,
+    /// It counts as waiting for the user: one that is neither handed over nor
+    /// approved holds no work.
+    pub calls: bool,
+    /// What the user is asked, in the words of the Inbox.
+    pub asks: Option<String>,
+    /// Not when it is ready and was looked at.
+    pub shown: bool,
+    /// Those of a solution that is not approved yet.
+    pub decisions: Option<Decisions>,
+}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, TS)]
+#[ts(export)]
+pub struct Decisions {
+    pub all: u32,
+    /// Those that are not clear.
+    pub yours: u32,
 }
 
 /// The scheme new pipelines start with.
@@ -161,10 +188,10 @@ impl Stands<'_> {
 }
 
 const PAUSED: &str = "paused";
-const NEW_SOLUTION: &str = "new solution";
+pub(super) const NEW_SOLUTION: &str = "new solution";
 
 /// What the user has to do about a step that does not go on by itself.
-fn word(why: Option<&Why>) -> &'static str {
+pub(super) fn word(why: Option<&Why>) -> &'static str {
     match why {
         Some(Why::Approval) => "approve the solution",
         Some(Why::Question) => "question",
@@ -228,7 +255,7 @@ fn most_urgent(run: &Run) -> Option<Stands<'_>> {
     all.min_by_key(|s| Reverse((s.order(), s.run.state == PipeState::Interrupted)))
 }
 
-fn now(run: &Run) -> Now {
+pub(super) fn now(run: &Run) -> Now {
     let urgent = most_urgent(run);
     let first = || run.scheme.steps.first().map(|s| s.id.clone());
     let steps = run.scheme.steps.iter().filter_map(|step| {
@@ -265,11 +292,23 @@ fn now(run: &Run) -> Now {
     }
 }
 
-/// `None`: ready and looked at, with nothing left to say.
+fn can_hand_over(run: &Run) -> bool {
+    let mut steps = run.scheme.steps.iter();
+    !run.counts_for_user() && !run.issue.is_done() && steps.any(|s| s.kind == PipeKind::Approval)
+}
+
+fn decisions(run: &Run) -> Option<Decisions> {
+    let solution = run.proposed().filter(|_| run.approved.is_none())?;
+    let all = solution.decisions.as_ref()?;
+    let yours = all.iter().filter(|d| !d.is_clear()).count();
+    Some(Decisions {
+        all: all.len() as u32,
+        yours: yours as u32,
+    })
+}
+
 fn summary(run: &Run) -> Option<(bool, PipelineSummary)> {
-    if run.is_ready() && run.seen && run.offered.is_none() {
-        return None;
-    }
+    let asks = inbox::asks(run, &now(run));
     let now = most_urgent(run)?;
     let chat = chat_of(run, &now.step.id).map(String::from);
     let (state, first) = now.order();
@@ -282,6 +321,13 @@ fn summary(run: &Run) -> Option<(bool, PipelineSummary)> {
         label: now.label,
         chat,
         since: since.filter(|_| !s.is_silent()),
+        agent: inbox::agent_name(run, &now.step.id).map(String::from),
+        factory: run.factory.is_some(),
+        can_hand_over: can_hand_over(run),
+        calls: run.counts_for_user() && state != ChatState::Working,
+        asks,
+        shown: !(run.is_ready() && run.seen && run.offered.is_none()),
+        decisions: decisions(run),
     };
     Some((first, summary))
 }
@@ -341,14 +387,20 @@ fn view(
         now: None,
         solution_html: None,
         offered_html: None,
+        carried: None,
         text_html: BTreeMap::new(),
         cards: Vec::new(),
         error,
+        can_hand_over: can_start.is_none(),
         can_start,
     };
     let Some(run) = run else {
         return view;
     };
+    view.can_hand_over = can_hand_over(&run);
+    if let (Some(old), Some(new)) = (&run.approved, &run.offered) {
+        view.carried = Some(factory::carried(old, &run.choices, new));
+    }
     let solution = run.approved.as_ref().or(run.proposed());
     view.solution_html = solution.map(|s| to_full_html(&s.text));
     view.offered_html = run.offered.as_ref().map(|s| to_full_html(&s.text));
@@ -704,7 +756,7 @@ pub async fn get_pipeline(state: Shared<'_>, key: String) -> Result<PipelineView
     blocking(move || look(&st, &agent_store(), &scheme_path(), &key)).await
 }
 
-/// Those that are not finished, and those ready and not looked at yet.
+/// Those of all tasks, the most urgent first.
 #[tauri::command]
 pub async fn pipelines(state: Shared<'_>) -> Result<Vec<PipelineSummary>, CmdError> {
     let st = state.inner().clone();
@@ -713,6 +765,56 @@ pub async fn pipelines(state: Shared<'_>) -> Result<Vec<PipelineSummary>, CmdErr
         None => Ok(summaries(&st.pipelines.all())),
     })
     .await
+}
+
+/// What waits for the user in all tasks. Where another jirmux has the pipelines,
+/// only the chats.
+#[tauri::command]
+pub async fn inbox(state: Shared<'_>, chats: SharedChats<'_>) -> Result<Inbox, CmdError> {
+    let (st, manager) = (state.inner().clone(), chats.manager.clone());
+    blocking(move || Ok(inbox::inbox(&st.pipelines.all(), &manager.active()))).await
+}
+
+/// Only behind the user's click, which stands for the approval of a solution
+/// that leaves nothing to decide.
+#[tauri::command]
+pub async fn hand_over(state: Shared<'_>, issue: Issue) -> Result<(), CmdError> {
+    let st = state.inner().clone();
+    blocking(move || {
+        if issue.is_done() {
+            return Err(DONE.to_string().into());
+        }
+        Ok(st.pipelines.hand_over(&issue)?)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn take_out(state: Shared<'_>, key: String) -> Result<(), CmdError> {
+    ask(state, key, Event::TakeOut).await
+}
+
+/// Another option of a decision of the approved solution.
+#[tauri::command]
+pub async fn change_decision(
+    state: Shared<'_>,
+    key: String,
+    version: u32,
+    decision: u32,
+    option: u32,
+) -> Result<(), CmdError> {
+    let event = Event::ChangeDecision {
+        version,
+        decision,
+        option,
+    };
+    ask(state, key, event).await
+}
+
+/// Out of the Inbox; the pipeline stays as it is.
+#[tauri::command]
+pub async fn file_ready(state: Shared<'_>, key: String) -> Result<(), CmdError> {
+    ask(state, key, Event::File).await
 }
 
 /// `again`: anew, while no solution is approved.
@@ -736,13 +838,14 @@ pub async fn approve_solution(
     key: String,
     version: u32,
     choices: Vec<PlaceChoice>,
+    picks: Vec<Pick>,
 ) -> Result<(), CmdError> {
     let st = state.inner().clone();
     blocking(move || {
         let root = repo_root(&st);
         let trees = &st.worktrees.path;
         st.pipelines
-            .approve(&key, version, &choices, root.as_deref(), trees)
+            .approve(&key, version, &choices, &picks, root.as_deref(), trees)
     })
     .await
 }
@@ -904,8 +1007,9 @@ pub(crate) mod tests {
     use crate::analysis::store::{AnalysisState, RepoMeta, Status};
     use crate::chat::manager::{self, TurnEnd};
     use crate::pipeline::engine::Owed;
+    use crate::pipeline::factory::{Choice, HandOver};
     use crate::pipeline::places::PlaceState;
-    use crate::pipeline::result::Solution;
+    use crate::pipeline::result::{Decision, Solution};
     use crate::pipeline::scheme::ResultKind;
     use crate::pipeline::store::RunStore;
     use crate::testing::git;
@@ -992,7 +1096,7 @@ pub(crate) mod tests {
     }
 
     /// The default scheme with one step as told, those before it done.
-    fn run_at(step: &str, state: PipeState, why: Option<Why>) -> Run {
+    pub(crate) fn run_at(step: &str, state: PipeState, why: Option<Why>) -> Run {
         let mut run = run_of("K-1");
         for id in run.scheme.ancestors(step) {
             run.steps.get_mut(&id).unwrap().state = PipeState::Done;
@@ -1005,7 +1109,7 @@ pub(crate) mod tests {
         run
     }
 
-    fn solution(text: &str, repos: &[&str]) -> Solution {
+    pub(crate) fn solution(text: &str, repos: &[&str]) -> Solution {
         let repo = |name: &&str| WantedRepo {
             name: name.to_string(),
             why: String::new(),
@@ -1292,12 +1396,89 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_summary_says_what_the_card_needs() {
+        let summed = |run: &Run| summary(run).unwrap().1;
+        let decision = |id, reversible| Decision {
+            id,
+            question: format!("q{id}"),
+            options: vec!["a".into(), "b".into()],
+            recommended: Some(1),
+            reversible,
+            in_scope: true,
+            why: String::new(),
+        };
+        let mut run = run_at("approval", PipeState::NeedsYou, Some(Why::Approval));
+        let mut proposed = solution("One", &["api"]);
+        proposed.decisions = Some(vec![decision(1, true), decision(2, false)]);
+        let result = StepResult::Solution(proposed.clone());
+        run.steps.get_mut("solution").unwrap().result = Some(result);
+        let s = summed(&run);
+        assert_eq!(s.decisions, Some(Decisions { all: 2, yours: 1 }));
+        assert!(s.can_hand_over && !s.factory && !s.calls && s.shown);
+        assert_eq!(s.agent, None);
+        let mut done = run.clone();
+        done.issue.status_category = "done".into();
+        assert!(!summed(&done).can_hand_over);
+
+        run.factory = Some(HandOver {
+            at: 1,
+            analysis_at: 1,
+            hold: Some(Hold::Decisions),
+        });
+        let s = summed(&run);
+        assert!(!s.can_hand_over && s.factory && s.calls);
+        assert_eq!(s.asks.as_deref(), Some("1 decision is yours"));
+
+        let mut run = run_at("code", PipeState::Working, None);
+        run.approved = Some(proposed);
+        let s = summed(&run);
+        assert!(!s.can_hand_over && !s.calls);
+        assert_eq!((s.decisions, s.asks), (None, None));
+        assert_eq!(s.agent.as_deref(), Some("Implementer"));
+    }
+
+    #[test]
+    fn an_offer_tells_what_is_carried_over() {
+        let decision = |question: &str| Decision {
+            id: 1,
+            question: question.into(),
+            options: vec!["a".into(), "b".into()],
+            recommended: Some(1),
+            reversible: true,
+            in_scope: true,
+            why: String::new(),
+        };
+        let deciding = |question| Solution {
+            decisions: Some(vec![decision(question)]),
+            ..solution("One", &[])
+        };
+        let mut run = run_at("code", PipeState::Working, None);
+        run.approved = Some(deciding("q"));
+        run.choices = vec![Choice {
+            decision: 1,
+            option: 2,
+            by_user: true,
+        }];
+        let shown = |run: &Run| view(Some(run.clone()), None, None, |_| Vec::new()).carried;
+        assert_eq!(shown(&run), None);
+        run.offered = Some(deciding("q"));
+        let pick = Pick {
+            decision: 1,
+            option: 2,
+        };
+        assert_eq!(shown(&run).unwrap().picks, [pick]);
+        run.offered = Some(deciding("other"));
+        assert_eq!(shown(&run).unwrap().lost, ["q: b"]);
+    }
+
+    #[test]
     fn ready_is_listed_until_it_is_looked_at() {
         let tmp = tempfile::tempdir().unwrap();
         let st = state(tmp.path());
         let listed = || {
             let all = summaries(&st.pipelines.all());
-            all.into_iter().map(|s| s.label).collect::<Vec<_>>()
+            let all = all.into_iter().map(|s| (s.label, s.shown));
+            all.collect::<Vec<_>>()
         };
         let look = || look(&st, &nowhere(), &tmp.path().join("no.toml"), "K-1").unwrap();
         turn(&st, "solution", SOLUTION);
@@ -1314,10 +1495,10 @@ pub(crate) mod tests {
         until(&st, "the code", |run| is(run, "code", PipeState::Working));
         turn(&st, "code", CODE);
         until(&st, "ready", Run::is_ready);
-        assert_eq!(listed(), ["ready"]);
+        assert_eq!(listed(), [("ready".into(), true)]);
         assert!(look().run.is_some());
         until(&st, "a look", |run| run.seen);
-        assert!(listed().is_empty());
+        assert_eq!(listed(), [("ready".into(), false)]);
         st.pipelines.shutdown();
     }
 
@@ -1463,7 +1644,7 @@ pub(crate) mod tests {
         let trees = tmp.path().join("wt");
         elsewhere(
             pipes
-                .approve("K-1", 1, &[], None, &trees)
+                .approve("K-1", 1, &[], &[], None, &trees)
                 .unwrap_err()
                 .message,
         );

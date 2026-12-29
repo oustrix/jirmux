@@ -6,6 +6,7 @@ pub mod commands;
 pub mod engine;
 mod evidence;
 pub mod factory;
+pub mod inbox;
 #[cfg(test)]
 mod live;
 pub mod places;

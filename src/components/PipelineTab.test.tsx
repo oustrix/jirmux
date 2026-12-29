@@ -181,7 +181,7 @@ describe("the approval", () => {
     click("Approve and start");
     click("Approve and start");
     expect(api.approveSolution.mock.calls).toEqual([
-      ["K-1", 3, [chosen(PLACES[0]), chosen(PLACES[1], "release")]],
+      ["K-1", 3, [chosen(PLACES[0]), chosen(PLACES[1], "release")], []],
     ]);
     // It moves on to what works now.
     await waitFor(() =>
@@ -214,9 +214,12 @@ describe("the approval", () => {
       screen.getByText("Works in the worktree of api, starts Implementer"),
     ).toBeTruthy();
     click("Approve and start");
-    expect(api.approveSolution).toHaveBeenCalledWith("K-1", 3, [
-      { repo: "api", plan: null, base: null, dir: "api-fix", branch: "fix" },
-    ]);
+    expect(api.approveSolution).toHaveBeenCalledWith(
+      "K-1",
+      3,
+      [{ repo: "api", plan: null, base: null, dir: "api-fix", branch: "fix" }],
+      [],
+    );
     await settle();
   });
 
@@ -684,9 +687,12 @@ describe("after the approval", () => {
     expect(screen.getByText("A better plan")).toBeTruthy();
     expect(screen.queryByText("why web")).toBeNull();
     click("Approve the new solution");
-    expect(api.approveSolution).toHaveBeenCalledWith("K-1", 3, [
-      chosen(newPlace("ui")),
-    ]);
+    expect(api.approveSolution).toHaveBeenCalledWith(
+      "K-1",
+      3,
+      [chosen(newPlace("ui"))],
+      [],
+    );
     await settle();
   });
 
@@ -702,7 +708,7 @@ describe("after the approval", () => {
       expect(button("Approve the new solution").disabled).toBe(false),
     );
     click("Approve the new solution");
-    expect(api.approveSolution).toHaveBeenCalledWith("K-1", 3, []);
+    expect(api.approveSolution).toHaveBeenCalledWith("K-1", 3, [], []);
     await settle();
   });
 

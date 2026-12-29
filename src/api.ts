@@ -24,10 +24,12 @@ import type { Elsewhere } from "./bindings/Elsewhere";
 import type { EnvVar } from "./bindings/EnvVar";
 import type { FileDiff } from "./bindings/FileDiff";
 import type { FileId } from "./bindings/FileId";
+import type { Inbox } from "./bindings/Inbox";
 import type { Issue } from "./bindings/Issue";
 import type { IssueDetails } from "./bindings/IssueDetails";
 import type { ModelChoice } from "./bindings/ModelChoice";
 import type { OpenChat } from "./bindings/OpenChat";
+import type { Pick } from "./bindings/Pick";
 import type { PipelineScheme } from "./bindings/PipelineScheme";
 import type { PipelineSettings } from "./bindings/PipelineSettings";
 import type { PipelineSummary } from "./bindings/PipelineSummary";
@@ -59,6 +61,7 @@ export type { AnalysisView } from "./bindings/AnalysisView";
 export type { Answer } from "./bindings/Answer";
 export type { Ask } from "./bindings/Ask";
 export type { Board } from "./bindings/Board";
+export type { Carried } from "./bindings/Carried";
 export type { ChangedFile } from "./bindings/ChangedFile";
 export type { Changes } from "./bindings/Changes";
 export type { ChatError } from "./bindings/ChatError";
@@ -67,11 +70,14 @@ export type { ChatSnapshot } from "./bindings/ChatSnapshot";
 export type { ChatState } from "./bindings/ChatState";
 export type { ChatSummary } from "./bindings/ChatSummary";
 export type { ChatUpdate } from "./bindings/ChatUpdate";
+export type { Choice } from "./bindings/Choice";
 export type { ClaudeInfo } from "./bindings/ClaudeInfo";
 export type { CodeIndexStatus } from "./bindings/CodeIndexStatus";
 export type { CommandInfo } from "./bindings/CommandInfo";
 export type { ContextUse } from "./bindings/ContextUse";
 export type { DayOff } from "./bindings/DayOff";
+export type { Decision } from "./bindings/Decision";
+export type { Decisions } from "./bindings/Decisions";
 export type { Diff } from "./bindings/Diff";
 export type { Draft } from "./bindings/Draft";
 export type { Elsewhere } from "./bindings/Elsewhere";
@@ -79,6 +85,11 @@ export type { EnvVar } from "./bindings/EnvVar";
 export type { FileDiff } from "./bindings/FileDiff";
 export type { FileId } from "./bindings/FileId";
 export type { FileStatus } from "./bindings/FileStatus";
+export type { HandOver } from "./bindings/HandOver";
+export type { Hold } from "./bindings/Hold";
+export type { Inbox } from "./bindings/Inbox";
+export type { InboxKind } from "./bindings/InboxKind";
+export type { InboxRow } from "./bindings/InboxRow";
 export type { Issue } from "./bindings/Issue";
 export type { IssueDetails } from "./bindings/IssueDetails";
 export type { Item as ChatItem } from "./bindings/Item";
@@ -89,6 +100,7 @@ export type { ModelChoice } from "./bindings/ModelChoice";
 export type { ModelInfo } from "./bindings/ModelInfo";
 export type { Now } from "./bindings/Now";
 export type { OpenChat } from "./bindings/OpenChat";
+export type { Pick } from "./bindings/Pick";
 export type { PipeKind } from "./bindings/PipeKind";
 export type { PipelineScheme } from "./bindings/PipelineScheme";
 export type { PipelineSettings } from "./bindings/PipelineSettings";
@@ -458,20 +470,42 @@ export const disconnectBitbucket = () => call<void>("disconnect_bitbucket");
 export const getPipeline = (key: string) =>
   call<PipelineView>("get_pipeline", { key });
 
-/** Pipelines that go on, and ready ones not looked at yet, the most urgent
- * first. */
+/** The pipelines of all tasks, the most urgent first. */
 export const pipelines = () => call<PipelineSummary[]>("pipelines");
 
 /** `again`: anew, while no solution is approved. */
 export const startPipeline = (issue: Issue, again: boolean) =>
   call<void>("start_pipeline", { issue, again });
 
-/** Makes the worktrees in `choices`; `version` of the solution the user saw. */
+/** What waits for the user in all tasks. */
+export const getInbox = () => call<Inbox>("inbox");
+
+/** The task goes to a ready branch by itself; its pipeline starts if there is
+ * none, and goes on if it is paused. */
+export const handOver = (issue: Issue) => call<void>("hand_over", { issue });
+
+/** While its solution is not approved. */
+export const takeOut = (key: string) => call<void>("take_out", { key });
+
+/** Another option of a decision that was taken; both by number. */
+export const changeDecision = (
+  key: string,
+  version: number,
+  decision: number,
+  option: number,
+) => call<void>("change_decision", { key, version, decision, option });
+
+/** Takes a ready pipeline out of the Inbox. */
+export const fileReady = (key: string) => call<void>("file_ready", { key });
+
+/** Makes the worktrees in `choices`; `version` of the solution the user saw.
+ * `picks`: the options taken where not the recommended ones. */
 export const approveSolution = (
   key: string,
   version: number,
   choices: PlaceChoice[],
-) => call<void>("approve_solution", { key, version, choices });
+  picks: Pick[],
+) => call<void>("approve_solution", { key, version, choices, picks });
 
 export const sendBackSolution = (key: string, comment: string) =>
   call<void>("send_back_solution", { key, comment });

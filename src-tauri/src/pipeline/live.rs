@@ -252,7 +252,7 @@ impl Live {
         let (root, trees) = (self.dir.join("repos"), &self.st.worktrees.path);
         let version = run.solution_version;
         let pipes = &self.st.pipelines;
-        let approved = pipes.approve(KEY, version, &[choice], Some(&root), trees);
+        let approved = pipes.approve(KEY, version, &[choice], &[], Some(&root), trees);
         approved.unwrap();
         self.say("approved");
     }

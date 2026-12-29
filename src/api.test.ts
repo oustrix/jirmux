@@ -42,6 +42,7 @@ it("calls the commands of the pipeline with the names they take", async () => {
   const choices: api.PlaceChoice[] = [
     { repo: "api", plan: null, base: null, dir: "api", branch: "A-1" },
   ];
+  const picks = [{ decision: 1, option: 2 }];
   const settings = { auto: false, tasks: 1, architects: 3 };
   const key = "A-1";
   const calls: [() => Promise<unknown>, string, object?][] = [
@@ -53,10 +54,19 @@ it("calls the commands of the pipeline with the names they take", async () => {
       { issue, again: true },
     ],
     [
-      () => api.approveSolution(key, 2, choices),
+      () => api.approveSolution(key, 2, choices, picks),
       "approve_solution",
-      { key, version: 2, choices },
+      { key, version: 2, choices, picks },
     ],
+    [() => api.getInbox(), "inbox"],
+    [() => api.handOver(issue), "hand_over", { issue }],
+    [() => api.takeOut(key), "take_out", { key }],
+    [
+      () => api.changeDecision(key, 2, 1, 3),
+      "change_decision",
+      { key, version: 2, decision: 1, option: 3 },
+    ],
+    [() => api.fileReady(key), "file_ready", { key }],
     [
       () => api.sendBackSolution(key, "no"),
       "send_back_solution",

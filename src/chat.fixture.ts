@@ -100,5 +100,12 @@ export const pipeline = (
   label: "pipeline: code",
   chat: null,
   since: null,
+  agent: "Implementer",
+  factory: false,
+  can_hand_over: false,
+  calls: true,
+  asks: null,
+  shown: true,
+  decisions: null,
   ...over,
 });

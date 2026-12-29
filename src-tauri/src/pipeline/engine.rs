@@ -149,6 +149,10 @@ pub struct StepRun {
     pub result: Option<StepResult>,
 
     // Only for the engine. A `run.json` of an earlier version may lack any.
+    /// Since when its state and `why` are what they are.
+    #[serde(default)]
+    #[ts(skip)]
+    pub since: Option<i64>,
     /// When the last turn that ended had begun.
     #[serde(default)]
     #[ts(skip)]
@@ -691,6 +695,12 @@ impl Run {
         let mut actions = Vec::new();
         next.handle(event, now, &mut actions)?;
         next.settle(now, &mut actions);
+        for (id, s) in &mut next.steps {
+            let before = self.steps.get(id).map(|s| (s.state, &s.why));
+            if before != Some((s.state, &s.why)) {
+                s.since = Some(now);
+            }
+        }
         *self = next;
         Ok(actions)
     }
@@ -5578,6 +5588,17 @@ mod tests {
         ok(&mut run, Event::Pause);
         ok(&mut run, Event::LeftBoard);
         assert!(run.paused && !run.left_board);
+    }
+
+    #[test]
+    fn a_step_knows_since_when_it_stands_so() {
+        let mut run = at_approval();
+        assert_eq!(run.steps["approval"].since, Some(100));
+        run.apply(Event::Tick, 200).unwrap();
+        assert_eq!(run.steps["approval"].since, Some(100));
+        run.apply(Event::AnalysisRedone { at: 50 }, 300).unwrap();
+        is(&run, "approval", Waiting, None);
+        assert_eq!(run.steps["approval"].since, Some(300));
     }
 
     #[test]

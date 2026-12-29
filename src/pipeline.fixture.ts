@@ -323,8 +323,11 @@ export const pipeView = (
   solution_html: run && "<p>The plan</p>",
   offered_html: run?.offered ? "<p>A better plan</p>" : null,
   text_html: {},
+  carried: null,
   cards: [],
   error: null,
   can_start: null,
+  can_hand_over:
+    run === null || (run.approved === null && run.factory === null),
   ...over,
 });

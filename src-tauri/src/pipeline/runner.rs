@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use super::agents::Agent;
 pub(super) use super::engine::APPROVED;
 use super::engine::{Action, Commits, Event, News, Owed, PipeState, Place, Run, StepRun};
-use super::factory::Hold;
+use super::factory::{self, Hold, Pick};
 use super::places::{self, PlaceChoice};
 use super::prompts;
 use super::result::WantedRepo;
@@ -325,20 +325,26 @@ impl Pipelines {
     /// The user approves the solution they saw, the first or an offered one,
     /// and the worktrees in `choices`, which are made here: on the thread of who
     /// calls, with nothing locked. `plan_changed`: what they saw is no more.
+    /// `picks`: the options they take, where not what is recommended.
     pub fn approve(
         &self,
         key: &str,
         version: u32,
         choices: &[PlaceChoice],
+        picks: &[Pick],
         root: Option<&Path>,
         worktrees_root: &Path,
     ) -> Result<(), CmdError> {
         let wanted = |run: &Run| Some(run.to_approve(version).ok()?.repos.clone());
+        if let Ok(solution) = self.run_to_change(key)?.to_approve(version) {
+            // Before anything is made.
+            factory::choose(solution, picks)?;
+        }
         self.agree(key, choices, root, worktrees_root, wanted, |places| {
             Event::Approved {
                 version,
                 places,
-                picks: Vec::new(),
+                picks: picks.to_vec(),
             }
         })
     }
@@ -1090,7 +1096,7 @@ fn commits(places: &[Place]) -> Result<Commits, String> {
 }
 
 /// The smaller, the sooner.
-fn priority_rank(priority: Option<&str>) -> u8 {
+pub(super) fn priority_rank(priority: Option<&str>) -> u8 {
     match priority.unwrap_or_default().to_lowercase().as_str() {
         "blocker" => 0,
         "highest" | "critical" => 1,
@@ -2147,7 +2153,7 @@ mod tests {
         drop(claim);
         // Nor the other way round.
         let claim = f.pipes.claim("K-1", Doing::Closing).unwrap();
-        let approved = f.pipes.approve("K-1", 1, &[], None, &f.trees());
+        let approved = f.pipes.approve("K-1", 1, &[], &[], None, &f.trees());
         for e in [f.pipes.close("K-1"), approved] {
             let e = e.unwrap_err();
             assert_eq!(e.message, "The pipeline of K-1 is being closed");
@@ -2498,9 +2504,14 @@ mod tests {
         }
 
         fn click(&self, key: &str, version: u32, choices: &[PlaceChoice]) -> Result<(), String> {
-            let done = self
-                .pipes
-                .approve(key, version, choices, Some(&self.root()), &self.trees());
+            let done = self.pipes.approve(
+                key,
+                version,
+                choices,
+                &[],
+                Some(&self.root()),
+                &self.trees(),
+            );
             self.settle();
             done.map_err(|e| e.code)
         }
@@ -2608,6 +2619,16 @@ mod tests {
         f.world.begin_turn(&chat);
         f.end(&chat, &solution("Two", &["api"]));
         assert_eq!(f.click("K-1", 1, &choices), Err("plan_changed".into()));
+        // A decision that is not there.
+        let pick = [Pick {
+            decision: 1,
+            option: 1,
+        }];
+        let (root, trees) = (f.root(), f.trees());
+        let picked = f
+            .pipes
+            .approve("K-1", 2, &choices, &pick, Some(&root), &trees);
+        assert_eq!(picked.unwrap_err().code, "error");
         // A choice that does not fit; the claim is not kept.
         assert_eq!(f.click("K-1", 2, &[]), Err("error".into()));
         assert_eq!(f.click("nobody", 1, &choices), Err("error".into()));
@@ -2616,7 +2637,7 @@ mod tests {
         assert_eq!(f.click("K-1", 2, &choices), Ok(()));
         f.is("K-1", "code", Working, None);
         f.pipes.shutdown();
-        let quit = f.pipes.approve("K-1", 2, &choices, None, &f.trees());
+        let quit = f.pipes.approve("K-1", 2, &choices, &[], None, &f.trees());
         assert_eq!(quit.unwrap_err().message, QUITTING);
     }
 

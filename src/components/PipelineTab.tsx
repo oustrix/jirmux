@@ -406,7 +406,9 @@ function StepPanel(p: StepProps) {
         busy={answer.busy || p.control.busy}
         approve={run.paused ? "Approve" : "Approve and start"}
         onApprove={(choices) =>
-          send(card, () => approveSolution(key, run.solution_version, choices))
+          send(card, () =>
+            approveSolution(key, run.solution_version, choices, []),
+          )
         }
         reply={{
           label: "Send back",
@@ -467,7 +469,7 @@ function StepPanel(p: StepProps) {
           approve="Approve the new solution"
           onApprove={(choices) =>
             send(offer, () =>
-              approveSolution(key, run.solution_version, choices),
+              approveSolution(key, run.solution_version, choices, []),
             )
           }
         >

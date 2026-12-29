@@ -49,7 +49,7 @@ pub struct Chats {
     clicked: Mutex<Option<OpenChat>>,
 }
 
-type SharedChats<'a> = State<'a, Arc<Chats>>;
+pub type SharedChats<'a> = State<'a, Arc<Chats>>;
 
 struct AppHost {
     state: Arc<AppState>,

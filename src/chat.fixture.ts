@@ -4,6 +4,7 @@ import type {
   ChatMeta,
   ChatSnapshot,
   ChatUpdate,
+  InboxRow,
   Issue,
   PipelineSummary,
 } from "./api";
@@ -107,5 +108,19 @@ export const pipeline = (
   asks: null,
   shown: true,
   decisions: null,
+  ...over,
+});
+
+export const inboxRow = (
+  key: string,
+  over: Partial<InboxRow> = {},
+): InboxRow => ({
+  issue: { ...issue, key },
+  kind: "pipeline",
+  label: "approve the solution",
+  also: [],
+  step: "approval",
+  chat: null,
+  since: null,
   ...over,
 });

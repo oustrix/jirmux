@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const menu = vi.hoisted(() => ({ openSettings: () => {} }));
 const api = vi.hoisted(() => ({
   getBoard: vi.fn(),
+  getInbox: vi.fn(),
   connectJira: vi.fn(),
   activeChats: vi.fn(),
   onOpenChat: vi.fn(),
@@ -71,6 +72,45 @@ vi.mock("./components/Board", () => ({
     </div>
   ),
 }));
+vi.mock("./components/InboxView", async () => {
+  const { useContext } = await vi.importActual<typeof import("react")>("react");
+  const { Waiting } = await vi.importActual<
+    typeof import("./components/TopBar")
+  >("./components/TopBar");
+  return {
+    default: ({
+      active,
+      inbox,
+      onView,
+      onOpenTask,
+    }: {
+      active: boolean;
+      inbox: { rows: { issue: { key: string } }[] };
+      onView: (v: string) => void;
+      onOpenTask: (i: unknown, to: string, chat: string | null) => void;
+    }) => (
+      <div>
+        inbox{active && <span> on screen</span>} {useContext(Waiting)} waiting
+        <button type="button" onClick={() => onView("board")}>
+          Leave the inbox
+        </button>
+        {inbox.rows.flatMap(({ issue }) =>
+          (["pipeline", "diff", "pulls", "chats"] as const).map((to) => (
+            <button
+              type="button"
+              key={issue.key + to}
+              onClick={() =>
+                onOpenTask(issue, to, to === "chats" ? "c1" : null)
+              }
+            >
+              {issue.key} at {to}
+            </button>
+          )),
+        )}
+      </div>
+    ),
+  };
+});
 let planningMounts = 0;
 vi.mock("./components/PlanningView", async () => {
   const { useEffect } = await vi.importActual<typeof import("react")>("react");
@@ -139,7 +179,8 @@ vi.mock("./components/TaskView", async () => {
             Back
           </button>
           {tab === "chats" && ` ${issue.key} chat ${open}`}
-          {tab === "pipeline" && ` ${issue.key} pipeline`}
+          {["pipeline", "diff", "pulls"].includes(tab) &&
+            ` ${issue.key} ${tab}`}
           {needsYou && " (dot)"}
           {pipelines.map((p) => (
             <button
@@ -223,6 +264,9 @@ const notConfigured = { code: "not_configured", message: "not configured" };
 const onScreen = () =>
   document.querySelector(".page:not([inert])")?.textContent ?? "";
 /** "Settings…" chosen in the app menu, by a click or Cmd+,. */
+/** The app starts on the Inbox. */
+const toBoard = async () =>
+  fireEvent.click(await screen.findByText("Leave the inbox"));
 const chooseSettings = () => act(() => menu.openSettings());
 
 // Braces matter: a function returned from beforeEach runs as its teardown.
@@ -233,6 +277,9 @@ beforeEach(() => {
     this.open = true;
   };
   api.getBoard.mockReset();
+  api.getInbox
+    .mockReset()
+    .mockResolvedValue({ rows: [], working: 0, queued: 0 });
   api.connectJira.mockReset();
   restart.mockReset();
   forgetKept();
@@ -297,14 +344,15 @@ describe("App", () => {
 
   describe("swipes", () => {
     const withTask = { issues: [{ key: "A-1" }], columns: [] };
+    /** By pages from the board, which is right of the Inbox. */
     const swipe = (pages: number) =>
       act(() =>
-        swipeTo(document.querySelector(".pager") as HTMLElement, pages),
+        swipeTo(document.querySelector(".pager") as HTMLElement, pages + 1),
       );
     const start = async () => {
       api.getBoard.mockResolvedValue(withTask);
       render(<App />);
-      await screen.findByText("board");
+      await toBoard();
     };
 
     it("move between the board and planning, which polls only on screen", async () => {
@@ -482,7 +530,7 @@ describe("App", () => {
     const closeDuringCheck = async () => {
       api.getBoard.mockResolvedValue(board);
       render(<App />);
-      await screen.findByText("board");
+      await toBoard();
       chooseSettings();
       fireEvent.click(await screen.findByText("Apply Jira"));
       fireEvent.click(screen.getByText("Close unchanged"));
@@ -645,6 +693,7 @@ describe("tasks with a live chat", () => {
     api.activeChats.mockResolvedValue(live());
     api.getBoard.mockResolvedValue({ issues: [{ key: "A-1" }], columns: [] });
     render(<App />);
+    await toBoard();
     fireEvent.click(await screen.findByText("Open from board"));
     await leaveSprint();
     expect(onScreen()).toBe("BackOther tab");
@@ -864,5 +913,68 @@ describe("quitting with chats at work", () => {
     );
     expect(restart).toHaveBeenCalledTimes(2);
     expect(api.quitApp).not.toHaveBeenCalled();
+  });
+});
+
+describe("the Inbox", () => {
+  const row = (key: string, kind = "pipeline") => ({ issue: { key }, kind });
+  const start = async (keys: string[] = ["A-1"]) => {
+    const rows = [row("A-1"), row("A-2", "chat"), row("A-3", "ready")];
+    api.getInbox.mockResolvedValue({ rows, working: 0, queued: 0 });
+    const issues = keys.map((key) => ({ key }));
+    api.getBoard.mockResolvedValue({ issues, columns: [] });
+    render(<App />);
+    await screen.findByText("A-1 at pipeline");
+  };
+  const swipe = (pages: number) =>
+    act(() => swipeTo(document.querySelector(".pager") as HTMLElement, pages));
+
+  it("is where the app starts, and tells how many hold work", async () => {
+    await start();
+    expect(onScreen()).toMatch(/^inbox on screen 2 waiting/);
+    swipe(1);
+    expect(onScreen()).toContain("board");
+    expect(screen.queryByText("on screen")).toBeNull();
+    swipe(2);
+    expect(onScreen()).toMatch(/^planning/);
+  });
+
+  it("comes back after a task that was opened from it", async () => {
+    await start();
+    fireEvent.click(screen.getByText("A-1 at pipeline"));
+    expect(onScreen()).toBe("Back A-1 pipelineOther tab");
+    // The task lies right beside it.
+    swipe(0);
+    expect(onScreen()).toMatch(/^inbox/);
+    expect(screen.queryByText("Back")).toBeNull();
+    fireEvent.click(screen.getByText("A-1 at chats"));
+    expect(onScreen()).toBe("Back A-1 chat c1Other tab");
+    fireEvent.click(screen.getByText("Back"));
+    expect(onScreen()).toMatch(/^inbox/);
+  });
+
+  it("opens a task at its diff and its pull requests, on the board or not", async () => {
+    await start([]);
+    fireEvent.click(screen.getByText("A-3 at diff"));
+    expect(onScreen()).toBe("Back A-3 diffOther tab");
+    fireEvent.click(screen.getByText("Back"));
+    fireEvent.click(screen.getByText("A-3 at pulls"));
+    expect(onScreen()).toBe("Back A-3 pullsOther tab");
+  });
+
+  it("is read again when a pipeline changed", async () => {
+    let changed = () => {};
+    api.onPipelineChanged.mockImplementation(async (cb) => {
+      const before = changed;
+      changed = () => {
+        before();
+        cb("A-1");
+      };
+      return () => {};
+    });
+    await start();
+    api.getInbox.mockResolvedValue({ rows: [], working: 1, queued: 0 });
+    await act(async () => changed());
+    expect(onScreen()).toMatch(/^inbox on screen 0 waiting/);
   });
 });

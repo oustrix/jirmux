@@ -1,0 +1,90 @@
+.inbox {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+.inbox-list {
+  width: 320px;
+  flex: none;
+  overflow-y: auto;
+  padding: 10px;
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.inbox-list > button {
+  padding: 8px 10px;
+  text-align: left;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: none;
+  cursor: pointer;
+}
+.inbox-list > button:hover {
+  background: var(--col);
+}
+.inbox-list > button[aria-current="true"] {
+  background: var(--card);
+  border-color: var(--border);
+}
+.inbox-list > .muted {
+  padding: 8px 10px;
+}
+.inbox-key {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.inbox-key b {
+  color: var(--kind);
+  font-weight: 500;
+}
+.inbox-summary {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.inbox-label {
+  color: var(--warn);
+}
+.inbox-label.ready {
+  color: var(--ok);
+}
+.inbox-details {
+  display: flex;
+  flex-direction: column;
+}
+.inbox-details > * {
+  flex: none;
+}
+/* The feed scrolls, not the page. */
+.inbox-details > .chat {
+  flex: 1;
+  min-height: 0;
+}
+.inbox-details:has(> .chat) {
+  overflow: hidden;
+}
+.inbox-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  padding: 14px 20px 8px;
+}
+.inbox-head h2 {
+  flex: 1 1 300px;
+  margin: 0;
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+.inbox-head p {
+  flex-basis: 100%;
+  margin: 0;
+}
+.inbox-empty {
+  flex: 1;
+}

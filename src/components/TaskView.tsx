@@ -33,9 +33,11 @@ interface Props {
    * was. */
   jump: number;
   /** The tab a jump goes to. */
-  jumpTo: "chats" | "pipeline";
+  jumpTo: JumpTo;
   /** The task's pipeline waits for the user. */
   needsYou: boolean;
+  /** The page it was opened from. */
+  backTo: string;
   onBack: () => void;
   onConnectBitbucket: () => void;
 }
@@ -49,6 +51,8 @@ const TABS = [
   { id: "pulls", label: "Pull requests" },
 ] as const;
 type TabId = (typeof TABS)[number]["id"];
+/** The tabs a task can be opened at from elsewhere. */
+export type JumpTo = Exclude<TabId, "description">;
 
 const DETAILS_POLL_MS = 60_000;
 
@@ -59,6 +63,7 @@ export default function TaskView({
   jump,
   jumpTo,
   needsYou,
+  backTo,
   onBack,
   onConnectBitbucket,
 }: Props) {
@@ -120,7 +125,7 @@ export default function TaskView({
     <div className="task-view">
       <header className="task-head">
         <button type="button" onClick={onBack}>
-          ← Board
+          ← {backTo}
         </button>
         <KindLabel issue={issue} />
         <span className="task-key">{key}</span>

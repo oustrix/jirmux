@@ -9,7 +9,6 @@ import {
 import {
   type AnalysisState,
   type ChatSummary,
-  chatsElsewhere,
   createWorktree,
   deleteChat,
   getAnalysisState,
@@ -31,17 +30,14 @@ import { toApiError } from "../errors";
 import { plural } from "../plural";
 import { pushRecent } from "../recentRepos";
 import { relativeTime } from "../time";
+import { useElsewhere } from "../useElsewhere";
 import { useKept } from "../useKept";
-import { usePoll } from "../usePoll";
 import { useSessionsChanged } from "../useSessionsChanged";
 import { useTauriEvent } from "../useTauriEvent";
-import { useVisible } from "../useVisible";
 import ChatView from "./ChatView";
 import ConfirmWorktree from "./ConfirmWorktree";
 import ErrorBanner from "./ErrorBanner";
 import RepoPicker from "./RepoPicker";
-
-const ELSEWHERE_POLL_MS = 5_000;
 
 interface Props {
   issue: Issue;
@@ -68,9 +64,7 @@ export default function ChatsTab({ issue, onOpenDiff }: Props) {
     repo: Repo;
     plan: WorktreePlan;
   } | null>(null);
-  const elsewhere = usePoll(chatsElsewhere, ELSEWHERE_POLL_MS, {
-    active: useVisible(),
-  }).data;
+  const elsewhere = useElsewhere();
 
   // The analysis's repositories, shown even when it is outdated: an old
   // hint beats none. Best-effort: without it the picker works as before.

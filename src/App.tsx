@@ -21,19 +21,21 @@ import {
 import { atWork, openChatKey, URGENCY } from "./chats";
 import Board from "./components/Board";
 import { ChatSwitch } from "./components/ChatSwitcher";
+import InboxView from "./components/InboxView";
 import Onboarding from "./components/Onboarding";
 import Pager from "./components/Pager";
 import PlanningView from "./components/PlanningView";
 import QuitDialog from "./components/QuitDialog";
 import SettingsScreen from "./components/settings/SettingsScreen";
-import TaskView from "./components/TaskView";
-import type { View } from "./components/TopBar";
+import TaskView, { type JumpTo } from "./components/TaskView";
+import { VIEWS, type View, Waiting } from "./components/TopBar";
 import type { ApiError } from "./errors";
 import { createJiraStore } from "./jiraStore";
 import { type TaskLine, taskLine } from "./pipeline";
 import type { SectionId } from "./settingsSearch";
 import { useActiveChats } from "./useActiveChats";
 import { useAnalysisStates } from "./useAnalysisStates";
+import { useInbox } from "./useInbox";
 import { keep } from "./useKept";
 import { usePipelineSummaries } from "./usePipelines";
 import { usePoll } from "./usePoll";
@@ -41,6 +43,8 @@ import { useSessionSummaries } from "./useSessionSummaries";
 import { useTauriEvent } from "./useTauriEvent";
 import { useUpdater } from "./useUpdater";
 import "./styles.css";
+
+const PAGES = VIEWS.map((v) => v.id);
 
 const notConfigured = (e: ApiError) => e.code === "not_configured";
 
@@ -70,19 +74,19 @@ export default function App() {
   });
   // The task's page stays mounted until it has slid off the screen; `from`
   // keeps its left neighbour, the view it was opened from; `jump` is new each
-  // time one of its chats or its pipeline (`jumpTo`) is to be shown; `pinned`
+  // time one of its tabs (`jumpTo`) is to be shown; `pinned`
   // is the issue as it was, for a task that stays open although the board does
   // not have it.
   const [task, setTask] = useState<{
     key: string;
     from: View;
     jump: number;
-    jumpTo: "chats" | "pipeline";
+    jumpTo: JumpTo;
     pinned: Issue | null;
   } | null>(null);
   const [taskOpen, setTaskOpen] = useState(false);
   // Kept while a task is open: Back returns to the view it was opened from.
-  const [view, setView] = useState<View>("board");
+  const [view, setView] = useState<View>("inbox");
   const planningCache = useRef<Planning | null>(null);
   // Bumped when Jira settings change: the planning tab starts over, without
   // the old connection's cached answer.
@@ -192,6 +196,8 @@ export default function App() {
     [openTask],
   );
   const active = useActiveChats();
+  const inbox = useInbox();
+  const waiting = inbox.rows.filter((r) => r.kind !== "ready").length;
   const allPipelines = usePipelineSummaries();
   // One that ended and was looked at is told only by its card.
   const pipelines = allPipelines.filter((p) => p.shown);
@@ -215,22 +221,25 @@ export default function App() {
   const pipelineByTask = byTask(pipelines);
   const offBoard = listOffBoard(data?.issues ?? [], active, pipelineByTask);
 
-  const openChat = ({ id, issue }: OpenChat) => {
+  /** Opens the task from the page on screen; `chat` is the one to show. */
+  const showTask = (issue: Issue, jumpTo: JumpTo, chat: string | null) => {
     // What was saved there is not known here: the board asks again.
     if (showSettings) closeSettings(true);
-    if (id !== null) keep(openChatKey(issue.key), id);
+    if (chat !== null) keep(openChatKey(issue.key), chat);
     setTask((t) => ({
       key: issue.key,
       // An open task leaves `view` as it was.
       from: view,
       jump: (t?.jump ?? 0) + 1,
-      // News without a chat are about the pipeline.
-      jumpTo: id === null ? "pipeline" : "chats",
+      jumpTo,
       // The task may have left the sprint, and the chat may be at rest.
       pinned: issue,
     }));
     setTaskOpen(true);
   };
+  const openChat = ({ id, issue }: OpenChat) =>
+    // News without a chat are about the pipeline.
+    showTask(issue, id === null ? "pipeline" : "chats", id);
   useTauriEvent(onOpenChat, openChat);
 
   if (onboarding) return withDialog(<Onboarding onDone={refresh} />);
@@ -263,82 +272,110 @@ export default function App() {
   }
   const boardError = jiraFailure ?? error?.message ?? null;
   const page = selected && taskOpen ? "task" : view;
+  // Those between a task and the page it was opened from.
+  const passed = (id: View) =>
+    selected !== null &&
+    task !== null &&
+    PAGES.indexOf(id) > PAGES.indexOf(task.from);
   return withDialog(
-    <ChatSwitch
-      value={{
-        chats: active,
-        open: openChat,
-        pipelines,
-        openPipeline: (issue) => openChat({ id: null, issue }),
-      }}
-    >
-      <Pager
-        current={page}
-        onChange={(id) => {
-          setTaskOpen(id === "task");
-          if (id !== "task") setView(id);
+    <Waiting value={waiting}>
+      <ChatSwitch
+        value={{
+          chats: active,
+          open: openChat,
+          pipelines,
+          openPipeline: (issue) => openChat({ id: null, issue }),
         }}
-        onSettle={(id) => {
-          if (id !== "task") setTask(null);
-        }}
-        pages={[
-          {
-            id: "board",
-            node: (
-              <Board
-                board={data}
-                onView={showView}
-                error={boardError}
-                summaries={summaries}
-                analyses={analyses}
-                lastOk={lastOk}
-                onSelect={selectIssue}
-                chats={chatByTask}
-                pipelines={byTask(allPipelines)}
-                offBoard={offBoard}
-                updater={updater}
-              />
-            ),
-          },
-          {
-            id: "planning",
-            hidden: selected !== null && task?.from === "board",
-            node: (
-              <PlanningView
-                key={planningGen}
-                active={page === "planning"}
-                cache={planningCache}
-                settingsError={jiraFailure}
-                updater={updater}
-                onSelect={(key) => openTask(key, "planning")}
-                onView={showView}
-              />
-            ),
-          },
-          ...(selected
-            ? [
-                {
-                  id: "task" as const,
-                  node: (
-                    <TaskView
-                      key={selected.key}
-                      issue={selected}
-                      chatCount={summaries[selected.key]?.count ?? 0}
-                      boardError={boardError}
-                      jump={task?.jump ?? 0}
-                      jumpTo={task?.jumpTo ?? "chats"}
-                      needsYou={
-                        pipelineByTask.get(selected.key)?.state === "needs_you"
-                      }
-                      onBack={closeTask}
-                      onConnectBitbucket={() => openSettings("bitbucket")}
-                    />
-                  ),
-                },
-              ]
-            : []),
-        ]}
-      />
-    </ChatSwitch>,
+      >
+        <Pager
+          current={page}
+          onChange={(id) => {
+            setTaskOpen(id === "task");
+            if (id !== "task") setView(id);
+          }}
+          onSettle={(id) => {
+            if (id !== "task") setTask(null);
+          }}
+          pages={[
+            {
+              id: "inbox",
+              node: (
+                <InboxView
+                  inbox={inbox}
+                  active={page === "inbox"}
+                  title={data.sprint?.name ?? "No active sprint"}
+                  error={boardError}
+                  lastOk={lastOk}
+                  updater={updater}
+                  onView={showView}
+                  onOpenTask={showTask}
+                />
+              ),
+            },
+            {
+              id: "board",
+              hidden: passed("board"),
+              node: (
+                <Board
+                  board={data}
+                  onView={showView}
+                  error={boardError}
+                  summaries={summaries}
+                  analyses={analyses}
+                  lastOk={lastOk}
+                  onSelect={selectIssue}
+                  chats={chatByTask}
+                  pipelines={byTask(allPipelines)}
+                  offBoard={offBoard}
+                  updater={updater}
+                />
+              ),
+            },
+            {
+              id: "planning",
+              hidden: passed("planning"),
+              node: (
+                <PlanningView
+                  key={planningGen}
+                  active={page === "planning"}
+                  cache={planningCache}
+                  settingsError={jiraFailure}
+                  updater={updater}
+                  onSelect={(key) => openTask(key, "planning")}
+                  onView={showView}
+                />
+              ),
+            },
+            ...(selected
+              ? [
+                  {
+                    id: "task" as const,
+                    node: (
+                      <TaskView
+                        key={selected.key}
+                        issue={selected}
+                        chatCount={summaries[selected.key]?.count ?? 0}
+                        boardError={boardError}
+                        jump={task?.jump ?? 0}
+                        jumpTo={task?.jumpTo ?? "chats"}
+                        needsYou={
+                          pipelineByTask.get(selected.key)?.state ===
+                          "needs_you"
+                        }
+                        backTo={
+                          VIEWS.find((v) => v.id === task?.from)?.label ??
+                          "Back"
+                        }
+                        onBack={closeTask}
+                        onConnectBitbucket={() => openSettings("bitbucket")}
+                      />
+                    ),
+                  },
+                ]
+              : []),
+          ]}
+        />
+      </ChatSwitch>
+    </Waiting>,
   );
 }

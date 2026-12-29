@@ -119,6 +119,7 @@ const show = (
       jump={props.jump ?? 0}
       jumpTo="chats"
       needsYou={props.needsYou ?? false}
+      backTo="Board"
       onBack={props.onBack ?? vi.fn()}
       onConnectBitbucket={vi.fn()}
     />,
@@ -134,6 +135,7 @@ describe("TaskView", () => {
         jump={jump}
         jumpTo={jumpTo}
         needsYou={false}
+        backTo="Board"
         onBack={vi.fn()}
         onConnectBitbucket={vi.fn()}
       />

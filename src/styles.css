@@ -983,6 +983,14 @@ button {
   cursor: pointer;
   color: var(--muted);
 }
+.inbox-count {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 9px;
+  font-size: 11px;
+  color: var(--bg);
+  background: var(--warn);
+}
 .seg button.on {
   background: var(--card);
   border-color: var(--border);

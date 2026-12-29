@@ -6,6 +6,7 @@ import {
   changeDecision,
   continuePipeline,
   dropOffer,
+  goOnWithData,
   handOver,
   type Issue,
   type Now,
@@ -370,6 +371,16 @@ function Plain(p: StepProps & { s: StepRun }) {
         <span className="muted">{meta.filter(Boolean).join(" · ")}</span>
       </div>
       <Situation {...p} time={time} />
+      {s.why?.kind === "stored_data" && (
+        <ul>
+          {s.why.files.map(({ repo, file, sign }) => (
+            <li key={`${repo}/${file}`}>
+              <b>{repo}</b>: <code>{file}</code>
+              <span className="muted"> · {sign}</span>
+            </li>
+          ))}
+        </ul>
+      )}
       {step.kind === "approval" && s.state === "done" && <Places run={run} />}
       {(ready || step.id === solutionStep(run)?.id) && <Decided {...p} />}
       {step.kind === "agent" && <Result view={view} step={step} s={s} />}
@@ -520,6 +531,17 @@ function Situation(p: StepProps & { s: StepRun; time: number }) {
             act(`Send to ${live.findings_to}`, sendFindings, true)}
           {retry("Check again")}
           {act("Accept as it is", acceptFindings)}
+          {chat()}
+        </>,
+      );
+    case "stored_data":
+      return say(
+        "The code changes stored data. The checks run the code, so look first.",
+        <>
+          {act("Go on", goOnWithData, true)}
+          <button type="button" onClick={p.onOpenDiff}>
+            Open Diff
+          </button>
           {chat()}
         </>,
       );

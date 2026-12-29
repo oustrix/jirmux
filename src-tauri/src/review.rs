@@ -686,7 +686,8 @@ fn range(text: &str) -> Option<(u32, u32)> {
 }
 
 /// Start and length in the old file, then in the new one.
-fn hunk_header(line: &str) -> Option<((u32, u32), (u32, u32))> {
+/// The first line and the number of lines, before and after.
+pub(crate) fn hunk_header(line: &str) -> Option<((u32, u32), (u32, u32))> {
     let (old, rest) = line.strip_prefix("@@ -")?.split_once(" +")?;
     Some((range(old)?, range(rest.split_once(" @@")?.0)?))
 }
@@ -730,6 +731,21 @@ fn parse_patch(out: &str) -> FileDiff {
         }
     }
     result
+}
+
+/// Every line changed from `from` to `HEAD`, without context and renames. The
+/// names have `a/` and `b/` before them whatever the user set, and are quoted
+/// only when they hold what a line cannot.
+pub(crate) fn patch_since(repo: &Path, from: &str) -> Result<String, String> {
+    if !is_object(from) {
+        return Err("invalid commit".to_string());
+    }
+    let mut args = vec!["-c", "core.quotePath=false"];
+    args.extend(DIFF);
+    args.extend(["--no-renames", "--unified=0", "--inter-hunk-context=0"]);
+    args.extend(["--src-prefix=a/", "--dst-prefix=b/", from, "HEAD", "--"]);
+    let out = stdout(repo, &args)?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// The lines of one file between `from` and `to` of `Changes`: the whole file

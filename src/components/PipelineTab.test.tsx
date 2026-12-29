@@ -49,6 +49,7 @@ const api = vi.hoisted(() => ({
   retryStep: vi.fn(),
   sendFindings: vi.fn(),
   acceptFindings: vi.fn(),
+  goOnWithData: vi.fn(),
   changeDecision: vi.fn(),
   handOver: vi.fn(),
   takeOut: vi.fn(),
@@ -1146,6 +1147,31 @@ describe("loading", () => {
     rerender(tab({ ...ISSUE, key: "K-2" }));
     expect(screen.queryByRole("button", { name: /^Code/ })).toBeNull();
     expect(api.getPipeline).toHaveBeenLastCalledWith("K-2");
+  });
+});
+
+describe("code that changes stored data", () => {
+  it("is shown before it goes on", async () => {
+    api.goOnWithData.mockResolvedValue(undefined);
+    const files = [
+      { repo: "api", file: "db/migrations/1.sql", sign: "a migration" },
+      { repo: "api", file: "store.go", sign: "DROP TABLE <a>" },
+    ];
+    const why = { kind: "stored_data", files } as const;
+    show(pipeView(codeRun({ state: "needs_you", why })));
+    const goOn = await found("Go on");
+    expect(screen.getByText(/The code changes stored data/)).toBeTruthy();
+    const items = screen.getAllByRole("listitem").map((li) => li.textContent);
+    expect(items).toEqual([
+      "api: db/migrations/1.sql · a migration",
+      "api: store.go · DROP TABLE <a>",
+    ]);
+    expect(button("Open chat")).toBeTruthy();
+    click("Open Diff");
+    expect(go.onOpenDiff).toHaveBeenCalled();
+    fireEvent.click(goOn);
+    await settle();
+    expect(api.goOnWithData.mock.calls).toEqual([["K-1", "code"]]);
   });
 });
 

@@ -200,6 +200,7 @@ pub(super) fn word(why: Option<&Why>) -> &'static str {
         Some(Why::Question) => "question",
         Some(Why::Repos { .. }) => "another repository",
         Some(Why::Tests) => "tests to look at",
+        Some(Why::StoredData { .. }) => "the code changes stored data",
         Some(Why::Stopped | Why::Restarted | Why::Limit { .. }) => "interrupted",
         Some(Why::Failed { .. } | Why::NoBlock | Why::ChatDeleted) | None => "failed",
     }
@@ -932,6 +933,12 @@ pub async fn retry_step(state: Shared<'_>, key: String, step: String) -> Result<
 #[tauri::command]
 pub async fn send_findings(state: Shared<'_>, key: String, step: String) -> Result<(), CmdError> {
     ask(state, key, Event::SendFindings { step }).await
+}
+
+/// The code that changes stored data may go on to the checks.
+#[tauri::command]
+pub async fn go_on_with_data(state: Shared<'_>, key: String, step: String) -> Result<(), CmdError> {
+    ask(state, key, Event::StoredDataSeen { step }).await
 }
 
 /// It is taken as it is.

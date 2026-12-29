@@ -3,7 +3,11 @@
 //! about that: these are words and patterns, which ask once too often rather than
 //! once too rarely. Pure.
 
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
 use super::result::Solution;
+use crate::review::hunk_header;
 
 /// As many as the user is told.
 const TOLD: usize = 5;
@@ -175,6 +179,145 @@ fn change_of_data(small: &[String]) -> Option<(usize, usize)> {
     signs.next().map(|(i, j, _)| (i, j))
 }
 
+/// A file of the code that changes stored data, and what tells so.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct Touched {
+    pub repo: String,
+    pub file: String,
+    pub sign: String,
+}
+
+/// The folders of migrations, and other files that are about stored data alone.
+const MIGRATIONS: [&str; 6] = [
+    "migrations",
+    "migration",
+    "migrate",
+    "alembic",
+    "flyway",
+    "liquibase",
+];
+const SCHEMAS: [&str; 2] = ["schema.prisma", "schema.rb"];
+/// Where code does not run in production.
+const APART_FOLDERS: [&str; 6] = [
+    "test",
+    "tests",
+    "testdata",
+    "__tests__",
+    "vendor",
+    "node_modules",
+];
+const APART_NAMES: [&str; 3] = ["_test.", ".test.", ".spec."];
+/// Calls of ORMs and of tools for migrations, as they are written.
+const CALLS: [&str; 6] = [
+    "AutoMigrate(",
+    "DropColumn",
+    "DropTable",
+    "RenameColumn",
+    "op.drop_",
+    "op.alter_",
+];
+/// As much of a line as is shown.
+const SHOWN: usize = 80;
+
+/// The files of `review::patch_since` that change stored data.
+pub fn in_diff(repo: &str, patch: &str) -> Vec<Touched> {
+    let mut found: Vec<Touched> = Vec::new();
+    // The file, if its lines are to be looked at.
+    let mut file: Option<String> = None;
+    // Only so many lines are the hunk's own, whatever they look like.
+    let mut left = 0;
+    let mut touch = |file: String, sign: String| {
+        let repo = repo.to_string();
+        found.push(Touched { repo, file, sign });
+    };
+    for line in patch.split_terminator('\n') {
+        if left > 0 && !line.starts_with('\\') {
+            left -= 1;
+            if line.starts_with(['+', '-'])
+                && let Some(sign) = of_line(&line[1..])
+                && let Some(file) = file.take()
+            {
+                touch(file, sign);
+            }
+        } else if let Some(((_, old), (_, new))) = hunk_header(line) {
+            left = old + new;
+        } else if let Some(names) = line.strip_prefix("diff --git ") {
+            let name = same_name(names);
+            match of_path(&name) {
+                Some(sign) => {
+                    touch(name, sign.into());
+                    file = None;
+                }
+                None => file = (!is_apart(&name)).then_some(name),
+            }
+        }
+    }
+    found
+}
+
+/// Of `a/<name> b/<name>`: without renames both are the same.
+fn same_name(names: &str) -> String {
+    let half = names.len().saturating_sub(1) / 2;
+    let first = names.get(..half).unwrap_or(names);
+    let first = first
+        .strip_prefix('"')
+        .map_or(first, |quoted| quoted.strip_suffix('"').unwrap_or(quoted));
+    first.strip_prefix("a/").unwrap_or(first).to_string()
+}
+
+fn of_path(path: &str) -> Option<&'static str> {
+    let path = path.to_lowercase();
+    let (folders, name) = path.rsplit_once('/').unwrap_or(("", &path));
+    let is_migration = folders.split('/').any(|f| MIGRATIONS.contains(&f))
+        || format!("/{folders}/").contains("/db/changelog/");
+    if is_migration || is_versioned(name) {
+        return Some("a migration");
+    }
+    if is_apart(&path) {
+        return None;
+    }
+    let is_schema = name.ends_with(".sql") || SCHEMAS.contains(&name);
+    is_schema.then_some("SQL or a schema")
+}
+
+/// "v12__visits.java"
+fn is_versioned(name: &str) -> bool {
+    let version = name.strip_prefix('v').and_then(|v| v.split_once("__"));
+    version.is_some_and(|(v, _)| {
+        v.starts_with(|c: char| c.is_ascii_digit())
+            && v.chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '.' | '_'))
+    })
+}
+
+fn is_apart(path: &str) -> bool {
+    let path = path.to_lowercase();
+    let (folders, name) = path.rsplit_once('/').unwrap_or(("", &path));
+    folders.split('/').any(|f| APART_FOLDERS.contains(&f))
+        || APART_NAMES.iter().any(|n| name.contains(n))
+        || name.ends_with(".md")
+}
+
+/// The line, when it changes stored data or its form.
+fn of_line(line: &str) -> Option<String> {
+    let small: Vec<String> = words(line).iter().map(|w| w.to_lowercase()).collect();
+    let updates = || {
+        let mut from = small.iter().skip_while(|w| *w != "update").skip(1);
+        from.any(|w| w == "set")
+    };
+    let is_sign =
+        CALLS.iter().any(|call| line.contains(call)) || statement(&small).is_some() || updates();
+    is_sign.then(|| {
+        let line = line.trim();
+        let mut shown: String = line.chars().take(SHOWN).collect();
+        if shown.len() < line.len() {
+            shown.push('…');
+        }
+        shown
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,5 +417,146 @@ mod tests {
         ] {
             assert_eq!(found(text), Vec::<String>::new(), "{text}");
         }
+    }
+
+    /// A changed file whose hunk holds `lines`, all of them changed.
+    fn patch(file: &str, lines: &[&str]) -> String {
+        let (old, new): (Vec<&&str>, Vec<&&str>) = lines.iter().partition(|l| l.starts_with('-'));
+        format!(
+            "diff --git a/{file} b/{file}\nindex 1..2 100644\n--- a/{file}\n+++ b/{file}\n@@ -1,{} +1,{} @@ fn drop table x\n{}\n",
+            old.len(),
+            new.len(),
+            lines.join("\n")
+        )
+    }
+
+    fn signs(patch: &str) -> Vec<(String, String)> {
+        let all = in_diff("api", patch).into_iter();
+        all.map(|t| {
+            assert_eq!(t.repo, "api");
+            (t.file, t.sign)
+        })
+        .collect()
+    }
+
+    fn sign(file: &str, line: &str) -> Option<String> {
+        signs(&patch(file, &[line])).pop().map(|(_, sign)| sign)
+    }
+
+    #[test]
+    fn signs_in_paths_and_lines() {
+        for file in [
+            "db/migrations/0001_visits.go",
+            "app/Migration/x.php",
+            "migrate/a.py",
+            "alembic/versions/1.py",
+            "src/flyway/a.txt",
+            "liquibase/a.xml",
+            "db/changelog/1.yaml",
+            "java/V12__Visits.java",
+            "sql/seed.sql",
+            "prisma/schema.prisma",
+            "db/schema.rb",
+            "db/structure.sql",
+        ] {
+            assert!(sign(file, "+x").is_some(), "{file}");
+        }
+        for line in [
+            "+ALTER TABLE visits ADD at",
+            "-    drop column at,",
+            "+q := `delete from visits`",
+            "+CREATE TABLE IF NOT EXISTS visits (",
+            "+UPDATE visits SET at = 1",
+            "+TRUNCATE TABLE visits",
+            "+db.AutoMigrate(&Visit{})",
+            "+m.DropColumn(&Visit{}, \"at\")",
+            "+m.DropTable(\"visits\")",
+            "+m.RenameColumn(\"a\", \"b\")",
+            "+    op.drop_column('visits', 'at')",
+            "+    op.alter_column('visits', 'at')",
+        ] {
+            assert_eq!(
+                sign("a.go", line).as_deref(),
+                Some(line[1..].trim()),
+                "{line}"
+            );
+        }
+        for line in ["+x := table.Update()", "+// the set of rows", "-return nil"] {
+            assert_eq!(sign("a.go", line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn one_for_each_file() {
+        let one = patch("a b.go", &["-DROP TABLE a", "+DROP TABLE b"]);
+        let two = patch("web/формы.go", &["+DROP TABLE c"]);
+        let none = patch("c.go", &["+x"]);
+        let files = |p: &str| signs(p).into_iter().map(|s| s.0).collect::<Vec<_>>();
+        assert_eq!(
+            files(&[one, none, two].concat()),
+            ["a b.go", "web/формы.go"]
+        );
+    }
+
+    #[test]
+    fn tests_and_docs_do_not_count() {
+        for file in [
+            "store/visits_test.go",
+            "src/a.test.ts",
+            "src/a.spec.ts",
+            "test/a.py",
+            "app/tests/seed.sql",
+            "testdata/seed.sql",
+            "src/__tests__/a.ts",
+            "vendor/x/a.go",
+            "node_modules/x/a.js",
+            "docs/how.md",
+        ] {
+            assert_eq!(sign(file, "+DROP TABLE a"), None, "{file}");
+        }
+    }
+
+    #[test]
+    fn a_test_folder_does_not_hide_a_migration() {
+        assert!(sign("tests/migrations/1.sql", "+x").is_some());
+    }
+
+    #[test]
+    fn a_removed_file_counts() {
+        let file = "db/migrations/1.sql";
+        let patch = format!(
+            "diff --git a/{file} b/{file}\ndeleted file mode 100644\nindex 1..0\n--- a/{file}\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n"
+        );
+        assert_eq!(signs(&patch)[0].0, file);
+        // Without a line of its own, as an empty one or one whose mode changed.
+        let patch = format!("diff --git a/{file} b/{file}\nold mode 1\nnew mode 2\n");
+        assert_eq!(signs(&patch)[0].0, file);
+    }
+
+    #[test]
+    fn a_line_that_looks_like_a_header_is_a_line() {
+        let lines = [
+            "--- drop table a",
+            "-diff --git a/x.sql b/x.sql",
+            "+++ b/y.sql",
+            "+@@ -1 +1 @@",
+            "+DROP TABLE b",
+        ];
+        let sign = ("a.go".to_string(), "-- drop table a".to_string());
+        assert_eq!(signs(&patch("a.go", &lines)), [sign]);
+        // The text beside the numbers of a hunk is not changed.
+        assert_eq!(signs(&patch("a.go", &["+x"])), []);
+    }
+
+    #[test]
+    fn binary_files_do_not_break_it() {
+        let binary = "diff --git a/a.png b/a.png\nindex 1..2 100644\nBinary files a/a.png and b/a.png differ\n";
+        let next = patch("b.go", &["+DROP TABLE a", "\\ No newline at end of file"]);
+        assert_eq!(signs(&[binary, &next].concat()).len(), 1);
+        // Git quotes a name with such characters.
+        let odd = "diff --git \"a/db/migrations/a\\tb\" \"b/db/migrations/a\\tb\"\nold mode 1\n";
+        assert_eq!(signs(odd)[0].0, "db/migrations/a\\tb");
+        let long = format!("+DROP TABLE {}", "ы".repeat(500));
+        assert!(sign("a.go", &long).unwrap().chars().count() <= 100);
     }
 }

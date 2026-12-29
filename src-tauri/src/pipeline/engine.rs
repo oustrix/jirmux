@@ -13,6 +13,7 @@ use super::factory::{self, Choice, HandOver, Hold, Pick};
 use super::prompts;
 use super::result::{Block, Solution, StepResult, TestCheck, TestPlan, WantedRepo, read_block};
 use super::scheme::{PipeKind, PipeStep, ResultKind, Scheme};
+use super::stored::Touched;
 use crate::chat::manager::{ChatError, Ran, Taken, TurnAnswer, TurnEnd};
 use crate::jira::Issue;
 
@@ -57,6 +58,11 @@ pub enum Why {
     },
     /// The tests were checked, and not all is well: see the step's result.
     Tests,
+    /// The code of a task that was handed over changes stored data. What comes
+    /// next runs it, so the user looks first.
+    StoredData {
+        files: Vec<Touched>,
+    },
     Restarted,
     Limit {
         #[ts(type = "number")]
@@ -288,6 +294,10 @@ pub struct Run {
     pub task_changed: bool,
     /// The user has looked at it since it became ready.
     pub seen: bool,
+    /// What changes stored data, and the user has let go on.
+    #[serde(default)]
+    #[ts(skip)]
+    pub seen_data: Vec<Touched>,
 
     /// Until the solution is approved the user may take it out again.
     #[serde(default)]
@@ -361,6 +371,12 @@ pub enum Event {
         step: String,
         check: u32,
         commits: Commits,
+        /// Only where `Run::looks_for_data`.
+        touched: Vec<Touched>,
+    },
+    /// The user lets the code go on that changes stored data.
+    StoredDataSeen {
+        step: String,
     },
     /// The answer to `Action::ReadCommits`, if they can be read.
     Commits(Commits),
@@ -679,6 +695,7 @@ impl Run {
             commits: Commits::new(),
             task_changed: false,
             seen: false,
+            seen_data: Vec::new(),
             factory: None,
             choices: Vec::new(),
             discussed: false,
@@ -829,6 +846,11 @@ impl Run {
 
     fn edits(&self, id: &str) -> bool {
         self.scheme.access_of(id, &self.agents) == Some(Access::Edit)
+    }
+
+    /// Whether the user has to see first what of its code changes stored data.
+    pub fn looks_for_data(&self, id: &str) -> bool {
+        self.factory.is_some() && self.edits(id)
     }
 
     /// What it ends with holds only for the commits it began with.
@@ -1010,10 +1032,25 @@ impl Run {
                 step,
                 check,
                 commits,
+                touched,
             } => {
                 if self.step_mut(&step)?.awaits(check) {
-                    self.clean(&step, commits, now, actions);
+                    self.clean(&step, commits, touched, now, actions);
                 }
+            }
+            Event::StoredDataSeen { step } => {
+                let s = self.step_mut(&step)?;
+                let Some(Why::StoredData { files }) = &s.why else {
+                    return Err(format!("The step `{step}` asks nothing about stored data"));
+                };
+                let files = files.clone();
+                if s.owed.is_empty() {
+                    s.finish(now);
+                } else {
+                    // A test plan came while the user looked.
+                    self.resume(&step, now, actions);
+                }
+                self.seen_data.extend(files);
             }
             Event::Commits(commits) => self.look_from(commits, actions),
             Event::Dirty { step, check, repos } => {
@@ -1348,14 +1385,31 @@ impl Run {
 
     /// A step that works in the worktrees has brought its result, and everything
     /// is committed.
-    fn clean(&mut self, id: &str, commits: Commits, now: i64, actions: &mut Vec<Action>) {
+    fn clean(
+        &mut self,
+        id: &str,
+        commits: Commits,
+        mut touched: Vec<Touched>,
+        now: i64,
+        actions: &mut Vec<Action>,
+    ) {
         let checks = self.checks_tests(id);
         let before = std::mem::replace(&mut self.commits, commits.clone());
+        let was_seen = |t: &Touched| {
+            let mut seen = self.seen_data.iter();
+            seen.any(|s| s.repo == t.repo && s.file == t.file)
+        };
+        touched.retain(|t| self.looks_for_data(id) && !was_seen(t));
         let Some(s) = self.steps.get_mut(id) else {
             return;
         };
         if !checks {
-            return s.finish(now);
+            if touched.is_empty() {
+                s.finish(now);
+            } else {
+                s.need(id, Why::StoredData { files: touched }, actions);
+            }
+            return;
         }
         if before != commits {
             let moved = commits
@@ -2478,6 +2532,7 @@ mod tests {
                 step,
                 check,
                 commits,
+                touched: Vec::new(),
             },
         )
     }
@@ -2706,6 +2761,7 @@ mod tests {
             step: "code".into(),
             check,
             commits: Commits::new(),
+            touched: Vec::new(),
         };
         ignored(&mut run, clean_as(0));
         ok(&mut run, end("code", CODE));
@@ -4646,6 +4702,7 @@ mod tests {
             step: step.into(),
             check: check_of(run, step),
             commits: at(commit),
+            touched: Vec::new(),
         };
         ok(run, event)
     }
@@ -4700,6 +4757,104 @@ mod tests {
 
     fn of(step: &str) -> String {
         step.into()
+    }
+
+    // ---- code that changes stored data ----
+
+    fn touched(file: &str) -> Touched {
+        Touched {
+            repo: "api".into(),
+            file: file.into(),
+            sign: "DROP TABLE a".into(),
+        }
+    }
+
+    /// As one whose solution the user approved after the hand-over.
+    fn in_both_handed() -> Run {
+        let mut run = in_both();
+        run.factory = Some(HandOver {
+            at: 1,
+            analysis_at: 5,
+            hold: Some(Hold::Decisions),
+        });
+        ok(&mut run, end("test-plan", PLAN));
+        run
+    }
+
+    /// The Implementer ends, with these files changed.
+    fn code_with(run: &mut Run, files: &[&str]) -> Vec<Action> {
+        ok(run, end("code", CODE));
+        let event = Event::Clean {
+            step: of("code"),
+            check: check_of(run, "code"),
+            commits: at("a"),
+            touched: files.iter().map(|f| touched(f)).collect(),
+        };
+        ok(run, event)
+    }
+
+    fn seen_data() -> Event {
+        Event::StoredDataSeen { step: of("code") }
+    }
+
+    #[test]
+    fn code_that_changes_stored_data_waits_before_the_checks() {
+        let mut run = in_both_handed();
+        assert!(run.looks_for_data("code") && !run.looks_for_data("test-check"));
+        let actions = code_with(&mut run, &["1.sql"]);
+        assert_eq!(actions, [notify(News::NeedsYou, "code")]);
+        let files = vec![touched("1.sql")];
+        is(&run, "code", NeedsYou, Some(Why::StoredData { files }));
+        assert_eq!(run.startable(), Vec::<String>::new());
+        // A restart does not let it through.
+        ok(&mut run, Event::Restarted);
+        assert_eq!(run.startable(), Vec::<String>::new());
+        assert_eq!(ok(&mut run, seen_data()), []);
+        is(&run, "code", Done, None);
+        assert_eq!(run.startable(), ["test-check"]);
+        refused(&mut run, seen_data());
+    }
+
+    #[test]
+    fn the_same_files_are_not_asked_about_twice() {
+        let mut run = in_both_handed();
+        code_with(&mut run, &["1.sql"]);
+        ok(&mut run, seen_data());
+        ok(&mut run, started("code"));
+        assert_eq!(code_with(&mut run, &["1.sql"]), []);
+        is(&run, "code", Done, None);
+        ok(&mut run, started("code"));
+        code_with(&mut run, &["1.sql", "2.sql"]);
+        // Only what is new.
+        let files = vec![touched("2.sql")];
+        is(&run, "code", NeedsYou, Some(Why::StoredData { files }));
+    }
+
+    #[test]
+    fn what_came_meanwhile_is_told_first() {
+        let mut run = in_both_handed();
+        code_with(&mut run, &["1.sql"]);
+        ok(&mut run, started("test-plan"));
+        ok(&mut run, end("test-plan", OTHER_PLAN));
+        is(
+            &run,
+            "code",
+            NeedsYou,
+            Some(Why::StoredData {
+                files: vec![touched("1.sql")],
+            }),
+        );
+        says(&ok(&mut run, seen_data()), "code", &["Long is refused"]);
+        is(&run, "code", Working, None);
+    }
+
+    #[test]
+    fn not_without_a_hand_over() {
+        let mut run = in_both();
+        ok(&mut run, end("test-plan", PLAN));
+        assert!(!run.looks_for_data("code"));
+        assert_eq!(code_with(&mut run, &["1.sql"]), []);
+        is(&run, "code", Done, None);
     }
 
     #[test]

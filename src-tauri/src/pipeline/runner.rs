@@ -25,11 +25,12 @@ use super::prompts;
 use super::result::WantedRepo;
 use super::scheme::{PipeKind, PipeStep, Scheme};
 use super::store::RunStore;
+use super::stored::{self, Touched};
 use crate::chat::manager::{ChatError, Quiet, Taken, TurnEnd};
 use crate::commands::{CmdError, safe_component};
 use crate::config::{PipelineConfig, lock};
 use crate::jira::Issue;
-use crate::{git, pulls};
+use crate::{git, pulls, review};
 
 const TICK: Duration = Duration::from_secs(30);
 /// After how long without a word a working chat is called silent.
@@ -697,15 +698,23 @@ impl Worker {
                 Some(Event::Stopping { chat, turn })
             }
             Action::CheckClean { step, check } => {
-                let found =
-                    uncommitted(&run.places).and_then(|repos| Ok((repos, commits(&run.places)?)));
-                Some(match found {
-                    Ok((repos, commits)) if repos.is_empty() => Event::Clean {
+                let look = || {
+                    let repos = uncommitted(&run.places)?;
+                    let commits = commits(&run.places)?;
+                    let touched = match run.looks_for_data(&step) && repos.is_empty() {
+                        true => touched(&run.places)?,
+                        false => Vec::new(),
+                    };
+                    Ok((repos, commits, touched))
+                };
+                Some(match look() {
+                    Ok((repos, commits, touched)) if repos.is_empty() => Event::Clean {
                         step,
                         check,
                         commits,
+                        touched,
                     },
-                    Ok((repos, _)) => Event::Dirty { step, check, repos },
+                    Ok((repos, ..)) => Event::Dirty { step, check, repos },
                     Err(message) => Event::CheckFailed {
                         step,
                         check,
@@ -1090,6 +1099,16 @@ fn uncommitted(places: &[Place]) -> Result<Vec<String>, String> {
         }
     }
     Ok(dirty)
+}
+
+/// What of the task's commits changes stored data.
+fn touched(places: &[Place]) -> Result<Vec<Touched>, String> {
+    let mut all = Vec::new();
+    for Place { repo, path, start } in places {
+        let patch = review::patch_since(path, start).map_err(|e| format!("{repo}: {e}"))?;
+        all.extend(stored::in_diff(repo, &patch));
+    }
+    Ok(all)
 }
 
 /// What each of them has checked out.
@@ -1843,6 +1862,59 @@ mod tests {
         f.end(&code, CODE);
         let s = f.step("K-1", "code");
         assert_eq!(s.state, NeedsYou);
+        let Some(Why::Failed { message }) = s.why else {
+            panic!("{:?}", s.why);
+        };
+        assert!(message.starts_with("api: "), "{message}");
+    }
+
+    /// Handed over, and the Implementer is in the first turn, in the worktree
+    /// `api` that started from `start`.
+    fn handed_code(f: &Fixture, api: &Path, start: &str) -> String {
+        f.may_make_from(api, start);
+        let chat = f.start_handed("K-1");
+        f.end(&chat, SOLUTION);
+        f.until("K-1", |run| run.steps["code"].state == Working);
+        f.chat("K-1", "code")
+    }
+
+    #[test]
+    fn the_changes_are_read_from_the_start_of_the_worktree() {
+        let f = Fixture::started();
+        let api = f.tmp.path().join("api");
+        repo(&api);
+        let commit = |file: &str| {
+            let path = api.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x\n").unwrap();
+            git(&api, &["add", "."]);
+            git(&api, &["commit", "-q", "-m", file]);
+        };
+        // The user's settings change nothing.
+        git(&api, &["config", "diff.noprefix", "true"]);
+        git(&api, &["config", "diff.external", "false"]);
+        git(&api, &["config", "color.diff", "always"]);
+        commit("migrations/old.sql");
+        let start = git(&api, &["rev-parse", "HEAD"]);
+        let code = handed_code(&f, &api, start.trim());
+        commit("migrations/новая.sql");
+        commit("a.go");
+        f.end(&code, CODE);
+        let Some(Why::StoredData { files }) = f.step("K-1", "code").why else {
+            panic!("{:?}", f.step("K-1", "code"));
+        };
+        let files: Vec<_> = files.into_iter().map(|t| (t.repo, t.file)).collect();
+        assert_eq!(files, [("api".into(), "migrations/новая.sql".into())]);
+    }
+
+    #[test]
+    fn a_diff_that_cannot_be_read_needs_the_user() {
+        let f = Fixture::started();
+        let api = f.tmp.path().join("api");
+        repo(&api);
+        let code = handed_code(&f, &api, &"1".repeat(40));
+        f.end(&code, CODE);
+        let s = f.step("K-1", "code");
         let Some(Why::Failed { message }) = s.why else {
             panic!("{:?}", s.why);
         };
@@ -2852,10 +2924,15 @@ mod tests {
     impl Fixture {
         /// The worktree of `api` can be made.
         fn may_make(&self, path: &Path) {
+            let start = crate::git::line(path, &["rev-parse", "HEAD"]);
+            self.may_make_from(path, &start.unwrap_or_else(|| "abc".into()));
+        }
+
+        fn may_make_from(&self, path: &Path, start: &str) {
             let place = Place {
                 repo: "api".into(),
                 path: path.into(),
-                start: "abc".into(),
+                start: start.into(),
             };
             *lock(&self.world.made) = Some(Ok(vec![place]));
         }

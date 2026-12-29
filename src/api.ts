@@ -546,6 +546,10 @@ export const retryStep = (key: string, step: string) =>
 export const sendFindings = (key: string, step: string) =>
   call<void>("send_findings", { key, step });
 
+/** The code that changes stored data may go on to the checks. */
+export const goOnWithData = (key: string, step: string) =>
+  call<void>("go_on_with_data", { key, step });
+
 /** What the check has found is taken as it is. */
 export const acceptFindings = (key: string, step: string) =>
   call<void>("accept_findings", { key, step });

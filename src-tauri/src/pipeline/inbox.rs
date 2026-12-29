@@ -294,6 +294,7 @@ mod tests {
             Some(Why::ChatDeleted),
             Some(Why::Repos { repos: Vec::new() }),
             Some(Why::Tests),
+            Some(Why::StoredData { files: Vec::new() }),
             Some(Why::Restarted),
             Some(Why::Limit { until: 5, of: None }),
         ]
@@ -341,6 +342,11 @@ mod tests {
             ("code", Why::ChatDeleted, "Implementer failed"),
             ("code", Why::Restarted, "interrupted"),
             ("code", Why::Tests, "tests to look at"),
+            (
+                "code",
+                Why::StoredData { files: vec![] },
+                "the code changes stored data",
+            ),
             ("code", Why::Repos { repos: vec![] }, "another repository"),
         ] {
             assert_eq!(label(handed(step, NeedsYou, Some(why))), expected);

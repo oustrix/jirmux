@@ -4,9 +4,9 @@
 //! its step is being started waits until the step knows its chat.
 //!
 //! No lock is held while the worker calls the `World`, and nothing but what goes
-//! through `wait_for` (`ask`, `start`, `close`, and `approve` and `add_repos`,
-//! which ask) waits for the worker: the chat manager calls `chat_event` with a
-//! chat locked.
+//! through `wait_for` (`ask`, `start`, `hand_over`, `close`, and `approve` and
+//! `add_repos`, which ask) waits for the worker: the chat manager calls
+//! `chat_event` with a chat locked.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::File;

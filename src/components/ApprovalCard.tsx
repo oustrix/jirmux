@@ -35,12 +35,13 @@ const EMPTY: Draft = { picks: {}, options: null, writing: false, text: "" };
 export const forgetDraft = (id: string) => keep(id, EMPTY);
 
 /** Whether the user has chosen options of the solution of this version, or a
- * later one, or is writing a reply. */
+ * later one, or where its worktrees come from, or is writing a reply. */
 export function isBegun(id: string, version: number): boolean {
   const draft = peek<Draft>(id);
   if (!draft) return false;
-  const { options, writing, text } = draft;
+  const { picks, options, writing, text } = draft;
   return (
+    Object.keys(picks).length > 0 ||
     (options !== null && (options.version ?? 0) >= version) ||
     (writing && text.trim() !== "")
   );

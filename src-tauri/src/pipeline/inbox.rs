@@ -34,6 +34,8 @@ pub struct InboxRow {
     pub step: Option<String>,
     /// The chat that has to be answered.
     pub chat: Option<String>,
+    /// It is a chat that has failed: a look at it is enough for the row to go.
+    pub failed: bool,
     /// Since when it waits, where that is known.
     #[ts(type = "number | null")]
     pub since: Option<i64>,
@@ -123,6 +125,7 @@ fn of_run(run: &Run) -> Vec<InboxRow> {
             also: Vec::new(),
             step: Some(step.into()),
             chat: question.and_then(|s| s.chat.clone()),
+            failed: false,
             since: if offers { Some(run.offered_at) } else { since },
         }
     };
@@ -222,6 +225,7 @@ fn of_chat(runs: &[Run], chat: &ActiveChat) -> Option<InboxRow> {
         also: Vec::new(),
         step: of_agent.map(|(_, step)| step.into()),
         chat: Some(chat.id.clone()),
+        failed,
         since: None,
     })
 }

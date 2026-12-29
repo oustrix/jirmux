@@ -301,6 +301,15 @@ describe("To factory", () => {
     );
     expect(api.handOver).not.toHaveBeenCalled();
     cleanup();
+    // A branch to start from, too.
+    const base = { ...draft, options: null, picks: { "base/api": "release" } };
+    act(() => keep(solutionCard("A-1"), base));
+    show({}, { can_hand_over: true, solution_version: 2 });
+    fireEvent.click(button() as Element);
+    await screen.findByRole("alert");
+    expect(api.handOver).not.toHaveBeenCalled();
+    cleanup();
+    act(() => keep(solutionCard("A-1"), draft));
     // The options were of an older one.
     show({}, { can_hand_over: true, solution_version: 3 });
     fireEvent.click(button() as Element);

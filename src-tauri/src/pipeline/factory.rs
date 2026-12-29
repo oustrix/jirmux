@@ -121,10 +121,10 @@ pub fn choose(solution: &Solution, picks: &[Pick], kept: &[Pick]) -> Result<Vec<
         let pick = picks.iter().find(|p| p.decision == d.id);
         let option = pick.map(|p| p.option).or(d.recommended);
         let option = option.ok_or_else(|| format!("Nothing is chosen for: {}", d.question))?;
-        let decision = d.id;
-        let theirs = kept.contains(&Pick { decision, option });
+        // Also when they go back to what is recommended.
+        let theirs = kept.iter().any(|p| p.decision == d.id);
         Ok(Choice {
-            decision,
+            decision: d.id,
             option,
             by_user: theirs || !d.is_clear() || d.recommended != Some(option),
         })
@@ -272,6 +272,11 @@ mod tests {
                 choose(&of, &[pick(4, 1), wrong.clone()], &[]).is_err(),
                 "{wrong:?}"
             );
+        }
+        // Theirs before: also when they go back to the recommendation.
+        for kept in [pick(1, 1), pick(1, 2)] {
+            let choices = choose(&of, &picks, &[kept]).unwrap();
+            assert_eq!(choices[0], choice(1, 1, true));
         }
         let older = Solution {
             decisions: None,

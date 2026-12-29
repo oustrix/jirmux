@@ -20,6 +20,10 @@ step: string | null,
  */
 chat: string | null, 
 /**
+ * It is a chat that has failed: a look at it is enough for the row to go.
+ */
+failed: boolean, 
+/**
  * Since when it waits, where that is known.
  */
 since: number | null, };

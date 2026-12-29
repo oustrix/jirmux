@@ -137,8 +137,8 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
             // The last one proposed may not be the one approved.
             Some(StepResult::Solution(_)) if run.approved.is_some() => continue,
             // The approval's card does not show it, and it may have changed since:
-            // an agent that writes is told only what the user has approved. The
-            // Architect has read it.
+            // an agent that writes is told only what was approved. The Architect
+            // has read it.
             Some(StepResult::Text { .. }) if edits && !run.scheme.past_approval(&done.id) => {
                 continue;
             }
@@ -412,7 +412,8 @@ fn repo_reason(r: &WantedRepo) -> String {
     }
 }
 
-/// The user has seen all of it on the card, see `to_full_html`.
+/// All of it is on the card, see `to_full_html`; the user has approved it there, or
+/// the rule has accepted it in a task they have handed over.
 fn solution_text(s: &Solution, choices: &[Choice]) -> String {
     let mut text = plain_solution(s);
     let decided = choices.iter().filter_map(|c| factory::in_words(s, c));

@@ -122,6 +122,7 @@ export const inboxRow = (
   also: [],
   step: "approval",
   chat: null,
+  failed: false,
   since: null,
   ...over,
 });

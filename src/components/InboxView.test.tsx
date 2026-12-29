@@ -204,6 +204,21 @@ describe("the details", () => {
     await settle();
   });
 
+  it("continue one that a limit had stopped before it left the board", async () => {
+    has(
+      "A-1",
+      codeRun(
+        { state: "interrupted", why: { kind: "limit", until: 5 } },
+        { paused: true, left_board: true },
+      ),
+      { now: { can_continue: true } },
+    );
+    render(page([inboxRow("A-1", { step: "code" })]));
+    fireEvent.click(await screen.findByRole("button", { name: "Continue" }));
+    expect(api.continuePipeline).toHaveBeenCalledWith("A-1");
+    await settle();
+  });
+
   it("lead from what is ready to its tabs, and out of the Inbox", async () => {
     has("A-1", codeRun({ state: "done" }, {}, stepRun({ state: "done" })));
     render(page([inboxRow("A-1", { kind: "ready", step: "ready" })]));
@@ -290,6 +305,34 @@ describe("the row shown", () => {
     await waitFor(() => expect(current()).toContain("A-2"));
     expect(screen.queryByRole("status")).toBeNull();
     expect(screen.getByText(/^chat chat-A-2/)).toBeTruthy();
+  });
+
+  it("stays when it is a failed chat, whose row goes with a look", async () => {
+    const failed = chatRow("A-1", { label: "a chat failed", failed: true });
+    const { rerender } = render(page([failed, b]));
+    rerender(page([b]));
+    expect(screen.getByText(/^chat chat-A-1/)).toBeTruthy();
+    expect(screen.queryByRole("status")).toBeNull();
+    fireEvent.click(row("A-2"));
+    expect(screen.getByText(/^chat chat-A-2/)).toBeTruthy();
+    // Until the user leaves the page.
+    rerender(page([failed, b]));
+    fireEvent.click(row("A-1"));
+    rerender(page([b]));
+    rerender(page([b], {}, false));
+    rerender(page([b]));
+    expect(screen.getByText(/^chat chat-A-2/)).toBeTruthy();
+    await settle();
+  });
+
+  it("is not over while its task still waits", async () => {
+    const { rerender } = render(page([a, b]));
+    act(() => screen.getByRole("textbox").focus());
+    const also = ["a chat asks"];
+    rerender(page([inboxRow("A-1", { step: "code", also }), b]));
+    expect(screen.getByText(/^chat chat-A-1/)).toBeTruthy();
+    expect(screen.queryByRole("status")).toBeNull();
+    await settle();
   });
 
   it("changes at the user's click, whatever was typed", async () => {

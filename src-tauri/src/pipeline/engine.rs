@@ -167,7 +167,8 @@ pub struct StepRun {
     #[serde(default)]
     #[ts(skip)]
     pub retried: bool,
-    /// The last question whether everything is committed.
+    /// The last question whether everything is committed; of the approval, the
+    /// last `Action::Accept`.
     #[serde(default)]
     #[ts(skip)]
     pub check: u32,
@@ -1567,9 +1568,11 @@ impl Run {
         s.live.checking = false;
         // Claude wakes by itself when its background work is over.
         let woken = std::mem::take(&mut s.live.background);
-        let by_user = !woken && s.live.letters.iter().all(|l| l.turn != turn);
-        // However the turn ends: only another solution takes it back.
-        self.discussed |= proposes && by_user && s.state == PipeState::Done;
+        let no_letter = s.live.letters.iter().all(|l| l.turn != turn);
+        let by_user = !woken && no_letter;
+        // However the turn ends: only another solution takes it back. The user may
+        // write beside background work too, so a wake counts as well.
+        self.discussed |= proposes && no_letter && s.state == PipeState::Done;
         if s.live.stopping.is_some() {
             return;
         }
@@ -1647,6 +1650,11 @@ impl Run {
         let Some(kind) = self.result_kind(&id) else {
             return;
         };
+        // Turns that join end at once: a remark may come after the solution.
+        let others = |a: &&TurnAnswer| a.read.iter().any(|id| letters.iter().all(|l| l.id != *id));
+        let since = end.answers.iter().rev();
+        let mut since = since.take_while(|a| read_block(&a.text, kind) == Block::None);
+        let remarked = kind == ResultKind::Solution && since.any(|a| others(&a));
         let mut block = block_of(&end.answers, kind, &news);
         if state == PipeState::Working && self.checks_tests(&id) {
             self.note_commands(&id, &end.answers, &news);
@@ -1689,6 +1697,7 @@ impl Run {
             }
             _ => {}
         }
+        self.discussed |= remarked;
     }
 
     /// Those from before the answer that has read of a change tell nothing.
@@ -5430,6 +5439,28 @@ mod tests {
         ok(&mut run, sent_back());
         turn(&mut run, "solution", &same);
         let actions = ok(&mut run, Event::HandOver);
+        theirs(&run, actions);
+
+        // A remark sent while the solution was written, and answered in the turn
+        // that joined that one: both end at once.
+        let mut run = handed_over();
+        let both = TurnEnd {
+            answers: vec![read_by(&same, &[]), read_by(QUESTION, &["the user's"])],
+            ..TurnEnd::saying("solution", "")
+        };
+        let actions = ok(&mut run, Event::TurnEnded(both));
+        theirs(&run, actions);
+
+        // While a command of the Architect still runs in the background.
+        let mut run = handed_over();
+        ok(&mut run, Event::Pause);
+        let beside = TurnEnd {
+            background: true,
+            ..TurnEnd::saying("solution", &same)
+        };
+        ok(&mut run, Event::TurnEnded(beside));
+        turn(&mut run, "solution", QUESTION);
+        let actions = ok(&mut run, Event::Continue);
         theirs(&run, actions);
 
         // Another one is for the rule.

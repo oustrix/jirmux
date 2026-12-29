@@ -51,9 +51,9 @@ export default function InboxView(p: Props) {
   const { rows, working, queued } = p.inbox;
   const details = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
-  const [shown, setShown, over] = useShownRow(rows, details);
-
   const { active } = p;
+  const [shown, setShown, over] = useShownRow(rows, active, details);
+
   useEffect(() => {
     if (!active) return;
     const h = (e: KeyboardEvent) => {
@@ -138,16 +138,17 @@ const isField = (e: Element | null) =>
 
 /** The row shown, how to choose another, and whether it is over. Once it is, the
  * next one is shown, but not while the user types in the details, nor before
- * a click there has done its work. */
+ * a click there has done its work. A failed chat stays while the page is on
+ * screen: its row goes as soon as it is looked at. */
 function useShownRow(
   rows: InboxRow[],
+  active: boolean,
   details: { current: HTMLDivElement | null },
 ): [InboxRow | null, (row: InboxRow) => void, boolean] {
   const [shown, setShown] = useState<InboxRow | null>(rows[0] ?? null);
   // Where it was in the list.
   const place = useRef(0);
   const pressed = useRef(false);
-  const same = shown && rows.find((r) => what(r) === what(shown));
 
   const follow = useCallback(() => {
     const at = document.activeElement;
@@ -159,10 +160,11 @@ function useShownRow(
         if (typing || pressed.current) return old;
         const ofTask = rows.find((r) => r.issue.key === old.issue.key);
         if (ofTask) return ofTask;
+        if (old.failed && active) return old;
       }
       return rows[Math.min(place.current, rows.length - 1)] ?? null;
     });
-  }, [rows, details]);
+  }, [rows, active, details]);
   // Before the paint: a row that is gone is not shown for a moment.
   useLayoutEffect(follow, [follow]);
   useLayoutEffect(() => {
@@ -196,7 +198,9 @@ function useShownRow(
       document.removeEventListener("pointercancel", up);
     };
   }, [follow, details]);
-  return [shown, setShown, shown !== null && !same];
+  // The task may wait for something else first.
+  const waits = rows.some((r) => r.issue.key === shown?.issue.key);
+  return [shown, setShown, shown !== null && !shown.failed && !waits];
 }
 
 function Details({
@@ -264,6 +268,7 @@ function Step({ row, onOpenTask }: { row: InboxRow; onOpenTask: OpenTask }) {
   if (!view) return <PanelLoading {...panel} />;
   const { run, now } = view;
   const step = run?.scheme.steps.find((s) => s.id === row.step);
+  const at = run?.steps[step?.id ?? ""];
   const button = (name: string, ask: (key: string) => Promise<void>) => (
     <button
       type="button"
@@ -289,8 +294,8 @@ function Step({ row, onOpenTask }: { row: InboxRow; onOpenTask: OpenTask }) {
         )}
       {run?.left_board &&
         now?.can_continue &&
-        // The panel of an interrupted one has the button.
-        run.steps[step?.id ?? ""]?.state !== "interrupted" &&
+        // The panel of another interrupted one has the button.
+        (at?.state !== "interrupted" || at.why?.kind === "limit") &&
         line(
           "The task left the board, so jirmux paused its pipeline",
           button("Continue", continuePipeline),

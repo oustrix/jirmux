@@ -3,12 +3,15 @@ import {
   type Ask as Asks,
   closePipeline,
   continuePipeline,
+  handOver,
+  type Issue,
   type Now,
   pausePipeline,
   type Run,
   type Standing,
   startPipeline,
   stopPipeline,
+  takeOut,
 } from "../api";
 import { tokens } from "../chatStatus";
 import { confirmClosePipeline } from "../dialog";
@@ -114,7 +117,12 @@ function Pipeline(props: PanelProps) {
             approve it, an Implementer writes the code in the task's worktrees,
             and Unit QA plans what its unit tests must check and checks them.
           </div>
-          {start(false)}
+          <div className="pl-acts">
+            {start(false)}
+            {view.can_hand_over && (
+              <ToFactory issue={issue} busy={answer.busy} control={control} />
+            )}
+          </div>
           {view.can_start !== null && (
             <div className="muted">{view.can_start}</div>
           )}
@@ -127,7 +135,20 @@ function Pipeline(props: PanelProps) {
     steps.find((s) => s.id === chosen) ?? steps.find((s) => s.id === now.step);
   return (
     <>
-      <Header run={run} now={now} control={control} close={close} />
+      <Header run={run} now={now} control={control} close={close}>
+        {view.can_hand_over && (
+          <ToFactory issue={issue} busy={answer.busy} control={control} />
+        )}
+        {run.factory && !run.approved && (
+          <button
+            type="button"
+            disabled={control.busy || answer.busy}
+            onClick={() => void control.run(() => takeOut(key))}
+          >
+            Take out of factory
+          </button>
+        )}
+      </Header>
       {errors}
       <Requests run={run} onOpenChat={props.onOpenChat} />
       {run.approved === null && (
@@ -166,6 +187,28 @@ function Pipeline(props: PanelProps) {
         />
       )}
     </>
+  );
+}
+
+/** `busy`: an answer is on its way, and may be the approval. */
+function ToFactory({
+  issue,
+  busy,
+  control,
+}: {
+  issue: Issue;
+  busy: boolean;
+  control: Ask;
+}) {
+  return (
+    <button
+      type="button"
+      title="To a ready branch: jirmux accepts the solution by itself when it leaves nothing for you to decide"
+      disabled={control.busy || busy}
+      onClick={() => void control.run(() => handOver(issue))}
+    >
+      To factory
+    </button>
   );
 }
 
@@ -213,11 +256,14 @@ function Header({
   now,
   control,
   close,
+  children,
 }: {
   run: Run;
   now: Now;
   control: Ask;
   close: ReactNode;
+  /** More buttons. */
+  children: ReactNode;
 }) {
   const { key } = run.issue;
   const state = now.standing;
@@ -242,6 +288,7 @@ function Header({
       <span className="muted">
         {spent(sum.seconds)} · {tokens(sum.tokens)} tokens
       </span>
+      {children}
       {now.can_pause && button("Pause", pausePipeline)}
       {now.can_continue && button("Continue", continuePipeline)}
       {now.can_stop && button("Stop", stopPipeline)}

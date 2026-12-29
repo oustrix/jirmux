@@ -3,6 +3,7 @@ import {
   acceptFindings,
   addPipelineRepos,
   approveSolution,
+  changeDecision,
   continuePipeline,
   dropOffer,
   type Issue,
@@ -26,6 +27,8 @@ import { tokens } from "../chatStatus";
 import {
   agentName,
   cardsFor,
+  holdLine,
+  isClear,
   joined,
   keptOf,
   moment,
@@ -38,6 +41,7 @@ import {
 import { usePipeline } from "../usePipelines";
 import { useWork } from "../useWork";
 import ApprovalCard, { forgetDraft, Questions } from "./ApprovalCard";
+import { TakenDecisions } from "./Decisions";
 import ErrorBanner from "./ErrorBanner";
 import JiraHtml from "./JiraHtml";
 import "./Pipeline.css";
@@ -157,6 +161,10 @@ export function StepPanel(p: StepProps) {
     const card = solutionCard(key);
     const { result } = proposal;
     const proposed = result?.kind === "solution" ? result : null;
+    const hold = run.factory?.hold;
+    const approve = proposed?.decisions?.some((d) => !isClear(d))
+      ? "Decide"
+      : "Approve";
     return (
       <ApprovalCard
         key={card}
@@ -167,15 +175,17 @@ export function StepPanel(p: StepProps) {
         cards={cardsFor(view.cards, proposed?.repos ?? [], run.places)}
         html={view.solution_html}
         questions={proposed?.questions}
+        decisions={proposed?.decisions}
+        hold={hold && proposed && holdLine(hold, proposed)}
         // Paused, nothing starts by an approval.
         then={
           run.paused ? `${next} starts once you continue` : `starts ${next}`
         }
         busy={answer.busy || p.control.busy}
-        approve={run.paused ? "Approve" : "Approve and start"}
-        onApprove={(choices) =>
+        approve={run.paused ? approve : `${approve} and start`}
+        onApprove={(choices, picks) =>
           send(card, () =>
-            approveSolution(key, run.solution_version, choices, []),
+            approveSolution(key, run.solution_version, choices, picks),
           )
         }
         reply={{
@@ -232,12 +242,14 @@ export function StepPanel(p: StepProps) {
           kept={keptOf(view.cards, offered.repos, run.places)}
           html={view.offered_html}
           questions={offered.questions}
+          decisions={offered.decisions}
+          carried={view.carried}
           then={`${next} gets it in place of the approved one`}
           busy={answer.busy || p.control.busy}
           approve="Approve the new solution"
-          onApprove={(choices) =>
+          onApprove={(choices, picks) =>
             send(offer, () =>
-              approveSolution(key, run.solution_version, choices, []),
+              approveSolution(key, run.solution_version, choices, picks),
             )
           }
         >
@@ -312,9 +324,35 @@ function Plain(p: StepProps & { s: StepRun }) {
       </div>
       <Situation {...p} time={time} />
       {step.kind === "approval" && s.state === "done" && <Places run={run} />}
+      {(ready || step.id === solutionStep(run)?.id) && <Decided {...p} />}
       {step.kind === "agent" && <Result view={view} step={step} s={s} />}
       {ready && <Summary run={run} view={view} />}
     </section>
+  );
+}
+
+/** The decisions of the approved solution. */
+function Decided({ run, answer, control, onAnswered }: StepProps) {
+  if (!run.approved) return null;
+  const { key } = run.issue;
+  return (
+    <TakenDecisions
+      // What was being changed is over once it is taken.
+      key={run.choices.map((c) => c.option).join()}
+      solution={run.approved}
+      choices={run.choices}
+      busy={answer.busy || control.busy}
+      onChange={
+        run.offered
+          ? undefined
+          : ({ decision, option }) =>
+              void answer.run(async () => {
+                const { solution_version } = run;
+                await changeDecision(key, solution_version, decision, option);
+                onAnswered();
+              })
+      }
+    />
   );
 }
 

@@ -1,8 +1,11 @@
 import type {
   ActiveChat,
   ChatState,
+  Decision,
+  Hold,
   Issue,
   Now,
+  Pick,
   PipelineSummary,
   PipeStep,
   Place,
@@ -10,6 +13,7 @@ import type {
   PlaceChoice,
   PlaceTree,
   Run,
+  Solution,
   StepNow,
   StepRun,
   WantedRepo,
@@ -225,6 +229,67 @@ export function startsNext(run: Run): string[] {
     (s) => approval !== undefined && s.after.includes(approval),
   );
   return next.map((s) => agentName(run, s)).filter((name) => name !== "");
+}
+
+// ---- the decisions of a solution ----
+
+/** Why it is for the user; empty when it is not. */
+export const whyYours = (d: Decision): string =>
+  [
+    d.reversible ? "" : "cannot be undone",
+    d.in_scope ? "" : "outside the task",
+    d.recommended === null ? "no recommendation" : "",
+  ]
+    .filter(Boolean)
+    .join(", ");
+
+export const isClear = (d: Decision) => whyYours(d) === "";
+
+/** The user's pick, or else what is recommended. */
+export const pickedOption = (d: Decision, picks: Pick[]): number | null =>
+  picks.find((p) => p.decision === d.id)?.option ?? d.recommended;
+
+/** What to send: the user's decisions, and the clear ones they have changed. */
+export function pickOptions(
+  decisions: Decision[],
+  picks: Pick[],
+): { picks: Pick[] } | { problem: string } {
+  const sent: Pick[] = [];
+  for (const d of decisions) {
+    const option = pickedOption(d, picks);
+    if (option === null) return { problem: `Choose an option: ${d.question}` };
+    if (!isClear(d) || option !== d.recommended)
+      sent.push({ decision: d.id, option });
+  }
+  return { picks: sent };
+}
+
+/** Why jirmux did not accept the solution by itself, where its decisions do not
+ * tell it. The reason is of the first one: a later one may not have it. */
+export function holdLine(hold: Hold, solution: Solution): string | null {
+  const has = (name: string) => solution.repos.some((r) => r.name === name);
+  switch (hold.kind) {
+    case "decisions":
+      return null;
+    case "questions":
+      return solution.questions.length > 0
+        ? "the solution has open questions"
+        : null;
+    case "not_listed":
+      return solution.decisions === null
+        ? "the solution does not list its decisions"
+        : null;
+    case "task_changed":
+      return "the task was analysed again after you handed it over";
+    case "repos": {
+      const names = hold.names.filter(has);
+      return names.length > 0
+        ? `the analysis did not pick ${joined(names)}`
+        : null;
+    }
+    case "worktree":
+      return has(hold.repo) ? `${hold.repo}: ${hold.message}` : null;
+  }
 }
 
 // ---- the worktrees of an approval ----

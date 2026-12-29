@@ -1,5 +1,6 @@
 import type {
   Agent,
+  Decision,
   Issue,
   Now,
   PipelineView,
@@ -93,6 +94,21 @@ export const solution = (...names: string[]): Solution => ({
   repos: names.map((name) => ({ name, why: `why ${name}` })),
   questions: [],
   decisions: [],
+});
+
+/** Clear, unless `over` says otherwise; its options are "a<id>" and "b<id>". */
+export const decision = (
+  id: number,
+  over: Partial<Decision> = {},
+): Decision => ({
+  id,
+  question: `Question ${id}?`,
+  options: [`a${id}`, `b${id}`],
+  recommended: 1,
+  reversible: true,
+  in_scope: true,
+  why: "",
+  ...over,
 });
 
 /** Analysed, the solution proposed by the chat `arch`, waiting for the user;

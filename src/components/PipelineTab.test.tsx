@@ -9,6 +9,8 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   ActiveChat,
+  Decision,
+  Hold,
   PipelineView,
   PlaceCard,
   Run,
@@ -18,6 +20,7 @@ import type {
 import { active } from "../chat.fixture";
 import {
   codeRun,
+  decision,
   ISSUE,
   newPlace,
   nowOf,
@@ -26,6 +29,7 @@ import {
   placeThere,
   solution,
   stepNow,
+  stepRun,
   testedRun,
 } from "../pipeline.fixture";
 import { forgetKept } from "../useKept";
@@ -45,6 +49,9 @@ const api = vi.hoisted(() => ({
   retryStep: vi.fn(),
   sendFindings: vi.fn(),
   acceptFindings: vi.fn(),
+  changeDecision: vi.fn(),
+  handOver: vi.fn(),
+  takeOut: vi.fn(),
   onPipelineChanged: vi.fn(),
   pipelines: vi.fn(),
   openUrl: vi.fn(),
@@ -363,6 +370,243 @@ describe("the approval", () => {
     });
     show(pipeView(run, { cards: [newPlace("api")] }));
     expect(await screen.findAllByText("Which zone?")).toHaveLength(2);
+  });
+});
+
+describe("decisions", () => {
+  const final = decision(1, { reversible: false, why: "Data is lost" });
+  const open = decision(2, { recommended: null });
+  const clear = decision(3);
+  const deciding = (decisions: Decision[] | null, over: Partial<Run> = {}) => {
+    const solved = { ...solution("api"), decisions };
+    const result = { kind: "solution" as const, ...solved };
+    const run = pipeRun(
+      { solution: { result } },
+      { solution_version: 3, ...over },
+    );
+    return pipeView(run, { cards: [newPlace("api")] });
+  };
+  const taken = (
+    decisions: Decision[],
+    choices: Run["choices"],
+    over: Partial<Run> = {},
+  ) =>
+    codeRun(
+      {},
+      {
+        approved: { ...solution("api"), decisions },
+        choices,
+        solution_version: 3,
+        ...over,
+      },
+    );
+  const option = (name: string | RegExp) =>
+    screen.getByRole<HTMLInputElement>("radio", { name });
+  const group = (id: number) =>
+    screen.getByRole("group", { name: new RegExp(`^Question ${id}`) });
+  const line = (name: string) =>
+    document.getElementById(button(name).getAttribute("aria-describedby") ?? "")
+      ?.textContent;
+  const sent = () => api.approveSolution.mock.calls[0][3];
+
+  it("takes what is recommended for one that cannot be undone", async () => {
+    show(deciding([final]));
+    await found("Decide and start");
+    expect(option(/^a1/).checked).toBe(true);
+    expect(group(1).textContent).toContain("cannot be undone");
+    expect(group(1).textContent).toContain("Data is lost");
+    click("Decide and start");
+    expect(sent()).toEqual([{ decision: 1, option: 1 }]);
+    await settle();
+  });
+
+  it("waits for a choice where nothing is recommended", async () => {
+    show(deciding([open]));
+    expect((await found("Decide and start")).disabled).toBe(true);
+    expect(line("Decide and start")).toBe("Choose an option: Question 2?");
+    expect(option(/^a2/).checked || option(/^b2/).checked).toBe(false);
+    fireEvent.click(option(/^b2/));
+    click("Decide and start");
+    expect(sent()).toEqual([{ decision: 2, option: 2 }]);
+    await settle();
+  });
+
+  it("shows apart what is clear, and lets it be changed", async () => {
+    show(deciding([clear, decision(4), final]));
+    await found("Decide and start");
+    expect(screen.getByText("Taken without you")).toBeTruthy();
+    expect(screen.queryByRole("radio", { name: /^a3/ })).toBeNull();
+    fireEvent.click(screen.getAllByRole("button", { name: /^Change/ })[0]);
+    expect(option(/^a3/).checked).toBe(true);
+    fireEvent.click(option(/^b3/));
+    click("Decide and start");
+    // What is only recommended is not said to be the user's choice.
+    expect(sent()).toEqual([
+      { decision: 3, option: 2 },
+      { decision: 1, option: 1 },
+    ]);
+    await settle();
+  });
+
+  it("starts as before when no decision is the user's", async () => {
+    show(deciding([clear]));
+    fireEvent.click(await found("Approve and start"));
+    expect(sent()).toEqual([]);
+    await settle();
+  });
+
+  it("a new version drops the choices and keeps the reply", async () => {
+    show(deciding([open]));
+    fireEvent.click(await found("Send back…"));
+    const field = () => screen.getByRole<HTMLTextAreaElement>("textbox");
+    fireEvent.change(field(), { target: { value: "Shorter" } });
+    fireEvent.click(option(/^b2/));
+    await changes(deciding([open]));
+    expect(option(/^b2/).checked).toBe(true);
+    await changes(deciding([open], { solution_version: 4 }));
+    expect(option(/^b2/).checked).toBe(false);
+    expect(button("Decide and start").disabled).toBe(true);
+    expect(field().value).toBe("Shorter");
+  });
+
+  it.each<[Hold, RegExp | null]>([
+    [{ kind: "decisions" }, null],
+    [{ kind: "questions" }, /has open questions/],
+    [{ kind: "not_listed" }, /does not list its decisions/],
+    [{ kind: "task_changed" }, /analysed again after you handed it over/],
+    [{ kind: "repos", names: ["api"] }, /the analysis did not pick api/],
+    [
+      { kind: "worktree", repo: "api", message: "There is one" },
+      /There is one/,
+    ],
+  ])("says why it was not accepted by rule: %j", async (hold, text) => {
+    const view = deciding(hold.kind === "not_listed" ? null : [final], {
+      factory: { at: 1, analysis_at: 1, hold },
+    });
+    const result = view.run?.steps.solution.result;
+    if (hold.kind === "questions" && result?.kind === "solution")
+      result.questions = ["Which zone?"];
+    show(view);
+    await screen.findByText("The plan");
+    const why = screen.queryByText(/^Not accepted by itself/);
+    if (text) expect(why?.textContent).toMatch(text);
+    else expect(why).toBeNull();
+  });
+
+  it("does not repeat a reason that a later solution no longer has", async () => {
+    show(
+      deciding([clear], {
+        factory: { at: 1, analysis_at: 1, hold: { kind: "questions" } },
+      }),
+    );
+    await found("Approve and start");
+    expect(screen.queryByText(/^Not accepted by itself/)).toBeNull();
+  });
+
+  it("carries the user's choices over to an offer, and names the lost", async () => {
+    const offered = { ...solution("api"), decisions: [clear, open] };
+    show(
+      pipeView(taken([], [], { offered }), {
+        carried: {
+          picks: [{ decision: 2, option: 2 }],
+          lost: ["Old question?: x"],
+        },
+      }),
+    );
+    await found("Approve the new solution");
+    expect(option(/^b2/).checked).toBe(true);
+    expect(screen.getByText("You had chosen: Old question?: x")).toBeTruthy();
+    click("Approve the new solution");
+    expect(sent()).toEqual([{ decision: 2, option: 2 }]);
+    await settle();
+  });
+
+  const all = [
+    clear,
+    final,
+    decision(4, { in_scope: false }),
+    open,
+    decision(5),
+  ];
+  const choices = [
+    { decision: 3, option: 1, by_user: false },
+    { decision: 1, option: 1, by_user: true },
+    { decision: 4, option: 1, by_user: true },
+    { decision: 2, option: 2, by_user: true },
+    { decision: 5, option: 2, by_user: true },
+  ];
+
+  it("lists those taken, with whose they are", async () => {
+    show(pipeView(taken(all, choices)));
+    fireEvent.click(await found(/^Solution/));
+    const rows = screen
+      .getAllByRole("listitem")
+      .map((li) => li.textContent?.replace("Change…", ""));
+    expect(rows).toEqual([
+      "Question 3? a3Taken: recommended, can be undone",
+      "Question 1? a1Yours: cannot be undone",
+      "Question 4? a4Yours: outside the task",
+      "Question 2? b2Yours: no recommendation",
+      "Question 5? b5Yours: can be undone",
+    ]);
+  });
+
+  it("changes one that was taken", async () => {
+    show(pipeView(taken([clear], [choices[0]])));
+    fireEvent.click(await found(/^Solution/));
+    click(/^Change/);
+    expect(button("Take this one").disabled).toBe(true);
+    fireEvent.click(option(/^b3/));
+    expect(api.changeDecision).not.toHaveBeenCalled();
+    click("Take this one");
+    expect(api.changeDecision).toHaveBeenCalledWith("K-1", 3, 3, 2);
+    await settle();
+  });
+
+  it("changes nothing while an offer waits, and says so", async () => {
+    const offered = { ...solution("api"), decisions: [] };
+    show(pipeView(taken([clear], [choices[0]], { offered })));
+    expect((await found(/^Change/)).disabled).toBe(true);
+    expect(
+      screen.getByText(/First approve the new solution or keep the old one/),
+    ).toBeTruthy();
+  });
+
+  it("lists them also when it is ready", async () => {
+    const run = taken([clear], [choices[0]]);
+    const done = stepRun({ state: "done" });
+    run.steps = { ...run.steps, code: done, ready: done };
+    show(pipeView(run, { now: { step: "ready", standing: "ready" } }));
+    expect(
+      await screen.findByText("Taken: recommended, can be undone"),
+    ).toBeTruthy();
+  });
+});
+
+describe("the factory", () => {
+  it("takes a task over and gives it back, before the approval", async () => {
+    show(pipeView(pipeRun()));
+    fireEvent.click(await found("To factory"));
+    expect(api.handOver).toHaveBeenCalledWith(ISSUE);
+    expect(
+      screen.queryByRole("button", { name: "Take out of factory" }),
+    ).toBeNull();
+    const factory = { at: 1, analysis_at: 1, hold: null };
+    await changes(pipeView(pipeRun({}, { factory })));
+    expect(screen.queryByRole("button", { name: "To factory" })).toBeNull();
+    fireEvent.click(await found("Take out of factory"));
+    expect(api.takeOut).toHaveBeenCalledWith("K-1");
+    await changes(pipeView(codeRun({}, { factory })));
+    expect(
+      screen.queryByRole("button", { name: "Take out of factory" }),
+    ).toBeNull();
+  });
+
+  it("starts a task that has no pipeline", async () => {
+    show(pipeView(null));
+    fireEvent.click(await found("To factory"));
+    expect(api.handOver).toHaveBeenCalledWith(ISSUE);
+    await settle();
   });
 });
 

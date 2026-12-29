@@ -1,23 +1,35 @@
 import { type ReactNode, useEffect, useId, useRef } from "react";
-import type { PlaceCard, PlaceChoice, PlaceTree, WantedRepo } from "../api";
+import type {
+  Carried,
+  Decision,
+  Pick,
+  PlaceCard,
+  PlaceChoice,
+  PlaceTree,
+  WantedRepo,
+} from "../api";
 import {
   choose,
   type Picks,
   pickedBase,
   pickedTree,
+  pickOptions,
   placesLine,
 } from "../pipeline";
 import { plural } from "../plural";
 import { keep, useKept } from "../useKept";
+import { ChooseDecisions } from "./Decisions";
 import JiraHtml from "./JiraHtml";
 
 /** What the user has chosen and written, but not sent. */
 interface Draft {
   picks: Picks;
+  /** The options chosen, by the version of the solution they are of. */
+  options: { version?: number; picks: Pick[] } | null;
   writing: boolean;
   text: string;
 }
-const EMPTY: Draft = { picks: {}, writing: false, text: "" };
+const EMPTY: Draft = { picks: {}, options: null, writing: false, text: "" };
 
 /** The card was answered: the next request must not find the old draft. */
 export const forgetDraft = (id: string) => keep(id, EMPTY);
@@ -33,11 +45,16 @@ interface Props {
   kept?: WantedRepo[];
   html?: string | null;
   questions?: string[];
+  decisions?: Decision[] | null;
+  /** The choices the decisions start from, and those that found no place. */
+  carried?: Carried | null;
+  /** Why it was not accepted without the user. */
+  hold?: string | null;
   /** What follows once the worktrees are there: "starts Implementer". */
   then: string;
   busy: boolean;
   approve: string;
-  onApprove: (choices: PlaceChoice[]) => void;
+  onApprove: (choices: PlaceChoice[], picks: Pick[]) => void;
   /** The other answer, in words. */
   reply?: {
     label: string;
@@ -74,9 +91,18 @@ export default function ApprovalCard(p: Props) {
 
   const answers = cards.map((c) => choose(c, picks));
   const choices = answers.flatMap((a) => ("choice" in a ? [a.choice] : []));
-  const problem = answers.flatMap((a) =>
-    "problem" in a ? [a.problem] : [],
-  )[0];
+  const decisions = p.decisions ?? [];
+  const { options } = shown.current;
+  // A decision of another version may be another one under the same number.
+  const chosen =
+    options && options.version === version
+      ? options.picks
+      : (p.carried?.picks ?? []);
+  const decided = pickOptions(decisions, chosen);
+  const problem =
+    "problem" in decided
+      ? decided.problem
+      : answers.flatMap((a) => ("problem" in a ? [a.problem] : []))[0];
   const pick = (what: string, value: string) =>
     setDraft((old) => ({ ...old, picks: { ...old.picks, [what]: value } }));
 
@@ -92,7 +118,9 @@ export default function ApprovalCard(p: Props) {
           className="primary"
           aria-describedby={line}
           disabled={busy || problem !== undefined}
-          onClick={() => p.onApprove(choices)}
+          onClick={() =>
+            "picks" in decided && p.onApprove(choices, decided.picks)
+          }
         >
           {p.approve}
         </button>
@@ -154,7 +182,22 @@ export default function ApprovalCard(p: Props) {
           </div>
         </form>
       )}
+      {p.hold && (
+        <p className="pl-warn">{`Not accepted by itself: ${p.hold}`}</p>
+      )}
+      {p.carried?.lost.map((choice) => (
+        <p key={choice} className="pl-warn">{`You had chosen: ${choice}`}</p>
+      ))}
       {!!p.questions?.length && <Questions all={p.questions} />}
+      <ChooseDecisions
+        decisions={decisions}
+        picks={chosen}
+        busy={busy}
+        onPick={(pick) => {
+          const others = chosen.filter((o) => o.decision !== pick.decision);
+          change({ options: { version, picks: [...others, pick] } });
+        }}
+      />
       {p.html && <JiraHtml html={p.html} />}
       {cards.length + kept.length > 0 && (
         <>

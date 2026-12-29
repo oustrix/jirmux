@@ -47,7 +47,8 @@ shown: boolean,
  */
 research: boolean, 
 /**
- * Its steps are not for the task as it is now: To factory makes it anew.
+ * Its steps are not for the task as it is now: To factory makes
+ * it anew, or Start over once it was handed over.
  */
 other_kind: boolean, 
 /**

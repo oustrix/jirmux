@@ -29,6 +29,9 @@ struct Wiki {
     /// Where the text of the last list item begins: its first block follows the
     /// mark.
     item_at: usize,
+    /// A marked list has ended, and nothing has parted it from what follows.
+    after_marks: bool,
+    in_link: bool,
     in_code_block: bool,
     in_head: bool,
     /// The marks that close what is open: emphasis, links.
@@ -52,8 +55,7 @@ impl Wiki {
             Event::Text(text) if self.in_code_block => self.out.push_str(text),
             Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
                 let next = rest.first().and_then(first_char);
-                let text = escaped(text, self.last(), next);
-                self.out.push_str(&text);
+                self.text(text, next);
             }
             Event::Code(code) => {
                 // Braces as such would run into those of the mark.
@@ -112,6 +114,9 @@ impl Wiki {
             }
             Tag::Item => {
                 self.line();
+                if !self.in_marks() && self.after_marks {
+                    self.part();
+                }
                 if let Some(List::Numbered(next)) = self.lists.last_mut() {
                     self.out.push_str(&format!("{next}. "));
                     *next += 1;
@@ -121,6 +126,7 @@ impl Wiki {
                         List::Numbered(_) => None,
                     });
                     self.out.extend(marks);
+                    self.after_marks = true;
                     self.out.push(' ');
                 }
                 self.item_at = self.out.len();
@@ -163,6 +169,7 @@ impl Wiki {
                 self.in_code_block = false;
             }
             TagEnd::List(_) => _ = self.lists.pop(),
+            TagEnd::Item => self.item_at = usize::MAX,
             TagEnd::TableHead => {
                 self.out.push_str("||");
                 self.in_head = false;
@@ -173,6 +180,7 @@ impl Wiki {
             | TagEnd::Strikethrough
             | TagEnd::Link
             | TagEnd::Image => {
+                self.in_link &= *tag != TagEnd::Link;
                 let close = self.closes.pop();
                 self.out.push_str(&close.unwrap_or_default());
             }
@@ -198,9 +206,45 @@ impl Wiki {
         }
         let in_new_quote = self.out.ends_with("{quote}\n");
         self.line();
-        if self.lists.is_empty() && !in_new_quote {
-            self.out.push('\n');
+        if !self.in_marks() && !in_new_quote {
+            self.part();
         }
+    }
+
+    /// An empty line, which ends the lists of Jira.
+    fn part(&mut self) {
+        self.out.push('\n');
+        self.after_marks = false;
+    }
+
+    fn in_marks(&self) -> bool {
+        self.lists.iter().any(|l| matches!(l, List::Marked(_)))
+    }
+
+    /// Jira links an address in a text by itself, with the escapes in it.
+    fn text(&mut self, mut text: &str, next: Option<char>) {
+        while !self.in_link
+            && let Some(at) = ["http://", "https://"]
+                .iter()
+                .filter_map(|p| text.find(p))
+                .min()
+        {
+            let (before, rest) = text.split_at(at);
+            let end = rest.find(|c: char| c.is_whitespace() || "<>\"".contains(c));
+            let url = &rest[..end.unwrap_or(rest.len())];
+            let url = url.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+            let url = match url.contains('(') {
+                true => url,
+                false => url.trim_end_matches(')'),
+            };
+            let before = escaped(before, self.last(), Some('['));
+            let label = escaped(url, Some('['), Some('|'));
+            self.out
+                .push_str(&format!("{before}[{label}|{}]", target(url)));
+            text = &rest[url.len()..];
+        }
+        let text = escaped(text, self.last(), next);
+        self.out.push_str(&text);
     }
 
     /// Next to a letter Jira knows a mark only in braces.
@@ -226,14 +270,19 @@ impl Wiki {
             let url = escaped(&url, Some('('), Some(')'));
             return self.closes.push(format!(" ({url})"));
         }
-        let url = url
-            .replace('|', "%7C")
-            .replace('[', "%5B")
-            .replace(']', "%5D")
-            .replace(' ', "%20");
+        let url = target(&url);
+        self.in_link = true;
         self.out.push('[');
         self.closes.push(format!("|{url}]"));
     }
+}
+
+/// An address as it may stand in a link.
+fn target(url: &str) -> String {
+    url.replace('|', "%7C")
+        .replace('[', "%5B")
+        .replace(']', "%5D")
+        .replace(' ', "%20")
 }
 
 /// The first character an event puts on the line.
@@ -347,6 +396,17 @@ mod tests {
             ("- a\n  # H\n  | b |\n  |---|", "* a\nh1. H\n||b||"),
             ("`enum`s `x`, **`y`**", "enums {{x}}, *{{y}}*"),
             ("<https://x/~me>", "[https://x/\\~me|https://x/~me]"),
+            ("3. a\n   - b\n4. c", "3. a\n* b\n\n4. c"),
+            ("3. a\n   - b\n\n   more\n4. c", "3. a\n* b\n\nmore\n4. c"),
+            ("- a\n-\n\n## B", "* a\n* \n\nh2. B"),
+            (
+                "see https://x/~me/-/y, (http://y).",
+                "see [https://x/\\~me/\\-/y|https://x/~me/-/y], ([http://y|http://y]).",
+            ),
+            (
+                "[https://x/~a b](https://y)",
+                "[https://x/\\~a b|https://y]",
+            ),
             ("- [x] done", "* \\[x\\] done"),
         ] {
             assert_eq!(to_wiki(md), wiki, "{md}");

@@ -487,8 +487,9 @@ export const startOver = (issue: Issue) => call<void>("start_over", { issue });
 /** What waits for the user in all tasks. */
 export const getInbox = () => call<Inbox>("inbox");
 
-/** The task goes to a ready branch by itself; its pipeline starts if there is
- * none, and goes on if it is paused. `replaceBroken`: also in place of one that cannot
+/** The task goes to a ready branch by itself, one of analytics to a research the
+ * user accepts; its pipeline starts if there is none, goes on if it is paused, and
+ * is made anew if its steps are of another kind and not approved. `replaceBroken`: also in place of one that cannot
  * be read. */
 export const handOver = (issue: Issue, replaceBroken: boolean) =>
   call<void>("hand_over", { issue, replaceBroken });

@@ -365,7 +365,8 @@ impl Pipelines {
     }
 
     /// The user hands the task over, whose pipeline is started if there is none;
-    /// `replace_broken`: also in place of one that cannot be read.
+    /// one with the steps of another kind of task is made anew, unless it is
+    /// approved. `replace_broken`: also in place of one that cannot be read.
     pub fn hand_over(&self, issue: &Issue, replace_broken: bool) -> Result<(), String> {
         self.begin(issue, Begin::HandOver { replace_broken })
     }

@@ -177,7 +177,8 @@ pub struct PipelineSummary {
     pub shown: bool,
     /// It ends in analytics, not in code.
     pub research: bool,
-    /// Its steps are not for the task as it is now: To factory makes it anew.
+    /// Its steps are not for the task as it is now: To factory makes
+    /// it anew, or Start over once it was handed over.
     pub other_kind: bool,
     /// Those of a solution that is not approved yet.
     pub decisions: Option<Decisions>,

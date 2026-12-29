@@ -1239,7 +1239,7 @@ fn commits(places: &[Place]) -> Result<Commits, String> {
 
 /// The repositories of a ready run whose commits are not those that were checked.
 pub(super) fn moved(run: &Run) -> Vec<String> {
-    if !run.is_ready() {
+    if !run.is_ready() || !run.has_checks() {
         return Vec::new();
     }
     let now = commits(&run.places).unwrap_or_default();
@@ -3594,5 +3594,15 @@ mod tests {
         f.wait("not checked", || moved().is_empty());
         f.until("K-1", Run::is_ready);
         assert_eq!(f.jobs().last().unwrap().1.to, head(&api));
+    }
+
+    #[test]
+    fn without_a_check_nothing_has_moved() {
+        let f = Fixture::reviewing();
+        *lock(&f.world.scheme) = Some(Scheme::plain());
+        let api = f.coded("K-1");
+        f.until("K-1", Run::is_ready);
+        commit(&api);
+        assert_eq!(moved(&f.pipes.run("K-1").unwrap()), [""; 0]);
     }
 }

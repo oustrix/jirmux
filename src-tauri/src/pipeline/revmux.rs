@@ -25,6 +25,8 @@ use crate::proc::{descendant_groups, kill_group, last_line};
 
 /// How long the review of one repository may take.
 pub const TIMEOUT: Duration = Duration::from_secs(1800);
+/// What the wrapper has refused, in the folder of the task's reviews.
+const REFUSED: &str = "refused";
 /// How long revmux has to end its reviewers by itself.
 const GRACE: Duration = Duration::from_secs(2);
 
@@ -107,6 +109,8 @@ impl Reviewer {
         }
         let other = |e: std::io::Error| Failure::Other(format!("Cannot run revmux: {e}"));
         let round = self.prepare(job).map_err(other)?;
+        let refused = self.dir.join(REFUSED);
+        let _ = fs::remove_file(&refused);
         let (out, err) = (round.dir.join("out.json"), round.dir.join("err.log"));
         let mut child = Command::new("zsh")
             .arg("-lc")
@@ -131,6 +135,14 @@ impl Reviewer {
                 last.map_or("revmux failed".into(), |line| format!("revmux: {line}"))
             }
         };
+        // revmux does not pass on what the wrapper says.
+        if let Ok(flag) = fs::read_to_string(&refused) {
+            return Err(Failure::Other(format!(
+                "This version of revmux starts claude with `{}`, which jirmux does not know: \
+                 update jirmux, or install the version of revmux used before",
+                flag.trim()
+            )));
+        }
         Err(why_failed(&round.dir).unwrap_or(Failure::Other(failure)))
     }
 
@@ -253,7 +265,7 @@ impl Reviewer {
             r#"#!/bin/zsh -f
 # Written by jirmux for every review: revmux runs this in place of claude.
 typeset -a args
-refuse() {{ print -ru2 -- "jirmux: revmux passes what is not known: $1"; exit 64 }}
+refuse() {{ print -r -- "$1" > {}; print -ru2 -- "jirmux: revmux passes what is not known: $1"; exit 64 }}
 while (( $# )); do
   case "$1" in
     --permission-mode|--setting-sources) (( $# > 1 )) || refuse "$1"; shift 2 ;;
@@ -266,6 +278,7 @@ while (( $# )); do
 done
 exec {} "${{args[@]}}"
 "#,
+            shell_quote(&self.dir.join(REFUSED).to_string_lossy()),
             shell_cmd(&self.claude, &fixed)
         )
     }
@@ -780,6 +793,22 @@ mod tests {
             };
             assert!(e.contains("reviewers"), "{e}");
         }
+    }
+
+    #[test]
+    fn it_is_told_which_flag_is_not_known() {
+        let f = fixture(
+            "if [ -e \"$(dirname \"$0\")/../known\" ]; then echo 'no lens x' >&2; exit 2; fi
+             claude --new-flag=1 2>/dev/null; echo 'every source degraded' >&2; exit 2",
+            "",
+        );
+        let Err(Failure::Other(e)) = f.run() else {
+            panic!();
+        };
+        assert!(e.contains("--new-flag=1") && e.contains("version"), "{e}");
+        // Said of its own round only.
+        fs::write(f.tmp.path().join("known"), "").unwrap();
+        assert_eq!(f.run(), Err(Failure::Other("revmux: no lens x".into())));
     }
 
     #[test]

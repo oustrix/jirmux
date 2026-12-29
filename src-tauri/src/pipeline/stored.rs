@@ -208,15 +208,36 @@ const APART_FOLDERS: [&str; 6] = [
     "node_modules",
 ];
 const APART_NAMES: [&str; 3] = ["_test.", ".test.", ".spec."];
-/// Calls of ORMs and of tools for migrations, as they are written.
-const CALLS: [&str; 6] = [
-    "AutoMigrate(",
-    "DropColumn",
-    "DropTable",
-    "RenameColumn",
+/// Calls of ORMs and of tools for migrations, in small letters. Those that delete
+/// are told from the calls of maps and of HTTP clients by their arguments.
+const CALLS: [&str; 24] = [
+    "automigrate(",
+    "createtable",
+    "create_table",
+    "droptable",
+    "drop_table",
+    "renametable",
+    "rename_table",
+    "addcolumn",
+    "add_column",
+    "dropcolumn",
+    "removecolumn",
+    "remove_column",
+    "renamecolumn",
+    "rename_column",
+    "altercolumn",
+    "alter_column",
     "op.drop_",
-    "op.alter_",
+    "op.execute(",
+    "deletemany",
+    "delete_all",
+    "destroy_all",
+    ".delete()",
+    ".delete({",
+    "session.delete(",
 ];
+/// Of GORM: a pointer to the model, which no map takes.
+const DELETES: &str = ".Delete(&";
 /// As much of a line as is shown.
 const SHOWN: usize = 80;
 
@@ -299,6 +320,16 @@ fn is_apart(path: &str) -> bool {
         || name.ends_with(".md")
 }
 
+/// SQL that goes on in the next line: "UPDATE visits", but not "FOR UPDATE NOWAIT".
+fn begins_update(line: &str) -> bool {
+    let words = words(line);
+    let mut pairs = words.windows(2).enumerate();
+    pairs.any(|(i, pair)| {
+        let locks = i > 0 && words[i - 1].eq_ignore_ascii_case("for");
+        pair[0] == "UPDATE" && !locks
+    })
+}
+
 /// The line, when it changes stored data or its form.
 fn of_line(line: &str) -> Option<String> {
     let small: Vec<String> = words(line).iter().map(|w| w.to_lowercase()).collect();
@@ -306,8 +337,9 @@ fn of_line(line: &str) -> Option<String> {
         let mut from = small.iter().skip_while(|w| *w != "update").skip(1);
         from.any(|w| w == "set")
     };
-    let is_sign =
-        CALLS.iter().any(|call| line.contains(call)) || statement(&small).is_some() || updates();
+    let lower = line.to_lowercase();
+    let calls = || CALLS.iter().any(|call| lower.contains(call)) || line.contains(DELETES);
+    let is_sign = calls() || statement(&small).is_some() || updates() || begins_update(line);
     is_sign.then(|| {
         let line = line.trim();
         let mut shown: String = line.chars().take(SHOWN).collect();
@@ -558,5 +590,37 @@ mod tests {
         assert_eq!(signs(odd)[0].0, "db/migrations/a\\tb");
         let long = format!("+DROP TABLE {}", "ы".repeat(500));
         assert!(sign("a.go", &long).unwrap().chars().count() <= 100);
+    }
+
+    #[test]
+    fn calls_of_orms_count() {
+        for line in [
+            "+db.Where(\"at < ?\", t).Delete(&Visit{})",
+            "+Visit.objects.filter(old=True).delete()",
+            "+await prisma.visit.deleteMany({})",
+            "+await prisma.visit.delete({ where: { id } })",
+            "+    session.delete(visit)",
+            "+Visit.where(old: true).destroy_all",
+            "+Visit.delete_all",
+            "+await knex.schema.dropTable('visits')",
+            "+queryInterface.removeColumn('visits', 'at')",
+            "+m.CreateTable(&Visit{})",
+            "+op.add_column('visits', x)",
+            "+op.execute(x)",
+            "+remove_column :visits, :at",
+            // It goes on in the next line.
+            "+_, err := db.Exec(`UPDATE visits",
+        ] {
+            assert!(sign("a.go", line).is_some(), "{line}");
+        }
+        for line in [
+            "+delete(seen, key)",
+            "+seen.delete(key);",
+            "+headers.delete('x')",
+            "+SELECT id FROM visits FOR UPDATE SKIP LOCKED",
+            "+// update the visits",
+        ] {
+            assert_eq!(sign("a.go", line), None, "{line}");
+        }
     }
 }

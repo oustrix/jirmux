@@ -155,7 +155,7 @@ describe("the findings", () => {
       needs_you: false,
     });
     fireEvent.click(screen.getByRole("button", { name: /^Review/ }));
-    says("The other check is still to end");
+    says("The other check is not settled yet");
     says("Title 1");
     expect(within(panel()).queryAllByRole("button")).toEqual([]);
   });
@@ -329,6 +329,15 @@ describe("ready", () => {
   it("tells that nothing was reviewed", async () => {
     await show(ready({ skipped: true, result: null }));
     says("Not reviewed: you let the code go on without it", NAME);
+    cleanup();
+    // What was disputed or called fixed was not looked at again.
+    await show(
+      ready({ skipped: true, result: null }, [
+        finding(1, { stand: DISPUTED }),
+        finding(2, { stand: { kind: "fixed" } }),
+      ]),
+    );
+    says(/Title 1.*It is meant so.*Title 2/, NAME);
     cleanup();
     const run = testedRun({ state: "done", why: null });
     run.steps.ready = { ...run.steps.ready, state: "done" };

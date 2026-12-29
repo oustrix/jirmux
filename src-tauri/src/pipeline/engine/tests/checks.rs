@@ -617,3 +617,11 @@ fn it_is_known_when_disputes_can_be_settled() {
     is(&run, REVIEW, NeedsYou, Some(Why::Findings));
     assert!(!run.can_settle());
 }
+
+#[test]
+fn commits_the_review_has_seen_first_do_not_count_for_the_tests() {
+    let mut run = in_both_checks();
+    checks(&mut run, PASSED);
+    let actions = review(&mut run, "b", vec![]);
+    says(&actions[1..], "test-check", &["Check every point anew"]);
+}

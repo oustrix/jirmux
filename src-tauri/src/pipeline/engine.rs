@@ -1675,6 +1675,10 @@ impl Run {
                 return;
             }
             PipeState::Done => s.reopened = true,
+            // Its result stands: after a remark the files are looked at again.
+            PipeState::NeedsYou if matches!(s.why, Some(Why::StoredData { .. })) => {
+                s.reopened = true;
+            }
             _ => {}
         }
         if by_user {

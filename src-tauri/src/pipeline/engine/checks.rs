@@ -26,6 +26,10 @@ impl Run {
         checks.cloned().collect()
     }
 
+    pub fn has_checks(&self) -> bool {
+        !self.checks().is_empty()
+    }
+
     /// A check is put off while a step before it works again. One that was made on
     /// other commits does not count, however it was found out that they are others.
     pub(super) fn settle_checks(&mut self, now: i64, actions: &mut Vec<Action>) {
@@ -414,7 +418,7 @@ impl Run {
             }) => {
                 s.tokens += reports.iter().map(|r| r.tokens).sum::<u64>();
                 s.checked = commits.clone();
-                self.commits = commits;
+                self.look_from(commits, actions);
                 self.book.take(&mut reports);
                 self.book.whole = false;
                 self.step_mut(id)?.result = Some(StepResult::Review { reports });
@@ -440,10 +444,15 @@ impl Run {
         if !review || s.state != PipeState::NeedsYou || !fails {
             return Err(format!("The step `{id}` is no review that has failed"));
         }
+        let no_tokens = matches!(s.why, Some(Why::Loop { .. }));
         s.forget_check();
         s.checked = commits;
         s.skipped = true;
         s.finish(now);
+        if no_tokens {
+            // The user goes on without what the loop goes by.
+            (self.fixing.hold, self.fixing.answered) = (Some(LoopHold::Tokens), true);
+        }
         Ok(())
     }
 

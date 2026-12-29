@@ -424,3 +424,53 @@ fn accepting_settles_the_reason() {
     found(&mut run, "e", vec![in_file("e.go")]);
     is(&run, "review", NeedsYou, Some(Why::Findings));
 }
+
+#[test]
+fn a_question_about_stored_data_keeps_go_on() {
+    let mut run = in_code_of_both();
+    hand(&mut run);
+    let code_with = |run: &mut Run| {
+        let touched = vec![crate::pipeline::stored::Touched {
+            repo: "api".into(),
+            file: "m.sql".into(),
+            sign: "x".into(),
+        }];
+        let (step, check) = (of("code"), check_of(run, "code"));
+        let commits = at("a");
+        let clean = Event::Clean {
+            step,
+            check,
+            commits,
+            touched,
+        };
+        ok(run, clean);
+        assert!(matches!(
+            run.steps["code"].why,
+            Some(Why::StoredData { .. })
+        ));
+    };
+    turn(&mut run, "code", CODE);
+    code_with(&mut run);
+    // The files are looked at again: they may be others now.
+    turn(&mut run, "code", "The column is empty, so nothing is lost.");
+    code_with(&mut run);
+    ok(&mut run, Event::StoredDataSeen { step: of("code") });
+    is(&run, "code", Done, None);
+}
+
+#[test]
+fn without_the_review_the_loop_is_the_users() {
+    let mut run = looping();
+    found(&mut run, "a", vec![major("One")]);
+    ok(&mut run, started("code"));
+    ok(&mut run, end("code", &answers(FIXED)));
+    clean_at(&mut run, "code", "b");
+    let (step, tokens) = (of("review"), 10);
+    ok(&mut run, Event::ReviewBegan { step, tokens });
+    let step = of("review");
+    ok(&mut run, Event::SkipReview { step });
+    tests_end(&mut run, MISSING, "b");
+    is(&run, "test-check", NeedsYou, Some(Why::Tests));
+    ok(&mut run, Event::LoopOn { tokens: 10 });
+    is(&run, "code", Working, None);
+}

@@ -284,18 +284,23 @@ impl Book {
     }
 }
 
-/// "R3: Title", as a later review names an earlier finding.
+/// "R3: Title", as a later review names an earlier finding. Only with a sign
+/// after the number: "R2 bucket is public" is a title, and as the old finding it
+/// could be one the user has settled.
 fn numbered(title: &str) -> (Option<u32>, &str) {
     let read = || {
         let rest = title.trim_start().trim_start_matches(['[', '(']);
         let rest = rest.strip_prefix('R')?;
         let end = rest.find(|c: char| !c.is_ascii_digit())?;
-        let rest_of = rest[end..].trim_start_matches([']', ')']).trim_start();
-        let after = rest_of.trim_start_matches([':', '.', '-', '–', '—', '·']);
-        // "R2D2 is lost" is a title.
-        let parted = after.len() < rest_of.len() || rest[end..].starts_with([']', ')', ' ']);
-        let after = after.trim_start();
-        (parted && !after.is_empty()).then_some((rest[..end].parse().ok()?, after))
+        let after = rest[end..].trim_start_matches([']', ')']);
+        let closed = after.len() < rest[end..].len();
+        let title = after
+            .trim_start()
+            .trim_start_matches([':', '.', '-', '–', '—', '·']);
+        let signed = title.len() < after.trim_start().len();
+        let parted = closed || signed && title.starts_with(char::is_whitespace);
+        let title = title.trim_start();
+        (parted && !title.is_empty()).then_some((rest[..end].parse().ok()?, title))
     };
     read().map_or((None, title), |(id, title)| (Some(id), title))
 }
@@ -401,17 +406,20 @@ pub(super) mod tests {
 
     #[test]
     fn a_number_is_read_in_the_ways_models_write_it() {
-        for title in [
-            "R7: Two",
-            "[R7] Two",
-            "R7 Two",
-            "R7 · Two",
-            " (R7) - Two",
-            "R7. Two",
-        ] {
+        for title in ["R7: Two", "[R7] Two", "R7 · Two", " (R7) - Two", "R7. Two"] {
             assert_eq!(numbered(title), (Some(7), "Two"), "{title}");
         }
-        for title in ["R7", "R: Two", "Race: two", "R7x", ""] {
+        for title in [
+            "R7",
+            "R: Two",
+            "Race: two",
+            "R7x",
+            "",
+            // A store, a page, a prefix: taken for a number it could vanish.
+            "R7 bucket is public",
+            "R7.dev is public",
+            "R7-based names",
+        ] {
             assert_eq!(numbered(title), (None, title), "{title}");
         }
     }

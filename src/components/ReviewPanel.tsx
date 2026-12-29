@@ -211,7 +211,13 @@ export function Reviewed({ run }: { run: Run }) {
   const s = step && run.steps[step.id];
   const not = (why: string) => <p className="pl-warn">Not reviewed: {why}.</p>;
   if (!s) return not("this pipeline has no review");
-  if (s.skipped) return not("you let the code go on without it");
+  if (s.skipped)
+    return (
+      <>
+        {not("you let the code go on without it")}
+        <Findings all={run.book.findings} title="Found before in" />
+      </>
+    );
   if (s.result?.kind !== "review") return null;
   const commits = s.result.reports.map(
     ({ repo, to }) => `${repo} at ${to.slice(0, 7)}`,

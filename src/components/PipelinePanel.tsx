@@ -518,7 +518,7 @@ function Situation(p: StepProps & { s: StepRun; time: number }) {
     return say(live.waits_for && WAITS_FOR[live.waits_for], chat());
   if (s.state === "found")
     return say(
-      "The other check is still to end: what both have found is dealt with at once.",
+      "The other check is not settled yet: what both have found is dealt with at once.",
     );
   if (s.state === "working" && review) return say(stageLine(live.stage));
   if (s.state === "working")

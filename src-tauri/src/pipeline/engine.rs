@@ -256,6 +256,9 @@ pub struct Live {
     pub letters: Vec<Letter>,
     /// A letter was lost, and what it said was not told again yet.
     pub lost: bool,
+    /// The commits Unit QA was told to work on, once they are read. `Run.commits`
+    /// may go on without it: a review looks at them too.
+    pub works_on: Option<Commits>,
     /// What a review does now: the repository, and the stage revmux names.
     pub stage: Option<(String, String)>,
 }
@@ -1114,6 +1117,7 @@ impl Run {
                 s.set(PipeState::Working, None);
                 // The first message follows, with all that is owed.
                 s.owe(Owed::Task);
+                s.live.works_on = None;
                 self.look_at_commits(&step, actions);
             }
             Event::StartFailed { step, message } => {
@@ -1510,6 +1514,7 @@ impl Run {
             }
             return;
         }
+        let before = s.live.works_on.take().unwrap_or(before);
         if before != commits {
             let moved = commits
                 .iter()
@@ -1645,14 +1650,16 @@ impl Run {
         if s.state != PipeState::Working || untold.contains(&Owed::Recheck) {
             self.look_at_commits(id, actions);
         }
+        let anew = untold.contains(&Owed::Recheck);
         let mut text = prompts::owed(self, id, &untold);
         if text.is_empty() {
             text = prompts::go_on();
         }
         if let Some(s) = self.steps.get_mut(id) {
             s.set(PipeState::Working, None);
-            if untold.contains(&Owed::Recheck) {
+            if anew {
                 s.forget_check();
+                s.live.works_on = None;
             }
             if !on_its_way {
                 s.message(text, untold, actions);

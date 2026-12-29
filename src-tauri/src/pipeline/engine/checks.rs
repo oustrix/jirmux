@@ -257,15 +257,17 @@ impl Run {
     /// not those Unit QA has worked on, nothing of that work counts. What has ended
     /// is for `settle_checks`, and a review looks by itself.
     pub(super) fn look_from(&mut self, commits: Commits, actions: &mut Vec<Action>) {
-        if std::mem::replace(&mut self.commits, commits.clone()) == commits {
-            return;
-        }
+        let same = std::mem::replace(&mut self.commits, commits.clone()) == commits;
         let Some(id) = self.step_with(ResultKind::TestCheck) else {
             return;
         };
         let Some(s) = self.steps.get_mut(&id) else {
             return;
         };
+        s.live.works_on.get_or_insert(commits);
+        if same {
+            return;
+        }
         // One that was cut may have read its task already.
         let begins = s.owes_task() && !s.owed.contains(&Owed::GoOn);
         let begins = begins || s.owed.contains(&Owed::Recheck);

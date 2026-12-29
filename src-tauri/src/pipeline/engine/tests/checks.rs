@@ -641,3 +641,33 @@ fn a_review_that_is_skipped_leaves_what_is_open() {
     ok(&mut run, accept_findings(REVIEW));
     assert!(run.is_ready());
 }
+
+#[test]
+fn a_review_that_begins_does_not_hide_new_commits_from_the_tests() {
+    // In its first turn, and in one that checks anew.
+    let mut first = in_both_checks();
+    ok(&mut first, Event::Commits(at("a"), Ok(Vec::new())));
+    let mut again = in_both_checks();
+    tests_end(&mut again, PASSED, "a");
+    review(&mut again, "a", vec![]);
+    turn(&mut again, "code", "Done.");
+    clean_at(&mut again, "code", "a2");
+    is(&again, "test-check", Working, None);
+    ok(&mut again, Event::Commits(at("a2"), Ok(Vec::new())));
+    begin_review(&mut again);
+    for mut run in [first, again] {
+        // The review has begun again.
+        ok(&mut run, Event::Commits(at("b"), Ok(Vec::new())));
+        review(&mut run, "b", vec![]);
+        tests_end(&mut run, PASSED, "b");
+        assert!(!run.is_ready());
+        let s = &run.steps["test-check"];
+        assert!(matches!(s.why, Some(Why::Failed { .. })), "{:?}", s.why);
+        // Tried again it looks at those.
+        let step = of("test-check");
+        ok(&mut run, Event::Retry { step });
+        ok(&mut run, Event::Commits(at("b"), Ok(Vec::new())));
+        tests_end(&mut run, PASSED, "b");
+        assert!(run.is_ready());
+    }
+}

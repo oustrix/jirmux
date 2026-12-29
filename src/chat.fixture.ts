@@ -15,6 +15,7 @@ export const issue: Issue = {
   status: "In Progress",
   status_category: "indeterminate",
   issue_type: "Task",
+  kind: "other",
   priority: null,
   updated: "",
   sprints: [],

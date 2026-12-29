@@ -25,9 +25,9 @@ vi.mock("../taskKind", async (original) => {
   const real = await original<typeof import("../taskKind")>();
   return {
     ...real,
-    taskKind: (i: Issue) => {
+    kindLabel: (i: Issue) => {
       drawn(i.key);
-      return real.taskKind(i);
+      return real.kindLabel(i);
     },
   };
 });
@@ -46,14 +46,15 @@ afterEach(() => {
 
 const mk = (
   key: string,
-  issue_type: string,
+  kind: Issue["kind"],
   status = "In Progress",
 ): Issue => ({
   key,
   summary: key,
   status,
   status_category: "indeterminate",
-  issue_type,
+  issue_type: "Task",
+  kind,
   priority: null,
   updated: "",
   sprints: [],
@@ -78,10 +79,10 @@ const view = (issues: Issue[]) => (
 it("splits a column into groups by kind", () => {
   const { container } = render(
     view([
-      mk("A-1", "Process task"),
-      mk("A-2", "Change task"),
-      mk("A-3", "Story"),
-      mk("A-4", "Change task"),
+      mk("A-1", "analytics"),
+      mk("A-2", "dev"),
+      mk("A-3", "other"),
+      mk("A-4", "dev"),
     ]),
   );
   const texts = (sel: string) =>
@@ -105,9 +106,9 @@ const expanded = (status: string) =>
 it("collapses a column to its header and expands it back", () => {
   render(
     view([
-      mk("A-1", "Change task"),
-      mk("A-2", "Change task", "Closed"),
-      mk("A-3", "Process task", "Closed"),
+      mk("A-1", "dev"),
+      mk("A-2", "dev", "Closed"),
+      mk("A-3", "analytics", "Closed"),
     ]),
   );
   expect(expanded("Closed")).toBe("true");
@@ -126,12 +127,12 @@ it("collapses a column to its header and expands it back", () => {
 });
 
 it("remembers a collapsed status across restarts and while it is absent", () => {
-  const closed = mk("A-2", "Change task", "Closed");
+  const closed = mk("A-2", "dev", "Closed");
   const { unmount } = render(view([closed]));
   fireEvent.click(header("Closed"));
   unmount();
 
-  const { rerender } = render(view([mk("A-1", "Change task")]));
+  const { rerender } = render(view([mk("A-1", "dev")]));
   fireEvent.click(header("In Progress"));
   rerender(view([closed]));
   expect(expanded("Closed")).toBe("false");
@@ -139,7 +140,7 @@ it("remembers a collapsed status across restarts and while it is absent", () => 
 
 it("lists tasks with a live chat that are not on the board", () => {
   const onSelect = vi.fn();
-  const issue = mk("A-9", "Story");
+  const issue = mk("A-9", "other");
   render(
     <Board
       board={{ issues: [], status_order: [] } as unknown as BoardData}
@@ -166,7 +167,7 @@ it("tells on a card what the pipeline of its task does", () => {
     <Board
       board={
         {
-          issues: [mk("A-1", "Story")],
+          issues: [mk("A-1", "other")],
           status_order: [],
         } as unknown as BoardData
       }
@@ -189,7 +190,7 @@ it("tells on a card what the pipeline of its task does", () => {
 
 it("draws again only the cards whose pipeline line changed", () => {
   const data = {
-    issues: [mk("A-1", "Story"), mk("A-2", "Story")],
+    issues: [mk("A-1", "other"), mk("A-2", "other")],
     status_order: [],
   } as unknown as BoardData;
   const same = {
@@ -230,7 +231,7 @@ describe("To factory", () => {
     summary?: Partial<PipelineSummary>,
     analysis: AnalysisSummary | null = analysed,
   ) => {
-    const issue = { ...mk("A-1", "Story"), ...over };
+    const issue = { ...mk("A-1", "other"), ...over };
     render(
       <Board
         board={{ issues: [issue], status_order: [] } as unknown as BoardData}

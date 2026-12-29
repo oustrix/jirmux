@@ -8,6 +8,7 @@ const mk = (key: string, status: string, status_category: string): Issue => ({
   status,
   status_category,
   issue_type: "Task",
+  kind: "other",
   priority: null,
   updated: "",
   sprints: [],

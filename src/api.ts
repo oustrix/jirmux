@@ -140,6 +140,7 @@ export type { StepNow } from "./bindings/StepNow";
 export type { StepResult } from "./bindings/StepResult";
 export type { StepRun } from "./bindings/StepRun";
 export type { TaskBranch } from "./bindings/TaskBranch";
+export type { TaskKind } from "./bindings/TaskKind";
 export type { TaskRepo } from "./bindings/TaskRepo";
 export type { Verdict } from "./bindings/Verdict";
 export type { VoiceModel } from "./bindings/VoiceModel";

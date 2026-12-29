@@ -16,7 +16,6 @@ import {
 } from "../api";
 import { titleOf } from "../chats";
 import { spent } from "../pipeline";
-import { taskKind } from "../taskKind";
 import { useElsewhere } from "../useElsewhere";
 import type { useUpdater } from "../useUpdater";
 import { ChatSwitch } from "./ChatSwitcher";
@@ -92,7 +91,7 @@ export default function InboxView(p: Props) {
             <button
               type="button"
               key={r.issue.key}
-              className={`kind-${taskKind(r.issue)}`}
+              className={`kind-${r.issue.kind}`}
               aria-current={r.issue.key === shown?.issue.key}
               onClick={() => setShown(r)}
             >

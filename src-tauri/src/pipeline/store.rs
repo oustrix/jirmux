@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use super::engine::Run;
 use crate::analysis::store::{private_dir, write_atomic};
 use crate::commands::safe_component;
+use crate::jira::TaskKind;
 
 const CLOSED: &str = "run.closed";
 
@@ -161,6 +162,8 @@ fn read(path: &Path, key: &str) -> Result<Run, String> {
     if let Some(step) = steps.find(|s| !run.steps.contains_key(&s.id)) {
         return Err(format!("it has nothing about the step `{}`", step.id));
     }
+    // One saved before the kind was known has none.
+    run.issue.kind = TaskKind::of(&run.issue.issue_type, &run.issue.summary);
     // From before there was an Inbox: one that was looked at is not to fill it.
     run.filed.get_or_insert(run.seen);
     Ok(run)
@@ -223,6 +226,22 @@ mod tests {
         assert_eq!(mode(&root), 0o700);
         assert_eq!(mode(&root.join("K-1")), 0o700);
         assert_eq!(mode(&root.join("K-1/run.json")), 0o600);
+    }
+
+    #[test]
+    fn a_run_from_before_the_kind_was_known_gets_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RunStore::new(tmp.path().to_path_buf());
+        let mut old = run("K-1");
+        old.issue.summary = "[Аналитика] x".into();
+        let mut json = serde_json::to_value(&old).unwrap();
+        json["issue"].as_object_mut().unwrap().remove("kind");
+        private_dir(&tmp.path().join("K-1")).unwrap();
+        std::fs::write(tmp.path().join("K-1/run.json"), json.to_string()).unwrap();
+        let [(_, Ok(loaded))] = &store.load_all()[..] else {
+            panic!("not loaded");
+        };
+        assert_eq!(loaded.issue.kind, TaskKind::Analytics);
     }
 
     #[test]

@@ -20,6 +20,7 @@ export const ISSUE: Issue = {
   status: "In Progress",
   status_category: "indeterminate",
   issue_type: "Bug",
+  kind: "bug",
   priority: "High",
   updated: "",
   sprints: [],

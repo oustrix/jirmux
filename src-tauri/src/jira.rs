@@ -25,10 +25,42 @@ pub struct Issue {
     pub status: String,
     pub status_category: String,
     pub issue_type: String,
+    /// Of `issue_type` and `summary`: what the task has to end in.
+    pub kind: TaskKind,
     pub priority: Option<String>,
     /// Jira's `updated` timestamp as is.
     pub updated: String,
     pub sprints: Vec<Sprint>,
+}
+
+/// What the work on a task has to bring; the board groups its tasks by it.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum TaskKind {
+    Dev,
+    Analytics,
+    Bug,
+    #[default]
+    Other,
+}
+
+impl TaskKind {
+    /// An analytics tag in the summary wins over the issue type.
+    pub fn of(issue_type: &str, summary: &str) -> TaskKind {
+        let is_tag = |tag: &str| ["аналитика", "analytics"].contains(&tag.trim());
+        let summary = summary.to_lowercase();
+        let mut tags = summary.split('[').skip(1).filter_map(|s| s.split_once(']'));
+        if tags.any(|(tag, _)| is_tag(tag)) {
+            return TaskKind::Analytics;
+        }
+        match issue_type.trim().to_lowercase().as_str() {
+            "change task" => TaskKind::Dev,
+            "process task" => TaskKind::Analytics,
+            "bug" => TaskKind::Bug,
+            _ => TaskKind::Other,
+        }
+    }
 }
 
 impl Issue {
@@ -755,15 +787,17 @@ impl JiraClient {
         let mut issues = Vec::with_capacity(raw.len());
         for it in &raw {
             let f = &it["fields"];
+            let (summary, issue_type) = (text(&f["summary"]), text(&f["issuetype"]["name"]));
             issues.push(Issue {
                 key: it["key"]
                     .as_str()
                     .ok_or_else(|| JiraError::Parse("missing key".into()))?
                     .to_string(),
-                summary: text(&f["summary"]),
+                kind: TaskKind::of(&issue_type, &summary),
+                summary,
                 status: text(&f["status"]["name"]),
                 status_category: text(&f["status"]["statusCategory"]["key"]),
-                issue_type: text(&f["issuetype"]["name"]),
+                issue_type,
                 priority: f["priority"]["name"].as_str().and_then(opt_clean),
                 updated: text(&f["updated"]),
                 sprints: parse_sprint_value(&f[sf.as_str()]),
@@ -1228,6 +1262,28 @@ mod tests {
             end_date: None,
         }
     }
+    #[test]
+    fn the_kind_follows_the_type_and_the_tag() {
+        for (issue_type, summary, kind) in [
+            ("Change task", "s", TaskKind::Dev),
+            (" CHANGE TASK ", "s", TaskKind::Dev),
+            ("Process task", "s", TaskKind::Analytics),
+            ("Bug", "s", TaskKind::Bug),
+            ("Task", "s", TaskKind::Other),
+            ("", "", TaskKind::Other),
+            ("Change task", "[Аналитика] (x)", TaskKind::Analytics),
+            ("Task", "[Backend] [ analytics ] x", TaskKind::Analytics),
+            ("Change task", "[Go] (Аналитика x)", TaskKind::Dev),
+            ("Change task", "[Аналитика x", TaskKind::Dev),
+        ] {
+            assert_eq!(
+                TaskKind::of(issue_type, summary),
+                kind,
+                "{issue_type}, {summary}"
+            );
+        }
+    }
+
     fn issue(key: &str, sprints: Vec<Sprint>) -> Issue {
         Issue {
             key: key.into(),
@@ -1235,6 +1291,7 @@ mod tests {
             status: "Open".into(),
             status_category: "new".into(),
             issue_type: "Task".into(),
+            kind: TaskKind::Other,
             priority: None,
             updated: String::new(),
             sprints,

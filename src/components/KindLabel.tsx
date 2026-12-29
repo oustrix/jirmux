@@ -1,10 +1,8 @@
 import type { Issue } from "../api";
-import { kindLabel, taskKind } from "../taskKind";
+import { kindLabel } from "../taskKind";
 
 export default function KindLabel({ issue }: { issue: Issue }) {
   return (
-    <span className={`kind-label kind-${taskKind(issue)}`}>
-      {kindLabel(issue)}
-    </span>
+    <span className={`kind-label kind-${issue.kind}`}>{kindLabel(issue)}</span>
   );
 }

@@ -17,6 +17,7 @@ const issue = {
   key: "A-1",
   summary: "s",
   issue_type: "Task",
+  kind: "other",
   priority: null,
 } as unknown as Issue;
 
@@ -65,7 +66,7 @@ describe("TaskCard kind", () => {
     ).container;
 
   it("is labelled and coloured by kind", () => {
-    const c = show({ issue_type: "Change task", priority: "High" });
+    const c = show({ kind: "dev", priority: "High" });
     expect(c.querySelector(".card.kind-dev")).not.toBeNull();
     expect(c.querySelector(".kind-label")?.textContent).toBe("Dev");
     expect(c.querySelector(".card-meta")?.textContent).toBe("High");

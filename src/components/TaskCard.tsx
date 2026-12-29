@@ -1,7 +1,6 @@
 import { memo, useState } from "react";
 import type { AnalysisSummary, ChatState, Issue } from "../api";
 import { plural } from "../plural";
-import { taskKind } from "../taskKind";
 import { relativeTime } from "../time";
 import KindLabel from "./KindLabel";
 
@@ -33,7 +32,7 @@ export default memo(function TaskCard({
   const when = latest ? relativeTime(latest) : "";
   const dot = analysis && analysisDot(analysis);
   return (
-    <div className={`card kind-${taskKind(issue)}`}>
+    <div className={`card kind-${issue.kind}`}>
       <div className="card-key">
         <KindLabel issue={issue} />
         {issue.key}

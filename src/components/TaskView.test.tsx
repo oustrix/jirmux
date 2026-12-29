@@ -62,6 +62,7 @@ const issue: Issue = {
   status: "In Progress",
   status_category: "indeterminate",
   issue_type: "Story",
+  kind: "other",
   priority: "High",
   updated: "",
   sprints: [],

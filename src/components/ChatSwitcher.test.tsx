@@ -130,4 +130,22 @@ describe("with pipelines", () => {
     expect(open).not.toHaveBeenCalled();
     expect(main.querySelector(".chat-switch-pop")).toBeNull();
   });
+
+  it("lists one that holds no work, and does not count it as waiting", () => {
+    const solved = pipeline("A-6", {
+      step: "Approve",
+      state: "needs_you",
+      asks: "approve the solution",
+      agent: null,
+      calls: false,
+      decisions: { all: 2, yours: 1 },
+    });
+    const { main, rows } = show([], [solved, pipeline("A-4", { since: null })]);
+    expect(main.querySelector("button")?.textContent).toBe("1Chats ▾");
+    cmdJ();
+    expect(rows()).toEqual([
+      `Codepipeline: code${task("A-4")}`,
+      `ApproveSolution ready · 2 decisions, 1 is yours${task("A-6")}`,
+    ]);
+  });
 });

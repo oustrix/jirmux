@@ -1,4 +1,10 @@
-import { cleanup, render } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   ActiveChat,
@@ -166,5 +172,52 @@ describe("a task with a pipeline", () => {
       "card-chat needs_you",
       "needs you: approve the solution",
     ]);
+  });
+});
+
+describe("To factory", () => {
+  const show = (onHandOver?: (i: Issue) => Promise<void>) => {
+    const onSelect = vi.fn();
+    render(
+      <TaskCard
+        issue={issue}
+        count={0}
+        latest={null}
+        onSelect={onSelect}
+        onHandOver={onHandOver}
+      />,
+    );
+    return onSelect;
+  };
+  const button = () =>
+    screen.queryByRole<HTMLButtonElement>("button", { name: "To factory" });
+
+  it("hands the task over, once, and does not open it", async () => {
+    let done = () => {};
+    const handOver = vi.fn(
+      () =>
+        new Promise<void>((r) => {
+          done = r;
+        }),
+    );
+    const onSelect = show(handOver);
+    fireEvent.click(button() as Element);
+    fireEvent.click(button() as Element);
+    expect(handOver.mock.calls).toEqual([[issue]]);
+    expect(button()?.disabled).toBe(true);
+    await act(async () => done());
+    expect(button()?.disabled).toBe(false);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("is beside the button that opens the task", () => {
+    const onSelect = show(vi.fn());
+    fireEvent.click(screen.getByRole("button", { name: "A-1 s" }));
+    expect(onSelect).toHaveBeenCalledWith(issue);
+  });
+
+  it("is not there when the task cannot be handed over", () => {
+    show();
+    expect(button()).toBeNull();
   });
 });

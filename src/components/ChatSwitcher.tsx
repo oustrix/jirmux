@@ -8,7 +8,7 @@ import {
 } from "react";
 import type { ActiveChat, Issue, PipelineSummary } from "../api";
 import { chatLabel, titleOf, URGENCY } from "../chats";
-import { pipelineLine, spent } from "../pipeline";
+import { callingState, factoryLine, pipelineLine, spent } from "../pipeline";
 import { usePopup } from "../usePopup";
 
 interface Switch {
@@ -28,10 +28,11 @@ export const ChatSwitch = createContext<Switch>({
 });
 
 /** "12m" for a step at work that is not silent, else what a card says. */
-const pipelineNote = (p: PipelineSummary) =>
-  p.state === "working" && p.since !== null
-    ? spent(Math.max(0, Date.now() / 1000 - p.since))
-    : pipelineLine(p);
+function pipelineNote(p: PipelineSummary): string {
+  if (p.state === "working" && p.since !== null)
+    return spent(Math.max(0, Date.now() / 1000 - p.since));
+  return callingState(p) === p.state ? pipelineLine(p) : factoryLine(p);
+}
 
 /** The active chats and the pipelines of all tasks: how many wait and work, and
  * a menu (Cmd+J) to go to one. */
@@ -87,7 +88,7 @@ export default function ChatSwitcher() {
   const rows = [
     ...listed.map((p) => ({
       id: `pipeline:${p.issue.key}`,
-      state: p.state,
+      state: callingState(p),
       title: p.step,
       note: pipelineNote(p),
       issue: p.issue,
@@ -104,7 +105,9 @@ export default function ChatSwitcher() {
   ].sort((a, b) => URGENCY[a.state] - URGENCY[b.state]);
 
   const working = rows.filter((r) => r.state === "working").length;
-  const waiting = rows.length - working;
+  // One that holds no work is listed, and calls nobody.
+  const resting = rows.filter((r) => r.state === "not_running").length;
+  const waiting = rows.length - working - resting;
   return (
     <div className="chat-switch" ref={root}>
       <button

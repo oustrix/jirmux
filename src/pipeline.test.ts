@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
-import type { StepNow, StepRun } from "./api";
+import type { PipelineSummary, StepNow, StepRun } from "./api";
+import { active, pipeline } from "./chat.fixture";
 import {
   besidePath,
   bounds,
+  cardLine,
   cardsFor,
   choose,
   edgePath,
+  factoryLine,
   joined,
   spent,
   stepLine,
@@ -20,6 +23,108 @@ import {
   stepNow,
   stepRun,
 } from "./pipeline.fixture";
+
+/** Prepared, not handed over: it counts nowhere. */
+const solved = (over: Partial<PipelineSummary> = {}) =>
+  pipeline("A-1", {
+    step: "Approve",
+    state: "needs_you",
+    label: "approve the solution",
+    asks: "approve the solution",
+    agent: null,
+    calls: false,
+    can_hand_over: true,
+    decisions: { all: 4, yours: 0 },
+    ...over,
+  });
+
+describe("factoryLine", () => {
+  it("says what a solution leaves to the user", () => {
+    const line = (all: number, yours: number) =>
+      factoryLine(solved({ decisions: { all, yours } }));
+    expect(line(4, 0)).toBe("Solution ready · 4 decisions, all clear");
+    expect(line(1, 0)).toBe("Solution ready · 1 decision, all clear");
+    expect(line(4, 1)).toBe("Solution ready · 4 decisions, 1 is yours");
+    expect(line(4, 2)).toBe("Solution ready · 4 decisions, 2 are yours");
+    expect(line(0, 0)).toBe("Solution ready");
+    // Proposed before solutions listed them.
+    expect(factoryLine(solved({ decisions: null }))).toBe("Solution ready");
+  });
+
+  it("says what an Architect wants before the hand-over", () => {
+    for (const asks of ["Architect asks", "Architect failed"])
+      expect(factoryLine(solved({ asks, agent: "Architect" }))).toBe(asks);
+  });
+
+  it("says what a task handed over does or waits for", () => {
+    const line = (over: Partial<PipelineSummary>) =>
+      factoryLine(pipeline("A-1", { factory: true, since: 5, ...over }));
+    expect(line({})).toBe("Factory · Implementer");
+    expect(line({ label: "silent" })).toBe("Factory · Implementer is silent");
+    expect(line({ state: "not_running" })).toBe("Factory · Implementer waits");
+    expect(line({ agent: null, label: "pipeline: approve" })).toBe(
+      "Factory · approve",
+    );
+    expect(line({ state: "needs_you", asks: "1 decision is yours" })).toBe(
+      "Factory · 1 decision is yours",
+    );
+    expect(
+      line({
+        state: "not_running",
+        label: "paused",
+        asks: "paused: the task left the board",
+      }),
+    ).toBe("Factory · paused: the task left the board");
+    expect(line({ state: "not_running", label: "paused" })).toBe(
+      "Factory · paused",
+    );
+    expect(line({ state: "finished", label: "ready" })).toBe(
+      "Ready for a pull request",
+    );
+  });
+
+  it("leaves a pipeline approved by hand as it was", () => {
+    expect(factoryLine(pipeline("A-1"))).toBe("pipeline: code");
+    expect(
+      factoryLine(pipeline("A-1", { state: "needs_you", label: "question" })),
+    ).toBe("needs you: question");
+  });
+});
+
+describe("cardLine", () => {
+  const line = (...args: Parameters<typeof cardLine>) => {
+    const does = cardLine(...args);
+    return does && [does.state, does.line];
+  };
+  const asks = { state: "needs_you", asks: "permission" } as const;
+
+  it("does not call the user to what is not handed over", () => {
+    expect(line(undefined, solved())).toEqual([
+      "not_running",
+      "Solution ready · 4 decisions, all clear",
+    ]);
+    // Its own agent's chat is told by it, the user's chat by itself.
+    const wants = solved({ asks: "Architect asks", agent: "Architect" });
+    expect(line(active("a", { ...asks, agent: true }), wants)).toEqual([
+      "not_running",
+      "Architect asks",
+    ]);
+    expect(line(active("a", asks), wants)).toEqual([
+      "needs_you",
+      "needs you: permission",
+    ]);
+  });
+
+  it("tells about a chat beside a pipeline that ended and was looked at", () => {
+    const ended = { state: "finished", label: "ready", shown: false } as const;
+    const ready = pipeline("A-1", ended);
+    expect(line(undefined, ready)).toEqual([
+      "finished",
+      "Ready for a pull request",
+    ]);
+    expect(line(active("a"), ready)).toEqual(["working", "working"]);
+  });
+});
 
 describe("the diagram", () => {
   it("leads an edge from the right side to the left one", () => {

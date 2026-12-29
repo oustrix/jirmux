@@ -1,6 +1,17 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
-import type { Board as BoardData, Issue } from "../api";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type {
+  AnalysisSummary,
+  Board as BoardData,
+  Issue,
+  PipelineSummary,
+} from "../api";
 import { pipeline } from "../chat.fixture";
 import Board from "./Board";
 
@@ -18,7 +29,11 @@ vi.mock("../taskKind", async (original) => {
   };
 });
 
-vi.mock("./TopBar", () => ({ default: () => null }));
+const api = vi.hoisted(() => ({ handOver: vi.fn() }));
+vi.mock("../api", () => api);
+vi.mock("./TopBar", () => ({
+  default: ({ error }: { error: string | null }) => <header>{error}</header>,
+}));
 afterEach(() => {
   cleanup();
   localStorage.clear();
@@ -197,4 +212,78 @@ it("draws again only the cards whose pipeline line changed", () => {
   expect(drawn).not.toHaveBeenCalled();
   rerender(<Board {...same} pipelines={pipelines("silent")} />);
   expect([...new Set(drawn.mock.calls.flat())]).toEqual(["A-1"]);
+});
+
+describe("To factory", () => {
+  const analysed: AnalysisSummary = {
+    status: "done",
+    outdated: false,
+    has_result: true,
+  };
+  const show = (
+    over: Partial<Issue> = {},
+    summary?: Partial<PipelineSummary>,
+    analysis: AnalysisSummary | null = analysed,
+  ) => {
+    const issue = { ...mk("A-1", "Story"), ...over };
+    render(
+      <Board
+        board={{ issues: [issue], status_order: [] } as unknown as BoardData}
+        error={null}
+        summaries={{}}
+        analyses={analysis ? { "A-1": analysis } : {}}
+        lastOk={null}
+        onSelect={vi.fn()}
+        updater={{} as never}
+        onView={vi.fn()}
+        chats={new Map()}
+        pipelines={new Map(summary && [["A-1", pipeline("A-1", summary)]])}
+        offBoard={[]}
+      />,
+    );
+    return issue;
+  };
+  const button = () => screen.queryByRole("button", { name: "To factory" });
+
+  it("is there for an analysed task and for a pipeline that can take it", () => {
+    show();
+    expect(button()).not.toBeNull();
+    cleanup();
+    show({}, { can_hand_over: true }, null);
+    expect(button()).not.toBeNull();
+  });
+
+  it("is not there otherwise", () => {
+    show({}, undefined, null);
+    expect(button()).toBeNull();
+    cleanup();
+    show({}, undefined, { ...analysed, status: "running", has_result: false });
+    expect(button()).toBeNull();
+    cleanup();
+    // Handed over or approved, also when it has ended and was looked at.
+    show({}, { can_hand_over: false, state: "finished", shown: false });
+    expect(button()).toBeNull();
+    cleanup();
+    show({ status_category: "done" });
+    expect(button()).toBeNull();
+    cleanup();
+    // The board knows it before the pipeline does.
+    show({ status_category: "done" }, { can_hand_over: true });
+    expect(button()).toBeNull();
+  });
+
+  it("tells what went wrong until the next click", async () => {
+    api.handOver.mockRejectedValueOnce({ code: "error", message: "Not now" });
+    const issue = show();
+    fireEvent.click(button() as Element);
+    expect(api.handOver).toHaveBeenCalledWith(issue);
+    await waitFor(() =>
+      expect(screen.getByRole("banner").textContent).toBe("A-1: Not now"),
+    );
+    api.handOver.mockResolvedValueOnce(undefined);
+    fireEvent.click(button() as Element);
+    await waitFor(() =>
+      expect(screen.getByRole("banner").textContent).toBe(""),
+    );
+  });
 });

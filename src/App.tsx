@@ -192,7 +192,9 @@ export default function App() {
     [openTask],
   );
   const active = useActiveChats();
-  const pipelines = usePipelineSummaries();
+  const allPipelines = usePipelineSummaries();
+  // One that ended and was looked at is told only by its card.
+  const pipelines = allPipelines.filter((p) => p.shown);
   // The task view closes by itself when the issue leaves the sprint, unless it
   // has a pipeline, a chat is active in it or it was opened for one: then it
   // stays until the user leaves, with the issue as it was.
@@ -208,9 +210,9 @@ export default function App() {
   const chatByTask = new Map<string, ActiveChat>();
   for (const c of active)
     if (!chatByTask.has(c.issue.key)) chatByTask.set(c.issue.key, c);
-  const pipelineByTask = new Map<string, PipelineSummary>(
-    pipelines.map((p) => [p.issue.key, p]),
-  );
+  const byTask = (list: PipelineSummary[]) =>
+    new Map(list.map((p) => [p.issue.key, p]));
+  const pipelineByTask = byTask(pipelines);
   const offBoard = listOffBoard(data?.issues ?? [], active, pipelineByTask);
 
   const openChat = ({ id, issue }: OpenChat) => {
@@ -292,7 +294,7 @@ export default function App() {
                 lastOk={lastOk}
                 onSelect={selectIssue}
                 chats={chatByTask}
-                pipelines={pipelineByTask}
+                pipelines={byTask(allPipelines)}
                 offBoard={offBoard}
                 updater={updater}
               />

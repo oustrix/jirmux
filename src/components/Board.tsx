@@ -1,14 +1,16 @@
-import { Fragment, useState } from "react";
-import type {
-  ActiveChat,
-  AnalysisSummary,
-  Board as BoardData,
-  Issue,
-  PipelineSummary,
-  SessionSummary,
+import { Fragment, useCallback, useState } from "react";
+import {
+  type ActiveChat,
+  type AnalysisSummary,
+  type Board as BoardData,
+  handOver,
+  type Issue,
+  type PipelineSummary,
+  type SessionSummary,
 } from "../api";
 import { toColumns } from "../board";
-import { type TaskLine, taskLine } from "../pipeline";
+import type { ApiError } from "../errors";
+import { cardLine, type TaskLine } from "../pipeline";
 import { readList, writeList } from "../storedList";
 import { groupByKind, KIND_LABELS } from "../taskKind";
 import type { useUpdater } from "../useUpdater";
@@ -29,7 +31,7 @@ interface Props {
   onView: (v: View) => void;
   /** The most urgent active chat of each task. */
   chats: Map<string, ActiveChat>;
-  /** The unfinished pipelines, and the ready ones not looked at yet. */
+  /** Of every task that has one. */
   pipelines: Map<string, PipelineSummary>;
   /** The tasks the board does not show that have one or a chat at work. */
   offBoard: TaskLine[];
@@ -45,13 +47,28 @@ export default function Board(p: Props) {
     setCollapsed(next);
     writeList(COLLAPSED_KEY, next);
   };
+  const [failure, setFailure] = useState<string | null>(null);
+  // Stable: the cards are memoized.
+  const toFactory = useCallback(async (issue: Issue) => {
+    setFailure(null);
+    try {
+      await handOver(issue);
+    } catch (e) {
+      setFailure(`${issue.key}: ${(e as ApiError).message}`);
+    }
+  }, []);
+  const canHandOver = (i: Issue) =>
+    i.status_category !== "done" &&
+    (p.pipelines.get(i.key)?.can_hand_over ??
+      p.analyses[i.key]?.has_result ??
+      false);
   return (
     <div className="board-root">
       <TopBar
         title={p.board.sprint?.name ?? "No active sprint"}
         view="board"
         onView={p.onView}
-        error={p.error}
+        error={failure ?? p.error}
         lastOk={p.lastOk}
         updater={p.updater}
       />
@@ -113,7 +130,7 @@ export default function Board(p: Props) {
                         {KIND_LABELS[g.kind]}
                       </h3>
                       {g.issues.map((i) => {
-                        const does = taskLine(
+                        const does = cardLine(
                           p.chats.get(i.key),
                           p.pipelines.get(i.key),
                         );
@@ -127,6 +144,7 @@ export default function Board(p: Props) {
                             state={does?.state}
                             line={does?.line}
                             onSelect={p.onSelect}
+                            onHandOver={canHandOver(i) ? toFactory : undefined}
                           />
                         );
                       })}

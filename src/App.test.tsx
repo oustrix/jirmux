@@ -38,7 +38,9 @@ vi.mock("./components/Board", () => ({
     updater,
     onView,
     onSelect,
+    pipelines,
   }: {
+    pipelines: Map<string, unknown>;
     error: string | null;
     offBoard: { issue: { key: string }; state: string; line: string }[];
     updater: { restart: () => void };
@@ -50,6 +52,7 @@ vi.mock("./components/Board", () => ({
         Open from board
       </button>
       board{error && <span> error: {error}</span>}
+      <i>on cards: {[...pipelines.keys()].join(" ")}</i>
       {offBoard.map((t) => (
         <button
           type="button"
@@ -782,6 +785,21 @@ describe("pipelines", () => {
     render(<App />);
     expect(await screen.findByText("needs you: permission")).toBeTruthy();
     expect(screen.getAllByText(/^off /)).toHaveLength(1);
+  });
+
+  it("one that ended and was looked at is only on its card", async () => {
+    api.pipelines.mockResolvedValue([
+      at("A-1", { state: "finished", label: "ready", shown: false }),
+      at("A-2"),
+    ]);
+    const issues = [{ key: "A-1" }, { key: "A-2" }];
+    api.getBoard.mockResolvedValue({ issues, columns: [] });
+    render(<App />);
+    expect(await screen.findByText("on cards: A-1 A-2")).toBeTruthy();
+    fireEvent.click(screen.getByText("Open from board"));
+    expect(await screen.findByText("row A-2")).toBeTruthy();
+    expect(screen.queryByText("row A-1")).toBeNull();
+    expect(screen.queryByText(/^off /)).toBeNull();
   });
 
   it("a chat at work is told there before a pipeline that stands", async () => {

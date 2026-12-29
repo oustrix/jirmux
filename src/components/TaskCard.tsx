@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { memo, useState } from "react";
 import type { AnalysisSummary, ChatState, Issue } from "../api";
 import { plural } from "../plural";
 import { taskKind } from "../taskKind";
@@ -10,11 +10,13 @@ interface Props {
   count: number;
   latest: string | null;
   analysis?: AnalysisSummary;
-  /** See `taskLine`. Not the object itself, which is made anew with every
+  /** See `cardLine`. Not the object itself, which is made anew with every
    * load: the card is memoized. */
   state?: ChatState;
   line?: string;
   onSelect: (issue: Issue) => void;
+  /** Only for a task that can be handed over; it does not fail. */
+  onHandOver?: (issue: Issue) => Promise<void>;
 }
 
 export default memo(function TaskCard({
@@ -25,15 +27,13 @@ export default memo(function TaskCard({
   state,
   line,
   onSelect,
+  onHandOver,
 }: Props) {
+  const [busy, setBusy] = useState(false);
   const when = latest ? relativeTime(latest) : "";
   const dot = analysis && analysisDot(analysis);
   return (
-    <button
-      type="button"
-      className={`card kind-${taskKind(issue)}`}
-      onClick={() => onSelect(issue)}
-    >
+    <div className={`card kind-${taskKind(issue)}`}>
       <div className="card-key">
         <KindLabel issue={issue} />
         {issue.key}
@@ -41,7 +41,14 @@ export default memo(function TaskCard({
           <span className={`analysis-dot ${dot.cls}`} title={dot.title} />
         )}
       </div>
-      <div className="card-summary">{issue.summary}</div>
+      <button
+        type="button"
+        className="card-summary"
+        aria-label={`${issue.key} ${issue.summary}`}
+        onClick={() => onSelect(issue)}
+      >
+        {issue.summary}
+      </button>
       {issue.priority && <div className="card-meta">{issue.priority}</div>}
       {state ? (
         <div className={`card-chat ${state}`}>
@@ -56,7 +63,20 @@ export default memo(function TaskCard({
           </div>
         )
       )}
-    </button>
+      {onHandOver && (
+        <button
+          type="button"
+          className="card-factory"
+          disabled={busy}
+          onClick={() => {
+            setBusy(true);
+            onHandOver(issue).finally(() => setBusy(false));
+          }}
+        >
+          To factory
+        </button>
+      )}
+    </div>
   );
 });
 

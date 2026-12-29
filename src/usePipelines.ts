@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import {
   getPipeline,
   onPipelineChanged,
@@ -53,5 +53,5 @@ export function usePipeline(key: string): {
 export function usePipelineSummaries(): PipelineSummary[] {
   const [all, load] = useReloaded<PipelineSummary[]>(pipelines, []);
   useTauriEvent(onPipelineChanged, load);
-  return useMemo(() => all.filter((p) => p.shown), [all]);
+  return all;
 }

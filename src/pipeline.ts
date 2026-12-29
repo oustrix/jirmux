@@ -31,24 +31,76 @@ export interface TaskLine {
   line: string;
 }
 
-/** A task tells about its pipeline, unless a chat of it calls the user and the
- * pipeline does not, or the pipeline stands: then any active chat has more to
- * tell. `chat`: its most urgent one. */
+const chatLine = ({ issue, state, asks }: ActiveChat): TaskLine => ({
+  issue,
+  state,
+  line: chatLabel(state, asks),
+});
+
+/** A chat calls the user and the pipeline does not, or the pipeline stands: then
+ * any active chat has more to tell. */
+const chatFirst = (chat: ActiveChat, state?: ChatState) =>
+  state === "not_running" ||
+  (chat.state === "needs_you" && state !== "needs_you");
+
+/** A task tells about its pipeline, unless a chat of it comes first. `chat`: its
+ * most urgent one. */
 export function taskLine(
   chat?: ActiveChat,
   pipeline?: PipelineSummary,
 ): TaskLine | undefined {
-  const chatFirst =
-    chat &&
-    (pipeline?.state === "not_running" ||
-      (chat.state === "needs_you" && pipeline?.state !== "needs_you"));
-  if (pipeline && !chatFirst) {
+  if (pipeline && !(chat && chatFirst(chat, pipeline.state))) {
     const { issue, state } = pipeline;
     return { issue, state, line: pipelineLine(pipeline) };
   }
-  if (!chat) return undefined;
-  const { issue, state, asks } = chat;
-  return { issue, state, line: chatLabel(state, asks) };
+  return chat && chatLine(chat);
+}
+
+/** One that holds no work calls nobody, whatever it asks. */
+export const callingState = (p: PipelineSummary): ChatState =>
+  p.state === "needs_you" && !p.calls ? "not_running" : p.state;
+
+/** `taskLine` for the task's card, in the words of the factory. */
+export function cardLine(
+  chat?: ActiveChat,
+  pipeline?: PipelineSummary,
+): TaskLine | undefined {
+  if (!pipeline) return chat && chatLine(chat);
+  const { issue, shown } = pipeline;
+  const state = callingState(pipeline);
+  // What it asks is told by it, not by its agent's chat.
+  const asks = state !== pipeline.state;
+  const first =
+    chat &&
+    (asks
+      ? !chat.agent && chat.state === "needs_you"
+      : !shown || chatFirst(chat, state));
+  return first ? chatLine(chat) : { issue, state, line: factoryLine(pipeline) };
+}
+
+/** What the card of a task says about its pipeline. */
+export function factoryLine(p: PipelineSummary): string {
+  if (p.state === "finished") return "Ready for a pull request";
+  if (p.factory) return `Factory · ${factoryWork(p)}`;
+  if (p.calls || !p.asks) return pipelineLine(p);
+  // The step that waits for the approval has no agent.
+  return p.agent === null ? solutionLine(p) : p.asks;
+}
+
+function factoryWork({ asks, label, agent, state }: PipelineSummary): string {
+  if (asks) return asks;
+  const step = label.replace(/^pipeline: /, "");
+  if (agent === null || (state !== "working" && step === label)) return step;
+  if (state !== "working") return `${agent} waits`;
+  return step === label ? `${agent} is ${label}` : agent;
+}
+
+function solutionLine({ decisions }: PipelineSummary): string {
+  if (!decisions?.all) return "Solution ready";
+  const { all, yours } = decisions;
+  const left =
+    yours === 0 ? "all clear" : `${yours} ${yours === 1 ? "is" : "are"} yours`;
+  return `Solution ready · ${plural(all, "decision")}, ${left}`;
 }
 
 // ---- the diagram ----

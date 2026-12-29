@@ -330,6 +330,10 @@ pub struct Run {
     #[serde(default)]
     #[ts(skip)]
     pub seen_data: Vec<Touched>,
+    /// The commits that were looked at for that last.
+    #[serde(default)]
+    #[ts(skip)]
+    pub scanned: Commits,
 
     /// Until the solution is approved the user may take it out again.
     #[serde(default)]
@@ -447,8 +451,8 @@ pub enum Event {
         step: String,
     },
     /// The answer to `Action::ReadCommits`, if they can be read.
-    /// `touched`: as in `Clean`.
-    Commits(Commits, Vec<Touched>),
+    /// With what they change, as in `Clean`, or why that cannot be told.
+    Commits(Commits, Result<Vec<Touched>, String>),
     /// Whether everything is committed could not be found out.
     CheckFailed {
         step: String,
@@ -808,6 +812,7 @@ impl Run {
             fixing: Fixing::default(),
             seen: false,
             seen_data: Vec::new(),
+            scanned: Commits::new(),
             factory: None,
             choices: Vec::new(),
             discussed: false,
@@ -1490,6 +1495,9 @@ impl Run {
     ) {
         let checks = self.checks_tests(id);
         let before = std::mem::replace(&mut self.commits, commits.clone());
+        if self.looks_for_data(id) {
+            self.scanned = commits.clone();
+        }
         let touched = self.unseen(id, touched);
         let Some(s) = self.steps.get_mut(id) else {
             return;
@@ -1527,17 +1535,31 @@ impl Run {
 
     /// The commits as they were read for the checks. Those made beside the pipeline
     /// may change stored data as well: then the checks wait.
-    fn come_beside(&mut self, commits: Commits, touched: Vec<Touched>, actions: &mut Vec<Action>) {
-        for id in self.ids(|s| s.state == PipeState::Done) {
-            let files = self.unseen(&id, touched.clone());
-            if !files.is_empty()
-                && let Some(s) = self.steps.get_mut(&id)
-            {
-                self.commits = commits;
-                return s.need(&id, Why::StoredData { files }, actions);
+    fn come_beside(
+        &mut self,
+        commits: Commits,
+        touched: Result<Vec<Touched>, String>,
+        actions: &mut Vec<Action>,
+    ) {
+        let done = self.ids(|s| s.state == PipeState::Done);
+        let Some(code) = done.into_iter().rfind(|id| self.looks_for_data(id)) else {
+            return self.look_from(commits, actions);
+        };
+        let why = match touched {
+            Ok(touched) => {
+                self.scanned = commits.clone();
+                let files = self.unseen(&code, touched);
+                (!files.is_empty()).then_some(Why::StoredData { files })
             }
+            Err(message) => Some(Why::Failed { message }),
+        };
+        match (why, self.steps.get_mut(&code)) {
+            (Some(why), Some(s)) => {
+                self.commits = commits;
+                s.need(&code, why, actions);
+            }
+            _ => self.look_from(commits, actions),
         }
-        self.look_from(commits, actions);
     }
 
     fn look_at_commits(&self, id: &str, actions: &mut Vec<Action>) {
@@ -5183,7 +5205,7 @@ mod tests {
     fn commits_made_before_the_check_are_checked() {
         let mut run = in_check();
         // The answer to `ReadCommits`.
-        ok(&mut run, Event::Commits(at("mine"), Vec::new()));
+        ok(&mut run, Event::Commits(at("mine"), Ok(Vec::new())));
         checks(&mut run, PASSED);
         clean_at(&mut run, "test-check", "mine");
         assert!(run.is_ready());
@@ -5270,7 +5292,7 @@ mod tests {
                 ok(&mut run, end("code", "Done."));
                 clean_at(&mut run, "code", "b");
             } else {
-                ok(&mut run, Event::Commits(at("b"), Vec::new()));
+                ok(&mut run, Event::Commits(at("b"), Ok(Vec::new())));
                 // The one of the user's.
                 ok(&mut run, end("test-check", "Because."));
                 ok(&mut run, started("test-check"));
@@ -5320,7 +5342,7 @@ mod tests {
         ok(&mut run, Event::Restarted);
         ok(&mut run, Event::Continue);
         begin_check(&mut run);
-        let actions = ok(&mut run, Event::Commits(at("b"), Vec::new()));
+        let actions = ok(&mut run, Event::Commits(at("b"), Ok(Vec::new())));
         says(&actions[1..], "test-check", &["no longer counts"]);
 
         // By the death of its process, twice; then the user writes to it.
@@ -5344,7 +5366,7 @@ mod tests {
             }
         }
         ok(&mut run, started("test-check"));
-        ok(&mut run, Event::Commits(at("b"), Vec::new()));
+        ok(&mut run, Event::Commits(at("b"), Ok(Vec::new())));
         assert_eq!(run.steps["test-check"].ran, []);
         let actions = ok(&mut run, end("test-check", PASSED));
         let looks = |a: &Action| matches!(a, CheckClean { .. });
@@ -5399,15 +5421,15 @@ mod tests {
         run.apply(Event::Tick, 600).unwrap();
         is(&run, "test-check", Working, None);
         // The same ones change nothing.
-        assert_eq!(ok(&mut run, Event::Commits(at("a"), Vec::new())), []);
-        let actions = ok(&mut run, Event::Commits(at("b"), Vec::new()));
+        assert_eq!(ok(&mut run, Event::Commits(at("a"), Ok(Vec::new()))), []);
+        let actions = ok(&mut run, Event::Commits(at("b"), Ok(Vec::new())));
         says(&actions[1..], "test-check", &["no longer counts"]);
         assert_eq!(run.steps["test-check"].ran, []);
 
         // The user puts right by hand what was found, and says so in the chat.
         let mut run = with_findings();
         ok(&mut run, started("test-check"));
-        let actions = ok(&mut run, Event::Commits(at("mine"), Vec::new()));
+        let actions = ok(&mut run, Event::Commits(at("mine"), Ok(Vec::new())));
         says(&actions[1..], "test-check", &["no longer counts"]);
         assert_eq!(run.steps["test-check"].result, None);
     }

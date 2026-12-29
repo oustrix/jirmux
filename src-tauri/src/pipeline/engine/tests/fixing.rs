@@ -503,7 +503,7 @@ fn stored_data_in_commits_made_beside_waits_too() {
     review(&mut run, "a", vec![]);
     assert!(run.is_ready());
     ok(&mut run, Event::CheckAgain);
-    let actions = ok(&mut run, Event::Commits(at("b"), touched()));
+    let actions = ok(&mut run, Event::Commits(at("b"), Ok(touched())));
     assert_eq!(actions, [notify(News::NeedsYou, "code")]);
     is(&run, "code", NeedsYou, asks());
     is(&run, "test-check", Waiting, None);
@@ -511,12 +511,12 @@ fn stored_data_in_commits_made_beside_waits_too() {
     let actions = ok(&mut run, Event::StoredDataSeen { step: of("code") });
     says(&actions[1..], "test-check", &["no longer counts"]);
     // Once is enough.
-    ok(&mut run, Event::Commits(at("c"), touched()));
+    ok(&mut run, Event::Commits(at("c"), Ok(touched())));
     is(&run, "code", Done, None);
 
     // Both checks are stopped, whatever they do.
     let mut run = looping();
-    let actions = ok(&mut run, Event::Commits(at("b"), touched()));
+    let actions = ok(&mut run, Event::Commits(at("b"), Ok(touched())));
     assert!(actions.contains(&Action::StopReview), "{actions:?}");
     assert!(actions.contains(&StopChat {
         chat: "test-check".into()
@@ -525,7 +525,7 @@ fn stored_data_in_commits_made_beside_waits_too() {
 
     // The user works beside it: nothing is asked without the hand-over.
     let mut run = in_both_checks();
-    ok(&mut run, Event::Commits(at("b"), touched()));
+    ok(&mut run, Event::Commits(at("b"), Ok(touched())));
     is(&run, "code", Done, None);
 }
 
@@ -540,7 +540,7 @@ fn new_commits_do_not_wipe_what_the_tests_miss() {
     is(&run, "test-check", Found, None);
     begin_review(&mut run);
     // The user has committed something meanwhile.
-    let actions = ok(&mut run, Event::Commits(at("b"), Vec::new()));
+    let actions = ok(&mut run, Event::Commits(at("b"), Ok(Vec::new())));
     says(&actions[1..], "test-check", &["no longer counts"]);
     is(&run, "test-check", Working, None);
     review(&mut run, "b", vec![]);
@@ -564,6 +564,27 @@ fn a_review_that_is_skipped_leaves_the_disputes() {
     is(&run, "review", NeedsYou, Some(Why::Findings));
     // What is called fixed is what the user goes without.
     assert!(run.can_settle());
+    // One to be fixed after all is not covered by that.
+    let mut sent = run.clone();
     ok(&mut run, Event::Disputes { fix: vec![] });
     assert!(run.is_ready() && run.steps["review"].skipped);
+
+    ok(&mut sent, Event::Disputes { fix: vec![1] });
+    ok(&mut sent, started("code"));
+    ok(&mut sent, end("code", &answers(FIXED)));
+    clean_at(&mut sent, "code", "b");
+    assert!(!sent.is_ready());
+    is(&sent, "review", NeedsYou, why_loop(LoopHold::NoCommit));
+    let open: Vec<_> = sent.book.open().map(|f| f.id).collect();
+    assert_eq!(open, [1]);
+}
+
+#[test]
+fn a_diff_that_cannot_be_read_calls_the_user() {
+    let mut run = looping();
+    let unread = Err("api: no".to_string());
+    ok(&mut run, Event::Commits(at("b"), unread));
+    let message = "api: no".to_string();
+    is(&run, "code", NeedsYou, Some(Why::Failed { message }));
+    is(&run, "test-check", Waiting, None);
 }

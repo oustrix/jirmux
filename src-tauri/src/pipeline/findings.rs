@@ -88,6 +88,10 @@ pub struct Book {
     pub whole: bool,
     #[ts(type = "number")]
     pub tokens: u64,
+    /// Called fixed, and taken for it by the user, who went on without a review.
+    #[serde(default)]
+    #[ts(skip)]
+    pub taken: Vec<u32>,
 }
 
 /// What the one who writes the code says to a finding.
@@ -129,6 +133,7 @@ impl Book {
     /// report, or with nothing to review, has no new commits: what was called fixed
     /// there cannot be.
     pub fn take(&mut self, reports: &mut [Report]) {
+        self.taken.clear();
         for report in reports {
             self.tokens += report.tokens;
             if report.from == report.to {
@@ -183,10 +188,17 @@ impl Book {
     /// Those called fixed, or sent and never answered, are open again.
     pub fn reopen(&mut self) {
         for f in &mut self.findings {
-            if matches!(f.stand, Stand::Sent | Stand::Fixed) {
+            let fixed = f.stand == Stand::Fixed && !self.taken.contains(&f.id);
+            if fixed || f.stand == Stand::Sent {
                 f.stand = Stand::Open;
             }
         }
+    }
+
+    /// The user goes on without a review of what is called fixed.
+    pub fn take_fixed(&mut self) {
+        let fixed = self.findings.iter().filter(|f| f.stand == Stand::Fixed);
+        self.taken = fixed.map(|f| f.id).collect();
     }
 
     /// Those to send now, the gravest first.

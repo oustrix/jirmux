@@ -1231,13 +1231,13 @@ fn touched(places: &[Place]) -> Result<Vec<Touched>, String> {
     Ok(all)
 }
 
-/// The commits there are now; when they are others, also what they change.
+/// The commits there are now; when nobody has looked at them for stored data, also
+/// what they change.
 fn come_beside(run: &Run) -> Result<Event, String> {
     let commits = commits(&run.places)?;
-    let look = run.factory.is_some() && commits != run.commits;
-    let touched = match look {
-        true => touched(&run.places)?,
-        false => Vec::new(),
+    let touched = match run.factory.is_some() && commits != run.scanned {
+        true => touched(&run.places),
+        false => Ok(Vec::new()),
     };
     Ok(Event::Commits(commits, touched))
 }
@@ -3635,6 +3635,37 @@ mod tests {
         f.until("K-1", |run| {
             matches!(run.steps["code"].why, Some(Why::StoredData { .. }))
         });
+    }
+
+    #[test]
+    fn commits_nobody_has_looked_at_are_looked_at_once() {
+        let f = Fixture::reviewing();
+        let api = f.coded("K-1");
+        f.until("K-1", Run::is_ready);
+        let mut run = f.pipes.run("K-1").unwrap();
+        run.factory = Some(factory::HandOver {
+            at: 1,
+            analysis_at: 1,
+            hold: None,
+            fixes: true,
+        });
+        std::fs::write(api.join("1.sql"), "x").unwrap();
+        git(&api, &["add", "."]);
+        commit(&api);
+        // As the end of Unit QA's turn has taken them.
+        run.commits = commits(&run.places).unwrap();
+        let touched = |run: &Run| match come_beside(run).unwrap() {
+            Event::Commits(_, touched) => touched.unwrap().len(),
+            _ => panic!(),
+        };
+        assert_eq!(touched(&run), 1);
+        let event = come_beside(&run).unwrap();
+        run.apply(event, 1).unwrap();
+        assert!(matches!(
+            run.steps["code"].why,
+            Some(Why::StoredData { .. })
+        ));
+        assert_eq!(touched(&run), 0);
     }
 
     #[test]

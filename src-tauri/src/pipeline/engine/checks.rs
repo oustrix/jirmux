@@ -216,12 +216,12 @@ impl Run {
     pub(super) fn conclude(&mut self, id: &str, now: i64, actions: &mut Vec<Action>) {
         let review = self.is_review(id);
         let skipped = self.steps.get(id).is_some_and(|s| s.skipped);
-        if review && !skipped {
+        if review {
             // No other commits have come, so nothing is fixed.
             self.book.reopen();
         }
-        // Without a review the user takes what is called fixed for fixed, and what
-        // is minor for nothing. The rest is still theirs to decide about.
+        // Without a review what is minor passes. What is grave, or disputed, is still
+        // the user's to decide about.
         let mut open = self.book.open().filter(|f| !skipped || f.is_grave());
         let left = open.next().is_some() || self.book.disputes().next().is_some();
         let Some(s) = self.steps.get_mut(id) else {
@@ -460,6 +460,7 @@ impl Run {
         s.forget_check();
         s.checked = commits;
         s.skipped = true;
+        self.book.take_fixed();
         if no_tokens {
             // The user goes on without what the loop goes by.
             self.fixing.users = true;

@@ -512,13 +512,13 @@ fn commits_the_other_check_was_not_made_on_have_it_made_anew() {
     tests_end(&mut run, PASSED, "a");
     is(&run, "test-check", Done, None);
     begin_review(&mut run);
-    let actions = ok(&mut run, Event::Commits(at("b"), Vec::new()));
+    let actions = ok(&mut run, Event::Commits(at("b"), Ok(Vec::new())));
     says(&actions[1..], "test-check", &["no longer counts"]);
     is(&run, "test-check", Working, None);
     // And the other way round.
     let mut run = in_both_checks();
     review(&mut run, "a", vec![]);
-    ok(&mut run, Event::Commits(at("b"), Vec::new()));
+    ok(&mut run, Event::Commits(at("b"), Ok(Vec::new())));
     is(&run, REVIEW, Waiting, None);
     assert_eq!(run.startable(), [REVIEW]);
 }
@@ -589,10 +589,10 @@ fn check_again_checks_both_anew() {
     assert!(run.is_ready());
     // Nothing has come.
     assert_eq!(ok(&mut run, Event::CheckAgain), [ReadCommits]);
-    ok(&mut run, Event::Commits(at("a"), Vec::new()));
+    ok(&mut run, Event::Commits(at("a"), Ok(Vec::new())));
     assert!(run.is_ready());
     ok(&mut run, Event::CheckAgain);
-    let actions = ok(&mut run, Event::Commits(at("b"), Vec::new()));
+    let actions = ok(&mut run, Event::Commits(at("b"), Ok(Vec::new())));
     assert!(matches!(&actions[..], [ReadCommits, Send { chat, .. }] if chat == "test-check"));
     is(&run, REVIEW, Waiting, None);
     begin_review(&mut run);

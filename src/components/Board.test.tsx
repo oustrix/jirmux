@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -13,7 +14,9 @@ import type {
   PipelineSummary,
 } from "../api";
 import { pipeline } from "../chat.fixture";
+import { forgetKept, keep } from "../useKept";
 import Board from "./Board";
+import { solutionCard } from "./PipelinePanel";
 
 // A card calls it each time it is drawn; calls inside the module are not
 // counted.
@@ -37,6 +40,8 @@ vi.mock("./TopBar", () => ({
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  forgetKept();
+  vi.clearAllMocks();
 });
 
 const mk = (
@@ -277,13 +282,28 @@ describe("To factory", () => {
     const issue = show();
     fireEvent.click(button() as Element);
     expect(api.handOver).toHaveBeenCalledWith(issue);
-    await waitFor(() =>
-      expect(screen.getByRole("banner").textContent).toBe("A-1: Not now"),
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "A-1: Not now",
     );
     api.handOver.mockResolvedValueOnce(undefined);
     fireEvent.click(button() as Element);
-    await waitFor(() =>
-      expect(screen.getByRole("banner").textContent).toBe(""),
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("does not pass over an answer the user has begun", async () => {
+    const options = { version: 2, picks: [{ decision: 1, option: 2 }] };
+    const draft = { picks: {}, options, writing: false, text: "" };
+    act(() => keep(solutionCard("A-1"), draft));
+    show({}, { can_hand_over: true, solution_version: 2 });
+    fireEvent.click(button() as Element);
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "You have begun to answer the solution",
     );
+    expect(api.handOver).not.toHaveBeenCalled();
+    cleanup();
+    // The options were of an older one.
+    show({}, { can_hand_over: true, solution_version: 3 });
+    fireEvent.click(button() as Element);
+    await waitFor(() => expect(api.handOver).toHaveBeenCalledOnce());
   });
 });

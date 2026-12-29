@@ -17,7 +17,7 @@ import {
   placesLine,
 } from "../pipeline";
 import { plural } from "../plural";
-import { keep, useKept } from "../useKept";
+import { keep, peek, useKept } from "../useKept";
 import { ChooseDecisions } from "./Decisions";
 import JiraHtml from "./JiraHtml";
 
@@ -33,6 +33,19 @@ const EMPTY: Draft = { picks: {}, options: null, writing: false, text: "" };
 
 /** The card was answered: the next request must not find the old draft. */
 export const forgetDraft = (id: string) => keep(id, EMPTY);
+
+/** Whether the user has chosen options of the solution of this version, or a
+ * later one, or is writing a reply. */
+export function isBegun(id: string, version: number): boolean {
+  const draft = peek<Draft>(id);
+  if (!draft) return false;
+  const { options, writing, text } = draft;
+  const chosen = options !== null && options.picks.length > 0;
+  return (
+    (chosen && (options.version ?? 0) >= version) ||
+    (writing && text.trim() !== "")
+  );
+}
 
 interface Props {
   /** Of the request, and the card's `key`: the draft is kept by it while the

@@ -340,6 +340,7 @@ export const pipeView = (
   offered_html: run?.offered ? "<p>A better plan</p>" : null,
   text_html: {},
   carried: null,
+  hold: run?.factory?.hold ?? null,
   cards: [],
   error: null,
   can_start: null,

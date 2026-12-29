@@ -173,16 +173,15 @@ pub(super) fn agent_name<'a>(run: &'a Run, step: &str) -> Option<&'a str> {
 
 /// Why the rule did not hold; without one, the user approves.
 fn approval_label(run: &Run) -> String {
-    let hold = run.factory.as_ref().and_then(|h| h.hold.as_ref());
-    match hold {
+    match run.hold() {
         Some(Hold::Decisions) => match yours(run) {
-            0 => word(Some(&Why::Approval)).into(),
             1 => "1 decision is yours".into(),
             n => format!("{n} decisions are yours"),
         },
         Some(Hold::Questions) => "open questions".into(),
         Some(Hold::NotListed) => "its decisions are not listed".into(),
         Some(Hold::TaskChanged) => "the task has changed since you handed it over".into(),
+        Some(Hold::Discussed) => "you have discussed the solution".into(),
         Some(Hold::Repos { .. }) => "a repository the analysis did not pick".into(),
         Some(Hold::Worktree { repo, .. }) => format!("worktree: {repo}"),
         None => word(Some(&Why::Approval)).into(),
@@ -377,12 +376,16 @@ mod tests {
             held(Hold::Decisions, vec![decision(true)]),
             "approve the solution"
         );
-        assert_eq!(held(Hold::Questions, vec![]), "open questions");
+        // Nor what is not true of it.
+        assert_eq!(held(Hold::Questions, vec![]), "approve the solution");
+        assert_eq!(held(Hold::Discussed, vec![]), "approve the solution");
         assert_eq!(
             held(Hold::TaskChanged, vec![]),
             "the task has changed since you handed it over"
         );
         let names = vec!["web".into()];
+        assert_eq!(held(Hold::Repos { names }, vec![]), "approve the solution");
+        let names = vec!["web".into(), "api".into()];
         assert_eq!(
             held(Hold::Repos { names }, vec![]),
             "a repository the analysis did not pick"

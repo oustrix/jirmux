@@ -474,6 +474,7 @@ describe("decisions", () => {
     [{ kind: "questions" }, /has open questions/],
     [{ kind: "not_listed" }, /does not list its decisions/],
     [{ kind: "task_changed" }, /analysed again after you handed it over/],
+    [{ kind: "discussed" }, /you have discussed it/],
     [{ kind: "repos", names: ["api"] }, /the analysis did not pick api/],
     [
       { kind: "worktree", repo: "api", message: "There is one" },
@@ -494,11 +495,12 @@ describe("decisions", () => {
   });
 
   it("does not repeat a reason that a later solution no longer has", async () => {
-    show(
-      deciding([clear], {
-        factory: { at: 1, analysis_at: 1, hold: { kind: "questions" } },
-      }),
-    );
+    const factory: Run["factory"] = {
+      at: 1,
+      analysis_at: 1,
+      hold: { kind: "questions" },
+    };
+    show({ ...deciding([clear], { factory }), hold: null });
     await found("Approve and start");
     expect(screen.queryByText(/^Not accepted by itself/)).toBeNull();
   });
@@ -584,6 +586,36 @@ describe("decisions", () => {
 });
 
 describe("the factory", () => {
+  it("does not pass over an answer the user has begun", async () => {
+    const result = { ...solution("api"), decisions: [decision(3)] };
+    const run = pipeRun();
+    run.steps.solution.result = { kind: "solution", ...result };
+    show(pipeView(run));
+    fireEvent.click(await found(/^Change/));
+    fireEvent.click(screen.getByRole("radio", { name: /^b3/ }));
+    fireEvent.click(await found("To factory"));
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "You have begun to answer the solution",
+    );
+    expect(api.handOver).not.toHaveBeenCalled();
+  });
+
+  it("nor a reply that is being written", async () => {
+    show(pipeView(pipeRun()));
+    fireEvent.click(await found("Send back…"));
+    fireEvent.change(screen.getByRole("textbox"), {
+      target: { value: "Shorter" },
+    });
+    fireEvent.click(await found("To factory"));
+    await screen.findByRole("alert");
+    expect(api.handOver).not.toHaveBeenCalled();
+    // Cancelled, it is not to be sent.
+    fireEvent.click(await found("Cancel"));
+    fireEvent.click(await found("To factory"));
+    await waitFor(() => expect(api.handOver).toHaveBeenCalledOnce());
+    await settle();
+  });
+
   it("takes a task over and gives it back, before the approval", async () => {
     show(pipeView(pipeRun()));
     fireEvent.click(await found("To factory"));

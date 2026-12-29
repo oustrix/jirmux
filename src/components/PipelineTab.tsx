@@ -3,7 +3,6 @@ import {
   type Ask as Asks,
   closePipeline,
   continuePipeline,
-  handOver,
   type Issue,
   type Now,
   pausePipeline,
@@ -28,6 +27,7 @@ import {
   reposCard,
   StepPanel,
   solutionCard,
+  toFactory,
   usePipelinePanel,
 } from "./PipelinePanel";
 import "./Pipeline.css";
@@ -120,7 +120,12 @@ function Pipeline(props: PanelProps) {
           <div className="pl-acts">
             {start(false)}
             {view.can_hand_over && (
-              <ToFactory issue={issue} busy={answer.busy} control={control} />
+              <ToFactory
+                issue={issue}
+                version={run?.solution_version ?? 0}
+                busy={answer.busy}
+                control={control}
+              />
             )}
           </div>
           {view.can_start !== null && (
@@ -137,7 +142,12 @@ function Pipeline(props: PanelProps) {
     <>
       <Header run={run} now={now} control={control} close={close}>
         {view.can_hand_over && (
-          <ToFactory issue={issue} busy={answer.busy} control={control} />
+          <ToFactory
+            issue={issue}
+            version={run?.solution_version ?? 0}
+            busy={answer.busy}
+            control={control}
+          />
         )}
         {run.factory && !run.approved && (
           <button
@@ -193,10 +203,12 @@ function Pipeline(props: PanelProps) {
 /** `busy`: an answer is on its way, and may be the approval. */
 function ToFactory({
   issue,
+  version,
   busy,
   control,
 }: {
   issue: Issue;
+  version: number;
   busy: boolean;
   control: Ask;
 }) {
@@ -205,7 +217,7 @@ function ToFactory({
       type="button"
       title="To a ready branch: jirmux accepts the solution by itself when it leaves nothing for you to decide"
       disabled={control.busy || busy}
-      onClick={() => void control.run(() => handOver(issue))}
+      onClick={() => void control.run(() => toFactory(issue, version))}
     >
       To factory
     </button>

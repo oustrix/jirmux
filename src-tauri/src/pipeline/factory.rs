@@ -31,6 +31,8 @@ pub enum Hold {
     NotListed,
     /// The task was analysed again since the hand-over.
     TaskChanged,
+    /// The user has talked about it, or sent it back, and got no other.
+    Discussed,
     /// The analysis did not pick these.
     Repos {
         names: Vec<String>,
@@ -84,8 +86,28 @@ pub fn hold_of(solution: &Solution, handed: &HandOver, analysis_at: i64) -> Opti
     }
 }
 
+/// What of `hold` is true of `solution`: a later one may not have it any more.
+pub fn still(hold: &Hold, solution: &Solution, discussed: bool) -> Option<Hold> {
+    let wants = |name: &String| solution.repos.iter().any(|r| r.name == *name);
+    let decisions = solution.decisions.as_ref();
+    let holds = match hold {
+        Hold::Decisions => decisions.is_some_and(|all| !all.iter().all(Decision::is_clear)),
+        Hold::Questions => !solution.questions.is_empty(),
+        Hold::NotListed => decisions.is_none(),
+        Hold::TaskChanged => true,
+        Hold::Discussed => discussed,
+        Hold::Repos { names } => {
+            let names: Vec<_> = names.iter().filter(|n| wants(n)).cloned().collect();
+            return (!names.is_empty()).then_some(Hold::Repos { names });
+        }
+        Hold::Worktree { repo, .. } => wants(repo),
+    };
+    holds.then(|| hold.clone())
+}
+
 /// What is taken for each decision: the user's pick, or else what is recommended.
-pub fn choose(solution: &Solution, picks: &[Pick]) -> Result<Vec<Choice>, String> {
+/// `kept` are the user's choices from the solution before.
+pub fn choose(solution: &Solution, picks: &[Pick], kept: &[Pick]) -> Result<Vec<Choice>, String> {
     let decisions = solution.decisions.as_deref().unwrap_or_default();
     for pick in picks {
         let decision = decisions.iter().find(|d| d.id == pick.decision);
@@ -100,10 +122,12 @@ pub fn choose(solution: &Solution, picks: &[Pick]) -> Result<Vec<Choice>, String
         let pick = picks.iter().find(|p| p.decision == d.id);
         let option = pick.map(|p| p.option).or(d.recommended);
         let option = option.ok_or_else(|| format!("Nothing is chosen for: {}", d.question))?;
+        let decision = d.id;
+        let theirs = kept.contains(&Pick { decision, option });
         Ok(Choice {
-            decision: d.id,
+            decision,
             option,
-            by_user: !d.is_clear() || d.recommended != Some(option),
+            by_user: theirs || !d.is_clear() || d.recommended != Some(option),
         })
     };
     decisions.iter().map(taken).collect()
@@ -222,7 +246,7 @@ mod tests {
         ]);
         let picks = [pick(1, 1), pick(2, 2), pick(4, 2)];
         assert_eq!(
-            choose(&of, &picks),
+            choose(&of, &picks, &[]),
             Ok(vec![
                 choice(1, 1, false),
                 choice(2, 2, true),
@@ -230,11 +254,11 @@ mod tests {
                 choice(4, 2, true),
             ])
         );
-        let e = choose(&of, &[]).unwrap_err();
+        let e = choose(&of, &[], &[]).unwrap_err();
         assert!(e.contains("q4"), "{e}");
         for wrong in [pick(4, 0), pick(4, 3), pick(5, 1)] {
             assert!(
-                choose(&of, &[pick(4, 1), wrong.clone()]).is_err(),
+                choose(&of, &[pick(4, 1), wrong.clone()], &[]).is_err(),
                 "{wrong:?}"
             );
         }
@@ -242,7 +266,7 @@ mod tests {
             decisions: None,
             ..of
         };
-        assert_eq!(choose(&older, &[]), Ok(vec![]));
+        assert_eq!(choose(&older, &[], &[]), Ok(vec![]));
     }
 
     #[test]

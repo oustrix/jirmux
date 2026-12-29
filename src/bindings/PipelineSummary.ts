@@ -27,7 +27,7 @@ agent: string | null,
 /**
  * Handed over.
  */
-factory: boolean, can_hand_over: boolean, 
+factory: boolean, can_hand_over: boolean, solution_version: number, 
 /**
  * It counts as waiting for the user: one that is neither handed over nor
  * approved holds no work.

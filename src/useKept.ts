@@ -40,5 +40,8 @@ export function useKept<T>(
   return [value, set];
 }
 
+/** What is kept now, for a question asked elsewhere. */
+export const peek = <T>(key: string) => kept.get(key) as T | undefined;
+
 /** For tests. */
 export const forgetKept = () => kept.clear();

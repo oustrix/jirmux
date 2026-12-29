@@ -338,7 +338,7 @@ impl Pipelines {
         let wanted = |run: &Run| Some(run.to_approve(version).ok()?.repos.clone());
         if let Ok(solution) = self.run_to_change(key)?.to_approve(version) {
             // Before anything is made.
-            factory::choose(solution, picks)?;
+            factory::choose(solution, picks, &[])?;
         }
         self.agree(key, choices, root, worktrees_root, wanted, |places| {
             Event::Approved {
@@ -599,7 +599,13 @@ impl Worker {
             }
             Message::AnalysisDone(key) => self.analysis_done(&key),
             Message::Observe(board) => self.observe(board),
-            Message::Seen(key) => self.edit(&key, |run| run.seen |= run.is_ready()),
+            Message::Seen(key) => self.edit(&key, |run| {
+                if run.is_ready() {
+                    // From before there was an Inbox: a look does not take it out.
+                    run.filed.get_or_insert(run.seen);
+                    run.seen = true;
+                }
+            }),
             Message::Tick => self.tick(),
             Message::Quit => {}
         }
@@ -887,6 +893,12 @@ impl Worker {
             if run.approved.is_some() {
                 return Err(APPROVED.into());
             }
+        }
+        if hand_over && old.is_none() && self.pipes.store.has(&key) {
+            // The click may be on a card, which does not tell of it.
+            return Err(format!(
+                "The pipeline of {key} cannot be read. Look at its Pipeline tab: Start begins a new one"
+            ));
         }
         let mut run = {
             let _busy = self.pipes.enter().ok_or(QUITTING)?;
@@ -2040,6 +2052,28 @@ mod tests {
     }
 
     #[test]
+    fn one_ready_before_the_inbox_stays_there_when_it_is_shown() {
+        let mut f = Fixture::started();
+        let api = f.tmp.path().join("api");
+        repo(&api);
+        let code = f.code("K-1", &api);
+        f.end(&code, CODE);
+        f.pipes.shutdown();
+        let file = f.tmp.path().join("pipeline/K-1/run.json");
+        let mut old: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("filed").is_some());
+        std::fs::write(&file, old.to_string()).unwrap();
+        f.restart();
+        for _ in 0..2 {
+            f.pipes.seen("K-1");
+            f.settle();
+            let run = f.pipes.run("K-1").unwrap();
+            assert_eq!((run.seen, run.filed), (true, Some(false)));
+        }
+    }
+
+    #[test]
     fn a_broken_run_is_told_and_the_rest_goes_on() {
         let mut f = Fixture::started();
         f.start("K-1");
@@ -2056,6 +2090,10 @@ mod tests {
         f.pipes.analysis_done("K-1");
         f.settle();
         assert_eq!(f.pipes.run("K-1"), None);
+        // Nor by a hand-over, which may be a click on a card that does not tell it.
+        let error = f.pipes.hand_over(&issue("K-1", None)).unwrap_err();
+        assert!(error.contains("cannot be read"), "{error}");
+        assert!(dir.join("run.json").exists());
         f.start("K-1");
         assert_eq!(f.pipes.error("K-1"), None);
         let bad = std::fs::read_to_string(dir.join("run.bad")).unwrap();

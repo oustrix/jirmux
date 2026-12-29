@@ -6,6 +6,7 @@ import {
   changeDecision,
   continuePipeline,
   dropOffer,
+  handOver,
   type Issue,
   type Now,
   type PipelineView,
@@ -24,6 +25,7 @@ import {
   type WantedRepo,
 } from "../api";
 import { tokens } from "../chatStatus";
+import type { ApiError } from "../errors";
 import {
   agentName,
   cardsFor,
@@ -40,7 +42,7 @@ import {
 } from "../pipeline";
 import { usePipeline } from "../usePipelines";
 import { useWork } from "../useWork";
-import ApprovalCard, { forgetDraft, Questions } from "./ApprovalCard";
+import ApprovalCard, { forgetDraft, isBegun, Questions } from "./ApprovalCard";
 import { TakenDecisions } from "./Decisions";
 import ErrorBanner from "./ErrorBanner";
 import JiraHtml from "./JiraHtml";
@@ -56,6 +58,16 @@ export interface PanelProps {
 
 /** The card of the solution to approve. */
 export const solutionCard = (key: string) => `pipeline-solution/${key}`;
+/** Hands the task over, unless jirmux would pass over what the user has chosen
+ * or written on the card of its solution. */
+export async function toFactory(issue: Issue, version: number): Promise<void> {
+  if (isBegun(solutionCard(issue.key), version)) {
+    const message =
+      "You have begun to answer the solution: approve it or send it back in the Pipeline tab";
+    throw { code: "error", message } satisfies ApiError;
+  }
+  await handOver(issue);
+}
 export const offerCard = (key: string) => `pipeline-offer/${key}`;
 /** The card of the repositories a step asks for. */
 export const reposCard = (key: string, step: string, repos: WantedRepo[]) =>
@@ -161,7 +173,6 @@ export function StepPanel(p: StepProps) {
     const card = solutionCard(key);
     const { result } = proposal;
     const proposed = result?.kind === "solution" ? result : null;
-    const hold = run.factory?.hold;
     const approve = proposed?.decisions?.some((d) => !isClear(d))
       ? "Decide"
       : "Approve";
@@ -176,7 +187,7 @@ export function StepPanel(p: StepProps) {
         html={view.solution_html}
         questions={proposed?.questions}
         decisions={proposed?.decisions}
-        hold={hold && proposed && holdLine(hold, proposed)}
+        hold={view.hold && holdLine(view.hold)}
         // Paused, nothing starts by an approval.
         then={
           run.paused ? `${next} starts once you continue` : `starts ${next}`

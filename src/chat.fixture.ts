@@ -104,6 +104,7 @@ export const pipeline = (
   agent: "Implementer",
   factory: false,
   can_hand_over: false,
+  solution_version: 1,
   calls: true,
   asks: null,
   shown: true,

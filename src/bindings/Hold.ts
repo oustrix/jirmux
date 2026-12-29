@@ -3,4 +3,4 @@
 /**
  * Why jirmux does not accept a solution by itself.
  */
-export type Hold = { "kind": "decisions" } | { "kind": "questions" } | { "kind": "not_listed" } | { "kind": "task_changed" } | { "kind": "repos", names: Array<string>, } | { "kind": "worktree", repo: string, message: string, };
+export type Hold = { "kind": "decisions" } | { "kind": "questions" } | { "kind": "not_listed" } | { "kind": "task_changed" } | { "kind": "discussed" } | { "kind": "repos", names: Array<string>, } | { "kind": "worktree", repo: string, message: string, };

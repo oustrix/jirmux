@@ -13,7 +13,6 @@ import type {
   PlaceChoice,
   PlaceTree,
   Run,
-  Solution,
   StepNow,
   StepRun,
   WantedRepo,
@@ -265,30 +264,23 @@ export function pickOptions(
 }
 
 /** Why jirmux did not accept the solution by itself, where its decisions do not
- * tell it. The reason is of the first one: a later one may not have it. */
-export function holdLine(hold: Hold, solution: Solution): string | null {
-  const has = (name: string) => solution.repos.some((r) => r.name === name);
+ * tell it. */
+export function holdLine(hold: Hold): string | null {
   switch (hold.kind) {
     case "decisions":
       return null;
     case "questions":
-      return solution.questions.length > 0
-        ? "the solution has open questions"
-        : null;
+      return "the solution has open questions";
     case "not_listed":
-      return solution.decisions === null
-        ? "the solution does not list its decisions"
-        : null;
+      return "the solution does not list its decisions";
     case "task_changed":
       return "the task was analysed again after you handed it over";
-    case "repos": {
-      const names = hold.names.filter(has);
-      return names.length > 0
-        ? `the analysis did not pick ${joined(names)}`
-        : null;
-    }
+    case "discussed":
+      return "you have discussed it, and no other solution has come since";
+    case "repos":
+      return `the analysis did not pick ${joined(hold.names)}`;
     case "worktree":
-      return has(hold.repo) ? `${hold.repo}: ${hold.message}` : null;
+      return `${hold.repo}: ${hold.message}`;
   }
 }
 

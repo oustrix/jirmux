@@ -1,12 +1,11 @@
-import { Fragment, useCallback, useState } from "react";
-import {
-  type ActiveChat,
-  type AnalysisSummary,
-  type Board as BoardData,
-  handOver,
-  type Issue,
-  type PipelineSummary,
-  type SessionSummary,
+import { Fragment, useCallback, useRef, useState } from "react";
+import type {
+  ActiveChat,
+  AnalysisSummary,
+  Board as BoardData,
+  Issue,
+  PipelineSummary,
+  SessionSummary,
 } from "../api";
 import { toColumns } from "../board";
 import type { ApiError } from "../errors";
@@ -14,6 +13,8 @@ import { cardLine, type TaskLine } from "../pipeline";
 import { readList, writeList } from "../storedList";
 import { groupByKind, KIND_LABELS } from "../taskKind";
 import type { useUpdater } from "../useUpdater";
+import ErrorBanner from "./ErrorBanner";
+import { toFactory } from "./PipelinePanel";
 import TaskCard from "./TaskCard";
 import TopBar, { type View } from "./TopBar";
 
@@ -48,11 +49,15 @@ export default function Board(p: Props) {
     writeList(COLLAPSED_KEY, next);
   };
   const [failure, setFailure] = useState<string | null>(null);
+  const { pipelines } = p;
+  const latest = useRef(pipelines);
+  latest.current = pipelines;
   // Stable: the cards are memoized.
-  const toFactory = useCallback(async (issue: Issue) => {
+  const give = useCallback(async (issue: Issue) => {
     setFailure(null);
     try {
-      await handOver(issue);
+      const run = latest.current.get(issue.key);
+      await toFactory(issue, run?.solution_version ?? 0);
     } catch (e) {
       setFailure(`${issue.key}: ${(e as ApiError).message}`);
     }
@@ -68,10 +73,13 @@ export default function Board(p: Props) {
         title={p.board.sprint?.name ?? "No active sprint"}
         view="board"
         onView={p.onView}
-        error={failure ?? p.error}
+        error={p.error}
         lastOk={p.lastOk}
         updater={p.updater}
       />
+      {failure !== null && (
+        <ErrorBanner message={failure} onDismiss={() => setFailure(null)} />
+      )}
       {p.offBoard.length > 0 && (
         <div className="off-board">
           Not on the board:
@@ -144,7 +152,7 @@ export default function Board(p: Props) {
                             state={does?.state}
                             line={does?.line}
                             onSelect={p.onSelect}
-                            onHandOver={canHandOver(i) ? toFactory : undefined}
+                            onHandOver={canHandOver(i) ? give : undefined}
                           />
                         );
                       })}

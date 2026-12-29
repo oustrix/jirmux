@@ -50,6 +50,8 @@ pub struct PipelineView {
     pub offered_html: Option<String>,
     /// What of the user's choices the offered solution keeps.
     pub carried: Option<Carried>,
+    /// Why the solution to approve was not accepted by rule.
+    pub hold: Option<Hold>,
     /// The results that are text, by step.
     pub text_html: BTreeMap<String, String>,
     /// The repositories the user is asked about and the run has no worktree of:
@@ -123,6 +125,7 @@ pub struct PipelineSummary {
     /// Handed over.
     pub factory: bool,
     pub can_hand_over: bool,
+    pub solution_version: u32,
     /// It counts as waiting for the user: one that is neither handed over nor
     /// approved holds no work.
     pub calls: bool,
@@ -324,6 +327,7 @@ fn summary(run: &Run) -> Option<(bool, PipelineSummary)> {
         agent: inbox::agent_name(run, &now.step.id).map(String::from),
         factory: run.factory.is_some(),
         can_hand_over: can_hand_over(run),
+        solution_version: run.solution_version,
         calls: run.counts_for_user() && state != ChatState::Working,
         asks,
         shown: !(run.is_ready() && run.seen && run.offered.is_none()),
@@ -388,16 +392,19 @@ fn view(
         solution_html: None,
         offered_html: None,
         carried: None,
+        hold: None,
         text_html: BTreeMap::new(),
         cards: Vec::new(),
+        // Only Start sets a run aside that cannot be read.
+        can_hand_over: can_start.is_none() && error.is_none(),
         error,
-        can_hand_over: can_start.is_none(),
         can_start,
     };
     let Some(run) = run else {
         return view;
     };
     view.can_hand_over = can_hand_over(&run);
+    view.hold = run.hold();
     if let (Some(old), Some(new)) = (&run.approved, &run.offered) {
         view.carried = Some(factory::carried(old, &run.choices, new));
     }

@@ -182,7 +182,7 @@ fn approval_label(run: &Run) -> String {
         },
         Some(Hold::Questions) => "open questions".into(),
         Some(Hold::NotListed) => "its decisions are not listed".into(),
-        Some(Hold::TaskChanged) => "the task has changed since its analysis".into(),
+        Some(Hold::TaskChanged) => "the task has changed or was analysed again".into(),
         Some(Hold::Discussed) => "the Architect's chat went on after the solution".into(),
         Some(Hold::Repos { .. }) => "a repository the analysis did not pick".into(),
         Some(Hold::Worktree { repo, .. }) => match repo {
@@ -379,7 +379,7 @@ mod tests {
         assert_eq!(held(Hold::Discussed, vec![]), "approve the solution");
         assert_eq!(
             held(Hold::TaskChanged, vec![]),
-            "the task has changed since its analysis"
+            "the task has changed or was analysed again"
         );
         let names = vec!["web".into()];
         assert_eq!(held(Hold::Repos { names }, vec![]), "approve the solution");

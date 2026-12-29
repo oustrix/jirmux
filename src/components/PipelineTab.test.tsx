@@ -469,6 +469,20 @@ describe("decisions", () => {
     expect(field().value).toBe("Shorter");
   });
 
+  it("tells that a new version has dropped them, also after a while elsewhere", async () => {
+    const LOST = /options you chose for the solution before/;
+    const { unmount } = show(deciding([open]));
+    await found("Decide and start");
+    fireEvent.click(option(/^b2/));
+    expect(screen.queryByText(LOST)).toBeNull();
+    unmount();
+    show(deciding([open], { solution_version: 4 }));
+    await found("Decide and start");
+    expect(screen.getByText(LOST)).toBeTruthy();
+    fireEvent.click(option(/^b2/));
+    expect(screen.queryByText(LOST)).toBeNull();
+  });
+
   it.each<[Hold, RegExp | null]>([
     [{ kind: "decisions" }, null],
     [{ kind: "questions" }, /has open questions/],

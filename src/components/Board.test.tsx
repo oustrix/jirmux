@@ -310,8 +310,14 @@ describe("To factory", () => {
     expect(api.handOver).not.toHaveBeenCalled();
     cleanup();
     act(() => keep(solutionCard("A-1"), draft));
-    // The options were of an older one.
+    // Nor of an older solution: the card tells that they are not taken over.
     show({}, { can_hand_over: true, solution_version: 3 });
+    fireEvent.click(button() as Element);
+    await screen.findByRole("alert");
+    expect(api.handOver).not.toHaveBeenCalled();
+    cleanup();
+    // Without a solution there is no card to answer: they are of a closed run.
+    show({}, { can_hand_over: true, solution_version: 0 });
     fireEvent.click(button() as Element);
     await waitFor(() => expect(api.handOver).toHaveBeenCalledOnce());
   });

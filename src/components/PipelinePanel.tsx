@@ -59,9 +59,10 @@ export interface PanelProps {
 /** The card of the solution to approve. */
 export const solutionCard = (key: string) => `pipeline-solution/${key}`;
 /** Hands the task over, unless jirmux would pass over what the user has chosen
- * or written on the card of its solution. */
+ * or written on the card of its solution. Without one, a draft is of a closed
+ * pipeline. */
 export async function toFactory(issue: Issue, version: number): Promise<void> {
-  if (isBegun(solutionCard(issue.key), version)) {
+  if (version > 0 && isBegun(solutionCard(issue.key))) {
     const message =
       "You have begun to answer the solution: approve it or send it back in the Pipeline tab";
     throw { code: "error", message } satisfies ApiError;

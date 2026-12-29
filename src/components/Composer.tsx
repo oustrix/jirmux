@@ -243,7 +243,11 @@ export default function Composer({
             <span className="muted">after this turn</span>
           )}
           <span className="grow" />
-          <VoiceControl voice={voice} disabled={disabled} />
+          <VoiceControl
+            voice={voice}
+            disabled={disabled}
+            onStart={() => box.current?.focus()}
+          />
           {busy && (
             <button type="button" onClick={onStop}>
               Stop

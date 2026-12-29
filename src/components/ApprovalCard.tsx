@@ -34,15 +34,15 @@ const EMPTY: Draft = { picks: {}, options: null, writing: false, text: "" };
 /** The card was answered: the next request must not find the old draft. */
 export const forgetDraft = (id: string) => keep(id, EMPTY);
 
-/** Whether the user has chosen options of the solution of this version, or a
- * later one, or where its worktrees come from, or is writing a reply. */
-export function isBegun(id: string, version: number): boolean {
+/** Whether the user has chosen options, also of an older solution, or where the
+ * worktrees come from, or is writing a reply. */
+export function isBegun(id: string): boolean {
   const draft = peek<Draft>(id);
   if (!draft) return false;
   const { picks, options, writing, text } = draft;
   return (
     Object.keys(picks).length > 0 ||
-    (options !== null && (options.version ?? 0) >= version) ||
+    options !== null ||
     (writing && text.trim() !== "")
   );
 }
@@ -111,6 +111,8 @@ export default function ApprovalCard(p: Props) {
     options && options.version === version
       ? options.picks
       : (p.carried?.picks ?? []);
+  // The draft outlives the card, `opened` does not.
+  const dropped = options !== null && options.version !== version;
   const decided = pickOptions(decisions, chosen);
   const problem =
     "problem" in decided
@@ -154,6 +156,11 @@ export default function ApprovalCard(p: Props) {
       {opened !== undefined && opened !== version && (
         <p className="pl-warn" role="status">
           The solution has changed since you opened it
+        </p>
+      )}
+      {dropped && (
+        <p className="pl-warn" role="status">
+          The options you chose for the solution before are not taken over
         </p>
       )}
       {reply && writing && (

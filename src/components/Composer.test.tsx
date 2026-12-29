@@ -253,6 +253,14 @@ describe("the microphone button", () => {
     expect(button("Voice typing").disabled).toBe(true);
   });
 
+  it("has the caret in the message, also when it was elsewhere", async () => {
+    show();
+    act(() => box().blur());
+    fireEvent.click(button("Voice typing"));
+    await wait(0);
+    expect(document.activeElement).toBe(box());
+  });
+
   it("stops by itself after five minutes", async () => {
     show();
     fireEvent.click(button("Voice typing"));

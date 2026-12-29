@@ -1648,6 +1648,7 @@ impl Run {
             .map(|l| l.id.as_str())
             .collect();
         let state = s.state;
+        let had_result = s.result.is_some();
         let Some(kind) = self.result_kind(&id) else {
             return;
         };
@@ -1657,9 +1658,11 @@ impl Run {
         let mut answers = end.answers.iter();
         let made = answers.any(|a| read_block(&a.text, kind) == block);
         let ours = |id: &String| letters.iter().any(|l| l.id == *id);
-        let remarked = kind == ResultKind::Solution
-            && made
-            && answers.any(|a| a.read.iter().any(|id| !ours(id)));
+        let by_user = |a: &TurnAnswer| a.read.iter().any(|id| !ours(id));
+        let proposes = kind == ResultKind::Solution;
+        let remarked = proposes && made && answers.any(by_user);
+        // One about a solution that was there may be in any of them.
+        self.discussed |= proposes && had_result && end.answers.iter().any(by_user);
         if state == PipeState::Working && self.checks_tests(&id) {
             self.note_commands(&id, &end.answers, &news);
         }
@@ -5472,6 +5475,29 @@ mod tests {
         turn(&mut run, "solution", &same);
         let actions = ok(&mut run, Event::HandOver);
         theirs(&run, actions);
+
+        // Also when the remark joined the turn that a letter of jirmux began.
+        for apart in [false, true] {
+            let mut run = before();
+            ok(&mut run, Event::AnalysisRedone { at: 50 });
+            ok(&mut run, started("solution"));
+            let letter = run.steps["solution"].live.letters[0].clone();
+            let answers = if apart {
+                let first = read_by(QUESTION, &[&letter.id]);
+                vec![first, read_by(&same, &["the user's"])]
+            } else {
+                vec![read_by(&same, &[&letter.id, "the user's"])]
+            };
+            let end = TurnEnd {
+                turn: letter.turn,
+                answers,
+                ..TurnEnd::saying("solution", "")
+            };
+            ok(&mut run, Event::TurnEnded(end));
+            is(&run, "solution", Done, None);
+            let actions = ok(&mut run, Event::HandOver);
+            theirs(&run, actions);
+        }
 
         // While a command of the Architect still runs in the background.
         let mut run = handed_over();

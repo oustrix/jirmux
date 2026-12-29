@@ -5,12 +5,19 @@ import { minutes } from "../voice";
 export default function VoiceControl({
   voice,
   disabled,
+  onStart,
 }: {
   voice: Voice;
   disabled: boolean;
+  /** To put the caret into the message: the Inbox keeps a row for it. */
+  onStart: () => void;
 }) {
   const recording = voice.state === "recording";
   const active = voice.state !== "idle";
+  const start = () => {
+    onStart();
+    void voice.start();
+  };
   return (
     <>
       {active && (
@@ -42,7 +49,7 @@ export default function VoiceControl({
         disabled={!recording && (disabled || active)}
         // The caret stays in the message.
         onMouseDown={(e) => e.preventDefault()}
-        onClick={() => void (recording ? voice.stop() : voice.start())}
+        onClick={() => (recording ? void voice.stop() : start())}
       >
         <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
           <rect x="5.5" y="1" width="5" height="8.5" rx="2.5" />

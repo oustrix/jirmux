@@ -492,7 +492,6 @@ impl Pipelines {
         let mut gate = lock(&self.gate);
         gate.stopped = true;
         self.tell(Message::Quit);
-        let end = Instant::now() + SHUTDOWN_WAIT;
         let waited = self
             .idle
             .wait_timeout_while(gate, SHUTDOWN_WAIT, |gate| gate.busy);
@@ -503,12 +502,9 @@ impl Pipelines {
             cancel.cancel(CancelReason::Shutdown);
         }
         // They get their time also after a slow end of the rest.
-        let wait = end
-            .saturating_duration_since(Instant::now())
-            .max(SHUTDOWN_WAIT);
         let _ = self
             .review_over
-            .wait_timeout_while(reviews, wait, |reviews| !reviews.is_empty());
+            .wait_timeout_while(reviews, SHUTDOWN_WAIT, |reviews| !reviews.is_empty());
     }
 
     fn stop_review(&self, key: &str) {
@@ -961,7 +957,7 @@ impl Worker {
         let reviews: BTreeSet<_> = lock(&self.pipes.reviews).keys().cloned().collect();
         let may_review = |run: &Run, id: &str| {
             let free = reviews.len() < config.reviews.max(1) as usize;
-            run.review_step().as_deref() != Some(id) || free && !reviews.contains(&run.issue.key)
+            !run.is_review(id) || free && !reviews.contains(&run.issue.key)
         };
         let has_place = |run: &Run, id: &str| match run.scheme.past_approval(id) {
             true => tasks.contains(&run.issue.key) || tasks.len() < config.tasks.max(1) as usize,
@@ -1256,8 +1252,7 @@ fn job_of(run: &Run, place: &Place, to: &str) -> Job {
     let Place { repo, path, start } = place;
     let last = run.book.reviewed.get(repo).filter(|at| {
         // What git cannot tell is not left out.
-        let args = ["merge-base", "--is-ancestor", at, to];
-        !run.book.whole && git::git(path, &args).is_ok_and(|o| o.status.success())
+        !run.book.whole && git::is_ancestor(path, at, to)
     });
     let from = last.unwrap_or(start).clone();
     Job {
@@ -1710,10 +1705,14 @@ mod tests {
         }
 
         fn ask_approval(&self, key: &str, place: &Path) {
+            self.ask_approval_from(key, place, "abc");
+        }
+
+        fn ask_approval_from(&self, key: &str, place: &Path, start: &str) {
             let places = vec![Place {
                 repo: "api".into(),
                 path: place.into(),
-                start: "abc".into(),
+                start: start.into(),
             }];
             let version = self.pipes.run(key).unwrap().solution_version;
             let approved = Event::Approved {
@@ -3320,15 +3319,7 @@ mod tests {
         /// With a review after the code, and nothing else.
         fn reviewing() -> Fixture {
             let f = Fixture::started();
-            let mut scheme = Scheme::default_scheme();
-            scheme.steps.retain(|s| !s.id.starts_with("test-"));
-            for step in &mut scheme.steps {
-                step.after.retain(|id| !id.starts_with("test-"));
-                if let PipeKind::Agent { receives, .. } = &mut step.kind {
-                    receives.clear();
-                }
-            }
-            *lock(&f.world.scheme) = Some(scheme);
+            *lock(&f.world.scheme) = Some(Scheme::without_tests());
             f
         }
 
@@ -3339,17 +3330,7 @@ mod tests {
             let start = head(&api);
             let chat = self.start(key);
             self.end(&chat, SOLUTION);
-            let places = vec![Place {
-                repo: "api".into(),
-                path: api.clone(),
-                start,
-            }];
-            let approved = Event::Approved {
-                version: 1,
-                places,
-                picks: Vec::new(),
-            };
-            self.pipes.ask(key, approved).unwrap();
+            self.ask_approval_from(key, &api, &start);
             self.settle();
             commit(&api);
             self.end(&self.chat(key, "code"), CODE);
@@ -3447,14 +3428,7 @@ mod tests {
         repo(&api);
         let chat = f.start("K-1");
         f.end(&chat, SOLUTION);
-        f.may_make(&api);
-        let places = lock(&f.world.made).clone().unwrap().unwrap();
-        let approved = Event::Approved {
-            version: 1,
-            places,
-            picks: Vec::new(),
-        };
-        f.pipes.ask("K-1", approved).unwrap();
+        f.ask_approval_from("K-1", &api, &head(&api));
         f.settle();
         f.end(&f.chat("K-1", "code"), CODE);
         f.until("K-1", Run::is_ready);

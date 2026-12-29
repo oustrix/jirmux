@@ -19,6 +19,10 @@ findings_to: string | null,
  */
 can_settle: boolean, 
 /**
+ * The user may let the loop go on.
+ */
+can_loop: boolean, 
+/**
  * What the review does now: the repository, and the stage as revmux names it.
  */
 stage: [string, string] | null, };

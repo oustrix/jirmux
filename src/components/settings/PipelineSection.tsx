@@ -61,14 +61,8 @@ export default function PipelineSection({
   const commit = (patch: Partial<PipelineSettings>) => {
     const was = target.current;
     const next = { ...was, ...patch };
-    if (
-      next.auto === was.auto &&
-      next.tasks === was.tasks &&
-      next.architects === was.architects &&
-      next.reviews === was.reviews &&
-      next.review_tokens === was.review_tokens
-    )
-      return;
+    const keys = Object.keys(patch) as (keyof PipelineSettings)[];
+    if (keys.every((key) => next[key] === was[key])) return;
     target.current = next;
     submit(next);
   };

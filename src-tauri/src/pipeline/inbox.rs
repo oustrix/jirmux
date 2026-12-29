@@ -173,7 +173,7 @@ fn label(run: &Run, step: &str) -> String {
             let left = count(run.left().0, "finding");
             format!("{ROUNDS} rounds, {left} left")
         }
-        Some(Why::Findings) if matches!(run.left(), (0, 1..)) => count(run.left().1, "dispute"),
+        Some(Why::Findings) if run.can_settle() => count(run.left().1, "dispute"),
         None if run.offered.is_some() => NEW_SOLUTION.into(),
         why => word(why).into(),
     }
@@ -589,7 +589,6 @@ mod tests {
         assert_eq!(of(LoopHold::NoCommit), "no progress");
         assert_eq!(of(LoopHold::NoProgress), "no progress");
         assert_eq!(of(LoopHold::TaskChanged), "the task has changed");
-        assert_eq!(of(LoopHold::Tokens), "review tokens used up");
     }
 
     #[test]

@@ -14,7 +14,7 @@ impl Run {
         Some(step.id.clone())
     }
 
-    pub(super) fn is_review(&self, id: &str) -> bool {
+    pub fn is_review(&self, id: &str) -> bool {
         let step = self.scheme.step(id);
         step.is_some_and(|s| s.kind == PipeKind::Revmux)
     }
@@ -50,7 +50,12 @@ impl Run {
                 // Unit QA is owed a word first: see `resume`.
                 PipeState::Waiting if review && led_to && holds => self.conclude(&id, now, actions),
                 PipeState::Waiting => {}
-                _ if !led_to => s.put_off(now, actions),
+                _ if !led_to => {
+                    if review {
+                        s.close_turn(now);
+                    }
+                    s.put_off(actions);
+                }
                 _ if ended && outdated => {
                     s.check_anew();
                     s.set(PipeState::Waiting, None);
@@ -106,7 +111,7 @@ impl Run {
                     return;
                 }
                 Next::Hold(hold) => {
-                    (self.fixing.hold, self.fixing.answered) = (Some(hold), false);
+                    self.fixing.hold = Some(hold);
                     for id in &found {
                         self.set_found(id, PipeState::NeedsYou, Some(self.why_found(id)));
                     }
@@ -126,7 +131,7 @@ impl Run {
     /// What the user is called for, by a check that has found something.
     fn why_found(&self, id: &str) -> Why {
         match self.fixing.hold {
-            Some(hold) if !self.fixing.answered => Why::Loop { hold },
+            Some(hold) => Why::Loop { hold },
             _ if self.is_review(id) => Why::Findings,
             _ => Why::Tests,
         }
@@ -135,7 +140,7 @@ impl Run {
     /// What is found goes back by itself, though not while the run is paused.
     fn loops(&self) -> bool {
         let handed = self.factory.as_ref().is_some_and(|handed| handed.fixes);
-        handed && self.fixing.hold.is_none() && !self.issue.is_done()
+        handed && !self.fixing.is_off() && !self.issue.is_done()
     }
 
     /// What these checks have found.
@@ -171,20 +176,25 @@ impl Run {
         (facts.grave.len(), facts.disputes)
     }
 
+    /// The user may let the loop go on with what this check has found.
+    pub fn can_loop_on(&self, id: &str) -> bool {
+        let handed = self.factory.as_ref().is_some_and(|handed| handed.fixes);
+        handed && self.fixing.is_off() && self.asks_about_found(id)
+    }
+
     /// The user lets the loop go on.
     pub(super) fn loop_on(&mut self, tokens: u64) -> Result<(), String> {
-        let no_tokens = Some(Why::Loop {
-            hold: LoopHold::Tokens,
-        });
+        let no_tokens = |s: &StepRun| s.why == Some(Why::NoTokens);
         let review = self.review_step();
-        let review = review.filter(|id| self.steps.get(id).is_some_and(|s| s.why == no_tokens));
+        let review = review.filter(|id| self.steps.get(id).is_some_and(no_tokens));
         if let Some(id) = review {
             self.fixing.allowed = self.book.tokens.saturating_add(tokens);
             self.step_mut(&id)?.set(PipeState::Waiting, None);
             return Ok(());
         }
-        let found = self.ids(StepRun::has_found);
-        if self.fixing.hold.is_none() || found.is_empty() {
+        let mut found = self.checks();
+        found.retain(|id| self.can_loop_on(id));
+        if found.is_empty() {
             return Err("The loop has not stopped".into());
         }
         self.fixing = self.fixing.anew(self.analysis_at);
@@ -207,14 +217,9 @@ impl Run {
         let review = self.is_review(id);
         if review {
             // No other commits have come, so nothing is fixed.
-            self.book.reopen(|_| true);
+            self.book.reopen();
         }
-        let left = self
-            .book
-            .open()
-            .chain(self.book.disputes())
-            .next()
-            .is_some();
+        let left = self.book.open().next().is_some() || self.book.disputes().next().is_some();
         let Some(s) = self.steps.get_mut(id) else {
             return;
         };
@@ -269,15 +274,18 @@ impl Run {
         }
     }
 
+    fn asks_about_found(&self, id: &str) -> bool {
+        self.is(id, PipeState::NeedsYou) && self.steps[id].has_found()
+    }
+
     /// The checks whose findings the user decides about together with those of
     /// `id`: they go to the same step.
     fn found_with(&self, id: &str) -> Result<Vec<String>, String> {
-        let asks = |id: &str| self.is(id, PipeState::NeedsYou) && self.steps[id].has_found();
-        if !asks(id) {
+        if !self.asks_about_found(id) {
             return Err(format!("The step `{id}` has found nothing to decide about"));
         }
         let mut all = self.checks();
-        all.retain(|other| asks(other) && self.fixes(other) == self.fixes(id));
+        all.retain(|other| self.asks_about_found(other) && self.fixes(other) == self.fixes(id));
         Ok(all)
     }
 
@@ -317,7 +325,7 @@ impl Run {
         let facts = self.facts(&self.found_with(id)?);
         self.send_all(id, now, actions)?;
         self.fixing.sent(facts);
-        self.fixing.answered = true;
+        self.fixing.answer();
         Ok(())
     }
 
@@ -351,7 +359,7 @@ impl Run {
             s.accepted = true;
             s.finish(now);
         }
-        self.fixing.answered = true;
+        self.fixing.answer();
         Ok(())
     }
 
@@ -378,8 +386,7 @@ impl Run {
         }
         let (used, first) = (self.book.tokens, self.book.reviewed.is_empty());
         if self.loops() && !fixing::may_review(&self.fixing, used, tokens, first) {
-            let hold = LoopHold::Tokens;
-            self.step_mut(id)?.need(id, Why::Loop { hold }, actions);
+            self.step_mut(id)?.need(id, Why::NoTokens, actions);
             return Ok(());
         }
         let s = self.step_mut(id)?;
@@ -436,22 +443,18 @@ impl Run {
         let commits = self.commits.clone();
         let review = self.is_review(id);
         let s = self.step_mut(id)?;
-        let fails = match s.why {
-            Some(Why::NoRevmux | Why::Failed { .. }) => true,
-            Some(Why::Loop { hold }) => hold == LoopHold::Tokens,
-            _ => false,
-        };
+        let no_tokens = s.why == Some(Why::NoTokens);
+        let fails = no_tokens || matches!(s.why, Some(Why::NoRevmux | Why::Failed { .. }));
         if !review || s.state != PipeState::NeedsYou || !fails {
             return Err(format!("The step `{id}` is no review that has failed"));
         }
-        let no_tokens = matches!(s.why, Some(Why::Loop { .. }));
         s.forget_check();
         s.checked = commits;
         s.skipped = true;
         s.finish(now);
         if no_tokens {
             // The user goes on without what the loop goes by.
-            (self.fixing.hold, self.fixing.answered) = (Some(LoopHold::Tokens), true);
+            self.fixing.users = true;
         }
         Ok(())
     }

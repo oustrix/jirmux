@@ -9,4 +9,8 @@ export type Now = { standing: Standing,
 /**
  * The step to show until the user chooses one.
  */
-step: string, can_pause: boolean, can_continue: boolean, can_stop: boolean, steps: { [key in string]: StepNow }, };
+step: string, can_pause: boolean, can_continue: boolean, can_stop: boolean, steps: { [key in string]: StepNow }, 
+/**
+ * So many rounds the loop has.
+ */
+max_rounds: number, };

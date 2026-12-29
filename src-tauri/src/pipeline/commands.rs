@@ -15,7 +15,7 @@ use super::agents::{self, Access, Agent, AgentEntry, AgentStore, Skill};
 use super::engine::{Event, News, PipeState, Place, Run, StepRun, WaitsFor, Why};
 use super::factory::{self, Carried, Hold, Pick};
 use super::findings::Report;
-use super::fixing::LoopHold;
+use super::fixing::{LoopHold, ROUNDS};
 use super::inbox::{self, Inbox};
 use super::places::{self, PlaceCard, PlaceChoice};
 use super::prompts;
@@ -83,6 +83,8 @@ pub struct Now {
     pub can_continue: bool,
     pub can_stop: bool,
     pub steps: BTreeMap<String, StepNow>,
+    /// So many rounds the loop has.
+    pub max_rounds: u32,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
@@ -99,6 +101,8 @@ pub struct StepNow {
     pub findings_to: Option<String>,
     /// The user may say what becomes of the disputed findings.
     pub can_settle: bool,
+    /// The user may let the loop go on.
+    pub can_loop: bool,
     /// What the review does now: the repository, and the stage as revmux names it.
     pub stage: Option<(String, String)>,
 }
@@ -213,11 +217,11 @@ pub(super) fn word(why: Option<&Why>) -> &'static str {
         Some(Why::Tests) => "tests to look at",
         Some(Why::Findings) => "findings of the review",
         Some(Why::NoRevmux) => "revmux is not installed",
+        Some(Why::NoTokens) => "review tokens used up",
         Some(Why::Loop { hold }) => match hold {
             LoopHold::Rounds => "its fixes are used up",
             LoopHold::NoCommit | LoopHold::NoProgress => "no progress",
             LoopHold::TaskChanged => "the task has changed",
-            LoopHold::Tokens => "review tokens used up",
         },
         Some(Why::StoredData { .. }) => "the code changes stored data",
         Some(Why::Stopped | Why::Restarted | Why::Limit { .. }) => "interrupted",
@@ -292,7 +296,8 @@ pub(super) fn now(run: &Run) -> Now {
             needs_you: how == Some(Standing::NeedsYou),
             waits_for: run.waits_for(id),
             findings_to: run.findings_to(id).map(String::from),
-            can_settle: run.review_step().as_ref() == Some(id) && run.can_settle(),
+            can_settle: run.is_review(id) && run.can_settle(),
+            can_loop: run.can_loop_on(id),
             stage: s.live.stage.clone(),
         };
         Some((id.clone(), now))
@@ -315,6 +320,7 @@ pub(super) fn now(run: &Run) -> Now {
         // A discussion alone is stopped in its chat.
         can_stop: run.is_at_work(),
         steps,
+        max_rounds: ROUNDS,
     }
 }
 
@@ -759,13 +765,14 @@ impl World for AppWorld {
         cancel: &Cancel,
         on_stage: &dyn Fn(&str),
     ) -> Result<Report, Failure> {
-        let other = |e: String| Failure::Other(e);
         let dir = self.state.pipelines.dir(key);
         let reviewer = Reviewer {
             revmux: revmux::find().ok_or(Failure::Missing)?,
-            claude: find_claude().ok_or_else(|| other(CLAUDE_NOT_FOUND.into()))?,
+            claude: find_claude().ok_or_else(|| Failure::Other(CLAUDE_NOT_FOUND.into()))?,
             env: lock(&self.state.config).agent_env.clone(),
-            dir: dir.map_err(|e| other(e.to_string()))?.join("revmux"),
+            dir: dir
+                .map_err(|e| Failure::Other(e.to_string()))?
+                .join("revmux"),
             timeout: revmux::TIMEOUT,
         };
         reviewer.run(job, cancel, on_stage)
@@ -1439,6 +1446,7 @@ pub(crate) mod tests {
         s.state = PipeState::Working;
         (s.live.silent, s.live.turn_since) = (true, Some(7));
         let code = StepNow {
+            can_loop: false,
             can_settle: false,
             stage: None,
             turn_since: Some(7),

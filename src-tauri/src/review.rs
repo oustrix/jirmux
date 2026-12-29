@@ -2,7 +2,7 @@
 //! only read, and nothing in the checkout is written, its index included.
 
 use crate::chat::diff::{Diff, Hunk};
-use crate::git::{git, line, stdout};
+use crate::git::{is_ancestor, line, stdout};
 use crate::worktree;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
@@ -243,11 +243,7 @@ fn fork_point(repo: &Path, base: &str, all: &Branches) -> Option<String> {
     let local = of(&all.local, "refs/heads/");
     let origin = of(&all.origin, "refs/remotes/origin/");
     match (local, origin) {
-        (Some(l), Some(o)) => {
-            let local_is_older = git(repo, &["merge-base", "--is-ancestor", &l, &o])
-                .is_ok_and(|out| out.status.success());
-            Some(if local_is_older { o } else { l })
-        }
+        (Some(l), Some(o)) => Some(if is_ancestor(repo, &l, &o) { o } else { l }),
         (l, o) => l.or(o),
     }
 }
@@ -686,7 +682,6 @@ fn range(text: &str) -> Option<(u32, u32)> {
 }
 
 /// Start and length in the old file, then in the new one.
-/// The first line and the number of lines, before and after.
 pub(crate) fn hunk_header(line: &str) -> Option<((u32, u32), (u32, u32))> {
     let (old, rest) = line.strip_prefix("@@ -")?.split_once(" +")?;
     Some((range(old)?, range(rest.split_once(" @@")?.0)?))

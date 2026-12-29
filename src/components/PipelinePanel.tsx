@@ -369,7 +369,7 @@ function Plain(p: StepProps & { s: StepRun }) {
   const meta = [
     agentName(run, step),
     ready ? "" : stateOf(s, live),
-    step.kind === "revmux" ? roundLine(run) : "",
+    step.kind === "revmux" ? roundLine(run, p.now.max_rounds) : "",
     effort(s, live),
     s.finished_at !== null ? `finished ${moment(s.finished_at, time)}` : "",
   ];
@@ -573,29 +573,27 @@ function Situation(p: StepProps & { s: StepRun; time: number }) {
         "revmux is not installed, or is not found: the code is not reviewed.",
         againOrChat,
       );
+    case "no_tokens":
+      return say(
+        `The reviews of this task have used ${tokens(run.book.tokens)} tokens, which is all the settings allow. The last commits are not reviewed.`,
+        <>
+          {act("Review anyway", (key) => loopOn(key), true)}
+          {skip}
+        </>,
+      );
     case "loop":
     case "findings":
     case "tests":
-      if (why.kind === "loop" && why.hold === "tokens")
-        return say(
-          loopLine(why.hold, run),
-          <>
-            {act("Review anyway", (key) => loopOn(key), true)}
-            {skip}
-          </>,
-        );
       return say(
         why.kind === "loop"
-          ? loopLine(why.hold, run)
+          ? loopLine(why.hold, p.now.max_rounds)
           : live.can_settle
             ? "The Implementer does not agree with what is left. Say what is to be fixed all the same."
             : "The check has found what you have to decide about. Once the code is changed, all is checked again.",
         <>
           {live.findings_to &&
             act(`Send to ${live.findings_to}`, sendFindings, !live.can_settle)}
-          {run.factory?.fixes &&
-            (why.kind === "loop" || run.fixing.hold !== null) &&
-            act("Fix by itself again", (key) => loopOn(key))}
+          {live.can_loop && act("Fix by itself again", (key) => loopOn(key))}
           {!review && retry("Check again")}
           {act("Accept as it is", acceptFindings)}
           {chat()}

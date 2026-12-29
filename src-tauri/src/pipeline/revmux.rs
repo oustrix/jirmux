@@ -16,11 +16,11 @@ use serde_json::Value;
 
 use super::findings::{Finding, Report, Severity, Stand};
 use super::result::tidy;
-use crate::analysis::agent::{Cancel, GIT_ENV, GIT_READ, Tools, read_tools};
+use crate::analysis::agent::{CLAUDE_NOT_FOUND, Cancel, GIT_ENV, GIT_READ, Tools, read_tools};
 use crate::analysis::store::{private_dir, write_atomic};
 use crate::chat::account::{Rejected, rejected};
 use crate::config;
-use crate::launch::{exports, first_existing, shell_cmd, shell_quote};
+use crate::launch::{find_program, script_in, shell_cmd, shell_quote};
 use crate::proc::{descendant_groups, kill_group, last_line};
 
 /// How long the review of one repository may take.
@@ -71,11 +71,7 @@ pub struct Reviewer {
 }
 
 pub fn find() -> Option<PathBuf> {
-    let dirs = config::augmented_path();
-    let all: Vec<_> = std::env::split_paths(&dirs)
-        .map(|d| d.join("revmux"))
-        .collect();
-    first_existing(&all)
+    find_program("revmux", &config::augmented_path(), &config::home_dir())
 }
 
 /// Stands in for `codex`, whose rights nobody has narrowed.
@@ -105,7 +101,7 @@ impl Reviewer {
             return Err(Failure::Missing);
         }
         if !self.claude.is_file() {
-            return Err(Failure::Other("claude was not found".into()));
+            return Err(Failure::Other(CLAUDE_NOT_FOUND.into()));
         }
         let other = |e: std::io::Error| Failure::Other(format!("Cannot run revmux: {e}"));
         let round = self.prepare(job).map_err(other)?;
@@ -223,21 +219,8 @@ impl Reviewer {
     /// As `launch::script`, with the wrapper before the folder of `claude`, whose
     /// `node` it may need.
     fn script(&self, args: &[String]) -> String {
-        let fixed: String = GIT_ENV
-            .iter()
-            .map(|(k, v)| format!("export {k}={v}; "))
-            .collect();
-        let dirs = [self.dir.join("bin"), self.claude.with_file_name("")];
-        let dirs: Vec<_> = dirs
-            .iter()
-            .map(|d| shell_quote(d.to_string_lossy().trim_end_matches('/')))
-            .collect();
-        format!(
-            "{}{fixed}export PATH={}:\"$PATH\"; exec {}",
-            exports(&self.env),
-            dirs.join(":"),
-            shell_cmd(&self.revmux, args),
-        )
+        let (bin, claude) = (self.dir.join("bin"), self.claude.with_file_name(""));
+        script_in(&[&bin, &claude], &self.revmux, args, &self.env, &GIT_ENV)
     }
 
     /// The security boundary of the review. What revmux asks for is dropped, and

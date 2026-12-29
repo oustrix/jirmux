@@ -1,23 +1,19 @@
 import { type ReactNode, useState } from "react";
 import type { Finding, LoopHold, Run, Severity } from "../api";
-import { tokens } from "../chatStatus";
+import { reviewStep } from "../pipeline";
 import { plural } from "../plural";
 
-const ROUNDS = 3;
-
 /** Why the loop has called the user, in words. */
-export function loopLine(hold: LoopHold, run: Run): string {
+export function loopLine(hold: LoopHold, maxRounds: number): string {
   switch (hold) {
     case "rounds":
-      return "The Implementer has had three rounds of fixes, and this is still left.";
+      return `The Implementer has had ${maxRounds} rounds of fixes, and this is still left.`;
     case "no_commit":
       return "This was to be fixed, and the Implementer has committed nothing new.";
     case "no_progress":
       return "The last round has not helped: as much is found as before, some of it in the same place.";
     case "task_changed":
       return "The task has changed or was analysed again after the approval, so nothing goes back by itself.";
-    case "tokens":
-      return `The reviews of this task have used ${tokens(run.book.tokens)} tokens, which is all the settings allow. The last commits are not reviewed.`;
   }
 }
 
@@ -31,8 +27,10 @@ export function stageLine(stage: [string, string] | null): string {
 }
 
 /** "Round 2 of 3" */
-export const roundLine = ({ factory, fixing: { rounds } }: Run) =>
-  factory?.fixes && rounds > 0 ? `Round ${rounds} of ${ROUNDS}` : "";
+export const roundLine = (
+  { factory, fixing: { rounds } }: Run,
+  maxRounds: number,
+) => (factory?.fixes && rounds > 0 ? `Round ${rounds} of ${maxRounds}` : "");
 
 const GRAVITY: Severity[] = ["critical", "major", "minor"];
 
@@ -130,7 +128,7 @@ export function ReviewResult({
 }) {
   const [chosen, setChosen] = useState<number[]>([]);
   const { findings } = run.book;
-  const step = run.scheme.steps.find((s) => s.kind === "revmux");
+  const step = reviewStep(run);
   const result = step && run.steps[step.id]?.result;
   const reports = result?.kind === "review" ? result.reports : [];
   const notes = reports.flatMap((r) => r.notes);
@@ -207,7 +205,7 @@ export function ReviewResult({
 
 /** On a ready run: what the review says about its commits. */
 export function Reviewed({ run }: { run: Run }) {
-  const step = run.scheme.steps.find((s) => s.kind === "revmux");
+  const step = reviewStep(run);
   const s = step && run.steps[step.id];
   const not = (why: string) => <p className="pl-warn">Not reviewed: {why}.</p>;
   if (!s) return not("this pipeline has no review");

@@ -9,6 +9,7 @@ use super::factory::{self, Choice};
 use super::findings::{Finding, Severity, Stand};
 use super::result::{PointCheck, Solution, StepResult, TestCheck, TestPlan, Verdict, WantedRepo};
 use super::scheme::{PipeKind, PipeStep, ResultKind};
+use crate::chat::context::one_line;
 
 /// What is added to the note of an agent's chat.
 pub fn note(agent: &Agent, skills: &[Skill], kind: ResultKind) -> String {
@@ -437,7 +438,7 @@ fn reviewed(f: &Finding) -> String {
         true => " · the user wants this one fixed",
         false => "",
     };
-    let (repo, place) = (&f.repo, one_line(&f.place()));
+    let (repo, place) = (&f.repo, one_line(&f.place(), usize::MAX));
     let mut text = f.body.trim().to_string();
     if !f.fix.trim().is_empty() {
         text.push_str(&format!("\n\nSuggested: {}", f.fix.trim()));
@@ -445,13 +446,9 @@ fn reviewed(f: &Finding) -> String {
     format!(
         "R{} · {severity}{checked}{wanted} · {repo} · {place} · {}\n{}",
         f.id,
-        one_line(&f.title),
+        one_line(&f.title, usize::MAX),
         quoted(&text)
     )
-}
-
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn quoted(text: &str) -> String {

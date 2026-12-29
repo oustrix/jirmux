@@ -213,15 +213,26 @@ impl Scheme {
         scheme
     }
 
-    /// Without Unit QA too, as the default of 0.9.0 was.
+    /// The code is reviewed, and no tests are checked.
     #[cfg(test)]
-    pub fn plain() -> Scheme {
-        let mut scheme = Scheme::without_review();
+    pub fn without_tests() -> Scheme {
+        let mut scheme = Scheme::default_scheme();
         scheme.steps.retain(|s| !s.id.starts_with("test-"));
         for step in &mut scheme.steps {
+            step.after.retain(|id| !id.starts_with("test-"));
             if let PipeKind::Agent { receives, .. } = &mut step.kind {
                 receives.clear();
             }
+        }
+        scheme
+    }
+
+    /// Without both, as the default of 0.9.0 was.
+    #[cfg(test)]
+    pub fn plain() -> Scheme {
+        let mut scheme = Scheme::without_tests();
+        scheme.steps.retain(|s| s.kind != PipeKind::Revmux);
+        for step in &mut scheme.steps {
             if step.kind == PipeKind::Ready {
                 step.after = vec!["code".into()];
             }

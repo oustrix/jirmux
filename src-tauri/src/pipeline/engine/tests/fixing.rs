@@ -261,7 +261,7 @@ fn the_tokens_are_looked_at_before_a_review() {
     };
     let actions = ok(&mut run, began.clone());
     assert_eq!(actions, [notify(News::NeedsYou, "review")]);
-    is(&run, "review", NeedsYou, why_loop(LoopHold::Tokens));
+    is(&run, "review", NeedsYou, Some(Why::NoTokens));
     refused(&mut run, send_findings("review"));
     let mut skipped = run.clone();
     // Reviewed all the same, with the rounds that are left.
@@ -473,4 +473,17 @@ fn without_the_review_the_loop_is_the_users() {
     is(&run, "test-check", NeedsYou, Some(Why::Tests));
     ok(&mut run, Event::LoopOn { tokens: 10 });
     is(&run, "code", Working, None);
+}
+
+#[test]
+fn after_the_user_has_decided_the_loop_is_theirs() {
+    let mut run = used_up();
+    found(&mut run, "d", vec![in_file("d.go")]);
+    assert!(run.can_loop_on("review") && !run.can_loop_on("code"));
+    let step = of("review");
+    ok(&mut run, Event::SendFindings { step });
+    fix(&mut run, "e");
+    found(&mut run, "e", vec![in_file("e.go")]);
+    is(&run, "review", NeedsYou, Some(Why::Findings));
+    assert!(run.can_loop_on("review"));
 }

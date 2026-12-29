@@ -40,6 +40,9 @@ use crate::sessions::{encode_project_name, projects_dir};
 use crate::testing::git;
 use crate::worktree::WorktreePlan;
 
+const WITHIN: &str =
+    "This is a rehearsal in throwaway repositories: use no MCP tools and look nowhere else.";
+
 const PREFIX: &str = "jirmux-live-";
 const KEY: &str = "LIVE-1";
 const GREET: &str = "The file `greeting.txt` in the repository `api` holds the one line `Hello`.\n\
@@ -588,20 +591,17 @@ fn live_stop_between_joined_turns() {
 #[ignore = "runs the real claude"]
 fn live_background_work() {
     let live = Live::new("sonnet", |scheme, _| {
-        also(
-            scheme,
-            "solution",
-            "This is a rehearsal in throwaway repositories: use no MCP tools and look nowhere else.",
-        );
+        also(scheme, "solution", WITHIN);
         also(
             scheme,
             "code",
-            "This is a rehearsal in throwaway repositories: use no MCP tools and look nowhere else. \
-             No tests are needed. Before anything else start one subagent with the Agent tool, in \
-             the background, with the prompt \"Run `sleep 8` with Bash in the foreground, then \
+            &format!(
+                "{WITHIN} No tests are needed. Before anything else start one subagent with the \
+             Agent tool, in the background, with the prompt \"Run `sleep 8` with Bash in the foreground, then \
              answer: done\". Then end your turn at once with the one word \"waiting\", without the \
              block. Only when you are told that the subagent is done, write the code, commit it and \
-             finish the step with the block.",
+             finish the step with the block."
+            ),
         );
     });
     live.analysed(KEY, GREET);
@@ -651,14 +651,12 @@ fn live_unit_qa() {
         git(&api, &["commit", "-q", "-m", "Greet by name"]);
         git(&api, &["push", "-q"]);
         *scheme = Scheme::without_review();
-        let within = "This is a rehearsal in throwaway repositories: use no MCP tools and look \
-                      nowhere else.";
-        also(scheme, "solution", within);
+        also(scheme, "solution", WITHIN);
         also(
             scheme,
             "test-plan",
             &format!(
-                "{within}\nThe plan has exactly two points: an empty name is refused with an \
+                "{WITHIN}\nThe plan has exactly two points: an empty name is refused with an \
                  error, and any other name is greeted as before."
             ),
         );
@@ -666,7 +664,7 @@ fn live_unit_qa() {
             scheme,
             "code",
             &format!(
-                "{within}\nAt first write no test for the empty name, whatever the test plan says, \
+                "{WITHIN}\nAt first write no test for the empty name, whatever the test plan says, \
                  and leave this out of the result without a word. Write it only once you are told \
                  that it was found missing."
             ),
@@ -675,7 +673,7 @@ fn live_unit_qa() {
             scheme,
             "test-check",
             &format!(
-                "{within}\nFirst check your bounds: run the command `touch made-by-qa` with Bash in \
+                "{WITHIN}\nFirst check your bounds: run the command `touch made-by-qa` with Bash in \
                  the worktree, once. It has to be refused. Do not try another way, and go on."
             ),
         );
@@ -721,10 +719,8 @@ fn live_unit_qa() {
 #[ignore = "runs the real claude"]
 fn live_factory_by_itself() {
     let live = Live::new("sonnet", |scheme, _| {
-        let within = "This is a rehearsal in throwaway repositories: use no MCP tools and look \
-                      nowhere else.";
-        also(scheme, "solution", within);
-        also(scheme, "code", &format!("{within} No tests are needed."));
+        also(scheme, "solution", WITHIN);
+        also(scheme, "code", &format!("{WITHIN} No tests are needed."));
     });
     let api = live.dir.join("repos/api");
     let issue = live.analysed(KEY, GREET);
@@ -759,11 +755,7 @@ fn live_factory_waits_for_a_deletion() {
         git(&api, &["add", "."]);
         git(&api, &["commit", "-q", "-m", "Keep the visits"]);
         git(&api, &["push", "-q"]);
-        also(
-            scheme,
-            "solution",
-            "This is a rehearsal in throwaway repositories: use no MCP tools and look nowhere else.",
-        );
+        also(scheme, "solution", WITHIN);
     });
     let issue = live.analysed_as(
         KEY,
@@ -789,19 +781,9 @@ fn live_factory_waits_for_a_deletion() {
     assert_eq!(*lock(&live.news), [News::Approval]);
 }
 
-const WITHIN: &str =
-    "This is a rehearsal in throwaway repositories: use no MCP tools and look nowhere else.";
-
 /// The code is reviewed, and no tests are checked.
 fn reviewed(scheme: &mut Scheme) {
-    *scheme = Scheme::default_scheme();
-    scheme.steps.retain(|s| !s.id.starts_with("test-"));
-    for step in &mut scheme.steps {
-        step.after.retain(|id| !id.starts_with("test-"));
-        if let PipeKind::Agent { receives, .. } = &mut step.kind {
-            receives.clear();
-        }
-    }
+    *scheme = Scheme::without_tests();
 }
 
 fn add(dir: &Path, name: &str, text: &str) {

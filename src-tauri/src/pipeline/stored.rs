@@ -27,16 +27,16 @@ const ALONE: [&str; 11] = [
     "ddl",
 ];
 /// Statements of SQL, word by word.
-const STATEMENTS: [&[&str]; 9] = [
-    &["alter", "table"],
-    &["drop", "table"],
-    &["drop", "column"],
-    &["drop", "index"],
-    &["drop", "schema"],
-    &["drop", "database"],
-    &["delete", "from"],
-    &["create", "table"],
-    &["truncate", "table"],
+const STATEMENTS: [[&str; 2]; 9] = [
+    ["alter", "table"],
+    ["drop", "table"],
+    ["drop", "column"],
+    ["drop", "index"],
+    ["drop", "schema"],
+    ["drop", "database"],
+    ["delete", "from"],
+    ["create", "table"],
+    ["truncate", "table"],
 ];
 /// How words begin that change something, and those that name stored data.
 const CHANGES: [&str; 36] = [
@@ -158,10 +158,10 @@ fn in_sentence(sentence: &str) -> Vec<String> {
 }
 
 /// Where a statement of SQL begins.
-fn statement(small: &[String]) -> Option<usize> {
-    (0..small.len()).find(|&at| {
-        let is = |s: &&[&str]| s.iter().zip(&small[at..]).filter(|(a, b)| a == b).count() == 2;
-        STATEMENTS.iter().any(is)
+fn statement(small: &[impl AsRef<str>]) -> Option<usize> {
+    small.windows(2).position(|pair| {
+        let pair = [pair[0].as_ref(), pair[1].as_ref()];
+        STATEMENTS.contains(&pair)
     })
 }
 
@@ -332,14 +332,14 @@ fn begins_update(line: &str) -> bool {
 
 /// The line, when it changes stored data or its form.
 fn of_line(line: &str) -> Option<String> {
-    let small: Vec<String> = words(line).iter().map(|w| w.to_lowercase()).collect();
-    let updates = || {
-        let mut from = small.iter().skip_while(|w| *w != "update").skip(1);
-        from.any(|w| w == "set")
-    };
     let lower = line.to_lowercase();
-    let calls = || CALLS.iter().any(|call| lower.contains(call)) || line.contains(DELETES);
-    let is_sign = calls() || statement(&small).is_some() || updates() || begins_update(line);
+    let in_words = || {
+        let small = words(&lower);
+        let mut from = small.iter().skip_while(|w| **w != "update").skip(1);
+        statement(&small).is_some() || from.any(|w| *w == "set") || begins_update(line)
+    };
+    let is_sign =
+        CALLS.iter().any(|call| lower.contains(call)) || line.contains(DELETES) || in_words();
     is_sign.then(|| {
         let line = line.trim();
         let mut shown: String = line.chars().take(SHOWN).collect();

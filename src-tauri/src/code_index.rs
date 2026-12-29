@@ -3,6 +3,7 @@
 //! read; the tool's CLI is called only for `--version`, `daemon status`,
 //! `cli list_projects` and `cli index_repository`.
 
+use crate::launch::find_program;
 use crate::worktree::{Repo, canon};
 use crate::{config, proc};
 use serde::Serialize;
@@ -61,10 +62,7 @@ pub struct IndexedProject {
 }
 
 pub fn find_binary(path_var: &OsStr, home: &Path) -> Option<PathBuf> {
-    std::env::split_paths(path_var)
-        .map(|d| d.join(BIN))
-        .chain(std::iter::once(home.join(".local/bin").join(BIN)))
-        .find(|p| is_executable(p))
+    find_program(BIN, path_var, home)
 }
 
 /// `find_binary` with the app's PATH and home.
@@ -75,11 +73,6 @@ pub fn find_binary_default() -> Option<PathBuf> {
 /// Contents of `~/.claude.json`, empty when absent.
 pub fn read_claude_json(home: &Path) -> String {
     std::fs::read_to_string(home.join(".claude.json")).unwrap_or_default()
-}
-
-fn is_executable(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 fn json(s: &str) -> Option<Value> {

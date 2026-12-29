@@ -5,4 +5,8 @@ export type Fixing = {
 /**
  * Sent by the rule since the user has last decided.
  */
-rounds: number, hold: LoopHold | null, };
+rounds: number, 
+/**
+ * The user is asked about it.
+ */
+hold: LoopHold | null, };

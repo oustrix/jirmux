@@ -195,16 +195,16 @@ describe("the loop has stopped", () => {
   const held = (hold: LoopHold) =>
     reviewedRun({ why: { kind: "loop", hold } }, [finding(1)], {
       factory: LOOP,
-      fixing: { rounds: 3, hold: hold === "tokens" ? null : hold },
+      fixing: { rounds: 3, hold },
     });
 
   it.each([
-    ["rounds", /three rounds/],
+    ["rounds", /3 rounds/],
     ["no_commit", /committed nothing/],
     ["no_progress", /same place/],
     ["task_changed", /analysed again/],
   ] as const)("for %s", async (hold, text) => {
-    await show(held(hold), { findings_to: "Implementer" });
+    await show(held(hold), { findings_to: "Implementer", can_loop: true });
     says(text);
     expect(buttons()).toEqual([
       "Send to Implementer",
@@ -218,22 +218,20 @@ describe("the loop has stopped", () => {
   it("the tests tell it as well", async () => {
     const why = { kind: "loop", hold: "no_progress" } as const;
     const run = { ...testedRun({ why }), factory: LOOP };
-    await show(run);
+    const now = nowOf(run);
+    now.steps["test-check"] = stepNow({ needs_you: true, can_loop: true });
+    await show(run, {}, { now });
     says(/same place/, "Check the tests");
     expect(buttons("Check the tests")).toContain("Fix by itself again");
   });
 
   it("and can be set going later too", async () => {
-    const run = reviewedRun({}, [finding(1)], {
-      factory: LOOP,
-      fixing: { rounds: 1, hold: "rounds" },
-    });
-    await show(run, { findings_to: "Implementer" });
+    await show(reviewedRun(), { can_loop: true });
     expect(buttons()).toContain("Fix by itself again");
   });
 
   it("for the tokens", async () => {
-    await show(held("tokens"));
+    await show(reviewedRun({ why: { kind: "no_tokens" }, result: null }));
     says("2.0M tokens");
     expect(buttons()).toEqual(["Review anyway", "Go on without a review"]);
     await click("Review anyway");

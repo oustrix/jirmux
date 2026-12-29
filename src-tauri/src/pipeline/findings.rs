@@ -129,7 +129,6 @@ impl Book {
     /// report, or with nothing to review, has no new commits: what was called fixed
     /// there cannot be.
     pub fn take(&mut self, reports: &mut [Report]) {
-        let mut reviewed = Vec::new();
         for report in reports {
             self.tokens += report.tokens;
             if report.from == report.to {
@@ -161,7 +160,6 @@ impl Book {
                 } else {
                     self.last_id += 1;
                     new.id = self.last_id;
-                    new.stand = Stand::Open;
                     named.push(new.id);
                     self.findings.push(new);
                 }
@@ -176,15 +174,15 @@ impl Book {
                         Stand::Disputed { .. } | Stand::Agreed { .. } => true,
                     }
             });
-            reviewed.push(report.repo.clone());
         }
-        self.reopen(|f| !reviewed.contains(&f.repo));
+        // Those left are of the other repositories.
+        self.reopen();
         self.findings.sort_by_key(|f| f.id);
     }
 
     /// Those called fixed, or sent and never answered, are open again.
-    pub fn reopen(&mut self, which: impl Fn(&Finding) -> bool) {
-        for f in self.findings.iter_mut().filter(|f| which(f)) {
+    pub fn reopen(&mut self) {
+        for f in &mut self.findings {
             if matches!(f.stand, Stand::Sent | Stand::Fixed) {
                 f.stand = Stand::Open;
             }
@@ -488,8 +486,8 @@ pub(super) mod tests {
         assert_eq!(sent, [3, 2, 1]);
         assert_eq!(book.send(), []);
         assert_eq!(book.open().count(), 0);
-        book.reopen(|f| f.id == 1);
-        assert_eq!(book.open().count(), 1);
+        book.reopen();
+        assert_eq!(book.open().count(), 3);
     }
 
     #[test]

@@ -378,6 +378,7 @@ export const stepNow = (over: Partial<StepNow> = {}): StepNow => ({
   waits_for: null,
   findings_to: null,
   can_settle: false,
+  can_loop: false,
   stage: null,
   ...over,
 });
@@ -398,6 +399,7 @@ export const nowOf = (run: Run): Now => {
     can_continue: false,
     can_stop: works !== undefined,
     steps: Object.fromEntries(steps.map((s) => [s.id, stepNow()])),
+    max_rounds: 3,
   };
 };
 

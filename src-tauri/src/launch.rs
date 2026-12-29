@@ -36,6 +36,21 @@ pub fn script(
     fixed: &[(&str, &str)],
 ) -> String {
     let dir = bin.parent().unwrap_or(Path::new("/"));
+    script_in(&[dir], bin, args, env, fixed)
+}
+
+/// `script` with these folders first in PATH.
+pub fn script_in(
+    dirs: &[&Path],
+    bin: &Path,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    fixed: &[(&str, &str)],
+) -> String {
+    let dirs: Vec<_> = dirs
+        .iter()
+        .map(|d| shell_quote(d.to_string_lossy().trim_end_matches('/')))
+        .collect();
     let fixed: String = fixed
         .iter()
         .map(|(k, v)| format!("export {k}={v}; "))
@@ -43,9 +58,22 @@ pub fn script(
     format!(
         "{}{fixed}export PATH={}:\"$PATH\"; exec {}",
         exports(env),
-        shell_quote(&dir.to_string_lossy()),
+        dirs.join(":"),
         shell_cmd(bin, args),
     )
+}
+
+/// In PATH, or where installers put it that a start from Finder does not know.
+pub fn find_program(name: &str, path_var: &std::ffi::OsStr, home: &Path) -> Option<PathBuf> {
+    std::env::split_paths(path_var)
+        .chain(std::iter::once(home.join(".local/bin")))
+        .map(|d| d.join(name))
+        .find(|p| is_executable(p))
+}
+
+fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 /// The first candidate that exists on disk.

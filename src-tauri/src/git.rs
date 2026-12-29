@@ -37,6 +37,12 @@ pub(crate) fn stdout(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     })
 }
 
+/// `false` also when git cannot tell.
+pub(crate) fn is_ancestor(repo: &Path, old: &str, new: &str) -> bool {
+    let args = ["merge-base", "--is-ancestor", old, new];
+    git(repo, &args).is_ok_and(|o| o.status.success())
+}
+
 /// The trimmed answer; `None` when git fails or says nothing.
 pub(crate) fn line(repo: &Path, args: &[&str]) -> Option<String> {
     let text = String::from_utf8_lossy(&stdout(repo, args).ok()?)

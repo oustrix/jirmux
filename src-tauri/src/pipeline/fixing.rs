@@ -21,8 +21,6 @@ pub enum LoopHold {
     NoProgress,
     /// It was analysed again after the approval.
     TaskChanged,
-    /// The reviews have used what the settings allow.
-    Tokens,
 }
 
 /// Where a grave finding is: what tells whether it is the one of before.
@@ -48,10 +46,11 @@ pub struct Fixing {
     pub last: Vec<Spot>,
     #[ts(skip)]
     pub at: Commits,
+    /// The user is asked about it.
     pub hold: Option<LoopHold>,
-    /// The user has decided what to do about `hold`.
+    /// What is found is the user's to decide about, until they let the loop go on.
     #[ts(skip)]
-    pub answered: bool,
+    pub users: bool,
     /// The analysis the user knew when they decided last: another one is a change
     /// of the task.
     #[ts(skip)]
@@ -93,6 +92,15 @@ impl Fixing {
         }
     }
 
+    /// The user has decided what to do about `hold`.
+    pub fn answer(&mut self) {
+        self.users |= self.hold.take().is_some();
+    }
+
+    pub fn is_off(&self) -> bool {
+        self.hold.is_some() || self.users
+    }
+
     /// What was found goes back, by the rule or by the user.
     pub fn sent(&mut self, facts: Facts) {
         self.last = facts.grave;
@@ -100,11 +108,10 @@ impl Fixing {
     }
 }
 
+/// Of a loop that is not off.
 pub fn next(fixing: &Fixing, facts: &Facts) -> Next {
     let begun = fixing.rounds > 0;
-    if let Some(hold) = fixing.hold {
-        Next::Hold(hold)
-    } else if facts.grave.is_empty() && (begun || facts.minor == 0) {
+    if facts.grave.is_empty() && (begun || facts.minor == 0) {
         match facts.disputes {
             0 => Next::Clear,
             _ => Next::Disputes,
@@ -166,17 +173,6 @@ mod tests {
             last: last.to_vec(),
             at: at("a"),
             ..Fixing::default()
-        }
-    }
-
-    #[test]
-    fn once_the_users_it_stays_so() {
-        let held = Fixing {
-            hold: Some(LoopHold::Rounds),
-            ..Fixing::default()
-        };
-        for facts in [facts(&[file("a")], 0), facts(&[], 0)] {
-            assert_eq!(next(&held, &facts), Next::Hold(LoopHold::Rounds));
         }
     }
 

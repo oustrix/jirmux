@@ -221,6 +221,9 @@ export function total(
 export const solutionStep = (run: Run) =>
   run.scheme.steps.find((s) => s.kind === "agent" && s.result === "solution");
 
+export const reviewStep = (run: Run) =>
+  run.scheme.steps.find((s) => s.kind === "revmux");
+
 export function agentName(run: Run, step: PipeStep | undefined): string {
   if (step?.kind !== "agent") return "";
   return run.agents.find((a) => a.id === step.agent)?.name ?? step.agent;

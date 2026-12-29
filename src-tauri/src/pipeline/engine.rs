@@ -69,6 +69,8 @@ pub enum Why {
     /// The same of a review: see `Run.book`.
     Findings,
     NoRevmux,
+    /// The reviews have used what the settings allow.
+    NoTokens,
     /// The loop has called the user; on the steps that have found something, or on
     /// the review that is not made.
     Loop {
@@ -670,15 +672,12 @@ impl StepRun {
         self.live.silent = false;
     }
 
-    /// Stops the chat, or the review, which has none; the step's state is the
-    /// caller's.
-    fn stop(&mut self, now: i64, actions: &mut Vec<Action>) {
+    /// Stops the chat, or the review, which has none; the step's state, and the
+    /// turn of a review, are the caller's.
+    fn stop(&mut self, actions: &mut Vec<Action>) {
         actions.push(match &self.chat {
             Some(chat) => Action::StopChat { chat: chat.clone() },
-            None => {
-                self.close_turn(now);
-                Action::StopReview
-            }
+            None => Action::StopReview,
         });
     }
 
@@ -729,12 +728,12 @@ impl StepRun {
     }
 
     /// A check waits until the steps before it are done again.
-    fn put_off(&mut self, now: i64, actions: &mut Vec<Action>) {
+    fn put_off(&mut self, actions: &mut Vec<Action>) {
         if self.why == Some(Why::ChatDeleted) {
             return;
         }
         if self.state == PipeState::Working {
-            self.stop(now, actions);
+            self.stop(actions);
         }
         if self.chat.is_none() {
             // A review: how often it has failed says nothing about other code.
@@ -747,11 +746,10 @@ impl StepRun {
     /// Its result is about findings the user, or the other check, is waited for.
     fn has_found(&self) -> bool {
         self.state == PipeState::Found
-            || match self.why {
-                Some(Why::Tests | Why::Findings) => true,
-                Some(Why::Loop { hold }) => hold != LoopHold::Tokens,
-                _ => false,
-            }
+            || matches!(
+                self.why,
+                Some(Why::Tests | Why::Findings | Why::Loop { .. })
+            )
     }
 
     /// `until` as Claude Code told it, if it did.
@@ -1272,7 +1270,7 @@ impl Run {
                 version,
                 decision,
                 option,
-            } => self.change_decision(version, decision, option, now, actions)?,
+            } => self.change_decision(version, decision, option, actions)?,
             Event::SentBack { comment } => {
                 if comment.trim().is_empty() {
                     return Err("Say what should be different".into());
@@ -1327,7 +1325,10 @@ impl Run {
                 let runs = |s: &StepRun| s.state == PipeState::Working || s.live.goes_on();
                 for id in self.ids(runs) {
                     let s = self.step_mut(&id)?;
-                    s.stop(now, actions);
+                    if s.chat.is_none() {
+                        s.close_turn(now);
+                    }
+                    s.stop(actions);
                     if s.state == PipeState::Working {
                         s.set(PipeState::Interrupted, Some(Why::Stopped));
                     }
@@ -1526,13 +1527,13 @@ impl Run {
 
     /// A step that has begun is told the plan that was just made or changed; the
     /// first message names it by itself.
-    fn deliver_plan(&mut self, from: &str, now: i64, actions: &mut Vec<Action>) {
+    fn deliver_plan(&mut self, from: &str, actions: &mut Vec<Action>) {
         if let Some(check) = self.step_with(ResultKind::TestCheck)
             && let Some(s) = self.steps.get_mut(&check)
             && s.why != Some(Why::ChatDeleted)
         {
             s.check_anew();
-            s.put_off(now, actions);
+            s.put_off(actions);
         }
         for step in self.scheme.steps.clone() {
             let Some(s) = self.steps.get_mut(&step.id) else {
@@ -1782,7 +1783,7 @@ impl Run {
                 // Nobody sends the step anything again: what was said before the
                 // failure counts, as if the user had written after its end.
                 Block::Bad(_) if end.error.is_some() => {}
-                block => self.discussed(&id, block, now, actions),
+                block => self.discussed(&id, block, actions),
             },
             _ if end.error.is_some() => {}
             // The user wrote to a step that a step before it holds up.
@@ -1892,7 +1893,7 @@ impl Run {
             }
             Block::Result(result) => {
                 s.bad_blocks = 0;
-                self.take_result(id, result, now, actions);
+                self.take_result(id, result, actions);
             }
         }
         let Some(s) = self.steps.get_mut(id) else {
@@ -1915,7 +1916,7 @@ impl Run {
     }
 
     /// A turn in the chat of a step that stays done.
-    fn discussed(&mut self, id: &str, block: Block, now: i64, actions: &mut Vec<Action>) {
+    fn discussed(&mut self, id: &str, block: Block, actions: &mut Vec<Action>) {
         // One that works in the worktrees does not stay done: this end came alone.
         if self.uses_places(id) {
             return;
@@ -1931,19 +1932,13 @@ impl Run {
             }
             Block::Result(result) => {
                 s.bad_blocks = 0;
-                self.take_result(id, result, now, actions);
+                self.take_result(id, result, actions);
             }
             _ => {}
         }
     }
 
-    fn take_result(
-        &mut self,
-        id: &str,
-        mut result: StepResult,
-        now: i64,
-        actions: &mut Vec<Action>,
-    ) {
+    fn take_result(&mut self, id: &str, mut result: StepResult, actions: &mut Vec<Action>) {
         let approval = self.open_approval();
         if let (StepResult::TestCheck(check), Some(plan)) = (&mut result, self.test_plan()) {
             check.name_points(plan);
@@ -1966,7 +1961,7 @@ impl Run {
             }
             StepResult::TestPlan(plan) => {
                 if last != Some(StepResult::TestPlan(plan)) {
-                    self.deliver_plan(id, now, actions);
+                    self.deliver_plan(id, actions);
                 }
                 return;
             }
@@ -2042,7 +2037,7 @@ impl Run {
         } else {
             self.offered = None;
             self.task_changed &= self.offered_at <= self.analysis_at;
-            self.replace_solution(now, actions);
+            self.replace_solution(actions);
         }
         Ok(())
     }
@@ -2053,7 +2048,6 @@ impl Run {
         version: u32,
         decision: u32,
         option: u32,
-        now: i64,
         actions: &mut Vec<Action>,
     ) -> Result<(), String> {
         let solution = self.approved.as_ref();
@@ -2076,7 +2070,7 @@ impl Run {
             return Err("This option is already taken".into());
         }
         *taken = new;
-        self.replace_solution(now, actions);
+        self.replace_solution(actions);
         Ok(())
     }
 
@@ -2085,7 +2079,7 @@ impl Run {
     /// even when that stops its work. The test plan is made anew too. Another `read`
     /// step past the approval is not told and does not run again, neither here nor
     /// when a step that writes code is opened again.
-    fn replace_solution(&mut self, now: i64, actions: &mut Vec<Action>) {
+    fn replace_solution(&mut self, actions: &mut Vec<Action>) {
         self.book.whole = true;
         self.fixing = self.fixing.anew(self.analysis_at);
         if let Some(id) = self.review_step()
@@ -2114,7 +2108,7 @@ impl Run {
             match (s.state, &s.why) {
                 (PipeState::Working, _) if first => self.tell(id, actions),
                 (PipeState::Working, _) => {
-                    s.stop(now, actions);
+                    s.stop(actions);
                     s.set(PipeState::Waiting, None);
                 }
                 (PipeState::Interrupted, Some(Why::Limit { .. })) if first => {}
@@ -2157,7 +2151,7 @@ impl Run {
             (PipeState::NeedsYou, _) if review && s.has_found() => {
                 return Err("These commits are already reviewed".into());
             }
-            (PipeState::NeedsYou, Some(Why::Loop { .. })) if review => {
+            (PipeState::NeedsYou, Some(Why::NoTokens)) => {
                 return Err("The reviews have used the tokens they may".into());
             }
             (PipeState::NeedsYou | PipeState::Interrupted, _) => {}
@@ -2167,9 +2161,7 @@ impl Run {
         if s.has_found() {
             s.check_anew();
         }
-        if review {
-            self.resume(id, now, actions);
-        } else if s.chat.is_none() || s.why == Some(Why::ChatDeleted) {
+        if !review && (s.chat.is_none() || s.why == Some(Why::ChatDeleted)) {
             s.chat = None;
             s.checked.clear();
             s.ran.clear();

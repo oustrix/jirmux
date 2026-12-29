@@ -3,4 +3,4 @@
 /**
  * Why the loop has called the user. From then on it is theirs.
  */
-export type LoopHold = "rounds" | "no_commit" | "no_progress" | "task_changed" | "tokens";
+export type LoopHold = "rounds" | "no_commit" | "no_progress" | "task_changed";

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::engine::Place;
+use super::factory::Hold;
 use super::result::WantedRepo;
 use crate::commands::{CmdError, safe_component};
 use crate::pulls;
@@ -83,6 +84,48 @@ pub fn cards(
         }),
     };
     wanted.iter().map(card).collect()
+}
+
+/// What jirmux makes without the user, for a task they have handed over: only new
+/// branches from the default one, in the repositories the analysis has `picked`. A
+/// worktree or a branch that is there may hold the user's own work.
+pub fn by_rule(cards: &[PlaceCard], picked: &[String]) -> Result<Vec<PlaceChoice>, Hold> {
+    let names = cards.iter().map(|c| c.repo.clone());
+    let names: Vec<_> = names.filter(|n| !picked.contains(n)).collect();
+    if !names.is_empty() {
+        return Err(Hold::Repos { names });
+    }
+    let choice = |card: &PlaceCard| {
+        let plan = match &card.state {
+            PlaceState::New { plan } => plan,
+            PlaceState::There { .. } => return Err("there is already a worktree of it".into()),
+            PlaceState::Problem { message } => return Err(message.clone()),
+        };
+        if let WorktreePlan::AddExistingBranch { branch, .. } = plan {
+            return Err(format!("the branch {branch} is already there"));
+        }
+        possible(plan, None)?;
+        Ok(PlaceChoice {
+            repo: card.repo.clone(),
+            plan: Some(plan.clone()),
+            base: None,
+            dir: None,
+            branch: None,
+        })
+    };
+    let choice = |card| choice(card).map_err(|e| not_made(&[&card.repo], &e));
+    cards.iter().map(choice).collect()
+}
+
+/// `e` may begin with the name of the repository it is about.
+pub fn not_made(repos: &[&str], e: &str) -> Hold {
+    let named = repos.iter().find_map(|repo| {
+        let message = e.strip_prefix(repo)?.strip_prefix(": ")?;
+        Some((repo.to_string(), message))
+    });
+    let (repo, message) = named.unwrap_or_else(|| (repos.join(", "), e));
+    let message = message.into();
+    Hold::Worktree { repo, message }
 }
 
 /// Makes the worktrees that are missing, once everything the user agreed to was
@@ -468,6 +511,44 @@ mod tests {
         let api = f.task().join("api");
         assert_eq!(places, [place("api", api.clone()), place("web", other)]);
         assert_eq!(git(&api, &["symbolic-ref", "--short", "HEAD"]), "K-1");
+    }
+
+    #[test]
+    fn the_rule_makes_only_new_branches() {
+        let f = Fixture::new();
+        let by_rule = |repo: &str, picked: &[&str]| {
+            let root = f.tmp.path().join("root");
+            let cards = cards(
+                &wanted(&[repo]),
+                Some(&root),
+                "K-1",
+                &f.tmp.path().join("trees"),
+            );
+            let picked: Vec<_> = picked.iter().map(|p| p.to_string()).collect();
+            by_rule(&cards, &picked)
+        };
+        let held = |repo: &str, said: &str| match by_rule(repo, &[repo]) {
+            Err(Hold::Worktree { repo: of, message }) => {
+                assert_eq!(of, repo);
+                assert!(message.contains(said), "{message}");
+            }
+            other => panic!("{other:?}"),
+        };
+        let api = by_rule("api", &["web", "api"]).unwrap();
+        assert_eq!(api, [f.plan("api")]);
+        let names = vec!["api".to_string()];
+        assert_eq!(by_rule("api", &["web"]), Err(Hold::Repos { names }));
+
+        // Its default branch cannot be told.
+        git(&f.repo("api"), &["branch", "-m", "master", "trunk"]);
+        held("api", "from");
+        git(&f.repo("api"), &["branch", "-m", "trunk", "master"]);
+        git(&f.repo("api"), &["branch", "K-1"]);
+        held("api", "K-1 is already there");
+        let web = f.tree("web", "other", "feature/K-1");
+        held("web", "already a worktree");
+        fs::remove_dir_all(&web).unwrap();
+        held("gone", "no such repository");
     }
 
     #[test]

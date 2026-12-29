@@ -12,7 +12,8 @@ use tauri::{AppHandle, Emitter};
 use ts_rs::TS;
 
 use super::agents::{self, Access, Agent, AgentEntry, AgentStore, Skill};
-use super::engine::{Event, News, PipeState, Run, StepRun, WaitsFor, Why};
+use super::engine::{Event, News, PipeState, Place, Run, StepRun, WaitsFor, Why};
+use super::factory::Hold;
 use super::places::{self, PlaceCard, PlaceChoice};
 use super::prompts;
 use super::result::{StepResult, WantedRepo};
@@ -464,6 +465,27 @@ fn plan(agents: &AgentStore, scheme: &Path) -> Result<(Scheme, Vec<Agent>), Stri
     })
 }
 
+/// The worktrees of a solution jirmux accepts by itself.
+fn make_by_rule(st: &AppState, key: &str, wanted: &[WantedRepo]) -> Result<Vec<Place>, Hold> {
+    let names: Vec<_> = wanted.iter().map(|w| w.name.as_str()).collect();
+    let analysis = st.analysis.state(key);
+    let analysis = analysis.map_err(|e| places::not_made(&names, &e))?;
+    if analysis
+        .as_ref()
+        .is_some_and(|a| a.outdated || a.is_active())
+    {
+        // The solution is of an older text, though no new analysis tells it yet.
+        return Err(Hold::TaskChanged);
+    }
+    let picked = analysis.into_iter().flat_map(|a| a.repos);
+    let picked: Vec<_> = picked.map(|r| r.name).collect();
+    let (root, trees) = (repo_root(st), &st.worktrees.path);
+    let cards = places::cards(wanted, root.as_deref(), key, trees);
+    let choices = places::by_rule(&cards, &picked)?;
+    places::make(wanted, &choices, root.as_deref(), key, trees)
+        .map_err(|e| places::not_made(&names, &e.message))
+}
+
 /// What the chat of a step is started with. `agent` has the access of the step.
 fn agent_chat(
     issue: &Issue,
@@ -640,6 +662,10 @@ impl World for AppWorld {
 
     fn quiet_for(&self, chat: &str) -> Option<Quiet> {
         self.chats.quiet_for(chat)
+    }
+
+    fn make_places(&self, key: &str, wanted: &[WantedRepo]) -> Result<Vec<Place>, Hold> {
+        make_by_rule(&self.state, key, wanted)
     }
 
     fn changed(&self, key: &str) {
@@ -874,14 +900,15 @@ pub async fn pipeline_scheme() -> Result<PipelineScheme, CmdError> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::analysis::store::AnalysisState;
+    use crate::analysis::runner::Runner;
+    use crate::analysis::store::{AnalysisState, RepoMeta, Status};
     use crate::chat::manager::{self, TurnEnd};
     use crate::pipeline::engine::Owed;
-    use crate::pipeline::engine::Place;
     use crate::pipeline::places::PlaceState;
     use crate::pipeline::result::Solution;
     use crate::pipeline::scheme::ResultKind;
     use crate::pipeline::store::RunStore;
+    use crate::testing::git;
 
     const SOLUTION: &str = "```jirmux-result\n{\"text\": \"**One**\", \"repos\": [{\"name\": \"api\"}], \"decisions\": []}\n```";
     const CODE: &str =
@@ -921,6 +948,9 @@ pub(crate) mod tests {
         fn unheard(&self, _: &str, _: bool) {}
         fn quiet_for(&self, _: &str) -> Option<manager::Quiet> {
             None
+        }
+        fn make_places(&self, _: &str, _: &[WantedRepo]) -> Result<Vec<Place>, Hold> {
+            Ok(Vec::new())
         }
         fn changed(&self, _: &str) {}
         fn notify(&self, _: &Issue, _: News, _: &str) {}
@@ -1319,6 +1349,60 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn worktrees_by_rule_need_the_analysis_of_the_task_as_it_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let api = tmp.path().join("root/api");
+        std::fs::create_dir_all(&api).unwrap();
+        git(&api, &["init", "-q", "-b", "main"]);
+        git(&api, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        let trees = tmp.path().join("trees");
+        let mut st = AppState::for_tests(trees.clone());
+        let store = Store::new(tmp.path().join("analysis"));
+        st.analysis = Arc::new(Runner::new(store, trees.clone()));
+        lock(&st.config).repo_root = Some(tmp.path().join("root"));
+        let make = |state: AnalysisState| {
+            st.analysis.store().save(&state).unwrap();
+            make_by_rule(&st, "K-1", &solution("One", &["api"]).repos)
+        };
+        let picked = AnalysisState {
+            status: Status::Done,
+            repos: vec![RepoMeta {
+                name: "api".into(),
+                ..RepoMeta::default()
+            }],
+            ..AnalysisState::new("K-1")
+        };
+        let names = vec!["api".to_string()];
+        assert_eq!(
+            make(AnalysisState {
+                status: Status::Done,
+                ..AnalysisState::new("K-1")
+            }),
+            Err(Hold::Repos { names })
+        );
+        for older in [
+            AnalysisState {
+                outdated: true,
+                ..picked.clone()
+            },
+            AnalysisState {
+                status: Status::Queued,
+                ..picked.clone()
+            },
+        ] {
+            assert_eq!(make(older), Err(Hold::TaskChanged));
+        }
+        assert!(!trees.exists());
+        let places = make(picked.clone()).unwrap();
+        assert_eq!(places[0].path, trees.join("K-1/api"));
+        // What is there now may be the user's.
+        let Err(Hold::Worktree { repo, .. }) = make(picked) else {
+            panic!("made twice");
+        };
+        assert_eq!(repo, "api");
+    }
+
+    #[test]
     fn a_second_jirmux_leaves_the_pipelines_alone() {
         /// Notes whose turns were given back.
         struct Second(Mutex<Vec<(String, bool)>>);
@@ -1346,6 +1430,9 @@ pub(crate) mod tests {
             }
             fn quiet_for(&self, _: &str) -> Option<manager::Quiet> {
                 None
+            }
+            fn make_places(&self, _: &str, _: &[WantedRepo]) -> Result<Vec<Place>, Hold> {
+                panic!("worktrees were made")
             }
             fn changed(&self, _: &str) {}
             fn notify(&self, _: &Issue, _: News, _: &str) {}
@@ -1656,6 +1743,9 @@ pub(crate) mod tests {
             fn unheard(&self, _: &str, _: bool) {}
             fn quiet_for(&self, _: &str) -> Option<manager::Quiet> {
                 None
+            }
+            fn make_places(&self, _: &str, _: &[WantedRepo]) -> Result<Vec<Place>, Hold> {
+                panic!("worktrees were made")
             }
             fn changed(&self, key: &str) {
                 lock(&self.0).push(key.into());

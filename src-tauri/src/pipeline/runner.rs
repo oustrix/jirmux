@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use super::agents::Agent;
 pub(super) use super::engine::APPROVED;
 use super::engine::{Action, Commits, Event, News, Owed, PipeState, Place, Run, StepRun};
+use super::factory::Hold;
 use super::places::{self, PlaceChoice};
 use super::prompts;
 use super::result::WantedRepo;
@@ -47,7 +48,7 @@ pub(super) const NOT_ANALYSED: &str = "The task has to be analysed first";
 const WORKER_FAILED: &str = "The pipeline could not do this: see its state and try again";
 
 /// The rest of the app, as the pipelines see it. Called on the worker's thread
-/// with nothing locked. The calls may be slow and may lead to `chat_event` or
+/// with nothing locked, but for `make_places`. The calls may be slow and may lead to `chat_event` or
 /// `post`, but to nothing that waits for that same thread (see `wait_for`).
 pub trait World: Send + Sync + 'static {
     fn config(&self) -> PipelineConfig;
@@ -73,6 +74,9 @@ pub trait World: Send + Sync + 'static {
     /// from the background work a turn has left, or from a turn that a waiting
     /// message is to start.
     fn quiet_for(&self, chat: &str) -> Option<Quiet>;
+    /// The worktrees of the repositories an accepted solution needs, made if the
+    /// rule lets them be. Called on a thread of its own: git may be slow.
+    fn make_places(&self, key: &str, wanted: &[WantedRepo]) -> Result<Vec<Place>, Hold>;
     /// The task's run or error is another one now.
     fn changed(&self, key: &str);
     /// `step`: the id of the step the news is about.
@@ -95,6 +99,8 @@ enum Message {
     Start {
         issue: Box<Issue>,
         again: bool,
+        /// Handed over from the start.
+        hand_over: bool,
         answer: Answer,
     },
     Close {
@@ -294,8 +300,26 @@ impl Pipelines {
         self.wait_for(|answer| Message::Start {
             issue: Box::new(issue.clone()),
             again,
+            hand_over: false,
             answer,
         })
+    }
+
+    /// The user hands the task over, whose pipeline is started if there is none.
+    pub fn hand_over(&self, issue: &Issue) -> Result<(), String> {
+        if self.run(&issue.key).is_none() {
+            let started = self.wait_for(|answer| Message::Start {
+                issue: Box::new(issue.clone()),
+                again: false,
+                hand_over: true,
+                answer,
+            });
+            // It may have started by itself just now.
+            if started.is_ok() || self.run(&issue.key).is_none() {
+                return started;
+            }
+        }
+        self.ask(&issue.key, Event::HandOver)
     }
 
     /// The user approves the solution they saw, the first or an offered one,
@@ -559,9 +583,10 @@ impl Worker {
             Message::Start {
                 issue,
                 again,
+                hand_over,
                 answer,
             } => {
-                let _ = answer.send(self.start(*issue, again));
+                let _ = answer.send(self.start(*issue, again, hand_over));
             }
             Message::Close { key, answer } => {
                 let _ = answer.send(self.close(&key));
@@ -687,12 +712,47 @@ impl Worker {
             }
             // What cannot be read now is told when the step ends.
             Action::ReadCommits => commits(&run.places).ok().map(Event::Commits),
-            Action::Accept { .. } => None,
+            Action::Accept { version, check } => {
+                self.accept(&run, version, check);
+                None
+            }
             Action::Notify { news, step } => {
-                let _ = caught(|| self.world.notify(&run.issue, news, &step));
+                if run.counts_for_user() {
+                    let _ = caught(|| self.world.notify(&run.issue, news, &step));
+                }
                 None
             }
         }
+    }
+
+    /// Makes the worktrees of the solution on a thread of its own, which always
+    /// answers: the approval waits for it.
+    fn accept(&self, run: &Run, version: u32, check: u32) {
+        let (pipes, world) = (self.pipes.clone(), self.world.clone());
+        let key = run.issue.key.clone();
+        let wanted = run.proposed().map(|s| s.repos.clone()).unwrap_or_default();
+        std::thread::spawn(move || {
+            let names: Vec<_> = wanted.iter().map(|w| w.name.as_str()).collect();
+            let not_made = |e: &str| Err(places::not_made(&names, e));
+            let make = || match pipes.claim(&key, Doing::Making) {
+                Ok(_claim) => world.make_places(&key, &wanted),
+                Err(e) => not_made(&e.message),
+            };
+            // The claim is given back by now: another check may follow at once.
+            let event = match caught(make).unwrap_or_else(|e| not_made(&e)) {
+                Ok(places) => Event::Accepted {
+                    version,
+                    check,
+                    places,
+                },
+                Err(hold) => Event::NotAccepted {
+                    version,
+                    check,
+                    hold,
+                },
+            };
+            pipes.post(&key, event);
+        });
     }
 
     fn send(
@@ -810,7 +870,7 @@ impl Worker {
         Some(caught(found).unwrap_or_else(Err))
     }
 
-    fn start(&self, issue: Issue, again: bool) -> Result<(), String> {
+    fn start(&self, issue: Issue, again: bool, hand_over: bool) -> Result<(), String> {
         let key = issue.key.clone();
         safe_component(&key)?;
         let old = self.pipes.run(&key);
@@ -834,6 +894,14 @@ impl Worker {
         if let Some(old) = &old {
             // A card of the old run must not approve a solution of the new one.
             run.solution_version = old.solution_version;
+        }
+        // Nothing follows from it: the run has done nothing yet.
+        if hand_over {
+            run.apply(Event::HandOver, self.world.now())?;
+        } else if old.as_ref().is_some_and(|old| old.factory.is_some()) {
+            // The user looks at the task as it is now. Without an approval in the
+            // new scheme there is nothing to accept.
+            let _ = run.apply(Event::HandOver, self.world.now());
         }
         {
             // Asked again: `shutdown` does not wait for a slow plan for ever.
@@ -901,7 +969,7 @@ impl Worker {
         if let Some(issue) = issue.filter(|i| !i.is_done()) {
             // Nobody asked: why it cannot start is told where the user would
             // start it.
-            let _ = self.start(issue.clone(), false);
+            let _ = self.start(issue.clone(), false, false);
         }
     }
 
@@ -915,7 +983,7 @@ impl Worker {
                 self.edit(key, |run| run.issue = issue.clone());
             } else if !run.is_ready() && last.as_ref().is_none_or(|l| on(l, key)) {
                 // Only when it leaves: the user may let it go on after that.
-                self.handle(key, Event::Pause, None);
+                self.handle(key, Event::LeftBoard, None);
             }
         }
     }
@@ -1107,6 +1175,9 @@ mod tests {
         /// `send` says that it began, and waits.
         hold: Mutex<Option<Hold>>,
         hold_plan: Mutex<Option<Hold>>,
+        /// What comes of making worktrees; without it, a panic.
+        made: Mutex<Option<Result<Vec<Place>, super::Hold>>>,
+        hold_places: Mutex<Option<Hold>>,
         let_go: AtomicBool,
     }
 
@@ -1264,6 +1335,16 @@ mod tests {
             lock(&self.quiet).get(chat).copied()
         }
 
+        fn make_places(
+            &self,
+            _key: &str,
+            wanted: &[WantedRepo],
+        ) -> Result<Vec<Place>, super::Hold> {
+            self.wait(&self.hold_places);
+            assert_eq!(wanted[0].name, "api");
+            lock(&self.made).clone().expect("git broke")
+        }
+
         fn changed(&self, _key: &str) {}
 
         fn notify(&self, issue: &Issue, news: News, step: &str) {
@@ -1343,6 +1424,25 @@ mod tests {
             self.pipes.start(&issue(key, None), false).unwrap();
             self.settle();
             self.chat(key, "solution")
+        }
+
+        /// The same, of a task handed over.
+        fn start_handed(&self, key: &str) -> String {
+            self.analysed(key);
+            self.pipes.hand_over(&issue(key, None)).unwrap();
+            self.settle();
+            self.chat(key, "solution")
+        }
+
+        /// What is done beside the worker has come to this.
+        #[track_caller]
+        fn until(&self, key: &str, wanted: impl Fn(&Run) -> bool) {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !wanted(&self.pipes.run(key).unwrap()) {
+                assert!(Instant::now() < end, "{:?}", self.pipes.run(key));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            self.settle();
         }
 
         fn start_waiting(&self, key: &str) {
@@ -1471,7 +1571,9 @@ mod tests {
             assert!(sent[0].1.contains(part), "{}", sent[0].1);
         }
         f.end(&chat, SOLUTION);
-        assert_eq!(f.news(), [told("K-1", News::Approval, "approval")]);
+        // Nobody has asked for it yet.
+        f.is("K-1", "approval", NeedsYou, Some(Why::Approval));
+        assert_eq!(f.news(), []);
         f.approve("K-1", &api);
         let code = f.chat("K-1", "code");
         assert_ne!(code, chat);
@@ -1789,7 +1891,7 @@ mod tests {
     #[test]
     fn a_deleted_chat_can_be_replaced() {
         let f = Fixture::started();
-        let chat = f.start("K-1");
+        let chat = f.start_handed("K-1");
         f.end(&chat, QUESTION);
         f.sent();
         f.news();
@@ -1819,7 +1921,7 @@ mod tests {
         for code in ["error", "panic"] {
             let f = Fixture::started();
             lock(&f.world.fails).insert("K-1".into(), code);
-            f.start("K-1");
+            f.start_handed("K-1");
             f.start("K-2");
             // Tried twice, in the same chat.
             assert_eq!(f.started_chats(), ["K-1-solution-0", "K-2-solution-1"]);
@@ -2102,7 +2204,7 @@ mod tests {
     #[test]
     fn silence_is_told_once() {
         let f = Fixture::started();
-        let chat = f.start("K-1");
+        let chat = f.start_handed("K-1");
         let quiet_beside = |min: u64, beside_work: bool| {
             let time = Duration::from_secs(min * 60);
             lock(&f.world.quiet).insert(chat.clone(), Quiet { time, beside_work });
@@ -2134,7 +2236,7 @@ mod tests {
     #[test]
     fn background_work_counts_and_does_not_hang() {
         let f = Fixture::started();
-        let chat = f.start("K-1");
+        let chat = f.start_handed("K-1");
         f.world.end_with(TurnEnd {
             background: true,
             ..TurnEnd::saying(&chat, "I wait")
@@ -2674,6 +2776,167 @@ mod tests {
         f.is("K-1", "ready", Waiting, None);
         f.end(&chat, CODE);
         f.is("K-1", "ready", Done, None);
+    }
+
+    fn approved(run: &Run) -> bool {
+        run.approved.is_some()
+    }
+
+    fn held(run: &Run) -> Option<super::Hold> {
+        run.factory.as_ref()?.hold.clone()
+    }
+
+    impl Fixture {
+        /// The worktree of `api` can be made.
+        fn may_make(&self, path: &Path) {
+            let place = Place {
+                repo: "api".into(),
+                path: path.into(),
+                start: "abc".into(),
+            };
+            *lock(&self.world.made) = Some(Ok(vec![place]));
+        }
+    }
+
+    #[test]
+    fn a_task_handed_over_goes_to_ready_by_itself() {
+        let f = Fixture::started();
+        let api = f.tmp.path().join("api");
+        repo(&api);
+        f.may_make(&api);
+        let chat = f.start_handed("K-1");
+        f.end(&chat, SOLUTION);
+        f.until("K-1", approved);
+        f.end(&f.chat("K-1", "code"), CODE);
+        assert!(f.pipes.run("K-1").unwrap().is_ready());
+        assert_eq!(f.news(), [told("K-1", News::Ready, "ready")]);
+        // The claim was given back.
+        assert!(f.pipes.claim("K-1", Doing::Making).is_ok());
+    }
+
+    #[test]
+    fn slow_worktrees_hold_up_nobody() {
+        let f = Fixture::started();
+        f.may_make(f.tmp.path());
+        let chat = f.start_handed("K-1");
+        let (began, go) = hold(&f.world.hold_places);
+        f.end(&chat, SOLUTION);
+        began.recv().unwrap();
+        f.start("K-2");
+        f.is("K-2", "solution", Working, None);
+        f.is("K-1", "approval", Waiting, None);
+        assert_eq!(f.pipes.close("K-1").unwrap_err().code, "busy");
+        go.send(()).unwrap();
+        f.until("K-1", approved);
+    }
+
+    #[test]
+    fn what_the_rule_refuses_is_the_users() {
+        let mut f = Fixture::started();
+        let there = super::Hold::Worktree {
+            repo: "api".into(),
+            message: "there".into(),
+        };
+        *lock(&f.world.made) = Some(Err(there.clone()));
+        let chat = f.start_handed("K-1");
+        f.end(&chat, SOLUTION);
+        f.until("K-1", |run| held(run).is_some());
+        assert_eq!(f.news(), [told("K-1", News::Approval, "approval")]);
+        f.restart();
+        assert_eq!(held(&f.pipes.run("K-1").unwrap()), Some(there));
+        f.is("K-1", "approval", NeedsYou, Some(Why::Approval));
+        assert_eq!(f.news(), []);
+    }
+
+    #[test]
+    fn a_panic_while_making_worktrees_is_told() {
+        let f = Fixture::started();
+        let chat = f.start_handed("K-1");
+        f.end(&chat, SOLUTION);
+        f.until("K-1", |run| held(run).is_some());
+        let Some(super::Hold::Worktree { message, .. }) = held(&f.pipes.run("K-1").unwrap()) else {
+            panic!("another hold");
+        };
+        assert!(message.contains("git broke"), "{message}");
+        assert!(f.pipes.claim("K-1", Doing::Making).is_ok());
+    }
+
+    #[test]
+    fn worktrees_that_cannot_be_made_now_are_told() {
+        let f = Fixture::started();
+        let chat = f.start_handed("K-1");
+        let claim = f.pipes.claim("K-1", Doing::Making).unwrap();
+        f.end(&chat, SOLUTION);
+        f.until("K-1", |run| held(run).is_some());
+        drop(claim);
+        f.is("K-1", "approval", NeedsYou, Some(Why::Approval));
+    }
+
+    #[test]
+    fn a_quit_while_they_are_made_checks_again() {
+        let mut f = Fixture::started();
+        f.may_make(f.tmp.path());
+        let chat = f.start_handed("K-1");
+        let (began, go) = hold(&f.world.hold_places);
+        f.end(&chat, SOLUTION);
+        began.recv().unwrap();
+        // Handed over with a check that nobody ends.
+        let (again, go_again) = hold(&f.world.hold_places);
+        f.restart();
+        again.recv().unwrap();
+        go.send(()).unwrap();
+        f.is("K-1", "approval", Waiting, None);
+        assert!(!approved(&f.pipes.run("K-1").unwrap()));
+        go_again.send(()).unwrap();
+        f.until("K-1", approved);
+    }
+
+    #[test]
+    fn starting_over_keeps_the_hand_over() {
+        let f = Fixture::started();
+        f.start("K-1");
+        f.pipes.start(&issue("K-1", None), true).unwrap();
+        assert_eq!(f.pipes.run("K-1").unwrap().factory, None);
+        f.pipes.hand_over(&issue("K-1", None)).unwrap();
+        // Of the analysis there is now, and with nothing held.
+        lock(&f.world.analyses).insert("K-1".into(), 6);
+        f.pipes.start(&issue("K-1", None), true).unwrap();
+        let handed = f.saved("K-1").factory.unwrap();
+        assert_eq!((handed.analysis_at, handed.hold), (6, None));
+    }
+
+    #[test]
+    fn a_hand_over_starts_what_can_be_started() {
+        let f = Fixture::started();
+        let hand = |key| f.pipes.hand_over(&issue(key, None));
+        assert_eq!(hand("K-1"), Err(NOT_ANALYSED.into()));
+        assert_eq!(f.pipes.run("K-1"), None);
+        // Nothing to approve in it.
+        f.analysed("K-1");
+        let mut scheme = Scheme::plain();
+        scheme.steps.retain(|s| s.kind != PipeKind::Approval);
+        *lock(&f.world.scheme) = Some(scheme);
+        assert!(hand("K-1").unwrap_err().contains("no approval step"));
+        assert_eq!(f.pipes.run("K-1"), None);
+        *lock(&f.world.scheme) = None;
+        hand("K-1").unwrap();
+        hand("K-1").unwrap();
+        assert!(f.saved("K-1").factory.is_some());
+    }
+
+    #[test]
+    fn a_task_not_handed_over_tells_nothing() {
+        let f = Fixture::started();
+        let chat = f.start("K-1");
+        f.end(&chat, QUESTION);
+        f.is("K-1", "solution", NeedsYou, Some(Why::Question));
+        f.world.begin_turn(&chat);
+        f.end(&chat, SOLUTION);
+        f.is("K-1", "approval", NeedsYou, Some(Why::Approval));
+        lock(&f.world.fails).insert("K-2".into(), "error");
+        f.start("K-2");
+        f.is("K-2", "solution", NeedsYou, failed("it error"));
+        assert_eq!(f.news(), []);
     }
 
     #[test]

@@ -16,8 +16,10 @@ use serde_json::Value;
 
 use super::agents::{Agent, AgentStore};
 use super::commands::{AppWorld, load, look};
-use super::engine::{Event, News, PipeState, Run, Why};
+use super::engine::{Event, News, PipeState, Place, Run, Why};
+use super::factory::Hold;
 use super::places::{PlaceChoice, PlaceState};
+use super::result::WantedRepo;
 use super::runner::{Pipelines, World};
 use super::scheme::{PipeKind, PipeStep, ResultKind, Scheme};
 use super::store::RunStore;
@@ -71,6 +73,9 @@ impl World for Heard {
     }
     fn quiet_for(&self, chat: &str) -> Option<Quiet> {
         self.app.quiet_for(chat)
+    }
+    fn make_places(&self, key: &str, wanted: &[WantedRepo]) -> Result<Vec<Place>, Hold> {
+        self.app.make_places(key, wanted)
     }
     fn changed(&self, key: &str) {
         self.app.changed(key);

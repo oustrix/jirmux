@@ -135,6 +135,61 @@
 .pl-points b.missing {
   color: var(--err);
 }
+.pl-found > h4 {
+  margin: 14px 0 4px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+.pl-found > ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.pl-found li {
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+}
+.pl-found li:first-child {
+  border-top: 0;
+}
+/* As the reviewers and the agent wrote it. */
+.pl-found p {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+}
+.pl-found :is(.critical, .major, .minor) {
+  font-size: 12px;
+  font-weight: 600;
+}
+.pl-found .critical {
+  color: var(--err);
+}
+.pl-found .major {
+  color: var(--warn);
+}
+.pl-found .minor {
+  color: var(--muted);
+}
+.pl-found code {
+  font: 12px var(--mono);
+}
+.pl-found .pl-answer {
+  padding-left: 10px;
+  border-left: 2px solid var(--border);
+}
+.pl-found label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+.pl-panel > details {
+  margin-top: 14px;
+}
+.pl-panel > details > summary {
+  color: var(--muted);
+}
 .pl-panel.needs_you {
   border-color: var(--warn);
 }

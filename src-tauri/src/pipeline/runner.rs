@@ -1237,6 +1237,19 @@ fn commits(places: &[Place]) -> Result<Commits, String> {
     places.iter().map(read).collect()
 }
 
+/// The repositories of a ready run whose commits are not those that were checked.
+pub(super) fn moved(run: &Run) -> Vec<String> {
+    if !run.is_ready() {
+        return Vec::new();
+    }
+    let now = commits(&run.places).unwrap_or_default();
+    let moved = now.into_iter().filter(|(repo, at)| {
+        let checked = run.commits.get(repo);
+        checked.is_some_and(|checked| checked != at)
+    });
+    moved.map(|(repo, _)| repo).collect()
+}
+
 /// What the review of the run has to look at: the commits since the last one, or
 /// all of them when there was none, or it was of a history that is gone.
 fn job_of(run: &Run, place: &Place, to: &str) -> Job {
@@ -3560,5 +3573,26 @@ mod tests {
         f.tick();
         f.until("K-1", Run::is_ready);
         f.is("K-2", "solution", Working, None);
+    }
+
+    #[test]
+    fn a_moved_branch_is_told() {
+        let f = Fixture::reviewing();
+        f.world.long_review.store(true, SeqCst);
+        let api = f.coded("K-1");
+        f.begun(1);
+        let moved = || moved(&f.pipes.run("K-1").unwrap());
+        commit(&api);
+        // It is being checked.
+        assert_eq!(moved(), [""; 0]);
+        f.world.long_review.store(false, SeqCst);
+        f.until("K-1", Run::is_ready);
+        assert_eq!(moved(), [""; 0]);
+        commit(&api);
+        assert_eq!(moved(), ["api"]);
+        f.pipes.ask("K-1", Event::CheckAgain).unwrap();
+        f.wait("not checked", || moved().is_empty());
+        f.until("K-1", Run::is_ready);
+        assert_eq!(f.jobs().last().unwrap().1.to, head(&api));
     }
 }

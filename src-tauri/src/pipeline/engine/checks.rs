@@ -3,7 +3,7 @@
 //! works any more, and holds for the commits it was found in.
 
 use super::*;
-use crate::pipeline::findings::Stand;
+use crate::pipeline::findings::{Finding, Stand};
 use crate::pipeline::fixing::{self, Facts, Next, Spot};
 use crate::pipeline::result::{TestCheck, Verdict};
 
@@ -447,6 +447,15 @@ impl Run {
         Ok(())
     }
 
+    /// The user may say what becomes of the disputed findings.
+    pub fn can_settle(&self) -> bool {
+        let review = self.review_step();
+        let asks = review.is_some_and(|id| self.found_with(&id).is_ok());
+        // In the loop minor ones may be left: they go along, or stay.
+        let first = |f: &Finding| f.is_grave() || !self.loops();
+        asks && self.book.disputes().next().is_some() && !self.book.open().any(first)
+    }
+
     pub(super) fn settle_disputes(
         &mut self,
         fix: &[u32],
@@ -454,10 +463,8 @@ impl Run {
         actions: &mut Vec<Action>,
     ) -> Result<(), String> {
         let id = self.review_step().ok_or("The pipeline has no review")?;
-        self.found_with(&id)?;
-        // In the loop minor ones may be left: they go along, or stay.
-        if self.book.open().any(|f| f.is_grave() || !self.loops()) {
-            return Err("First decide about the findings that are not disputed".into());
+        if !self.can_settle() {
+            return Err("There is no dispute to decide about now".into());
         }
         self.book.settle_disputes(fix)?;
         if !fix.is_empty() {

@@ -34,7 +34,11 @@ text_html: { [key in string]: string },
  * those of the solution to approve or offered, and those a step asks for.
  * Both may wait at once; which are whose is told by the names there.
  */
-cards: Array<PlaceCard>, error: string | null, 
+cards: Array<PlaceCard>, 
+/**
+ * The repositories of a ready run with other commits than those checked.
+ */
+moved: Array<string>, error: string | null, 
 /**
  * Why it cannot be started, or started over; `None` when it can.
  */

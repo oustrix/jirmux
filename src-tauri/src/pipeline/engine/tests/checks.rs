@@ -579,3 +579,41 @@ fn a_run_of_part_1_loads_and_goes_on() {
     ok(&mut run, Event::Restarted);
     assert!(run == before && run.is_ready());
 }
+
+#[test]
+fn check_again_checks_both_anew() {
+    let mut run = in_both_checks();
+    refused(&mut run, Event::CheckAgain);
+    tests_end(&mut run, PASSED, "a");
+    review(&mut run, "a", vec![]);
+    assert!(run.is_ready());
+    // Nothing has come.
+    assert_eq!(ok(&mut run, Event::CheckAgain), [ReadCommits]);
+    ok(&mut run, Event::Commits(at("a")));
+    assert!(run.is_ready());
+    ok(&mut run, Event::CheckAgain);
+    let actions = ok(&mut run, Event::Commits(at("b")));
+    assert!(matches!(&actions[..], [ReadCommits, Send { chat, .. }] if chat == "test-check"));
+    is(&run, REVIEW, Waiting, None);
+    begin_review(&mut run);
+    assert!(!run.is_ready());
+    review(&mut run, "b", vec![]);
+    tests_end(&mut run, PASSED, "b");
+    assert!(run.is_ready());
+}
+
+#[test]
+fn it_is_known_when_disputes_can_be_settled() {
+    let mut run = review_found(vec![major("One"), major("Two")]);
+    assert!(!run.can_settle());
+    ok(&mut run, send_findings(REVIEW));
+    let both = format!("{DISPUTED}, {{\"finding\": 2, \"answer\": \"disputed\", \"why\": \"So\"}}");
+    answer(&mut run, &both, "a");
+    is(&run, REVIEW, NeedsYou, Some(Why::Findings));
+    assert!(run.can_settle());
+    // One that is open is decided about first.
+    ok(&mut run, Event::Disputes { fix: vec![1] });
+    answer(&mut run, FIXED, "a");
+    is(&run, REVIEW, NeedsYou, Some(Why::Findings));
+    assert!(!run.can_settle());
+}

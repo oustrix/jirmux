@@ -406,6 +406,9 @@ pub enum Event {
     LoopOn {
         tokens: u64,
     },
+    /// The branches of a run that is ready may have moved: they are looked at, and
+    /// new commits checked.
+    CheckAgain,
     /// What the user says to the disputed findings: those in `fix` have to be done,
     /// with the reasons of the others they agree.
     Disputes {
@@ -1156,6 +1159,13 @@ impl Run {
                 outcome,
             } => self.review_ended(&step, check, outcome, now, actions)?,
             Event::SkipReview { step } => self.skip_review(&step, now)?,
+            Event::CheckAgain => {
+                if !self.is_ready() {
+                    return Err("The pipeline is not ready".into());
+                }
+                // Other commits make the checks anew: see `settle_checks`.
+                actions.push(Action::ReadCommits);
+            }
             Event::Disputes { fix } => self.settle_disputes(&fix, now, actions)?,
             Event::ChatGone { chat } => _ = self.chat_gone(&chat, now),
             Event::ChatMissing { chat } => {

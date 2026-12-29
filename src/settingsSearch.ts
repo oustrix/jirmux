@@ -110,7 +110,19 @@ const SETTINGS_INDEX: SearchEntry[] = [
     id: "pipeline.limits",
     section: "pipeline",
     title: "At the same time",
-    keywords: ["pipeline", "limit", "tasks after approval", "architects"],
+    keywords: [
+      "pipeline",
+      "limit",
+      "tasks after approval",
+      "architects",
+      "reviews",
+    ],
+  },
+  {
+    id: "pipeline.review",
+    section: "pipeline",
+    title: "Review of the code",
+    keywords: ["pipeline", "revmux", "review", "tokens", "limit"],
   },
   {
     id: "board.order",

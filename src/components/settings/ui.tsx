@@ -39,7 +39,7 @@ export function Row({
 }: {
   id: string;
   label: string;
-  hint?: string;
+  hint?: ReactNode;
   children?: ReactNode;
   highlight?: Set<string>;
 }) {

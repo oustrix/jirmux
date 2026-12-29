@@ -85,6 +85,7 @@ export type { EnvVar } from "./bindings/EnvVar";
 export type { FileDiff } from "./bindings/FileDiff";
 export type { FileId } from "./bindings/FileId";
 export type { FileStatus } from "./bindings/FileStatus";
+export type { Finding } from "./bindings/Finding";
 export type { HandOver } from "./bindings/HandOver";
 export type { Hold } from "./bindings/Hold";
 export type { Inbox } from "./bindings/Inbox";
@@ -95,6 +96,7 @@ export type { IssueDetails } from "./bindings/IssueDetails";
 export type { Item as ChatItem } from "./bindings/Item";
 export type { Limit } from "./bindings/Limit";
 export type { Limits } from "./bindings/Limits";
+export type { LoopHold } from "./bindings/LoopHold";
 export type { McpServer } from "./bindings/McpServer";
 export type { ModelChoice } from "./bindings/ModelChoice";
 export type { ModelInfo } from "./bindings/ModelInfo";
@@ -121,12 +123,14 @@ export type { Repo } from "./bindings/Repo";
 export type { RepoDone } from "./bindings/RepoDone";
 export type { RepoMeta } from "./bindings/RepoMeta";
 export type { RepoPulls } from "./bindings/RepoPulls";
+export type { Report } from "./bindings/Report";
 export type { Run } from "./bindings/Run";
 export type { Scheme } from "./bindings/Scheme";
 export type { SchemeError } from "./bindings/SchemeError";
 export type { Scope } from "./bindings/Scope";
 export type { SessionSummary } from "./bindings/SessionSummary";
 export type { Settings } from "./bindings/Settings";
+export type { Severity } from "./bindings/Severity";
 export type { Skill } from "./bindings/Skill";
 export type { Solution } from "./bindings/Solution";
 export type { Sprint } from "./bindings/Sprint";
@@ -560,6 +564,12 @@ export const skipReview = (key: string, step: string) =>
 
 /** The findings go back by themselves again, or a review is made in spite of the tokens. */
 export const loopOn = (key: string) => call<void>("loop_on", { key });
+
+/** The commits that came after a ready pipeline was checked are checked too. */
+export const checkAgain = (key: string) => call<void>("check_again", { key });
+
+/** Whether revmux, which the reviews run with, is installed. */
+export const revmuxFound = () => call<boolean>("revmux_found");
 
 /**
  * The disputed findings in `fix` have to be fixed after all, by number; with the

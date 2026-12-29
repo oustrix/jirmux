@@ -13,4 +13,12 @@ silent: boolean, needs_you: boolean, waits_for: WaitsFor | null,
 /**
  * The agent that what the step has found would be sent to.
  */
-findings_to: string | null, };
+findings_to: string | null, 
+/**
+ * The user may say what becomes of the disputed findings.
+ */
+can_settle: boolean, 
+/**
+ * What the review does now: the repository, and the stage as revmux names it.
+ */
+stage: [string, string] | null, };

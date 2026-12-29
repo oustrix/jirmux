@@ -4,11 +4,13 @@ import {
   addPipelineRepos,
   approveSolution,
   changeDecision,
+  checkAgain,
   continuePipeline,
   dropOffer,
   goOnWithData,
   handOver,
   type Issue,
+  loopOn,
   type Now,
   type PipelineView,
   type PipeStep,
@@ -21,6 +23,8 @@ import {
   type StepRun,
   sendBackSolution,
   sendFindings,
+  settleDisputes,
+  skipReview,
   type Verdict,
   type WaitsFor,
   type WantedRepo,
@@ -48,6 +52,13 @@ import ApprovalCard, { begun, forgetDraft, Questions } from "./ApprovalCard";
 import { TakenDecisions } from "./Decisions";
 import ErrorBanner from "./ErrorBanner";
 import JiraHtml from "./JiraHtml";
+import {
+  loopLine,
+  Reviewed,
+  ReviewResult,
+  roundLine,
+  stageLine,
+} from "./ReviewPanel";
 import "./Pipeline.css";
 
 export interface PanelProps {
@@ -358,6 +369,7 @@ function Plain(p: StepProps & { s: StepRun }) {
   const meta = [
     agentName(run, step),
     ready ? "" : stateOf(s, live),
+    step.kind === "revmux" ? roundLine(run) : "",
     effort(s, live),
     s.finished_at !== null ? `finished ${moment(s.finished_at, time)}` : "",
   ];
@@ -383,6 +395,21 @@ function Plain(p: StepProps & { s: StepRun }) {
       )}
       {step.kind === "approval" && s.state === "done" && <Places run={run} />}
       {(ready || step.id === solutionStep(run)?.id) && <Decided {...p} />}
+      {step.kind === "revmux" && (
+        <ReviewResult
+          run={run}
+          busy={p.answer.busy || p.control.busy}
+          onSettle={
+            live.can_settle
+              ? (fix) =>
+                  void p.answer.run(async () => {
+                    await settleDisputes(run.issue.key, fix);
+                    p.onAnswered();
+                  })
+              : undefined
+          }
+        />
+      )}
       {step.kind === "agent" && <Result view={view} step={step} s={s} />}
       {ready && <Summary run={run} view={view} />}
     </section>
@@ -470,10 +497,13 @@ function Situation(p: StepProps & { s: StepRun; time: number }) {
       <div className="pl-acts">{buttons}</div>
     </>
   );
-  const who = agentName(run, step) || "The step";
+  const review = step.kind === "revmux";
+  const who = review ? "revmux" : agentName(run, step) || "The step";
+  const skip = review && act("Go on without a review", skipReview);
   const againOrChat = (
     <>
       {retry()}
+      {skip}
       {chat()}
     </>
   );
@@ -486,6 +516,11 @@ function Situation(p: StepProps & { s: StepRun; time: number }) {
 
   if (s.state === "waiting")
     return say(live.waits_for && WAITS_FOR[live.waits_for], chat());
+  if (s.state === "found")
+    return say(
+      "The other check is still to end: what both have found is dealt with at once.",
+    );
+  if (s.state === "working" && review) return say(stageLine(live.stage));
   if (s.state === "working")
     return say(
       live.silent
@@ -510,8 +545,14 @@ function Situation(p: StepProps & { s: StepRun; time: number }) {
       );
     if (step.kind === "ready")
       return say(
-        null,
+        p.view.moved.length > 0 && (
+          <span className="pl-warn">
+            Changed since the last check: {p.view.moved.join(", ")}
+          </span>
+        ),
         <>
+          {p.view.moved.length > 0 &&
+            act("Check again", (key) => checkAgain(key))}
           <button type="button" className="primary" onClick={p.onOpenPulls}>
             Open Pull requests
           </button>
@@ -520,16 +561,42 @@ function Situation(p: StepProps & { s: StepRun; time: number }) {
           </button>
         </>,
       );
-    return say(s.accepted && "You accepted what was found as it is.", chat());
+    return say(
+      (s.accepted && "You accepted what was found as it is.") ||
+        (s.skipped && "You let the code go on without a review."),
+      chat(),
+    );
   }
   switch (why?.kind) {
-    case "tests":
+    case "no_revmux":
       return say(
-        "The check has found what you have to decide about. Once the code is changed, all is checked again.",
+        "revmux is not installed, or is not found: the code is not reviewed.",
+        againOrChat,
+      );
+    case "loop":
+    case "findings":
+    case "tests":
+      if (why.kind === "loop" && why.hold === "tokens")
+        return say(
+          loopLine(why.hold, run),
+          <>
+            {act("Review anyway", (key) => loopOn(key), true)}
+            {skip}
+          </>,
+        );
+      return say(
+        why.kind === "loop"
+          ? loopLine(why.hold, run)
+          : live.can_settle
+            ? "The Implementer does not agree with what is left. Say what is to be fixed all the same."
+            : "The check has found what you have to decide about. Once the code is changed, all is checked again.",
         <>
-          {live?.findings_to &&
-            act(`Send to ${live.findings_to}`, sendFindings, true)}
-          {retry("Check again")}
+          {live.findings_to &&
+            act(`Send to ${live.findings_to}`, sendFindings, !live.can_settle)}
+          {run.factory?.fixes &&
+            (why.kind === "loop" || run.fixing.hold !== null) &&
+            act("Fix by itself again", (key) => loopOn(key))}
+          {!review && retry("Check again")}
           {act("Accept as it is", acceptFindings)}
           {chat()}
         </>,
@@ -755,6 +822,7 @@ function Summary({ run, view }: { run: Run; view: PipelineView }) {
   const checked = results.find((s) => s?.result?.kind === "test_check");
   return (
     <>
+      <Reviewed run={run} />
       {repos.length > 0 && <Done repos={repos} />}
       {checked?.accepted && (
         <p className="pl-warn">You accepted what the check found as it is.</p>

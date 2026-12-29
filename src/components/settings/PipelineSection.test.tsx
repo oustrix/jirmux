@@ -13,6 +13,7 @@ import { pipeRun } from "../../pipeline.fixture";
 const api = vi.hoisted(() => ({
   setPipelineSettings: vi.fn(),
   pipelineScheme: vi.fn(),
+  revmuxFound: vi.fn(),
 }));
 vi.mock("../../api", () => api);
 
@@ -44,6 +45,7 @@ function Screen({ active = true }) {
 beforeEach(() => {
   api.setPipelineSettings.mockResolvedValue(undefined);
   api.pipelineScheme.mockResolvedValue({ scheme, error: null });
+  api.revmuxFound.mockResolvedValue(true);
 });
 afterEach(() => {
   cleanup();
@@ -59,6 +61,7 @@ const limit = (name: string) =>
   screen.getByRole("textbox", { name }) as HTMLInputElement;
 const type = (name: string, value: string) =>
   fireEvent.change(limit(name), { target: { value } });
+const TOKENS = "Tokens for the reviews of a task, in millions";
 const auto = () => screen.getByRole("switch", { name: "Start by itself" });
 
 it("saves the toggle at once", async () => {
@@ -201,4 +204,34 @@ it("reads the scheme again when the window gets the focus", async () => {
   const read = api.pipelineScheme.mock.calls.length;
   await act(async () => void fireEvent.focus(window));
   expect(api.pipelineScheme.mock.calls.length).toBe(read + 1);
+});
+
+it("saves the limits of the reviews", async () => {
+  await open();
+  type("Reviews", "3");
+  fireEvent.blur(limit("Reviews"));
+  await act(async () => {});
+  type(TOKENS, "120");
+  fireEvent.blur(limit(TOKENS));
+  await act(async () => {});
+  expect(api.setPipelineSettings).toHaveBeenLastCalledWith({
+    ...SAVED,
+    reviews: 3,
+    review_tokens: 120,
+  });
+  for (const bad of ["", "0", "1000", "1.5"]) {
+    type(TOKENS, bad);
+    fireEvent.blur(limit(TOKENS));
+    expect(screen.getByText("Whole millions from 1 to 999")).toBeTruthy();
+  }
+  expect(api.setPipelineSettings).toHaveBeenCalledTimes(2);
+});
+
+it("tells whether revmux is there", async () => {
+  await open();
+  expect(screen.getByText("revmux: found")).toBeTruthy();
+  cleanup();
+  api.revmuxFound.mockResolvedValue(false);
+  await open();
+  expect(screen.getByText(/revmux: not found/)).toBeTruthy();
 });

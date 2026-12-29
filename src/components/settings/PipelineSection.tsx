@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   type PipelineSettings,
   pipelineScheme,
+  revmuxFound,
   setPipelineSettings,
 } from "../../api";
 import { useSerialSave } from "../../useSerialSave";
@@ -10,14 +11,19 @@ import { useAgentFiles } from "./agentWrites";
 import "./PipelineSection.css";
 import { Group, type PaneProps, Row, SaveMark, Toggle } from "./ui";
 
-type Limit = "tasks" | "architects";
+type Limit = "tasks" | "architects" | "reviews" | "review_tokens";
 const LIMITS: [Limit, string][] = [
   ["tasks", "Tasks after approval"],
   ["architects", "Architects"],
+  ["reviews", "Reviews"],
 ];
+/** In millions. */
+const TOKENS: Limit = "review_tokens";
 /** Null for anything but a whole number the backend takes. */
-const parse = (text: string) =>
-  /^[1-9]$/.test(text.trim()) ? Number(text) : null;
+const parse = (limit: Limit, text: string) =>
+  (limit === TOKENS ? /^[1-9]\d{0,2}$/ : /^[1-9]$/).test(text.trim())
+    ? Number(text)
+    : null;
 
 export default function PipelineSection({
   settings,
@@ -29,6 +35,8 @@ export default function PipelineSection({
   const [text, setText] = useState({
     tasks: String(settings.pipeline.tasks),
     architects: String(settings.pipeline.architects),
+    reviews: String(settings.pipeline.reviews),
+    review_tokens: String(settings.pipeline.review_tokens),
   });
   // What the config holds, and what it will hold after the saves on their way.
   const saved = useRef(settings.pipeline);
@@ -64,10 +72,14 @@ export default function PipelineSection({
     target.current = next;
     submit(next);
   };
+  const typed = (limit: Limit) =>
+    parse(limit, text[limit]) ?? target.current[limit];
   const commitLimits = () =>
     commit({
-      tasks: parse(text.tasks) ?? target.current.tasks,
-      architects: parse(text.architects) ?? target.current.architects,
+      tasks: typed("tasks"),
+      architects: typed("architects"),
+      reviews: typed("reviews"),
+      review_tokens: typed("review_tokens"),
     });
 
   // Leaving takes the field away without a blur.
@@ -77,7 +89,20 @@ export default function PipelineSection({
     if (active) return () => leave.current();
   }, [active]);
 
-  const bad = LIMITS.some(([limit]) => parse(text[limit]) === null);
+  const isBad = (limit: Limit) => parse(limit, text[limit]) === null;
+  const field = (limit: Limit, label: string) => (
+    <label key={limit} className="ps-limit">
+      {label}
+      <input
+        inputMode="numeric"
+        aria-invalid={isBad(limit)}
+        value={text[limit]}
+        onChange={(e) => setText((t) => ({ ...t, [limit]: e.target.value }))}
+        onBlur={commitLimits}
+        onKeyDown={(e) => e.key === "Enter" && commitLimits()}
+      />
+    </label>
+  );
   return (
     <>
       <Group>
@@ -102,27 +127,35 @@ export default function PipelineSection({
           label="At the same time"
           highlight={highlight}
         >
-          {bad && <span className="err-text">Whole numbers from 1 to 9</span>}
-          {LIMITS.map(([limit, label]) => (
-            <label key={limit} className="ps-limit">
-              {label}
-              <input
-                inputMode="numeric"
-                aria-invalid={parse(text[limit]) === null}
-                value={text[limit]}
-                onChange={(e) =>
-                  setText((t) => ({ ...t, [limit]: e.target.value }))
-                }
-                onBlur={commitLimits}
-                onKeyDown={(e) => e.key === "Enter" && commitLimits()}
-              />
-            </label>
-          ))}
+          {LIMITS.some(([limit]) => isBad(limit)) && (
+            <span className="err-text">Whole numbers from 1 to 9</span>
+          )}
+          {LIMITS.map(([limit, label]) => field(limit, label))}
+        </Row>
+        <Row
+          id="pipeline.review"
+          label="Review of the code"
+          hint={<Revmux active={active} />}
+          highlight={highlight}
+        >
+          {isBad(TOKENS) && (
+            <span className="err-text">Whole millions from 1 to 999</span>
+          )}
+          {field(TOKENS, "Tokens for the reviews of a task, in millions")}
         </Row>
       </Group>
       <SchemeView active={active} />
     </>
   );
+}
+
+/** The program that reviews the code. */
+function Revmux({ active }: { active: boolean }) {
+  const { data } = useAgentFiles(revmuxFound, active);
+  if (data === null) return null;
+  return data
+    ? "revmux: found"
+    : "revmux: not found. Install it to have the code reviewed";
 }
 
 /** What new pipelines start with, as the file says it now. */

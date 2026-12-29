@@ -159,6 +159,8 @@ pub fn run() {
             pipeline::commands::send_findings,
             pipeline::commands::accept_findings,
             pipeline::commands::skip_review,
+            pipeline::commands::check_again,
+            pipeline::commands::revmux_found,
             pipeline::commands::loop_on,
             pipeline::commands::settle_disputes,
             pipeline::commands::go_on_with_data,

@@ -21,7 +21,7 @@ use super::places::{self, PlaceCard, PlaceChoice};
 use super::prompts;
 use super::result::{StepResult, WantedRepo};
 use super::revmux::{self, Failure, Job, Reviewer};
-use super::runner::{APPROVED, NOT_ANALYSED, Pipelines, World};
+use super::runner::{self, APPROVED, NOT_ANALYSED, Pipelines, World};
 use super::scheme::{PipeKind, PipeStep, Scheme, SchemeError};
 use super::store::lock_alone;
 use crate::analysis::agent::{CLAUDE_NOT_FOUND, Cancel};
@@ -63,6 +63,8 @@ pub struct PipelineView {
     /// those of the solution to approve or offered, and those a step asks for.
     /// Both may wait at once; which are whose is told by the names there.
     pub cards: Vec<PlaceCard>,
+    /// The repositories of a ready run with other commits than those checked.
+    pub moved: Vec<String>,
     pub error: Option<String>,
     /// Why it cannot be started, or started over; `None` when it can.
     pub can_start: Option<String>,
@@ -95,6 +97,10 @@ pub struct StepNow {
     pub waits_for: Option<WaitsFor>,
     /// The agent that what the step has found would be sent to.
     pub findings_to: Option<String>,
+    /// The user may say what becomes of the disputed findings.
+    pub can_settle: bool,
+    /// What the review does now: the repository, and the stage as revmux names it.
+    pub stage: Option<(String, String)>,
 }
 
 /// The first that is true of any step.
@@ -286,6 +292,8 @@ pub(super) fn now(run: &Run) -> Now {
             needs_you: how == Some(Standing::NeedsYou),
             waits_for: run.waits_for(id),
             findings_to: run.findings_to(id).map(String::from),
+            can_settle: run.review_step().as_ref() == Some(id) && run.can_settle(),
+            stage: s.live.stage.clone(),
         };
         Some((id.clone(), now))
     });
@@ -408,6 +416,7 @@ fn view(
         hold: None,
         text_html: BTreeMap::new(),
         cards: Vec::new(),
+        moved: Vec::new(),
         // Only Start sets a run aside that cannot be read.
         can_hand_over: can_start.is_none() && error.is_none(),
         error,
@@ -482,9 +491,11 @@ pub(super) fn look(
     }
     let error = st.pipelines.error(key);
     let can_start = why_not(st, agents, scheme, key);
-    Ok(view(run, error, can_start, |asked| {
+    let moved = run.as_ref().map(runner::moved).unwrap_or_default();
+    let view = view(run, error, can_start, |asked| {
         places::cards(asked, repo_root(st).as_deref(), key, &st.worktrees.path)
-    }))
+    });
+    Ok(PipelineView { moved, ..view })
 }
 
 /// The last analysis that was finished, and when. By its file, which only a
@@ -988,6 +999,18 @@ pub async fn loop_on(state: Shared<'_>, key: String) -> Result<(), CmdError> {
     ask(state, key, Event::LoopOn { tokens }).await
 }
 
+/// The commits that came after a ready run was checked are checked too.
+#[tauri::command]
+pub async fn check_again(state: Shared<'_>, key: String) -> Result<(), CmdError> {
+    ask(state, key, Event::CheckAgain).await
+}
+
+/// Whether the reviews can run: revmux is installed.
+#[tauri::command]
+pub async fn revmux_found() -> Result<bool, CmdError> {
+    blocking(|| Ok(revmux::find().is_some())).await
+}
+
 /// The disputed findings in `fix` have to be fixed after all, by number; with the
 /// Implementer's reasons for the others the user agrees.
 #[tauri::command]
@@ -1416,6 +1439,8 @@ pub(crate) mod tests {
         s.state = PipeState::Working;
         (s.live.silent, s.live.turn_since) = (true, Some(7));
         let code = StepNow {
+            can_settle: false,
+            stage: None,
             turn_since: Some(7),
             silent: true,
             needs_you: false,

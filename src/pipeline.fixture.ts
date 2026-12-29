@@ -1,11 +1,13 @@
 import type {
   Agent,
   Decision,
+  Finding,
   Issue,
   Now,
   PipelineView,
   PipeStep,
   PlaceCard,
+  Report,
   Run,
   Solution,
   StepNow,
@@ -263,6 +265,77 @@ export const testedRun = (check: Partial<StepRun> = {}): Run => {
   };
 };
 
+export const finding = (id: number, over: Partial<Finding> = {}): Finding => ({
+  id,
+  repo: "api",
+  file: "src/key.go",
+  line: 10 * id,
+  end_line: 10 * id,
+  severity: "major",
+  title: `Title ${id}`,
+  body: `Body ${id}`,
+  fix: "",
+  checked: true,
+  stand: { kind: "open" },
+  must_fix: false,
+  ...over,
+});
+
+/** The tests are good, and the review of two repositories stands as `review`
+ * says. */
+export const reviewedRun = (
+  review: Partial<StepRun> = {},
+  findings: Finding[] = [],
+  over: Partial<Run> = {},
+): Run => {
+  const run = testedRun({ ...DONE, chat: "qa" });
+  const steps = run.scheme.steps.map((s) =>
+    s.kind === "ready" ? { ...s, after: ["test-check", "review"] } : s,
+  );
+  const report = (repo: string, to: string): Report => ({
+    repo,
+    from: "abc",
+    to,
+    findings: [],
+    notes: [],
+    questions: [],
+    tokens: 1000,
+  });
+  return {
+    ...run,
+    scheme: {
+      steps: [
+        ...steps.slice(0, -1),
+        {
+          id: "review",
+          name: "Review",
+          after: ["code"],
+          pos: [512, 80],
+          kind: "revmux",
+        },
+        ...steps.slice(-1),
+      ],
+    },
+    book: { findings, last_id: findings.length, tokens: 2_000_000 },
+    steps: {
+      ...run.steps,
+      review: stepRun({
+        state: "needs_you",
+        why: { kind: "findings" },
+        result: {
+          kind: "review",
+          reports: [
+            report("api", "1234567890abcdef"),
+            report("web", "fedcba0987654321"),
+          ],
+        },
+        ...review,
+      }),
+    },
+    ...over,
+  };
+};
+
 export const newPlace = (
   repo: string,
   base: string | null = "master",
@@ -304,6 +377,8 @@ export const stepNow = (over: Partial<StepNow> = {}): StepNow => ({
   needs_you: false,
   waits_for: null,
   findings_to: null,
+  can_settle: false,
+  stage: null,
   ...over,
 });
 
@@ -345,6 +420,7 @@ export const pipeView = (
   carried: null,
   hold: run?.factory?.hold ?? null,
   cards: [],
+  moved: [],
   error: null,
   can_start: null,
   can_hand_over:

@@ -31,8 +31,12 @@ interface Draft {
 }
 const EMPTY: Draft = { picks: {}, options: null, writing: false, text: "" };
 
-/** The card was answered: the next request must not find the old draft. */
-export const forgetDraft = (id: string) => keep(id, EMPTY);
+/** The card was answered: the next request must not find the old draft. Of a
+ * solution sent back, the places stay chosen for the next one. */
+export function forgetDraft(id: string, sentBack = false) {
+  const picks = (sentBack && peek<Draft>(id)?.picks) || EMPTY.picks;
+  keep(id, { ...EMPTY, picks });
+}
 
 /** Whether the user has chosen options, also of an older solution, or where the
  * worktrees come from, or is writing a reply. */
@@ -73,7 +77,8 @@ interface Props {
     label: string;
     hint: string;
     needed: boolean;
-    onSend: (text: string) => void;
+    /** With the options chosen of the decisions shown. */
+    onSend: (text: string, picks: Pick[]) => void;
   };
   /** Of the solution, and the one the user saw first on this card. */
   version?: number;
@@ -113,6 +118,7 @@ export default function ApprovalCard(p: Props) {
       : (p.carried?.picks ?? []);
   // The draft outlives the card, `opened` does not.
   const dropped = options !== null && options.version !== version;
+  const going = dropped ? [] : (options?.picks ?? []);
   const decided = pickOptions(decisions, chosen);
   const problem =
     "problem" in decided
@@ -168,7 +174,7 @@ export default function ApprovalCard(p: Props) {
           className="pl-reply"
           onSubmit={(e) => {
             e.preventDefault();
-            reply.onSend(text.trim());
+            reply.onSend(text.trim(), going);
           }}
         >
           <textarea
@@ -185,6 +191,9 @@ export default function ApprovalCard(p: Props) {
               change({ writing: false });
             }}
           />
+          {going.length > 0 && (
+            <p className="muted">The options you chose go with it</p>
+          )}
           <div className="pl-acts">
             <button
               type="submit"

@@ -38,6 +38,7 @@ import {
   spent,
   startsNext,
   stateOf,
+  withPicks,
   workedFor,
 } from "../pipeline";
 import { usePipeline } from "../usePipelines";
@@ -151,9 +152,9 @@ export function usePipelinePanel(key: string) {
   const [opened, setOpened] = useState<Record<string, number>>({});
   const onOpened = (card: string, version: number) =>
     setOpened((all) => ({ ...all, [card]: version }));
-  const answered = (card?: string) => {
+  const answered = (card?: string, sentBack = false) => {
     if (card === undefined) return;
-    forgetDraft(card);
+    forgetDraft(card, sentBack);
     setOpened(({ [card]: _, ...others }) => others);
   };
   return { loaded, control, answer, opened, onOpened, answered };
@@ -169,7 +170,7 @@ interface StepProps extends PanelProps {
   opened: Record<string, number>;
   onOpened: (card: string, version: number) => void;
   /** The backend took the answer, given on this card if on any. */
-  onAnswered: (card?: string) => void;
+  onAnswered: (card?: string, sentBack?: boolean) => void;
 }
 
 /** What a step asks, does or has brought. */
@@ -187,10 +188,10 @@ export function StepPanel(p: StepProps) {
   );
 
   /** Sends an answer given on a card, which is then over. */
-  const send = (card: string, ask: () => Promise<void>) =>
+  const send = (card: string, ask: () => Promise<void>, sentBack = false) =>
     void answer.run(async () => {
       await ask();
-      p.onAnswered(card);
+      p.onAnswered(card, sentBack);
     });
   const seen = (card: string) => ({
     version: run.solution_version,
@@ -232,7 +233,10 @@ export function StepPanel(p: StepProps) {
           label: "Send back",
           hint: "What should be different?",
           needed: true,
-          onSend: (text) => send(card, () => sendBackSolution(key, text)),
+          onSend: (text, picks) => {
+            const said = withPicks(text, proposed?.decisions ?? [], picks);
+            send(card, () => sendBackSolution(key, said), true);
+          },
         }}
       >
         {discuss}

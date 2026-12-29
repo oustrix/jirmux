@@ -171,8 +171,8 @@ function Pipeline(props: PanelProps) {
           step={step}
           {...panel}
           // The tab moves on to what comes next.
-          onAnswered={(card) => {
-            answered(card);
+          onAnswered={(card, sentBack) => {
+            answered(card, sentBack);
             setChosen((c) => (c === step.id ? null : c));
           }}
         />

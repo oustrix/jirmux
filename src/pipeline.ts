@@ -265,6 +265,21 @@ export function pickOptions(
   return { picks: sent };
 }
 
+/** What is sent back, with the options the user has chosen: the Architect would
+ * not know of them, nor would the next card. */
+export function withPicks(
+  text: string,
+  decisions: Decision[],
+  picks: Pick[],
+): string {
+  const lines = decisions.flatMap((d) => {
+    const pick = picks.find((p) => p.decision === d.id);
+    return pick ? [`- ${d.question}: ${d.options[pick.option - 1]}`] : [];
+  });
+  if (lines.length === 0) return text;
+  return `${text}\n\nOptions I have chosen:\n${lines.join("\n")}`;
+}
+
 /** Why jirmux did not accept the solution by itself, where its decisions do not
  * tell it. */
 export function holdLine(hold: Hold): string | null {

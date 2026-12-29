@@ -469,6 +469,30 @@ describe("decisions", () => {
     expect(field().value).toBe("Shorter");
   });
 
+  it("go with what is sent back, and the places stay", async () => {
+    show(deciding([open, clear]));
+    fireEvent.click(await found("Send back…"));
+    expect(screen.queryByText(/options you chose go with it/)).toBeNull();
+    fireEvent.click(option(/^b2/));
+    fireEvent.change(screen.getByRole("combobox", { name: /api/ }), {
+      target: { value: "release" },
+    });
+    expect(screen.getByText(/options you chose go with it/)).toBeTruthy();
+    fireEvent.change(screen.getByRole("textbox"), {
+      target: { value: "Shorter" },
+    });
+    click("Send back");
+    expect(api.sendBackSolution).toHaveBeenLastCalledWith(
+      "K-1",
+      "Shorter\n\nOptions I have chosen:\n- Question 2?: b2",
+    );
+    await waitFor(() => expect(screen.queryByRole("textbox")).toBeNull());
+    expect(option(/^b2/).checked).toBe(false);
+    expect(
+      screen.getByRole<HTMLSelectElement>("combobox", { name: /api/ }).value,
+    ).toBe("release");
+  });
+
   it("tells that a new version has dropped them, also after a while elsewhere", async () => {
     const LOST = /options you chose for the solution before/;
     const { unmount } = show(deciding([open]));

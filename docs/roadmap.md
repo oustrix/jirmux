@@ -493,6 +493,23 @@ An agent for failures. It may not approve solutions.
 
 ### Part 4: Today and the project memory
 
+### Idea: a large task in parts (not designed; proposed before part 3)
+
+Today one Implementer does the whole task, in several repositories too, and the graph
+of the steps is the same for every task. The model is [CM](https://cm.bobuk.io), whose
+Analyst splits a large request into tickets with a worker each. In the words of 2026
+this is graph engineering: a loop is one agent that repeats its work until it is good,
+a graph says how several such loops hand work to each other.
+
+- The Architect proposes the parts of a task and which waits for which; the user sees
+  them with the solution. A small task stays in one part
+- Parts that do not depend on each other go side by side, each with its own Implementer
+- The rule stays: jirmux's code runs the graph, a model only proposes it
+
+To be decided: whether a part is a repository or may be smaller (two agents in one
+worktree get in each other's way); what the tests and the review look at, a part or the
+whole; what a new solution does to parts already done; how the limits count the agents.
+
 ### Decisions
 
 - The rules are code in the engine. A model that presses the buttons would make the

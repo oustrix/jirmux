@@ -671,3 +671,21 @@ fn a_review_that_begins_does_not_hide_new_commits_from_the_tests() {
         assert!(run.is_ready());
     }
 }
+
+#[test]
+fn a_restart_does_not_hide_new_commits_from_the_tests() {
+    let mut run = in_both_checks();
+    ok(&mut run, Event::Commits(at("a"), Ok(Vec::new())));
+    ok(&mut run, Event::Commits(at("b"), Ok(Vec::new())));
+    review(&mut run, "b", vec![]);
+    ok(&mut run, end("test-check", QUESTION));
+    let saved = serde_json::to_string(&run).unwrap();
+    let mut run: Run = serde_json::from_str(&saved).unwrap();
+    ok(&mut run, Event::Restarted);
+    ok(&mut run, started("test-check"));
+    ok(&mut run, Event::Commits(at("b"), Ok(Vec::new())));
+    tests_end(&mut run, PASSED, "b");
+    assert!(!run.is_ready());
+    let s = &run.steps["test-check"];
+    assert!(matches!(s.why, Some(Why::Failed { .. })), "{:?}", s.why);
+}

@@ -264,7 +264,7 @@ impl Run {
         let Some(s) = self.steps.get_mut(&id) else {
             return;
         };
-        s.live.works_on.get_or_insert(commits);
+        s.works_on.get_or_insert(commits);
         if same {
             return;
         }

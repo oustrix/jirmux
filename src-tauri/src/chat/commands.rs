@@ -815,8 +815,7 @@ pub(crate) mod tests {
         until(&st, "the Architect", |run| {
             is(run, "solution", PipeState::Working)
         });
-        let solution =
-            "```jirmux-result\n{\"text\": \"One\", \"repos\": [{\"name\": \"api\"}]}\n```";
+        let solution = "```jirmux-result\n{\"text\": \"One\", \"repos\": [{\"name\": \"api\"}], \"decisions\": []}\n```";
         host.turn_ended(TurnEnd::saying("solution", solution));
         until(&st, "the approval", |run| {
             is(run, "approval", PipeState::NeedsYou)

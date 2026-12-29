@@ -1057,8 +1057,7 @@ mod tests {
     use crate::worktree;
 
     const QUESTION: &str = "Which of the two?";
-    const SOLUTION: &str =
-        "```jirmux-result\n{\"text\": \"One\", \"repos\": [{\"name\": \"api\"}]}\n```";
+    const SOLUTION: &str = "```jirmux-result\n{\"text\": \"One\", \"repos\": [{\"name\": \"api\"}], \"decisions\": []}\n```";
     const CODE: &str =
         "```jirmux-result\n{\"repos\": [{\"repo\": \"api\", \"done\": \"All\"}]}\n```";
     const NEEDS: &str =
@@ -2422,7 +2421,7 @@ mod tests {
 
     fn solution(text: &str, repos: &[&str]) -> String {
         let repos: Vec<_> = repos.iter().map(|r| wanted(r)).collect();
-        let block = serde_json::json!({ "text": text, "repos": repos });
+        let block = serde_json::json!({ "text": text, "repos": repos, "decisions": [] });
         format!("```jirmux-result\n{block}\n```")
     }
 

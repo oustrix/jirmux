@@ -92,6 +92,7 @@ export const solution = (...names: string[]): Solution => ({
   text: "The plan",
   repos: names.map((name) => ({ name, why: `why ${name}` })),
   questions: [],
+  decisions: [],
 });
 
 /** Analysed, the solution proposed by the chat `arch`, waiting for the user;

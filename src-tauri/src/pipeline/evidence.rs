@@ -291,6 +291,7 @@ mod tests {
                 why: String::new(),
             }],
             questions: Vec::new(),
+            decisions: Some(Vec::new()),
         };
         assert_eq!(plan_fault(&plan(), &solution("api")), None);
         let fault = plan_fault(&plan(), &solution("web")).unwrap();

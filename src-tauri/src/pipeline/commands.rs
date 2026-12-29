@@ -883,8 +883,7 @@ pub(crate) mod tests {
     use crate::pipeline::scheme::ResultKind;
     use crate::pipeline::store::RunStore;
 
-    const SOLUTION: &str =
-        "```jirmux-result\n{\"text\": \"**One**\", \"repos\": [{\"name\": \"api\"}]}\n```";
+    const SOLUTION: &str = "```jirmux-result\n{\"text\": \"**One**\", \"repos\": [{\"name\": \"api\"}], \"decisions\": []}\n```";
     const CODE: &str =
         "```jirmux-result\n{\"repos\": [{\"repo\": \"api\", \"done\": \"All\"}]}\n```";
 
@@ -985,6 +984,7 @@ pub(crate) mod tests {
             text: text.into(),
             repos: repos.iter().map(repo).collect(),
             questions: Vec::new(),
+            decisions: Some(Vec::new()),
         }
     }
 

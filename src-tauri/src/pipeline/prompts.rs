@@ -27,6 +27,16 @@ pub fn added(agent: &Agent, skills: &[Skill], kind: Option<ResultKind>) -> Strin
     parts.join("\n\n")
 }
 
+/// What `decisions` of a solution is.
+pub const DECISIONS: &str = "`decisions` lists the choices the solution makes that a reviewer \
+     would ask about, not every detail; it is an empty list if there was nothing to choose. Each \
+     has a `question`, at least two `options` in words, `recommended` (the number of the option \
+     you recommend, from 1; leave it out if you recommend none), `reversible` (true only if the \
+     choice can be undone later without loss: one about stored data, a public contract or a \
+     migration cannot), `in_scope` (true only if it keeps to what the task asks) and `why` (one \
+     line: why this option, or why the user has to choose). Do not repeat the chosen option in \
+     `text`.";
+
 /// The part of the note jirmux adds to any prompt; `kind` is unknown where the
 /// agent is shown outside a step.
 pub fn fixed_text(access: Access, commands: &[String], kind: Option<ResultKind>) -> String {
@@ -63,12 +73,16 @@ pub fn fixed_text(access: Access, commands: &[String], kind: Option<ResultKind>)
              holding only `{\"needs_repos\": [{\"name\": \"…\", \"why\": \"…\"}]}`.\n",
         );
     }
+    if kind == Some(ResultKind::Solution) {
+        text.push_str(&format!("\n{DECISIONS}\n"));
+    }
     let (about, example) = match kind {
         None => return text,
         Some(ResultKind::Solution) => (
             "`text` is the solution in markdown, `repos` each repository that has to change, \
-             `questions` what must be answered before it can be approved (empty if nothing).",
-            r#"{"text": "What changes and why", "repos": [{"name": "api", "why": "the endpoint is there"}], "questions": []}"#,
+             `questions` what must be answered before it can be approved and cannot be put as a \
+             choice in `decisions` (empty if nothing).",
+            r#"{"text": "What changes and why", "repos": [{"name": "api", "why": "the endpoint is there"}], "decisions": [{"question": "Where is the limit kept?", "options": ["In the config", "In the database"], "recommended": 1, "reversible": true, "in_scope": true, "why": "It changes with a release only"}], "questions": []}"#,
         ),
         Some(ResultKind::Code) => (
             "For each repository: what was done and where you left the solution (empty if \
@@ -495,6 +509,7 @@ mod tests {
                 why: "there".into(),
             }],
             questions: Vec::new(),
+            decisions: Some(Vec::new()),
         };
         assert!(!new_solution(&solution, &places).contains("open"));
         let solution = Solution {

@@ -1868,7 +1868,7 @@ mod tests {
 
     fn proposal(text: &str) -> String {
         format!(
-            "```jirmux-result\n{{\"text\": \"{text}\", \"repos\": [{{\"name\": \"api\"}}]}}\n```"
+            "```jirmux-result\n{{\"text\": \"{text}\", \"repos\": [{{\"name\": \"api\"}}], \"decisions\": []}}\n```"
         )
     }
 

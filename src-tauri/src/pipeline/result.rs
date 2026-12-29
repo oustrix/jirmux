@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
+use super::prompts;
 use super::scheme::ResultKind;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
@@ -24,6 +25,45 @@ pub struct Solution {
     pub repos: Vec<WantedRepo>,
     /// What has to be answered before the solution is approved.
     pub questions: Vec<String>,
+    /// `None`: it was made before a solution listed them.
+    #[serde(default)]
+    pub decisions: Option<Vec<Decision>>,
+}
+
+/// A choice the solution makes, or leaves to the user.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct Decision {
+    /// Given by jirmux: its place in the list, from 1.
+    #[serde(default)]
+    pub id: u32,
+    pub question: String,
+    /// At least two.
+    pub options: Vec<String>,
+    /// The number of one of them, from 1.
+    #[serde(default)]
+    pub recommended: Option<u32>,
+    /// It can be undone later without loss.
+    #[serde(default)]
+    pub reversible: bool,
+    /// It keeps to what the task asks.
+    #[serde(default)]
+    pub in_scope: bool,
+    #[serde(default)]
+    pub why: String,
+}
+
+impl Decision {
+    /// It need not be the user's.
+    pub fn is_clear(&self) -> bool {
+        self.recommended.is_some() && self.reversible && self.in_scope
+    }
+
+    /// By its number, from 1.
+    pub fn option(&self, number: u32) -> Option<&str> {
+        let index = (number as usize).checked_sub(1)?;
+        self.options.get(index).map(String::as_str)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
@@ -241,6 +281,7 @@ fn read(json: &str, kind: ResultKind) -> Result<Block, String> {
                 text: field(&value, "text")?,
                 repos: field(&value, "repos")?,
                 questions: field(&value, "questions")?,
+                decisions: field(&value, "decisions")?,
             };
             filled(&solution.text)?;
             if solution.repos.is_empty() {
@@ -248,6 +289,7 @@ fn read(json: &str, kind: ResultKind) -> Result<Block, String> {
             }
             StepResult::Solution(Solution {
                 repos: wanted(solution.repos, "repos")?,
+                decisions: Some(decided(solution.decisions)?),
                 ..solution
             })
         }
@@ -294,6 +336,34 @@ fn read(json: &str, kind: ResultKind) -> Result<Block, String> {
         }
     };
     Ok(Block::Result(result))
+}
+
+fn decided(decisions: Option<Vec<Decision>>) -> Result<Vec<Decision>, String> {
+    let mut decisions =
+        decisions.ok_or_else(|| format!("`decisions` is missing. {}", prompts::DECISIONS))?;
+    for (decision, id) in decisions.iter_mut().zip(1..) {
+        let bad = |e: &str| Err(format!("`decisions`: the decision {id} {e}"));
+        decision.id = id;
+        decision.question = decision.question.trim().into();
+        for option in &mut decision.options {
+            *option = option.trim().into();
+        }
+        if decision.question.is_empty() {
+            return bad("has no question");
+        }
+        if decision.options.len() < 2 {
+            return bad("has fewer than two options");
+        }
+        if decision.options.iter().any(String::is_empty) {
+            return bad("has an empty option");
+        }
+        if let Some(number) = decision.recommended
+            && decision.option(number).is_none()
+        {
+            return bad("has a `recommended` that is not the number of one of its options, from 1");
+        }
+    }
+    Ok(decisions)
 }
 
 fn filled(text: &str) -> Result<(), String> {
@@ -471,6 +541,11 @@ mod tests {
                 r#"{"text": "x", "repos": ["api"]}"#.into(),
                 "`repos`",
             ),
+            (
+                Solution,
+                format!(r#"{{"text": "x", {repos}}}"#),
+                "`decisions`",
+            ),
             (Solution, format!(r#"{{"text": 1, {repos}}}"#), "`text`"),
             (Code, r#"{"needs_repos": "web"}"#.into(), "`needs_repos`"),
         ];
@@ -495,7 +570,7 @@ mod tests {
     #[test]
     fn missing_and_null_fields_are_empty() {
         let answer = block(
-            r#"{"text": "x", "repos": [{"name": "api", "why": null}], "questions": null, "extra": 1}"#,
+            r#"{"text": "x", "repos": [{"name": "api", "why": null}], "questions": null, "decisions": [], "extra": 1}"#,
         );
         assert_eq!(
             read_block(&answer, ResultKind::Solution),
@@ -503,6 +578,7 @@ mod tests {
                 text: "x".into(),
                 repos: vec![wanted("api", "")],
                 questions: Vec::new(),
+                decisions: Some(Vec::new()),
             }))
         );
         let answer = block(r#"{"repos": [{"repo": "api"}], "needs_repos": null}"#);
@@ -522,7 +598,7 @@ mod tests {
     fn merges_the_same_repository() {
         let answer = block(
             r#"{"text": "x", "repos": [{"name": "api", "why": "a"}, {"name": "web"},
-                {"name": " api ", "why": "b"}]}"#,
+                {"name": " api ", "why": "b"}], "decisions": []}"#,
         );
         match read_block(&answer, ResultKind::Solution) {
             Block::Result(StepResult::Solution(s)) => {
@@ -574,6 +650,7 @@ mod tests {
                 "a\u{34f}\u{115f}\u{1160}\u{3164}\u{ffa0}\u{2800}b",
                 "one\u{2028}two\u{2029}three",
             ],
+            "decisions": [],
         });
         let answer = format!("```jirmux-result\n{json}\n```");
         let Block::Result(StepResult::Solution(s)) = read_block(&answer, ResultKind::Solution)
@@ -586,6 +663,77 @@ mod tests {
             ("api", "there")
         );
         assert_eq!(s.questions, ["Which?", "ab", "one\ntwo\nthree"]);
+    }
+
+    /// The block of a solution with these decisions.
+    fn decided(decisions: &str) -> Block {
+        let json =
+            format!(r#"{{"text": "x", "repos": [{{"name": "api"}}], "decisions": {decisions}}}"#);
+        read_block(&block(&json), ResultKind::Solution)
+    }
+
+    fn decisions(json: &str) -> Vec<Decision> {
+        match decided(json) {
+            Block::Result(StepResult::Solution(s)) => s.decisions.unwrap(),
+            other => panic!("{json}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decisions_are_numbered() {
+        let two = decisions(
+            r#"[{"question": " Where? ", "options": ["here", " there "], "why": "w"},
+                {"id": 7, "question": "When?", "options": ["now", "later"], "recommended": 2}]"#,
+        );
+        let ids: Vec<_> = two.iter().map(|d| (d.id, &*d.question)).collect();
+        assert_eq!(ids, [(1, "Where?"), (2, "When?")]);
+        assert_eq!(two[0].options, ["here", "there"]);
+        assert_eq!((two[0].recommended, two[1].recommended), (None, Some(2)));
+        assert_eq!(decisions("[]"), []);
+    }
+
+    #[test]
+    fn decisions_are_checked() {
+        for (json, part) in [
+            ("null", "`decisions`"),
+            (r#"[{"question": " ", "options": ["a", "b"]}]"#, "question"),
+            (r#"[{"question": "q", "options": ["a"]}]"#, "options"),
+            (r#"[{"question": "q", "options": ["a", " "]}]"#, "empty"),
+            (
+                r#"[{"question": "q", "options": ["a", "b"], "recommended": 0}]"#,
+                "recommended",
+            ),
+            (
+                r#"[{"question": "q", "options": ["a", "b"], "recommended": 3}]"#,
+                "recommended",
+            ),
+        ] {
+            match decided(json) {
+                Block::Bad(e) => assert!(e.contains(part), "{json}: {e}"),
+                other => panic!("{json}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_flag_left_out_is_no() {
+        let clear = |more: &str| {
+            let json = format!(r#"[{{"question": "q", "options": ["a", "b"]{more}}}]"#);
+            decisions(&json)[0].is_clear()
+        };
+        assert!(!clear(r#", "recommended": 1, "in_scope": true"#));
+        assert!(!clear(r#", "recommended": 1, "reversible": true"#));
+        assert!(!clear(r#", "reversible": true, "in_scope": true"#));
+        assert!(clear(
+            r#", "recommended": 1, "reversible": true, "in_scope": true"#
+        ));
+    }
+
+    #[test]
+    fn an_older_solution_loads() {
+        let json = r#"{"text": "a", "repos": [], "questions": []}"#;
+        let solution: Solution = serde_json::from_str(json).unwrap();
+        assert_eq!(solution.decisions, None);
     }
 
     #[test]

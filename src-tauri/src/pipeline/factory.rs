@@ -18,6 +18,10 @@ pub struct HandOver {
     pub analysis_at: i64,
     /// Why the approval was given to the user. From then on it is theirs.
     pub hold: Option<Hold>,
+    /// What the checks find goes back by itself. Not in a task handed over before
+    /// there was a loop.
+    #[serde(default)]
+    pub fixes: bool,
 }
 
 /// Why jirmux does not accept a solution by itself.
@@ -227,6 +231,7 @@ mod tests {
             at: 10,
             analysis_at: 5,
             hold: None,
+            fixes: true,
         };
         let hold = |solution: &Solution, at| hold_of(solution, &handed, at);
         assert_eq!(hold(&solution(vec![]), 5), None);

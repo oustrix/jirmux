@@ -19,4 +19,9 @@ architects: number,
 /**
  * Reviews of code at once: each has several reviewers.
  */
-reviews: number, };
+reviews: number, 
+/**
+ * How many tokens the reviews of a task may use before the loop asks the user,
+ * in millions.
+ */
+review_tokens: number, };

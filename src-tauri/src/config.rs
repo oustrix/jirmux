@@ -159,6 +159,21 @@ pub struct PipelineConfig {
     /// Reviews of code at once: each has several reviewers.
     #[serde(default = "d_reviews")]
     pub reviews: u32,
+    /// How many tokens the reviews of a task may use before the loop asks the user,
+    /// in millions.
+    #[serde(default = "d_review_tokens")]
+    #[ts(type = "number")]
+    pub review_tokens: u64,
+}
+
+fn d_review_tokens() -> u64 {
+    15
+}
+
+impl PipelineConfig {
+    pub fn tokens_for_reviews(&self) -> u64 {
+        self.review_tokens.saturating_mul(1_000_000)
+    }
 }
 
 fn d_reviews() -> u32 {
@@ -176,6 +191,7 @@ impl Default for PipelineConfig {
             tasks: d_pipeline_limit(),
             architects: d_pipeline_limit(),
             reviews: d_reviews(),
+            review_tokens: d_review_tokens(),
         }
     }
 }

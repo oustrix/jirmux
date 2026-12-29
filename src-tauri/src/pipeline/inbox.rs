@@ -6,6 +6,7 @@ use ts_rs::TS;
 use super::commands::{NEW_SOLUTION, Now, Standing, now, word};
 use super::engine::{PipeState, Run, WaitsFor, Why};
 use super::factory::Hold;
+use super::fixing::{LoopHold, ROUNDS};
 use super::result::Solution;
 use super::runner::priority_rank;
 use crate::chat::manager::{ActiveChat, Ask, ChatState};
@@ -166,9 +167,20 @@ fn label(run: &Run, step: &str) -> String {
         Some(Why::Failed { .. } | Why::NoBlock | Why::ChatDeleted) => {
             format!("{} failed", agent())
         }
+        Some(Why::Loop {
+            hold: LoopHold::Rounds,
+        }) => {
+            let left = count(run.left().0, "finding");
+            format!("{ROUNDS} rounds, {left} left")
+        }
+        Some(Why::Findings) if matches!(run.left(), (0, 1..)) => count(run.left().1, "dispute"),
         None if run.offered.is_some() => NEW_SOLUTION.into(),
         why => word(why).into(),
     }
+}
+
+fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 pub(super) fn agent_name<'a>(run: &'a Run, step: &str) -> Option<&'a str> {
@@ -242,6 +254,7 @@ mod tests {
     use crate::pipeline::engine::PipeState::{self, Done, Interrupted, NeedsYou, Waiting, Working};
     use crate::pipeline::factory::HandOver;
     use crate::pipeline::result::{Decision, StepResult};
+    use crate::pipeline::scheme::Scheme;
 
     fn handed(step: &str, state: PipeState, why: Option<Why>) -> Run {
         let mut run = run_at(step, state, why);
@@ -249,6 +262,7 @@ mod tests {
             at: 1,
             analysis_at: 1,
             hold: None,
+            fixes: true,
         });
         run
     }
@@ -299,6 +313,9 @@ mod tests {
             Some(Why::Tests),
             Some(Why::Findings),
             Some(Why::NoRevmux),
+            Some(Why::Loop {
+                hold: LoopHold::Rounds,
+            }),
             Some(Why::StoredData { files: Vec::new() }),
             Some(Why::Restarted),
             Some(Why::Limit { until: 5, of: None }),
@@ -568,6 +585,11 @@ mod tests {
         };
         assert_eq!(label(Why::Findings), "findings of the review");
         assert_eq!(label(Why::NoRevmux), "revmux is not installed");
+        let of = |hold| label(Why::Loop { hold });
+        assert_eq!(of(LoopHold::NoCommit), "no progress");
+        assert_eq!(of(LoopHold::NoProgress), "no progress");
+        assert_eq!(of(LoopHold::TaskChanged), "the task has changed");
+        assert_eq!(of(LoopHold::Tokens), "review tokens used up");
     }
 
     #[test]
@@ -580,5 +602,38 @@ mod tests {
             ..run
         };
         assert_eq!(inbox(&[paused], &[]).working, 0);
+    }
+
+    #[test]
+    fn it_is_told_how_much_is_left() {
+        use crate::pipeline::findings::tests::{finding, report};
+        use crate::pipeline::findings::{Severity, Stand};
+        let mut run = handed("code", Working, None);
+        run.scheme = Scheme::default_scheme();
+        run.steps.insert("review".into(), run.steps["code"].clone());
+        let found = ["One", "Two"].map(|title| finding(Severity::Major, title));
+        run.book.take(&mut [report("api", "a", found.to_vec())]);
+        let label = |run: &mut Run, why| {
+            let s = run.steps.get_mut("review").unwrap();
+            (s.state, s.why) = (NeedsYou, Some(why));
+            super::label(run, "review")
+        };
+        let hold = LoopHold::Rounds;
+        assert_eq!(
+            label(&mut run, Why::Loop { hold }),
+            "3 rounds, 2 findings left"
+        );
+        run.book.findings[0].stand = Stand::Fixed;
+        assert_eq!(
+            label(&mut run, Why::Loop { hold }),
+            "3 rounds, 1 finding left"
+        );
+        for f in &mut run.book.findings {
+            f.stand = Stand::Disputed {
+                why: "No".into(),
+                insists: false,
+            };
+        }
+        assert_eq!(label(&mut run, Why::Findings), "2 disputes");
     }
 }

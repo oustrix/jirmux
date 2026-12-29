@@ -19,7 +19,13 @@ vi.mock("../../api", () => api);
 import PipelineSection from "./PipelineSection";
 
 const { scheme } = pipeRun();
-const SAVED = { auto: true, tasks: 2, architects: 2, reviews: 1 };
+const SAVED = {
+  auto: true,
+  tasks: 2,
+  architects: 2,
+  reviews: 1,
+  review_tokens: 15,
+};
 let told: Settings["pipeline"];
 
 function Screen({ active = true }) {
@@ -76,8 +82,8 @@ it("saves a limit on blur, once, and on Enter", async () => {
   fireEvent.keyDown(limit("Architects"), { key: "Enter" });
   await act(async () => {});
   expect(api.setPipelineSettings.mock.calls).toEqual([
-    [{ auto: true, tasks: 3, architects: 2, reviews: 1 }],
-    [{ auto: true, tasks: 3, architects: 9, reviews: 1 }],
+    [{ auto: true, tasks: 3, architects: 2, reviews: 1, review_tokens: 15 }],
+    [{ auto: true, tasks: 3, architects: 9, reviews: 1, review_tokens: 15 }],
   ]);
 });
 

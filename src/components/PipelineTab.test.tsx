@@ -529,7 +529,7 @@ describe("decisions", () => {
     ],
   ])("says why it was not accepted by rule: %j", async (hold, text) => {
     const view = deciding(hold.kind === "not_listed" ? null : [final], {
-      factory: { at: 1, analysis_at: 1, hold },
+      factory: { at: 1, analysis_at: 1, fixes: true, hold },
     });
     const result = view.run?.steps.solution.result;
     if (hold.kind === "questions" && result?.kind === "solution")
@@ -545,6 +545,7 @@ describe("decisions", () => {
     const factory: Run["factory"] = {
       at: 1,
       analysis_at: 1,
+      fixes: true,
       hold: { kind: "questions" },
     };
     show({ ...deciding([clear], { factory }), hold: null });
@@ -673,7 +674,7 @@ describe("the factory", () => {
     expect(
       screen.queryByRole("button", { name: "Take out of factory" }),
     ).toBeNull();
-    const factory = { at: 1, analysis_at: 1, hold: null };
+    const factory = { at: 1, analysis_at: 1, fixes: true, hold: null };
     await changes(pipeView(pipeRun({}, { factory })));
     expect(screen.queryByRole("button", { name: "To factory" })).toBeNull();
     fireEvent.click(await found("Take out of factory"));

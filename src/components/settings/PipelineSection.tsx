@@ -56,7 +56,9 @@ export default function PipelineSection({
     if (
       next.auto === was.auto &&
       next.tasks === was.tasks &&
-      next.architects === was.architects
+      next.architects === was.architects &&
+      next.reviews === was.reviews &&
+      next.review_tokens === was.review_tokens
     )
       return;
     target.current = next;

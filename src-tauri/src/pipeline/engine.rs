@@ -11,6 +11,7 @@ use super::agents::{Access, Agent};
 use super::evidence;
 use super::factory::{self, Choice, HandOver, Hold, Pick};
 use super::findings::{Book, Report};
+use super::fixing::{Fixing, LoopHold};
 use super::prompts;
 use super::result::{Block, Solution, StepResult, TestPlan, WantedRepo, read_block};
 use super::revmux::Failure;
@@ -68,6 +69,11 @@ pub enum Why {
     /// The same of a review: see `Run.book`.
     Findings,
     NoRevmux,
+    /// The loop has called the user; on the steps that have found something, or on
+    /// the review that is not made.
+    Loop {
+        hold: LoopHold,
+    },
     /// The code of a task that was handed over changes stored data. What comes
     /// next runs it, so the user looks first.
     StoredData {
@@ -314,6 +320,9 @@ pub struct Run {
     /// What the reviews have found.
     #[serde(default)]
     pub book: Book,
+    /// How far the loop has got; only in a task that was handed over.
+    #[serde(default)]
+    pub fixing: Fixing,
     /// The user has looked at it since it became ready.
     pub seen: bool,
     /// What changes stored data, and the user has let go on.
@@ -370,8 +379,10 @@ pub enum Event {
     },
     TurnEnded(TurnEnd),
     /// The runner begins the review of the step.
+    /// `tokens`: so many the reviews of a task may use in the loop.
     ReviewBegan {
         step: String,
+        tokens: u64,
     },
     /// Of the review `check`: what revmux does now, as it names it.
     ReviewStage {
@@ -389,6 +400,11 @@ pub enum Event {
     /// The user does without the review.
     SkipReview {
         step: String,
+    },
+    /// The findings go back by themselves again, or a review is made though the
+    /// tokens are used up: then `tokens` more may be.
+    LoopOn {
+        tokens: u64,
     },
     /// What the user says to the disputed findings: those in `fix` have to be done,
     /// with the reasons of the others they agree.
@@ -727,7 +743,12 @@ impl StepRun {
 
     /// Its result is about findings the user, or the other check, is waited for.
     fn has_found(&self) -> bool {
-        self.state == PipeState::Found || matches!(self.why, Some(Why::Tests | Why::Findings))
+        self.state == PipeState::Found
+            || match self.why {
+                Some(Why::Tests | Why::Findings) => true,
+                Some(Why::Loop { hold }) => hold != LoopHold::Tokens,
+                _ => false,
+            }
     }
 
     /// `until` as Claude Code told it, if it did.
@@ -783,6 +804,7 @@ impl Run {
             commits: Commits::new(),
             task_changed: false,
             book: Book::default(),
+            fixing: Fixing::default(),
             seen: false,
             seen_data: Vec::new(),
             factory: None,
@@ -1113,7 +1135,10 @@ impl Run {
             }
             Event::TurnStarted { chat, turn } => self.turn_started(&chat, turn, now, actions),
             Event::TurnEnded(end) => self.turn_ended(end, now, actions),
-            Event::ReviewBegan { step } => self.review_began(&step, now, actions)?,
+            Event::ReviewBegan { step, tokens } => {
+                self.review_began(&step, tokens, now, actions)?;
+            }
+            Event::LoopOn { tokens } => self.loop_on(tokens)?,
             Event::ReviewStage {
                 step,
                 check,
@@ -1352,6 +1377,7 @@ impl Run {
                 at: now,
                 analysis_at: self.analysis_at,
                 hold: None,
+                fixes: true,
             });
             if let Some(approval) = self.open_approval() {
                 // The rule looks at it first.
@@ -1394,7 +1420,7 @@ impl Run {
                 }
             }
         }
-        self.settle_found(actions);
+        self.settle_found(now, actions);
         let approver = self.who_approves();
         let version = self.solution_version;
         for step in self.scheme.steps.clone() {
@@ -2047,6 +2073,7 @@ impl Run {
     /// when a step that writes code is opened again.
     fn replace_solution(&mut self, now: i64, actions: &mut Vec<Action>) {
         self.book.whole = true;
+        self.fixing = self.fixing.anew(self.analysis_at);
         if let Some(id) = self.review_step()
             && let Some(s) = self.steps.get_mut(&id)
         {
@@ -2113,14 +2140,17 @@ impl Run {
             (PipeState::NeedsYou, Some(Why::Approval)) => {
                 return Err(format!("The step `{id}` waits for an approval"));
             }
-            (PipeState::NeedsYou, Some(Why::Findings)) => {
+            (PipeState::NeedsYou, _) if review && s.has_found() => {
                 return Err("These commits are already reviewed".into());
+            }
+            (PipeState::NeedsYou, Some(Why::Loop { .. })) if review => {
+                return Err("The reviews have used the tokens they may".into());
             }
             (PipeState::NeedsYou | PipeState::Interrupted, _) => {}
             _ => return Err(format!("The step `{id}` has nothing to try again")),
         }
         s.start_counting_again();
-        if s.why == Some(Why::Tests) {
+        if s.has_found() {
             s.check_anew();
         }
         if review {
@@ -4799,6 +4829,7 @@ mod tests {
             at: 1,
             analysis_at: 5,
             hold: Some(Hold::Decisions),
+            fixes: false,
         });
         ok(&mut run, end("test-plan", PLAN));
         run
@@ -6045,4 +6076,5 @@ mod tests {
     }
 
     mod checks;
+    mod fixing;
 }

@@ -4,7 +4,8 @@
 
 use super::*;
 use crate::pipeline::findings::Stand;
-use crate::pipeline::result::TestCheck;
+use crate::pipeline::fixing::{self, Facts, Next, Spot};
+use crate::pipeline::result::{TestCheck, Verdict};
 
 impl Run {
     pub fn review_step(&self) -> Option<String> {
@@ -55,30 +56,139 @@ impl Run {
         }
     }
 
-    /// What the checks have found waits until no other one is to come.
-    pub(super) fn settle_found(&mut self, actions: &mut Vec<Action>) {
-        let mut told = false;
+    /// What the checks have found waits until no other one is to come. Then it goes
+    /// back by itself, or to the user.
+    pub(super) fn settle_found(&mut self, now: i64, actions: &mut Vec<Action>) {
+        let (checks, loops) = (self.checks(), self.loops());
+        let mut found = Vec::new();
         for id in self.ids(StepRun::has_found) {
-            let waits = self.checks().iter().any(|other| {
+            let waits = checks.iter().any(|other| {
                 let after = self.scheme.ancestors(other).contains(&id);
                 *other != id && !after && self.is_to_come(other)
             });
-            let why = match self.is_review(&id) {
-                true => Why::Findings,
-                false => Why::Tests,
+            let known = self.is(&id, PipeState::Found);
+            // The rule sends all at once: also what a check that has failed may find.
+            let failed = |other: &String| {
+                self.is(other, PipeState::NeedsYou) && !self.steps[other].has_found()
             };
-            let Some(s) = self.steps.get_mut(&id) else {
-                continue;
-            };
-            if waits {
-                s.set(PipeState::Found, None);
-            } else if s.state == PipeState::Found {
-                s.set(PipeState::NeedsYou, Some(why));
-                if !std::mem::replace(&mut told, true) {
-                    actions.push(notify(News::NeedsYou, &id));
-                }
+            let held = known && loops && (self.paused || checks.iter().any(failed));
+            if waits || held {
+                self.set_found(&id, PipeState::Found, None);
+            } else if known {
+                self.set_found(&id, PipeState::NeedsYou, Some(self.why_found(&id)));
+                found.push(id);
             }
         }
+        let Some(first) = found.first() else {
+            return;
+        };
+        if loops {
+            let facts = self.facts(&found);
+            match fixing::next(&self.fixing, &facts) {
+                Next::Send => {
+                    if self.send_all(first, now, actions).is_ok() {
+                        self.fixing.sent(facts);
+                        self.fixing.rounds += 1;
+                        // They are made anew once it is done.
+                        return self.settle_checks(now, actions);
+                    }
+                }
+                Next::Clear => {
+                    for id in &found {
+                        if let Some(s) = self.steps.get_mut(id) {
+                            s.finish(now);
+                        }
+                    }
+                    return;
+                }
+                Next::Hold(hold) => {
+                    (self.fixing.hold, self.fixing.answered) = (Some(hold), false);
+                    for id in &found {
+                        self.set_found(id, PipeState::NeedsYou, Some(self.why_found(id)));
+                    }
+                }
+                Next::Disputes => {}
+            }
+        }
+        actions.push(notify(News::NeedsYou, first));
+    }
+
+    fn set_found(&mut self, id: &str, state: PipeState, why: Option<Why>) {
+        if let Some(s) = self.steps.get_mut(id) {
+            s.set(state, why);
+        }
+    }
+
+    /// What the user is called for, by a check that has found something.
+    fn why_found(&self, id: &str) -> Why {
+        match self.fixing.hold {
+            Some(hold) if !self.fixing.answered => Why::Loop { hold },
+            _ if self.is_review(id) => Why::Findings,
+            _ => Why::Tests,
+        }
+    }
+
+    /// What is found goes back by itself, though not while the run is paused.
+    fn loops(&self) -> bool {
+        let handed = self.factory.as_ref().is_some_and(|handed| handed.fixes);
+        handed && self.fixing.hold.is_none() && !self.issue.is_done()
+    }
+
+    /// What these checks have found.
+    fn facts(&self, ids: &[String]) -> Facts {
+        let mut facts = Facts {
+            commits: self.commits.clone(),
+            changed_at: self.task_changed.then_some(self.analysis_at),
+            ..Facts::default()
+        };
+        for id in ids {
+            if self.is_review(id) {
+                let (grave, minor): (Vec<_>, Vec<_>) = self.book.open().partition(|f| f.is_grave());
+                facts.grave.extend(grave.into_iter().map(|f| Spot::File {
+                    repo: f.repo.clone(),
+                    file: f.file.clone(),
+                }));
+                facts.minor = minor.len();
+                facts.disputes = self.book.disputes().count();
+            } else if let Some(StepResult::TestCheck(check)) = &self.steps[id].result {
+                let points = check.points.iter();
+                let points = points.filter(|p| p.verdict != Verdict::Passed);
+                facts.grave.extend(points.map(|p| Spot::Point(p.id)));
+                let failures = check.failures.iter().cloned();
+                facts.grave.extend(failures.map(Spot::Failure));
+            }
+        }
+        facts
+    }
+
+    /// The findings that wait for the user: the grave ones, and the disputed.
+    pub fn left(&self) -> (usize, usize) {
+        let facts = self.facts(&self.ids(StepRun::has_found));
+        (facts.grave.len(), facts.disputes)
+    }
+
+    /// The user lets the loop go on.
+    pub(super) fn loop_on(&mut self, tokens: u64) -> Result<(), String> {
+        let no_tokens = Some(Why::Loop {
+            hold: LoopHold::Tokens,
+        });
+        let review = self.review_step();
+        let review = review.filter(|id| self.steps.get(id).is_some_and(|s| s.why == no_tokens));
+        if let Some(id) = review {
+            self.fixing.allowed = self.book.tokens.saturating_add(tokens);
+            self.step_mut(&id)?.set(PipeState::Waiting, None);
+            return Ok(());
+        }
+        let found = self.ids(StepRun::has_found);
+        if self.fixing.hold.is_none() || found.is_empty() {
+            return Err("The loop has not stopped".into());
+        }
+        self.fixing = self.fixing.anew(self.analysis_at);
+        for id in found {
+            // See `settle_found`.
+            self.set_found(&id, PipeState::Found, None);
+        }
+        Ok(())
     }
 
     /// The end of the check is still to come, without a decision of the user's.
@@ -193,12 +303,21 @@ impl Run {
         Some(&agent.name)
     }
 
+    /// By the user, who has then dealt with whatever has stopped the loop.
     pub(super) fn send_findings(
         &mut self,
         id: &str,
         now: i64,
         actions: &mut Vec<Action>,
     ) -> Result<(), String> {
+        let facts = self.facts(&self.found_with(id)?);
+        self.send_all(id, now, actions)?;
+        self.fixing.sent(facts);
+        self.fixing.answered = true;
+        Ok(())
+    }
+
+    fn send_all(&mut self, id: &str, now: i64, actions: &mut Vec<Action>) -> Result<(), String> {
         let all = self.found_with(id)?;
         let code = self.fixes(id).ok_or("No step before it writes code")?;
         let code = code.to_string();
@@ -228,6 +347,7 @@ impl Run {
             s.accepted = true;
             s.finish(now);
         }
+        self.fixing.answered = true;
         Ok(())
     }
 
@@ -244,12 +364,19 @@ impl Run {
     pub(super) fn review_began(
         &mut self,
         id: &str,
+        tokens: u64,
         now: i64,
         actions: &mut Vec<Action>,
     ) -> Result<(), String> {
         let step = self.scheme.step(id);
         if !step.is_some_and(|s| self.is_review(id) && self.can_start(s)) {
             return Err(format!("The step `{id}` cannot start now"));
+        }
+        let (used, first) = (self.book.tokens, self.book.reviewed.is_empty());
+        if self.loops() && !fixing::may_review(&self.fixing, used, tokens, first) {
+            let hold = LoopHold::Tokens;
+            self.step_mut(id)?.need(id, Why::Loop { hold }, actions);
+            return Ok(());
         }
         let s = self.step_mut(id)?;
         s.forget_check();
@@ -305,7 +432,11 @@ impl Run {
         let commits = self.commits.clone();
         let review = self.is_review(id);
         let s = self.step_mut(id)?;
-        let fails = matches!(s.why, Some(Why::NoRevmux | Why::Failed { .. }));
+        let fails = match s.why {
+            Some(Why::NoRevmux | Why::Failed { .. }) => true,
+            Some(Why::Loop { hold }) => hold == LoopHold::Tokens,
+            _ => false,
+        };
         if !review || s.state != PipeState::NeedsYou || !fails {
             return Err(format!("The step `{id}` is no review that has failed"));
         }
@@ -324,7 +455,8 @@ impl Run {
     ) -> Result<(), String> {
         let id = self.review_step().ok_or("The pipeline has no review")?;
         self.found_with(&id)?;
-        if self.book.open().next().is_some() {
+        // In the loop minor ones may be left: they go along, or stay.
+        if self.book.open().any(|f| f.is_grave() || !self.loops()) {
             return Err("First decide about the findings that are not disputed".into());
         }
         self.book.settle_disputes(fix)?;

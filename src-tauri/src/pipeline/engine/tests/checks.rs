@@ -1,15 +1,15 @@
 //! Both checks of the code, and the review above all.
 
 use super::*;
-use crate::pipeline::findings::tests::{finding, report};
+pub(super) use crate::pipeline::findings::tests::{finding, report};
 use crate::pipeline::findings::{Finding, Severity, Stand};
 use Action::{Review, StopReview};
 use PipeState::Found;
 
-const REVIEW: &str = "review";
+pub(super) const REVIEW: &str = "review";
 
 /// Approved, with the plan made: the Implementer is at work.
-fn in_code_of_both() -> Run {
+pub(super) fn in_code_of_both() -> Run {
     let mut run = run_of(Scheme::default_scheme());
     begin(&mut run, "solution");
     turn(&mut run, "solution", &proposal("One"));
@@ -20,12 +20,15 @@ fn in_code_of_both() -> Run {
     run
 }
 
-fn began() -> Event {
-    Event::ReviewBegan { step: of(REVIEW) }
+pub(super) fn began() -> Event {
+    Event::ReviewBegan {
+        step: of(REVIEW),
+        tokens: 1000,
+    }
 }
 
 /// The number of the review that has begun.
-fn begin_review(run: &mut Run) -> u32 {
+pub(super) fn begin_review(run: &mut Run) -> u32 {
     assert!(run.startable().contains(&of(REVIEW)));
     let actions = ok(run, began());
     let check = check_of(run, REVIEW);
@@ -36,7 +39,7 @@ fn begin_review(run: &mut Run) -> u32 {
 }
 
 /// Code is done at `a`; the review and the check of the tests are at work.
-fn in_both_checks() -> Run {
+pub(super) fn in_both_checks() -> Run {
     let mut run = in_code_of_both();
     turn(&mut run, "code", CODE);
     assert_eq!(clean_at(&mut run, "code", "a"), []);
@@ -46,12 +49,12 @@ fn in_both_checks() -> Run {
     run
 }
 
-fn begin_check(run: &mut Run) {
+pub(super) fn begin_check(run: &mut Run) {
     let (step, chat) = (of("test-check"), of("test-check"));
     assert_eq!(ok(run, Event::Began { step, chat }), [ReadCommits]);
 }
 
-fn outcome(check: u32, outcome: Result<Reviewed, Failure>) -> Event {
+pub(super) fn outcome(check: u32, outcome: Result<Reviewed, Failure>) -> Event {
     Event::ReviewEnded {
         step: of(REVIEW),
         check,
@@ -59,34 +62,34 @@ fn outcome(check: u32, outcome: Result<Reviewed, Failure>) -> Event {
     }
 }
 
-fn reviewed(check: u32, commit: &str, found: Vec<Finding>) -> Event {
+pub(super) fn reviewed(check: u32, commit: &str, found: Vec<Finding>) -> Event {
     let reports = vec![report("api", commit, found)];
     let commits = at(commit);
     outcome(check, Ok(Reviewed { reports, commits }))
 }
 
 /// The review that runs ends.
-fn review(run: &mut Run, commit: &str, found: Vec<Finding>) -> Vec<Action> {
+pub(super) fn review(run: &mut Run, commit: &str, found: Vec<Finding>) -> Vec<Action> {
     let check = check_of(run, REVIEW);
     ok(run, reviewed(check, commit, found))
 }
 
-fn review_fails(run: &mut Run, failure: Failure) -> Vec<Action> {
+pub(super) fn review_fails(run: &mut Run, failure: Failure) -> Vec<Action> {
     let check = check_of(run, REVIEW);
     ok(run, outcome(check, Err(failure)))
 }
 
-fn major(title: &str) -> Finding {
+pub(super) fn major(title: &str) -> Finding {
     finding(Severity::Major, title)
 }
 
-fn tests_end(run: &mut Run, text: &str, commit: &str) -> Vec<Action> {
+pub(super) fn tests_end(run: &mut Run, text: &str, commit: &str) -> Vec<Action> {
     checks(run, text);
     clean_at(run, "test-check", commit)
 }
 
 /// Both have found something, which waits for the user.
-fn both_found() -> Run {
+pub(super) fn both_found() -> Run {
     let mut run = in_both_checks();
     assert_eq!(review(&mut run, "a", vec![major("One"), major("Two")]), []);
     is(&run, REVIEW, Found, None);
@@ -98,7 +101,7 @@ fn both_found() -> Run {
 }
 
 /// The tests are well, and only the review has found something.
-fn review_found(found: Vec<Finding>) -> Run {
+pub(super) fn review_found(found: Vec<Finding>) -> Run {
     let mut run = in_both_checks();
     tests_end(&mut run, PASSED, "a");
     review(&mut run, "a", found);
@@ -106,36 +109,37 @@ fn review_found(found: Vec<Finding>) -> Run {
     run
 }
 
-fn send_findings(step: &str) -> Event {
+pub(super) fn send_findings(step: &str) -> Event {
     Event::SendFindings { step: of(step) }
 }
 
-fn accept_findings(step: &str) -> Event {
+pub(super) fn accept_findings(step: &str) -> Event {
     Event::AcceptFindings { step: of(step) }
 }
 
-fn answers(all: &str) -> String {
+pub(super) fn answers(all: &str) -> String {
     format!(
         "```jirmux-result\n{{\"repos\": [{{\"repo\": \"api\", \"done\": \"All\"}}], \"answers\": [{all}]}}\n```"
     )
 }
 
-const FIXED: &str = "{\"finding\": 1, \"answer\": \"fixed\"}";
-const DISPUTED: &str = "{\"finding\": 1, \"answer\": \"disputed\", \"why\": \"It is meant\"}";
+pub(super) const FIXED: &str = "{\"finding\": 1, \"answer\": \"fixed\"}";
+pub(super) const DISPUTED: &str =
+    "{\"finding\": 1, \"answer\": \"disputed\", \"why\": \"It is meant\"}";
 
 /// The Implementer answers and has everything committed at `commit`.
-fn answer(run: &mut Run, all: &str, commit: &str) -> Vec<Action> {
+pub(super) fn answer(run: &mut Run, all: &str, commit: &str) -> Vec<Action> {
     turn(run, "code", &answers(all));
     clean_at(run, "code", commit)
 }
 
-fn stand(run: &Run, id: u32) -> &Stand {
+pub(super) fn stand(run: &Run, id: u32) -> &Stand {
     let mut all = run.book.findings.iter();
     &all.find(|f| f.id == id).unwrap().stand
 }
 
 /// The one finding of the review is disputed, and nothing else is left.
-fn disputed() -> Run {
+pub(super) fn disputed() -> Run {
     let mut run = review_found(vec![major("One")]);
     ok(&mut run, send_findings(REVIEW));
     let actions = answer(&mut run, DISPUTED, "a");

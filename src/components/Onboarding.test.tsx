@@ -33,7 +33,13 @@ const empty: Settings = {
   agent_env: [],
   status_order: [],
   default_status_order: [],
-  pipeline: { auto: true, tasks: 2, architects: 2, reviews: 1 },
+  pipeline: {
+    auto: true,
+    tasks: 2,
+    architects: 2,
+    reviews: 1,
+    review_tokens: 15,
+  },
 };
 
 const onDone = vi.fn();

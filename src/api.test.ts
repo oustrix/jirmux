@@ -43,7 +43,13 @@ it("calls the commands of the pipeline with the names they take", async () => {
     { repo: "api", plan: null, base: null, dir: "api", branch: "A-1" },
   ];
   const picks = [{ decision: 1, option: 2 }];
-  const settings = { auto: false, tasks: 1, architects: 3, reviews: 1 };
+  const settings = {
+    auto: false,
+    tasks: 1,
+    architects: 3,
+    reviews: 1,
+    review_tokens: 15,
+  };
   const key = "A-1";
   const calls: [() => Promise<unknown>, string, object?][] = [
     [() => api.getPipeline(key), "get_pipeline", { key }],

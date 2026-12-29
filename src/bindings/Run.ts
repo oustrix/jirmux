@@ -2,6 +2,7 @@
 import type { Agent } from "./Agent";
 import type { Book } from "./Book";
 import type { Choice } from "./Choice";
+import type { Fixing } from "./Fixing";
 import type { HandOver } from "./HandOver";
 import type { Issue } from "./Issue";
 import type { Place } from "./Place";
@@ -31,6 +32,10 @@ task_changed: boolean,
  * What the reviews have found.
  */
 book: Book, 
+/**
+ * How far the loop has got; only in a task that was handed over.
+ */
+fixing: Fixing, 
 /**
  * The user has looked at it since it became ready.
  */

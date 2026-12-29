@@ -12,4 +12,9 @@ analysis_at: number,
 /**
  * Why the approval was given to the user. From then on it is theirs.
  */
-hold: Hold | null, };
+hold: Hold | null, 
+/**
+ * What the checks find goes back by itself. Not in a task handed over before
+ * there was a loop.
+ */
+fixes: boolean, };

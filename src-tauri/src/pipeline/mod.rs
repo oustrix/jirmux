@@ -7,6 +7,7 @@ pub mod engine;
 mod evidence;
 pub mod factory;
 mod findings;
+pub mod fixing;
 pub mod inbox;
 #[cfg(test)]
 mod live;

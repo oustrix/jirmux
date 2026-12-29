@@ -558,6 +558,9 @@ export const acceptFindings = (key: string, step: string) =>
 export const skipReview = (key: string, step: string) =>
   call<void>("skip_review", { key, step });
 
+/** The findings go back by themselves again, or a review is made in spite of the tokens. */
+export const loopOn = (key: string) => call<void>("loop_on", { key });
+
 /**
  * The disputed findings in `fix` have to be fixed after all, by number; with the
  * reasons for the others the user agrees.

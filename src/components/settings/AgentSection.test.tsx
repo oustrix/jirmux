@@ -50,7 +50,13 @@ const base: Settings = {
   agent_env: [{ name: "FOO", value: "1" }],
   status_order: [],
   default_status_order: [],
-  pipeline: { auto: true, tasks: 2, architects: 2, reviews: 1 },
+  pipeline: {
+    auto: true,
+    tasks: 2,
+    architects: 2,
+    reviews: 1,
+    review_tokens: 15,
+  },
 };
 
 const onChanged = vi.fn();

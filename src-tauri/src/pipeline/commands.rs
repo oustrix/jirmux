@@ -15,6 +15,7 @@ use super::agents::{self, Access, Agent, AgentEntry, AgentStore, Skill};
 use super::engine::{Event, News, PipeState, Place, Run, StepRun, WaitsFor, Why};
 use super::factory::{self, Carried, Hold, Pick};
 use super::findings::Report;
+use super::fixing::LoopHold;
 use super::inbox::{self, Inbox};
 use super::places::{self, PlaceCard, PlaceChoice};
 use super::prompts;
@@ -206,6 +207,12 @@ pub(super) fn word(why: Option<&Why>) -> &'static str {
         Some(Why::Tests) => "tests to look at",
         Some(Why::Findings) => "findings of the review",
         Some(Why::NoRevmux) => "revmux is not installed",
+        Some(Why::Loop { hold }) => match hold {
+            LoopHold::Rounds => "its fixes are used up",
+            LoopHold::NoCommit | LoopHold::NoProgress => "no progress",
+            LoopHold::TaskChanged => "the task has changed",
+            LoopHold::Tokens => "review tokens used up",
+        },
         Some(Why::StoredData { .. }) => "the code changes stored data",
         Some(Why::Stopped | Why::Restarted | Why::Limit { .. }) => "interrupted",
         Some(Why::Failed { .. } | Why::NoBlock | Why::ChatDeleted) | None => "failed",
@@ -973,6 +980,14 @@ pub async fn skip_review(state: Shared<'_>, key: String, step: String) -> Result
     ask(state, key, Event::SkipReview { step }).await
 }
 
+/// The findings go back by themselves again, or the code is reviewed though the
+/// tokens are used up.
+#[tauri::command]
+pub async fn loop_on(state: Shared<'_>, key: String) -> Result<(), CmdError> {
+    let tokens = lock(&state.config).pipeline.tokens_for_reviews();
+    ask(state, key, Event::LoopOn { tokens }).await
+}
+
 /// The disputed findings in `fix` have to be fixed after all, by number; with the
 /// Implementer's reasons for the others the user agrees.
 #[tauri::command]
@@ -1038,6 +1053,7 @@ pub async fn set_pipeline_settings(
             tasks: settings.tasks.clamp(1, MOST_AT_ONCE),
             architects: settings.architects.clamp(1, MOST_AT_ONCE),
             reviews: settings.reviews.clamp(1, MOST_AT_ONCE),
+            review_tokens: settings.review_tokens.clamp(1, 999),
             ..settings
         };
         Ok(())
@@ -1490,6 +1506,7 @@ pub(crate) mod tests {
             at: 1,
             analysis_at: 1,
             hold: Some(Hold::Decisions),
+            fixes: true,
         });
         let s = summed(&run);
         assert!(!s.can_hand_over && s.factory && s.calls);

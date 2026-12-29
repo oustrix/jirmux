@@ -149,6 +149,7 @@ export const pipeRun = (
     places: [],
     task_changed: false,
     book: { findings: [], last_id: 0, tokens: 0 },
+    fixing: { rounds: 0, hold: null },
     seen: false,
     factory: null,
     choices: [],

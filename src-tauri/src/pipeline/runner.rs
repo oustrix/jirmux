@@ -899,7 +899,9 @@ impl Worker {
         };
         let key = &run.issue.key;
         if step.kind == PipeKind::Revmux {
-            return self.handle(key, Event::ReviewBegan { step: step.id }, None);
+            let tokens = self.world.config().tokens_for_reviews();
+            let step = step.id;
+            return self.handle(key, Event::ReviewBegan { step, tokens }, None);
         }
         let (chat, analysis) = match self.chat_for(&run, &step) {
             Some(Ok(found)) => found,

@@ -24,7 +24,7 @@ use ts_rs::TS;
 #[derive(Serialize, Deserialize, Clone, Debug, TS)]
 #[ts(export)]
 pub struct OpenChat {
-    /// `None`: the task's Pipeline tab.
+    /// `None`: the task's Factory tab.
     pub id: Option<String>,
     pub issue: Issue,
 }

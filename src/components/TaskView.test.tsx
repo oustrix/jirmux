@@ -148,7 +148,7 @@ describe("TaskView", () => {
     expect(on()).toBe("Description");
     api.getPipeline.mockResolvedValue({ run: null, can_start: "Not yet" });
     rerender(view(2, "pipeline"));
-    expect(on()).toBe("Pipeline");
+    expect(on()).toBe("Factory");
     rerender(view(3));
     expect(on()).toBe("Chats");
     expect(await screen.findByText("+ New chat")).toBeTruthy();
@@ -196,15 +196,15 @@ describe("TaskView", () => {
     expect(await screen.findByText("Not analysed yet")).toBeTruthy();
   });
 
-  it("marks the Pipeline tab when it needs the user, without opening it", async () => {
+  it("marks the Factory tab when it needs the user, without opening it", async () => {
     show({ needsYou: true });
     const tabs = screen.getAllByRole("tab").map((t) => t.textContent);
-    expect(tabs.slice(0, 3)).toEqual(["Description", "Analysis", "Pipeline"]);
+    expect(tabs.slice(0, 3)).toEqual(["Description", "Analysis", "Factory"]);
     expect(screen.getByRole("img", { name: "needs you" })).toBeTruthy();
     expect(api.getPipeline).not.toHaveBeenCalled();
 
     api.getPipeline.mockResolvedValue({ run: null, can_start: "Not yet" });
-    fireEvent.click(screen.getByRole("tab", { name: /Pipeline/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /Factory/ }));
     expect(await screen.findByText("Not yet")).toBeTruthy();
   });
 

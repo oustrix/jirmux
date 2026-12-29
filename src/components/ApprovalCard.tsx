@@ -249,7 +249,7 @@ export default function ApprovalCard(p: Props) {
                 <tr key={name}>
                   <RepoCell name={name} why={why} />
                   <td colSpan={2} className="muted">
-                    the pipeline works there already
+                    the factory works there already
                   </td>
                 </tr>
               ))}

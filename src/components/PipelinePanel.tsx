@@ -73,17 +73,21 @@ export interface PanelProps {
 export const solutionCard = (key: string) => `pipeline-solution/${key}`;
 /** Hands the task over, unless jirmux would pass over what the user has chosen
  * or written on the card of its solution. Without one, a draft is of a closed
- * pipeline. */
-export async function toFactory(issue: Issue, version: number): Promise<void> {
+ * pipeline. `again`: also in place of a run that cannot be read. */
+export async function toFactory(
+  issue: Issue,
+  version: number,
+  again = false,
+): Promise<void> {
   const left = version > 0 ? begun(solutionCard(issue.key)) : null;
   if (left) {
     const message =
       left === "answer"
-        ? "You have begun to answer the solution: approve it or send it back in the Pipeline tab"
+        ? "You have begun to answer the solution: approve it or send it back in the Factory tab"
         : "You have chosen where its worktrees come from: approve the solution yourself, or choose the default again on its card";
     throw { code: "error", message } satisfies ApiError;
   }
-  await handOver(issue);
+  await handOver(issue, again);
 }
 export const offerCard = (key: string) => `pipeline-offer/${key}`;
 /** The card of the repositories a step asks for. */
@@ -221,6 +225,10 @@ export function StepPanel(p: StepProps) {
     const approve = proposed?.decisions?.some((d) => !isClear(d))
       ? "Decide"
       : "Approve";
+    // The approval of a task that is not in the factory yet hands it over, and
+    // lets a paused one go on.
+    const waits = run.factory !== null && run.paused;
+    const label = waits ? approve : `${approve} and start`;
     return (
       <ApprovalCard
         key={card}
@@ -234,11 +242,9 @@ export function StepPanel(p: StepProps) {
         decisions={proposed?.decisions}
         hold={view.hold && holdLine(view.hold)}
         // Paused, nothing starts by an approval.
-        then={
-          run.paused ? `${next} starts once you continue` : `starts ${next}`
-        }
+        then={waits ? `${next} starts once you continue` : `starts ${next}`}
         busy={answer.busy || p.control.busy}
-        approve={run.paused ? approve : `${approve} and start`}
+        approve={run.factory === null ? "To factory" : label}
         onApprove={(choices, picks) =>
           send(card, () =>
             approveSolution(key, run.solution_version, choices, picks),
@@ -446,7 +452,7 @@ const WAITS_FOR: Record<WaitsFor, string> = {
   test_plan:
     "Has finished but for the test plan: goes on by itself once the plan is there.",
   task_done: "The task is done in Jira: the step does not start.",
-  continue: "The pipeline is paused: the step starts once you continue.",
+  continue: "The factory is paused: the step starts once you continue.",
   turn: "Waits for its turn: other tasks are at work, or the usage limit is reached.",
   rule: "jirmux checks whether the solution needs you.",
 };
@@ -631,7 +637,7 @@ function Situation(p: StepProps & { s: StepRun; time: number }) {
       const at = moment(why.until, time);
       return say(
         run.paused
-          ? `The usage limit is reached until ${at}, and the pipeline is paused: it waits for Continue.`
+          ? `The usage limit is reached until ${at}, and the factory is paused: it waits for Continue.`
           : `The usage limit is reached. The step goes on by itself at ${at}.`,
         <>
           {retry("Try now")}

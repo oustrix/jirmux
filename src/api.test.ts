@@ -54,19 +54,14 @@ it("calls the commands of the pipeline with the names they take", async () => {
   const calls: [() => Promise<unknown>, string, object?][] = [
     [() => api.getPipeline(key), "get_pipeline", { key }],
     [() => api.pipelines(), "pipelines"],
-    [
-      () => api.startPipeline(issue, true),
-      "start_pipeline",
-      { issue, again: true },
-    ],
+    [() => api.startOver(issue), "start_over", { issue }],
     [
       () => api.approveSolution(key, 2, choices, picks),
       "approve_solution",
       { key, version: 2, choices, picks },
     ],
     [() => api.getInbox(), "inbox"],
-    [() => api.handOver(issue), "hand_over", { issue }],
-    [() => api.takeOut(key), "take_out", { key }],
+    [() => api.handOver(issue, true), "hand_over", { issue, again: true }],
     [
       () => api.changeDecision(key, 2, 1, 3),
       "change_decision",

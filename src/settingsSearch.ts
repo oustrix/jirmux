@@ -103,14 +103,15 @@ const SETTINGS_INDEX: SearchEntry[] = [
   {
     id: "pipeline.auto",
     section: "pipeline",
-    title: "Start by itself",
-    keywords: ["pipeline", "automatic"],
+    title: "Prepare solutions by itself",
+    keywords: ["factory", "pipeline", "automatic", "start", "architect"],
   },
   {
     id: "pipeline.limits",
     section: "pipeline",
     title: "At the same time",
     keywords: [
+      "factory",
       "pipeline",
       "limit",
       "tasks after approval",
@@ -122,7 +123,7 @@ const SETTINGS_INDEX: SearchEntry[] = [
     id: "pipeline.review",
     section: "pipeline",
     title: "Review of the code",
-    keywords: ["pipeline", "revmux", "review", "tokens", "limit"],
+    keywords: ["factory", "pipeline", "revmux", "review", "tokens", "limit"],
   },
   {
     id: "board.order",

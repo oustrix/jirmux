@@ -73,7 +73,7 @@ describe("factoryLine", () => {
     expect(line({})).toBe("Factory · Implementer");
     expect(line({ label: "silent" })).toBe("Factory · Implementer is silent");
     expect(line({ state: "not_running" })).toBe("Factory · Implementer waits");
-    expect(line({ agent: null, label: "pipeline: approve" })).toBe(
+    expect(line({ agent: null, label: "factory: approve" })).toBe(
       "Factory · approve",
     );
     expect(line({ state: "needs_you", asks: "1 decision is yours" })).toBe(
@@ -95,7 +95,7 @@ describe("factoryLine", () => {
   });
 
   it("leaves a pipeline approved by hand as it was", () => {
-    expect(factoryLine(pipeline("A-1"))).toBe("pipeline: code");
+    expect(factoryLine(pipeline("A-1"))).toBe("factory: code");
     expect(
       factoryLine(pipeline("A-1", { state: "needs_you", label: "question" })),
     ).toBe("needs you: question");

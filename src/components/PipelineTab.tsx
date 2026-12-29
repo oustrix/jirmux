@@ -7,9 +7,8 @@ import {
   pausePipeline,
   type Run,
   type Standing,
-  startPipeline,
+  startOver,
   stopPipeline,
-  takeOut,
 } from "../api";
 import { tokens } from "../chatStatus";
 import { confirmClosePipeline } from "../dialog";
@@ -48,20 +47,19 @@ function Pipeline(props: PanelProps) {
   if (!view) return <PanelLoading {...panel} />;
 
   const { run, now } = view;
-  const start = (again: boolean) => (
+  const over = (
     <button
       type="button"
-      className={again ? undefined : "primary"}
       disabled={control.busy || answer.busy || view.can_start !== null}
       onClick={() =>
         void control.run(async () => {
-          await startPipeline(issue, again);
+          await startOver(issue);
           answered(solutionCard(key));
           setChosen(null);
         })
       }
     >
-      {again ? "Start over" : "Start"}
+      Start over
     </button>
   );
   const close = (
@@ -84,14 +82,17 @@ function Pipeline(props: PanelProps) {
     </button>
   );
   const errors = <PanelErrors {...panel} />;
-  const factory = view.can_hand_over && (
+  const factory = (
     <button
       type="button"
+      className="primary"
       title="To a ready branch: jirmux accepts the solution by itself when it leaves nothing for you to decide"
       // The answer on its way may be the approval.
-      disabled={control.busy || answer.busy}
+      disabled={control.busy || answer.busy || !view.can_hand_over}
       onClick={() =>
-        void control.run(() => toFactory(issue, run?.solution_version ?? 0))
+        void control.run(() =>
+          toFactory(issue, run?.solution_version ?? 0, view.error !== null),
+        )
       }
     >
       To factory
@@ -101,21 +102,19 @@ function Pipeline(props: PanelProps) {
     return (
       <>
         <div className="pl-bar">
-          <b>Pipeline</b>
+          <b>Factory</b>
           <span className="pl-space" />
           {view.error !== null && close}
         </div>
         {errors}
         <div className="tab-pad">
           <div>
-            An Architect proposes a solution from the task's analysis. Once you
-            approve it, an Implementer writes the code in the task's worktrees,
-            and Unit QA plans what its unit tests must check and checks them.
+            An Architect proposes a solution from the task's analysis. When it
+            leaves nothing for you to decide, or once you approve it, an
+            Implementer writes the code in the task's worktrees; its tests and
+            the code are checked, and what is found is put right.
           </div>
-          <div className="pl-acts">
-            {start(false)}
-            {factory}
-          </div>
+          <div className="pl-acts">{factory}</div>
           {view.can_start !== null && (
             <div className="muted">{view.can_start}</div>
           )}
@@ -124,29 +123,24 @@ function Pipeline(props: PanelProps) {
     );
 
   const steps = run.scheme.steps;
+  // The card of the solution has the button, with what is chosen there.
+  const onCard = steps.some(
+    (s) => s.kind === "approval" && run.steps[s.id]?.state === "needs_you",
+  );
   const step =
     steps.find((s) => s.id === chosen) ?? steps.find((s) => s.id === now.step);
   return (
     <>
       <Header run={run} now={now} control={control} close={close}>
-        {factory}
-        {run.factory && !run.approved && (
-          <button
-            type="button"
-            disabled={control.busy || answer.busy}
-            onClick={() => void control.run(() => takeOut(key))}
-          >
-            Take out of factory
-          </button>
-        )}
+        {view.can_hand_over && !onCard && factory}
       </Header>
       {errors}
       <Requests run={run} onOpenChat={props.onOpenChat} />
       {run.approved === null && (
         <div className="pl-line">
-          {start(true)}
+          {over}
           <span className="muted">
-            {view.can_start ?? "with the current agents and pipeline"}
+            {view.can_start ?? "with the current agents and steps"}
           </span>
         </div>
       )}
@@ -248,7 +242,7 @@ function Header({
   );
   return (
     <div className="pl-bar">
-      <b>Pipeline</b>
+      <b>Factory</b>
       <span className={`pl-state ${state}`}>{STANDING[state]}</span>
       {now.can_continue && run.paused && state !== "paused" && (
         <span className="muted">paused: nothing new starts</span>

@@ -183,7 +183,7 @@ it("tells on a card what the pipeline of its task does", () => {
     />,
   );
   expect(container.querySelector(".card-chat.working")?.textContent).toBe(
-    "pipeline: code",
+    "factory: code",
   );
 });
 
@@ -210,10 +210,10 @@ it("draws again only the cards whose pipeline line changed", () => {
       ["A-2", pipeline("A-2")],
     ]);
   const { rerender } = render(
-    <Board {...same} pipelines={pipelines("pipeline: code")} />,
+    <Board {...same} pipelines={pipelines("factory: code")} />,
   );
   drawn.mockClear();
-  rerender(<Board {...same} pipelines={pipelines("pipeline: code")} />);
+  rerender(<Board {...same} pipelines={pipelines("factory: code")} />);
   expect(drawn).not.toHaveBeenCalled();
   rerender(<Board {...same} pipelines={pipelines("silent")} />);
   expect([...new Set(drawn.mock.calls.flat())]).toEqual(["A-1"]);
@@ -281,7 +281,7 @@ describe("To factory", () => {
     api.handOver.mockRejectedValueOnce({ code: "error", message: "Not now" });
     const issue = show();
     fireEvent.click(button() as Element);
-    expect(api.handOver).toHaveBeenCalledWith(issue);
+    expect(api.handOver).toHaveBeenCalledWith(issue, false);
     expect((await screen.findByRole("alert")).textContent).toContain(
       "A-1: Not now",
     );

@@ -61,8 +61,8 @@ export function confirmDeleteChat(
 /** Asks before the pipeline of a task is closed. */
 export const confirmClosePipeline = (key: string): Promise<boolean> =>
   warn(
-    `Close the pipeline of ${key}?`,
-    "Its agents stop, with anything they still run in the background. Their chats, the worktrees and the code stay. No pipeline starts by itself for this task again: Start begins a new one.",
+    `Close the work on ${key}?`,
+    "Its agents stop, with anything they still run in the background. Their chats, the worktrees and the code stay. Nothing starts by itself for this task again: To factory begins anew.",
     "Close",
   );
 

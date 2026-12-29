@@ -34,8 +34,7 @@ const api = vi.hoisted(() => ({
   continuePipeline: vi.fn(),
   stopPipeline: vi.fn(),
   closePipeline: vi.fn(),
-  startPipeline: vi.fn(),
-  takeOut: vi.fn(),
+  startOver: vi.fn(),
 }));
 vi.mock("../api", () => api);
 vi.mock("../dialog", () => ({ confirmClosePipeline: vi.fn() }));
@@ -340,7 +339,7 @@ describe("ready", () => {
     const run = testedRun({ state: "done", why: null });
     run.steps.ready = { ...run.steps.ready, state: "done" };
     await show(run);
-    says("Not reviewed: this pipeline has no review", NAME);
+    says("Not reviewed: the factory had no review", NAME);
   });
 
   it("tells what was accepted", async () => {

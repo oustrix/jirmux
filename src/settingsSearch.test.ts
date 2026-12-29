@@ -21,7 +21,7 @@ describe("searchSettings", () => {
     expect(r.sections.has("agents")).toBe(true);
     expect(r.rows.has("agents.list")).toBe(true);
     expect([...searchSettings("env").sections]).toEqual(["agent"]);
-    expect([...searchSettings("start by").sections]).toEqual(["pipeline"]);
+    expect([...searchSettings("by itself").sections]).toEqual(["pipeline"]);
   });
 
   it("returns nothing for unknown text", () => {

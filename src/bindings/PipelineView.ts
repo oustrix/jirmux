@@ -6,7 +6,7 @@ import type { PlaceCard } from "./PlaceCard";
 import type { Run } from "./Run";
 
 /**
- * What the Pipeline tab shows of a task.
+ * What the Factory tab shows of a task.
  */
 export type PipelineView = { run: Run | null, 
 /**

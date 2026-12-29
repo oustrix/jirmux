@@ -262,7 +262,7 @@ function Chat({ id, row }: { id: string; row: InboxRow }) {
   );
 }
 
-/** The panel of the Pipeline tab, for the step that waits. */
+/** The panel of the Factory tab, for the step that waits. */
 function Step({ row, onOpenTask }: { row: InboxRow; onOpenTask: OpenTask }) {
   const { issue } = row;
   const { key } = issue;
@@ -301,7 +301,7 @@ function Step({ row, onOpenTask }: { row: InboxRow; onOpenTask: OpenTask }) {
         // The panel of another interrupted one has the button.
         (at?.state !== "interrupted" || at.why?.kind === "limit") &&
         line(
-          "The task left the board, so jirmux paused its pipeline",
+          "The task left the board, so jirmux paused its work",
           button("Continue", continuePipeline),
         )}
       {run && now && step && (

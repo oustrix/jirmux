@@ -36,7 +36,7 @@ import { forgetKept } from "../useKept";
 
 const api = vi.hoisted(() => ({
   getPipeline: vi.fn(),
-  startPipeline: vi.fn(),
+  startOver: vi.fn(),
   approveSolution: vi.fn(),
   sendBackSolution: vi.fn(),
   dropOffer: vi.fn(),
@@ -52,7 +52,6 @@ const api = vi.hoisted(() => ({
   goOnWithData: vi.fn(),
   changeDecision: vi.fn(),
   handOver: vi.fn(),
-  takeOut: vi.fn(),
   onPipelineChanged: vi.fn(),
   pipelines: vi.fn(),
   openUrl: vi.fn(),
@@ -123,18 +122,24 @@ afterEach(async () => {
 });
 
 describe("without a run", () => {
-  it("starts one", async () => {
+  it("hands the task over", async () => {
     show(pipeView(null));
-    const start = await found("Start");
+    const start = await found("To factory");
+    expect(screen.queryByRole("button", { name: /^Start/ })).toBeNull();
     api.getPipeline.mockResolvedValue(pipeView(pipeRun()));
     fireEvent.click(start);
-    expect(api.startPipeline).toHaveBeenCalledWith(ISSUE, false);
+    expect(api.handOver).toHaveBeenCalledWith(ISSUE, false);
     expect(await found(/^Approval/)).toBeTruthy();
   });
 
   it("says why it cannot start", async () => {
-    show(pipeView(null, { can_start: "The task has to be analysed first" }));
-    expect((await found("Start")).disabled).toBe(true);
+    show(
+      pipeView(null, {
+        can_start: "The task has to be analysed first",
+        can_hand_over: false,
+      }),
+    );
+    expect((await found("To factory")).disabled).toBe(true);
     expect(screen.getByText("The task has to be analysed first")).toBeTruthy();
   });
 
@@ -143,7 +148,9 @@ describe("without a run", () => {
     expect((await screen.findByRole("alert")).textContent).toContain(
       "run.json: bad",
     );
-    expect(button("Start").disabled).toBe(false);
+    click("To factory");
+    expect(api.handOver).toHaveBeenCalledWith(ISSUE, true);
+    await settle();
   });
 
   it("asks again after a failure to load", async () => {
@@ -152,7 +159,7 @@ describe("without a run", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("Oh");
     api.getPipeline.mockResolvedValue(pipeView(null));
     click("Retry");
-    expect(await found("Start")).toBeTruthy();
+    expect(await found("To factory")).toBeTruthy();
   });
 });
 
@@ -162,7 +169,7 @@ it("shows a run that could not be saved, with the error", async () => {
     "Cannot save",
   );
   expect(button(/^Code/)).toBeTruthy();
-  expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "To factory" })).toBeNull();
 });
 
 describe("the approval", () => {
@@ -353,11 +360,9 @@ describe("the approval", () => {
     show(waits());
     fireEvent.click(await found("Discuss in chat"));
     expect(go.onOpenChat).toHaveBeenCalledWith("arch");
-    expect(
-      screen.getByText("with the current agents and pipeline"),
-    ).toBeTruthy();
+    expect(screen.getByText("with the current agents and steps")).toBeTruthy();
     click("Start over");
-    expect(api.startPipeline).toHaveBeenCalledWith(ISSUE, true);
+    expect(api.startOver).toHaveBeenCalledWith(ISSUE);
     await settle();
   });
 
@@ -637,59 +642,46 @@ describe("decisions", () => {
 });
 
 describe("the factory", () => {
-  it("does not pass over an answer the user has begun", async () => {
+  const toFactory = () =>
+    screen.queryAllByRole("button", { name: "To factory" });
+
+  it("takes a task with what is chosen on the card of its solution", async () => {
     const result = { ...solution("api"), decisions: [decision(3)] };
-    const run = pipeRun();
+    const run = pipeRun({}, { paused: true, factory: null });
     run.steps.solution.result = { kind: "solution", ...result };
-    show(pipeView(run));
+    show(pipeView(run, { cards: PLACES }));
     fireEvent.click(await found(/^Change/));
     fireEvent.click(screen.getByRole("radio", { name: /^b3/ }));
-    fireEvent.click(await found("To factory"));
-    expect((await screen.findByRole("alert")).textContent).toContain(
-      "You have begun to answer the solution",
+    // The rule must not pass over the choice: there is no second button.
+    expect(toFactory()).toHaveLength(1);
+    expect(screen.getByText(/, starts /)).toBeTruthy();
+    click("To factory");
+    expect(api.approveSolution).toHaveBeenCalledWith(
+      "K-1",
+      run.solution_version,
+      expect.anything(),
+      [{ decision: 3, option: 2 }],
     );
     expect(api.handOver).not.toHaveBeenCalled();
+    await settle();
   });
 
-  it("nor a reply that is being written", async () => {
+  it("asks for the approval of what it did not accept itself", async () => {
     show(pipeView(pipeRun()));
-    fireEvent.click(await found("Send back…"));
-    fireEvent.change(screen.getByRole("textbox"), {
-      target: { value: "Shorter" },
+    expect(await found("Approve and start")).toBeTruthy();
+    expect(toFactory()).toEqual([]);
+  });
+
+  it("takes a task whose solution is still being made", async () => {
+    const { factory, ...run } = pipeRun({
+      solution: { state: "working", result: null },
+      approval: { state: "waiting", why: null },
     });
+    show(pipeView({ ...run, factory: null }));
     fireEvent.click(await found("To factory"));
-    await screen.findByRole("alert");
-    expect(api.handOver).not.toHaveBeenCalled();
-    // Cancelled, it is not to be sent.
-    fireEvent.click(await found("Cancel"));
-    fireEvent.click(await found("To factory"));
-    await waitFor(() => expect(api.handOver).toHaveBeenCalledOnce());
-    await settle();
-  });
-
-  it("takes a task over and gives it back, before the approval", async () => {
-    show(pipeView(pipeRun()));
-    fireEvent.click(await found("To factory"));
-    expect(api.handOver).toHaveBeenCalledWith(ISSUE);
-    expect(
-      screen.queryByRole("button", { name: "Take out of factory" }),
-    ).toBeNull();
-    const factory = { at: 1, analysis_at: 1, fixes: true, hold: null };
-    await changes(pipeView(pipeRun({}, { factory })));
-    expect(screen.queryByRole("button", { name: "To factory" })).toBeNull();
-    fireEvent.click(await found("Take out of factory"));
-    expect(api.takeOut).toHaveBeenCalledWith("K-1");
-    await changes(pipeView(codeRun({}, { factory })));
-    expect(
-      screen.queryByRole("button", { name: "Take out of factory" }),
-    ).toBeNull();
-  });
-
-  it("starts a task that has no pipeline", async () => {
-    show(pipeView(null));
-    fireEvent.click(await found("To factory"));
-    expect(api.handOver).toHaveBeenCalledWith(ISSUE);
-    await settle();
+    expect(api.handOver).toHaveBeenCalledWith(ISSUE, false);
+    await changes(pipeView({ ...run, factory }));
+    expect(toFactory()).toEqual([]);
   });
 });
 
@@ -917,7 +909,7 @@ describe("Close", () => {
     dialog.confirmClosePipeline.mockResolvedValue(true);
   });
 
-  it("closes after a confirmation, and offers Start again", async () => {
+  it("closes after a confirmation, and offers To factory again", async () => {
     show(pipeView(codeRun()));
     dialog.confirmClosePipeline.mockResolvedValueOnce(false);
     fireEvent.click(await found("Close"));
@@ -925,7 +917,7 @@ describe("Close", () => {
     expect(api.closePipeline).not.toHaveBeenCalled();
     api.getPipeline.mockResolvedValue(pipeView(null));
     click("Close");
-    expect(await found("Start")).toBeTruthy();
+    expect(await found("To factory")).toBeTruthy();
     expect(dialog.confirmClosePipeline).toHaveBeenCalledWith("K-1");
     expect(api.closePipeline).toHaveBeenCalledWith("K-1");
   });
@@ -1139,7 +1131,7 @@ describe("loading", () => {
     await act(async () => changed("K-1"));
     await changes(pipeView(null));
     await act(async () => late(pipeView(codeRun())));
-    expect(await found("Start")).toBeTruthy();
+    expect(await found("To factory")).toBeTruthy();
   });
 
   it("does not show the view of another task", async () => {

@@ -502,6 +502,12 @@ An agent for failures. It may not approve solutions.
 - Once the approval has called the user, it is theirs until they start over or hand the
   task over anew
 
+### Only the factory (done, a real task is to be tried)
+
+- [x] To factory is the only way a task is taken on; with the solution on screen it
+      approves it too. Start and Take out of factory are gone
+- [x] The UI says Factory; files, commands and the code keep "pipeline"
+
 ## Project rules to revisit
 
 `AGENTS.md` describes today's app. Change each rule with the stage that needs it:

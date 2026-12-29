@@ -144,7 +144,7 @@ describe("with pipelines", () => {
     expect(main.querySelector("button")?.textContent).toBe("1Chats ▾");
     cmdJ();
     expect(rows()).toEqual([
-      `Codepipeline: code${task("A-4")}`,
+      `Codefactory: code${task("A-4")}`,
       `ApproveSolution ready · 2 decisions, 1 is yours${task("A-6")}`,
     ]);
   });

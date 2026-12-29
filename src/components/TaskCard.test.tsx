@@ -126,15 +126,15 @@ describe("a task with a pipeline", () => {
   };
 
   it("tells what the pipeline does, not the chat", () => {
-    expect(line("working", "pipeline: code", "finished")).toEqual([
+    expect(line("working", "factory: code", "finished")).toEqual([
       "card-chat working",
-      "pipeline: code",
+      "factory: code",
     ]);
     expect(line("finished", "ready")).toEqual(["card-chat finished", "ready"]);
   });
 
   it("tells about a chat that needs the user when the pipeline does not", () => {
-    expect(line("working", "pipeline: code", "needs_you")).toEqual([
+    expect(line("working", "factory: code", "needs_you")).toEqual([
       "card-chat needs_you",
       "needs you: permission",
     ]);

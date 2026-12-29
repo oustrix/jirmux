@@ -208,7 +208,7 @@ export function Reviewed({ run }: { run: Run }) {
   const step = reviewStep(run);
   const s = step && run.steps[step.id];
   const not = (why: string) => <p className="pl-warn">Not reviewed: {why}.</p>;
-  if (!s) return not("this pipeline has no review");
+  if (!s) return not("the factory had no review");
   if (s.skipped)
     return (
       <>

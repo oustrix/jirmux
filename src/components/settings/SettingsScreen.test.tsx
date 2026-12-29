@@ -134,7 +134,7 @@ describe("SettingsScreen", () => {
       "Repositories",
       "Claude Code",
       "Agents",
-      "Pipeline",
+      "Factory",
       "Board",
       "About",
     ]);

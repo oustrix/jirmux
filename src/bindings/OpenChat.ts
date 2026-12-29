@@ -6,6 +6,6 @@ import type { Issue } from "./Issue";
  */
 export type OpenChat = { 
 /**
- * `None`: the task's Pipeline tab.
+ * `None`: the task's Factory tab.
  */
 id: string | null, issue: Issue, };

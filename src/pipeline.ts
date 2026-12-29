@@ -95,7 +95,7 @@ export function factoryLine(p: PipelineSummary): string {
 
 function factoryWork({ asks, label, agent, state }: PipelineSummary): string {
   if (asks) return asks;
-  const step = label.replace(/^pipeline: /, "");
+  const step = label.replace(/^factory: /, "");
   if (agent === null || (state !== "working" && step === label)) return step;
   if (state !== "working") return `${agent} waits`;
   return step === label ? `${agent} is ${label}` : agent;

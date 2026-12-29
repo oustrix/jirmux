@@ -102,13 +102,13 @@ export default function PipelineSection({
       <Group>
         <Row
           id="pipeline.auto"
-          label="Start by itself"
-          hint="After a successful analysis"
+          label="Prepare solutions by itself"
+          hint="After a successful analysis. Code is written only after To factory"
           highlight={highlight}
         >
           <SaveMark status={status} message={error?.message} />
           <Toggle
-            label="Start by itself"
+            label="Prepare solutions by itself"
             checked={auto}
             onChange={(v) => {
               setAuto(v);
@@ -159,7 +159,7 @@ function SchemeView({ active }: { active: boolean }) {
   const wrong = error ?? data?.error;
   const step = data?.error?.step;
   return (
-    <Group footer="Tasks already started keep their pipeline">
+    <Group footer="Tasks already started keep their steps">
       <div className="ps-head">
         <b>Steps</b>
         <code>~/.jirmux/pipeline.toml</code>

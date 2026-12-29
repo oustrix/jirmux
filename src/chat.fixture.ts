@@ -98,7 +98,7 @@ export const pipeline = (
   issue: { ...issue, key },
   step: "Code",
   state: "working",
-  label: "pipeline: code",
+  label: "factory: code",
   chat: null,
   since: null,
   agent: "Implementer",

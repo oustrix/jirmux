@@ -59,12 +59,12 @@ const META: Record<
   },
   agents: {
     title: "Agents",
-    desc: "Roles the pipeline uses: what each is told and what it may do.",
+    desc: "Roles the factory uses: what each is told and what it may do.",
     glyph: "A",
     color: "#ec4899",
   },
   pipeline: {
-    title: "Pipeline",
+    title: "Factory",
     desc: "What happens to a task after its analysis.",
     glyph: "⇉",
     color: "#6366f1",

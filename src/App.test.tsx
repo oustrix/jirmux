@@ -769,7 +769,7 @@ describe("opening a chat from a notification", () => {
     expect(onScreen()).toBe("Back A-1 pipelineOther tab");
   });
 
-  it("shows the Pipeline tab for no chat and Chats for one", async () => {
+  it("shows the Factory tab for no chat and Chats for one", async () => {
     const click = await start([{ key: "A-1" }]);
     click(null, "A-1");
     expect(onScreen()).toBe("Back A-1 pipelineOther tab");

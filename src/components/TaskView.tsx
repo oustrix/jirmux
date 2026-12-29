@@ -45,7 +45,7 @@ interface Props {
 const TABS = [
   { id: "description", label: "Description" },
   { id: "analysis", label: "Analysis" },
-  { id: "pipeline", label: "Pipeline" },
+  { id: "pipeline", label: "Factory" },
   { id: "chats", label: "Chats" },
   { id: "diff", label: "Diff" },
   { id: "pulls", label: "Pull requests" },

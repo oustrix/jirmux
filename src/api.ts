@@ -470,26 +470,24 @@ export const connectBitbucket = (
 /** Forgets the address and the token. */
 export const disconnectBitbucket = () => call<void>("disconnect_bitbucket");
 
-/** What the Pipeline tab shows; a ready pipeline counts as looked at. */
+/** What the Factory tab shows; a ready pipeline counts as looked at. */
 export const getPipeline = (key: string) =>
   call<PipelineView>("get_pipeline", { key });
 
 /** The pipelines of all tasks, the most urgent first. */
 export const pipelines = () => call<PipelineSummary[]>("pipelines");
 
-/** `again`: anew, while no solution is approved. */
-export const startPipeline = (issue: Issue, again: boolean) =>
-  call<void>("start_pipeline", { issue, again });
+/** While no solution is approved. */
+export const startOver = (issue: Issue) => call<void>("start_over", { issue });
 
 /** What waits for the user in all tasks. */
 export const getInbox = () => call<Inbox>("inbox");
 
 /** The task goes to a ready branch by itself; its pipeline starts if there is
- * none, and goes on if it is paused. */
-export const handOver = (issue: Issue) => call<void>("hand_over", { issue });
-
-/** While its solution is not approved. */
-export const takeOut = (key: string) => call<void>("take_out", { key });
+ * none, and goes on if it is paused. `again`: also in place of one that cannot
+ * be read. */
+export const handOver = (issue: Issue, again: boolean) =>
+  call<void>("hand_over", { issue, again });
 
 /** Another option of a decision that was taken; both by number. */
 export const changeDecision = (

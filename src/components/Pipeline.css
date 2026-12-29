@@ -1,4 +1,4 @@
-/* The Pipeline tab, and the diagram in Settings. Loaded before styles.css:
+/* The Factory tab, and the diagram in Settings. Loaded before styles.css:
    what overrides a rule of `.tab-content` there has to weigh more. */
 .pl-bar {
   display: flex;

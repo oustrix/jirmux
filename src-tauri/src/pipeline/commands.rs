@@ -43,7 +43,7 @@ const MOST_AT_ONCE: u32 = 9;
 /// For how long the last jirmux may still be quitting.
 const LOCK_WAIT: Duration = Duration::from_secs(3);
 
-/// What the Pipeline tab shows of a task.
+/// What the Factory tab shows of a task.
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
 pub struct PipelineView {

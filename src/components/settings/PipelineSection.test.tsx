@@ -62,7 +62,8 @@ const limit = (name: string) =>
 const type = (name: string, value: string) =>
   fireEvent.change(limit(name), { target: { value } });
 const TOKENS = "Tokens for the reviews of a task, in millions";
-const auto = () => screen.getByRole("switch", { name: "Start by itself" });
+const auto = () =>
+  screen.getByRole("switch", { name: "Prepare solutions by itself" });
 
 it("saves the toggle at once", async () => {
   await open();
@@ -145,7 +146,7 @@ it("draws the scheme, not to be clicked", async () => {
   expect(screen.queryAllByRole("button")).toEqual([]);
   expect(screen.getByText("~/.jirmux/pipeline.toml")).toBeTruthy();
   expect(
-    screen.getByText("Tasks already started keep their pipeline"),
+    screen.getByText("Tasks already started keep their steps"),
   ).toBeTruthy();
 });
 

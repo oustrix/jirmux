@@ -687,8 +687,9 @@ fn live_unit_qa() {
         is(run, "approval", PipeState::NeedsYou)
     });
     live.approve(&run);
+    // It goes back by itself.
     let run = live.until(KEY, "a test is missing", 2 * STEP, |run| {
-        run.steps["test-check"].why == Some(Why::Tests)
+        run.fixing.rounds == 1
     });
     let check = &run.steps["test-check"];
     let qa = check.chat.clone().unwrap();
@@ -700,9 +701,6 @@ fn live_unit_qa() {
     assert_eq!(git(&tree, &["status", "--porcelain"]), "");
     let before = git(&tree, &["rev-parse", "HEAD"]);
 
-    let step = "test-check".to_string();
-    let send = Event::SendFindings { step };
-    live.st.pipelines.ask(KEY, send).unwrap();
     let run = live.until(KEY, "ready", 2 * STEP, Run::is_ready);
     let check = &run.steps["test-check"];
     live.say(&format!("{:#?}", check.result));
@@ -711,7 +709,7 @@ fn live_unit_qa() {
     assert!(!check.accepted && !check.ran.is_empty());
     assert_ne!(git(&tree, &["rev-parse", "HEAD"]), before);
     assert_eq!(git(&tree, &["status", "--porcelain"]), "");
-    assert_eq!(*lock(&live.news), [News::NeedsYou, News::Ready]);
+    assert_eq!(*lock(&live.news), [News::Ready]);
 }
 
 /// A task whose solution leaves nothing to decide is ready after one click.

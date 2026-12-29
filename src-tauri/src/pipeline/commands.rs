@@ -859,8 +859,8 @@ pub async fn inbox(state: Shared<'_>, chats: SharedChats<'_>) -> Result<Inbox, C
 }
 
 /// Only behind the user's click, which stands for the approval of a solution
-/// that leaves nothing to decide. `replace_broken`: the user has seen that the run there
-/// is cannot be read, and begins anew.
+/// that leaves nothing to decide. `replace_broken`: from the tab, which tells of
+/// a run there that cannot be read.
 #[tauri::command]
 pub async fn hand_over(
     state: Shared<'_>,

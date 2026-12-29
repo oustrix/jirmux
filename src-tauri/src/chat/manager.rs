@@ -979,7 +979,7 @@ fn lost_record() -> ChatError {
     ChatError::new(
         "no_agent",
         "The record of what the agent of this chat may do is lost. Delete the chat; if a step of \
-         a pipeline waits for it, Try again there starts a new one",
+         the factory waits for it, Try again there starts a new one",
     )
 }
 

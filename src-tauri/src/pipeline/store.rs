@@ -13,8 +13,8 @@ use crate::commands::safe_component;
 const CLOSED: &str = "run.closed";
 
 const LOCK_POLL: Duration = Duration::from_millis(100);
-const ELSEWHERE: &str = "Another jirmux is running, and pipelines work there. \
-     To have them here, quit both and start this one again";
+const ELSEWHERE: &str = "Another jirmux is running, and the factory works there. \
+     To have it here, quit both and start this one again";
 
 /// The right to run the pipelines of one `~/.jirmux`, as long as the file is
 /// open: runs and agents' chats are written from memory, and two jirmux would

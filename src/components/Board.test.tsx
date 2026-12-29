@@ -318,6 +318,21 @@ describe("To factory", () => {
     await screen.findByRole("alert");
     expect(api.handOver).not.toHaveBeenCalled();
     cleanup();
+    // A reply half written, until it is cancelled.
+    const reply = { ...draft, options: null, writing: true, text: "Shorter" };
+    act(() => keep(solutionCard("A-1"), reply));
+    show({}, { can_hand_over: true, solution_version: 2 });
+    fireEvent.click(button() as Element);
+    await screen.findByRole("alert");
+    expect(api.handOver).not.toHaveBeenCalled();
+    cleanup();
+    act(() => keep(solutionCard("A-1"), { ...reply, writing: false }));
+    show({}, { can_hand_over: true, solution_version: 2 });
+    fireEvent.click(button() as Element);
+    await waitFor(() => expect(api.handOver).toHaveBeenCalledOnce());
+    cleanup();
+    api.handOver.mockClear();
+    act(() => keep(solutionCard("A-1"), draft));
     // Without a solution there is no card to answer: they are of a closed run.
     show({}, { can_hand_over: true, solution_version: 0 });
     fireEvent.click(button() as Element);

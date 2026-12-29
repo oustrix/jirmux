@@ -126,9 +126,10 @@ describe("without a run", () => {
     show(pipeView(null));
     const start = await found("To factory");
     expect(screen.queryByRole("button", { name: /^Start/ })).toBeNull();
+    // Also in place of a file that was not seen.
     api.getPipeline.mockResolvedValue(pipeView(pipeRun()));
     fireEvent.click(start);
-    expect(api.handOver).toHaveBeenCalledWith(ISSUE, false);
+    expect(api.handOver).toHaveBeenCalledWith(ISSUE, true);
     expect(await found(/^Approval/)).toBeTruthy();
   });
 

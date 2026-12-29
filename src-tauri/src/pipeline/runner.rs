@@ -106,8 +106,8 @@ enum Begin {
     Prepare,
     /// Anew, handed over if the run there was is.
     Over,
-    /// The user has the task done. `replace_broken`: they were told that the run
-    /// there is cannot be read.
+    /// The user has the task done. `replace_broken`: from the tab, which tells
+    /// of a run there that cannot be read.
     HandOver { replace_broken: bool },
 }
 
@@ -1050,11 +1050,10 @@ impl Worker {
             run.solution_version = old.solution_version;
         }
         // Nothing follows from it: the run has done nothing yet.
-        if matches!(how, Begin::HandOver { .. }) {
-            run.apply(Event::HandOver, self.world.now())?;
-        } else if old.as_ref().is_some_and(|old| old.factory.is_some()) {
-            // The user looks at the task as it is now. Without an approval in the
-            // new scheme there is nothing to accept.
+        let handed = old.as_ref().is_some_and(|old| old.factory.is_some());
+        if handed || matches!(how, Begin::HandOver { .. }) {
+            // The user looks at the task as it is now. Refused only without an
+            // approval in the scheme, which then writes no code: it just runs.
             let _ = run.apply(Event::HandOver, self.world.now());
         }
         {
@@ -2558,7 +2557,7 @@ mod tests {
         f.pipes.observe(&[issue("K-1", None)]);
         f.pipes.analysis_done("K-1");
         f.settle();
-        let start = || f.pipes.prepare(&issue("K-1", None));
+        let start = || f.pipes.hand_over(&issue("K-1", None), true);
         let error = start().unwrap_err();
         mode(0o700);
         assert!(error.contains("aside"), "{error}");
@@ -3321,14 +3320,17 @@ mod tests {
         // Nothing to approve in it.
         f.analysed("K-1");
         let mut scheme = Scheme::plain();
-        scheme.steps.retain(|s| s.kind != PipeKind::Approval);
+        let left = ["analysis", "solution", "ready"];
+        scheme.steps.retain(|s| left.contains(&s.id.as_str()));
+        scheme.steps[2].after = vec!["solution".into()];
         *lock(&f.world.scheme) = Some(scheme);
-        assert!(hand("K-1").unwrap_err().contains("no approval step"));
-        assert_eq!(f.pipes.run("K-1"), None);
+        hand("K-1").unwrap();
+        assert_eq!(f.saved("K-1").factory, None);
         *lock(&f.world.scheme) = None;
-        hand("K-1").unwrap();
-        hand("K-1").unwrap();
-        assert!(f.saved("K-1").factory.is_some());
+        f.analysed("K-2");
+        hand("K-2").unwrap();
+        hand("K-2").unwrap();
+        assert!(f.saved("K-2").factory.is_some());
     }
 
     #[test]

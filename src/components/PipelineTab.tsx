@@ -91,7 +91,7 @@ function Pipeline(props: PanelProps) {
       disabled={control.busy || answer.busy || view.hand_over !== "rule"}
       onClick={() =>
         void control.run(() =>
-          toFactory(issue, run?.solution_version ?? 0, view.error !== null),
+          toFactory(issue, run?.solution_version ?? 0, run === null),
         )
       }
     >

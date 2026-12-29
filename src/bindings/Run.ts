@@ -41,7 +41,8 @@ fixing: Fixing,
  */
 seen: boolean, 
 /**
- * Until the solution is approved the user may take it out again.
+ * Set by To factory and by the user's first approval. `None` in an approved
+ * run: it is of an older jirmux, and what is found is the user's.
  */
 factory: HandOver | null, 
 /**

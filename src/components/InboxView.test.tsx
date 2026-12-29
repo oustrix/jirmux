@@ -7,8 +7,8 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Inbox, InboxRow, PipelineView, Run } from "../api";
-import { inboxRow } from "../chat.fixture";
+import type { ActiveChat, Inbox, InboxRow, PipelineView, Run } from "../api";
+import { active, inboxRow } from "../chat.fixture";
 import {
   codeRun,
   decision,
@@ -43,13 +43,14 @@ vi.mock("./ChatView", () => ({
   ),
 }));
 
+import { ChatSwitch } from "./ChatSwitcher";
 import InboxView from "./InboxView";
 
 const go = { onOpenTask: vi.fn(), onView: vi.fn() };
-const page = (rows: InboxRow[], over: Partial<Inbox> = {}, active = true) => (
+const page = (rows: InboxRow[], over: Partial<Inbox> = {}, shown = true) => (
   <InboxView
     inbox={{ rows, working: 0, queued: 0, ...over }}
-    active={active}
+    active={shown}
     title="Sprint"
     error={null}
     lastOk={null}
@@ -313,6 +314,9 @@ describe("the row shown", () => {
     rerender(page([b]));
     expect(screen.getByText(/^chat chat-A-1/)).toBeTruthy();
     expect(screen.queryByRole("status")).toBeNull();
+    // Nor does it give way to what else its task has.
+    rerender(page([b, inboxRow("A-1", { kind: "ready", step: "ready" })]));
+    expect(screen.getByText(/^chat chat-A-1/)).toBeTruthy();
     fireEvent.click(row("A-2"));
     expect(screen.getByText(/^chat chat-A-2/)).toBeTruthy();
     // Until the user leaves the page.
@@ -323,6 +327,27 @@ describe("the row shown", () => {
     rerender(page([b]));
     expect(screen.getByText(/^chat chat-A-2/)).toBeTruthy();
     await settle();
+  });
+
+  it("gives way once a failed chat is at work again", async () => {
+    const failed = chatRow("A-1", { label: "a chat failed", failed: true });
+    const at = (rows: InboxRow[], chats: ActiveChat[]) => (
+      <ChatSwitch.Provider
+        value={{ chats, open: vi.fn(), pipelines: [], openPipeline: vi.fn() }}
+      >
+        {page(rows)}
+      </ChatSwitch.Provider>
+    );
+    const { rerender } = render(at([failed, b], []));
+    const field = screen.getByRole("textbox");
+    act(() => field.focus());
+    rerender(at([b], []));
+    rerender(at([b], [active("chat-A-1")]));
+    expect(screen.getByText(/^chat chat-A-1/)).toBeTruthy();
+    // It has ended before the user leaves the field.
+    rerender(at([b], []));
+    act(() => field.blur());
+    await waitFor(() => expect(current()).toContain("A-2"));
   });
 
   it("is not over while its task still waits", async () => {

@@ -139,13 +139,14 @@ const isField = (e: Element | null) =>
 /** The row shown, how to choose another, and whether it is over. Once it is, the
  * next one is shown, but not while the user types in the details, nor before
  * a click there has done its work. A failed chat stays while the page is on
- * screen: its row goes as soon as it is looked at. */
+ * screen and the chat at rest: its row goes as soon as it is looked at. */
 function useShownRow(
   rows: InboxRow[],
   active: boolean,
   details: { current: HTMLDivElement | null },
 ): [InboxRow | null, (row: InboxRow) => void, boolean] {
   const [shown, setShown] = useState<InboxRow | null>(rows[0] ?? null);
+  const { chats } = useContext(ChatSwitch);
   // Where it was in the list.
   const place = useRef(0);
   const pressed = useRef(false);
@@ -153,18 +154,21 @@ function useShownRow(
   const follow = useCallback(() => {
     const at = document.activeElement;
     const typing = isField(at) && details.current?.contains(at);
+    const next = () => rows[Math.min(place.current, rows.length - 1)] ?? null;
     setShown((old) => {
-      if (old) {
-        const known = rows.find((r) => what(r) === what(old));
-        if (known) return known;
-        if (typing || pressed.current) return old;
-        const ofTask = rows.find((r) => r.issue.key === old.issue.key);
-        if (ofTask) return ofTask;
-        if (old.failed && active) return old;
-      }
-      return rows[Math.min(place.current, rows.length - 1)] ?? null;
+      if (!old) return next();
+      const known = rows.find((r) => what(r) === what(old));
+      if (known) return known;
+      // Its failure was to be read, until the user has set it to work again.
+      const again = chats.some(
+        (c) => c.id === old.chat && c.state === "working",
+      );
+      if (old.failed && active && !again) return old;
+      if (typing || pressed.current)
+        return old.failed ? { ...old, failed: false } : old;
+      return rows.find((r) => r.issue.key === old.issue.key) ?? next();
     });
-  }, [rows, active, details]);
+  }, [rows, chats, active, details]);
   // Before the paint: a row that is gone is not shown for a moment.
   useLayoutEffect(follow, [follow]);
   useLayoutEffect(() => {

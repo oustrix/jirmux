@@ -276,9 +276,9 @@ export function holdLine(hold: Hold): string | null {
     case "not_listed":
       return "the solution does not list its decisions";
     case "task_changed":
-      return "the task was analysed again after you handed it over";
+      return "the task has changed or was analysed again: check that the solution fits it, and analyse it again if the analysis is outdated";
     case "discussed":
-      return "you have discussed it, and no other solution has come since";
+      return "the Architect's chat went on after the solution, and no other has come since";
     case "repos":
       return `the analysis did not pick ${joined(hold.names)}`;
     case "worktree":

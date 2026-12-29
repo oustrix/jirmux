@@ -29,9 +29,10 @@ pub enum Hold {
     Questions,
     /// It does not list its decisions.
     NotListed,
-    /// The task was analysed again since the hand-over.
+    /// The task was analysed again since the hand-over, or its analysis is of an
+    /// older text.
     TaskChanged,
-    /// The user has talked about it, or sent it back, and got no other.
+    /// `Run::discussed`.
     Discussed,
     /// The analysis did not pick these.
     Repos {

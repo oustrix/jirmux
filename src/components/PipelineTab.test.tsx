@@ -473,8 +473,8 @@ describe("decisions", () => {
     [{ kind: "decisions" }, null],
     [{ kind: "questions" }, /has open questions/],
     [{ kind: "not_listed" }, /does not list its decisions/],
-    [{ kind: "task_changed" }, /analysed again after you handed it over/],
-    [{ kind: "discussed" }, /you have discussed it/],
+    [{ kind: "task_changed" }, /has changed or was analysed again/],
+    [{ kind: "discussed" }, /chat went on after the solution/],
     [{ kind: "repos", names: ["api"] }, /the analysis did not pick api/],
     [
       { kind: "worktree", repo: "api", message: "There is one" },

@@ -293,7 +293,8 @@ pub struct Run {
     #[serde(default)]
     pub factory: Option<HandOver>,
     /// The user has talked about the last solution since it was made, or sent it
-    /// back, and no other has come: it is not for the rule.
+    /// back, and no other has come: it is not for the rule. A turn the Architect
+    /// has begun by itself counts too: it cannot be told from the user's.
     #[serde(default)]
     #[ts(skip)]
     pub discussed: bool,
@@ -1572,7 +1573,7 @@ impl Run {
         let by_user = !woken && no_letter;
         // However the turn ends: only another solution takes it back. The user may
         // write beside background work too, so a wake counts as well.
-        self.discussed |= proposes && no_letter && s.state == PipeState::Done;
+        self.discussed |= proposes && no_letter && s.result.is_some();
         if s.live.stopping.is_some() {
             return;
         }
@@ -1651,11 +1652,14 @@ impl Run {
             return;
         };
         // Turns that join end at once: a remark may come after the solution.
-        let others = |a: &&TurnAnswer| a.read.iter().any(|id| letters.iter().all(|l| l.id != *id));
-        let since = end.answers.iter().rev();
-        let mut since = since.take_while(|a| read_block(&a.text, kind) == Block::None);
-        let remarked = kind == ResultKind::Solution && since.any(|a| others(&a));
+        // Nor does the same solution, said again, answer it.
         let mut block = block_of(&end.answers, kind, &news);
+        let mut answers = end.answers.iter();
+        let made = answers.any(|a| read_block(&a.text, kind) == block);
+        let ours = |id: &String| letters.iter().any(|l| l.id == *id);
+        let remarked = kind == ResultKind::Solution
+            && made
+            && answers.any(|a| a.read.iter().any(|id| !ours(id)));
         if state == PipeState::Working && self.checks_tests(&id) {
             self.note_commands(&id, &end.answers, &news);
         }
@@ -5443,12 +5447,30 @@ mod tests {
 
         // A remark sent while the solution was written, and answered in the turn
         // that joined that one: both end at once.
-        let mut run = handed_over();
-        let both = TurnEnd {
-            answers: vec![read_by(&same, &[]), read_by(QUESTION, &["the user's"])],
-            ..TurnEnd::saying("solution", "")
+        let both = |second: &str| {
+            Event::TurnEnded(TurnEnd {
+                answers: vec![read_by(&same, &[]), read_by(second, &["the user's"])],
+                ..TurnEnd::saying("solution", "")
+            })
         };
-        let actions = ok(&mut run, Event::TurnEnded(both));
+        for second in [QUESTION, &same] {
+            let mut run = handed_over();
+            let actions = ok(&mut run, both(second));
+            theirs(&run, actions);
+        }
+        let mut run = handed_over();
+        let actions = ok(&mut run, both(&choosing("Two", true)));
+        assert_eq!(actions, [accept(1, 1)]);
+
+        // While the Architect works on it anew, and brings the same.
+        let mut run = new_run();
+        begin(&mut run, "solution");
+        turn(&mut run, "solution", &same);
+        ok(&mut run, Event::AnalysisRedone { at: 50 });
+        turn(&mut run, "solution", QUESTION);
+        is(&run, "solution", NeedsYou, Some(Why::Question));
+        turn(&mut run, "solution", &same);
+        let actions = ok(&mut run, Event::HandOver);
         theirs(&run, actions);
 
         // While a command of the Architect still runs in the background.

@@ -182,8 +182,8 @@ fn approval_label(run: &Run) -> String {
         },
         Some(Hold::Questions) => "open questions".into(),
         Some(Hold::NotListed) => "its decisions are not listed".into(),
-        Some(Hold::TaskChanged) => "the task has changed since you handed it over".into(),
-        Some(Hold::Discussed) => "you have discussed the solution".into(),
+        Some(Hold::TaskChanged) => "the task has changed since its analysis".into(),
+        Some(Hold::Discussed) => "the Architect's chat went on after the solution".into(),
         Some(Hold::Repos { .. }) => "a repository the analysis did not pick".into(),
         Some(Hold::Worktree { repo, .. }) => match repo {
             Some(repo) => format!("worktree: {repo}"),
@@ -379,7 +379,7 @@ mod tests {
         assert_eq!(held(Hold::Discussed, vec![]), "approve the solution");
         assert_eq!(
             held(Hold::TaskChanged, vec![]),
-            "the task has changed since you handed it over"
+            "the task has changed since its analysis"
         );
         let names = vec!["web".into()];
         assert_eq!(held(Hold::Repos { names }, vec![]), "approve the solution");
@@ -443,6 +443,7 @@ mod tests {
         let rows = inbox(&[handed("code", Working, None)], &asks).rows;
         assert_eq!(rows[0].kind, InboxKind::Chat);
         assert_eq!(rows[0].step.as_deref(), Some("code"));
+        assert!(!rows[0].failed && inbox(&[], &failed).rows[0].failed);
     }
 
     #[test]

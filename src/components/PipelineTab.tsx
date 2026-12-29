@@ -3,7 +3,6 @@ import {
   type Ask as Asks,
   closePipeline,
   continuePipeline,
-  type Issue,
   type Now,
   pausePipeline,
   type Run,
@@ -16,13 +15,13 @@ import { tokens } from "../chatStatus";
 import { confirmClosePipeline } from "../dialog";
 import { agentName, spent, total } from "../pipeline";
 import { ChatSwitch } from "./ChatSwitcher";
-import ErrorBanner from "./ErrorBanner";
 import PipelineGraph from "./PipelineGraph";
 import {
   type Ask,
-  AskError,
   OpenChat,
   offerCard,
+  PanelErrors,
+  PanelLoading,
   type PanelProps,
   reposCard,
   StepPanel,
@@ -43,20 +42,10 @@ function Pipeline(props: PanelProps) {
   const { key } = issue;
   const panel = usePipelinePanel(key);
   const { control, answer, answered } = panel;
-  const { view, error, reload } = panel.loaded;
+  const { view } = panel.loaded;
   const [chosen, setChosen] = useState<string | null>(null);
 
-  if (!view)
-    return error ? (
-      <div className="tab-pad">
-        <ErrorBanner message={error.message} />
-        <button type="button" onClick={reload}>
-          Retry
-        </button>
-      </div>
-    ) : (
-      <div className="tab-pad muted">Loading…</div>
-    );
+  if (!view) return <PanelLoading {...panel} />;
 
   const { run, now } = view;
   const start = (again: boolean) => (
@@ -94,13 +83,19 @@ function Pipeline(props: PanelProps) {
       Close
     </button>
   );
-  const errors = (
-    <>
-      {error && <ErrorBanner message={error.message} />}
-      {view.error !== null && <ErrorBanner message={view.error} />}
-      <AskError ask={control} />
-      <AskError ask={answer} />
-    </>
+  const errors = <PanelErrors {...panel} />;
+  const factory = view.can_hand_over && (
+    <button
+      type="button"
+      title="To a ready branch: jirmux accepts the solution by itself when it leaves nothing for you to decide"
+      // The answer on its way may be the approval.
+      disabled={control.busy || answer.busy}
+      onClick={() =>
+        void control.run(() => toFactory(issue, run?.solution_version ?? 0))
+      }
+    >
+      To factory
+    </button>
   );
   if (!run || !now)
     return (
@@ -119,14 +114,7 @@ function Pipeline(props: PanelProps) {
           </div>
           <div className="pl-acts">
             {start(false)}
-            {view.can_hand_over && (
-              <ToFactory
-                issue={issue}
-                version={run?.solution_version ?? 0}
-                busy={answer.busy}
-                control={control}
-              />
-            )}
+            {factory}
           </div>
           {view.can_start !== null && (
             <div className="muted">{view.can_start}</div>
@@ -141,14 +129,7 @@ function Pipeline(props: PanelProps) {
   return (
     <>
       <Header run={run} now={now} control={control} close={close}>
-        {view.can_hand_over && (
-          <ToFactory
-            issue={issue}
-            version={run?.solution_version ?? 0}
-            busy={answer.busy}
-            control={control}
-          />
-        )}
+        {factory}
         {run.factory && !run.approved && (
           <button
             type="button"
@@ -191,36 +172,12 @@ function Pipeline(props: PanelProps) {
           {...panel}
           // The tab moves on to what comes next.
           onAnswered={(card) => {
-            if (card !== undefined) answered(card);
+            answered(card);
             setChosen((c) => (c === step.id ? null : c));
           }}
         />
       )}
     </>
-  );
-}
-
-/** `busy`: an answer is on its way, and may be the approval. */
-function ToFactory({
-  issue,
-  version,
-  busy,
-  control,
-}: {
-  issue: Issue;
-  version: number;
-  busy: boolean;
-  control: Ask;
-}) {
-  return (
-    <button
-      type="button"
-      title="To a ready branch: jirmux accepts the solution by itself when it leaves nothing for you to decide"
-      disabled={control.busy || busy}
-      onClick={() => void control.run(() => toFactory(issue, version))}
-    >
-      To factory
-    </button>
   );
 }
 

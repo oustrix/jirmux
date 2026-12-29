@@ -12,6 +12,7 @@ import {
   joined,
   spent,
   stepLine,
+  taskLine,
   total,
 } from "./pipeline";
 import {
@@ -89,6 +90,14 @@ describe("factoryLine", () => {
       factoryLine(pipeline("A-1", { state: "needs_you", label: "question" })),
     ).toBe("needs you: question");
   });
+});
+
+it("off the board too, what is not handed over calls nobody", () => {
+  const does = taskLine(undefined, solved());
+  expect([does?.state, does?.line]).toEqual([
+    "not_running",
+    "Solution ready · 4 decisions, all clear",
+  ]);
 });
 
 describe("cardLine", () => {

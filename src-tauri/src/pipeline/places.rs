@@ -113,19 +113,14 @@ pub fn by_rule(cards: &[PlaceCard], picked: &[String]) -> Result<Vec<PlaceChoice
             branch: None,
         })
     };
-    let choice = |card| choice(card).map_err(|e| not_made(&[&card.repo], &e));
+    let choice = |card: &PlaceCard| {
+        choice(card).map_err(|e| Hold::Worktree {
+            // `cards` begins a problem with the name.
+            message: e.trim_start_matches(&format!("{}: ", card.repo)).into(),
+            repo: Some(card.repo.clone()),
+        })
+    };
     cards.iter().map(choice).collect()
-}
-
-/// `e` may begin with the name of the repository it is about.
-pub fn not_made(repos: &[&str], e: &str) -> Hold {
-    let named = repos.iter().find_map(|repo| {
-        let message = e.strip_prefix(repo)?.strip_prefix(": ")?;
-        Some((repo.to_string(), message))
-    });
-    let (repo, message) = named.unwrap_or_else(|| (repos.join(", "), e));
-    let message = message.into();
-    Hold::Worktree { repo, message }
 }
 
 /// Makes the worktrees that are missing, once everything the user agreed to was
@@ -529,7 +524,7 @@ mod tests {
         };
         let held = |repo: &str, said: &str| match by_rule(repo, &[repo]) {
             Err(Hold::Worktree { repo: of, message }) => {
-                assert_eq!(of, repo);
+                assert_eq!(of.as_deref(), Some(repo));
                 assert!(message.contains(said), "{message}");
             }
             other => panic!("{other:?}"),

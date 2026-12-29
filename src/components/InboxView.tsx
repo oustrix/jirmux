@@ -21,8 +21,12 @@ import { useElsewhere } from "../useElsewhere";
 import type { useUpdater } from "../useUpdater";
 import { ChatSwitch } from "./ChatSwitcher";
 import ChatView from "./ChatView";
-import ErrorBanner from "./ErrorBanner";
-import { AskError, StepPanel, usePipelinePanel } from "./PipelinePanel";
+import {
+  PanelErrors,
+  PanelLoading,
+  StepPanel,
+  usePipelinePanel,
+} from "./PipelinePanel";
 import type { JumpTo } from "./TaskView";
 import TopBar, { type View } from "./TopBar";
 import "./Inbox.css";
@@ -256,18 +260,8 @@ function Step({ row, onOpenTask }: { row: InboxRow; onOpenTask: OpenTask }) {
   const { key } = issue;
   const panel = usePipelinePanel(key);
   const { control, answer, answered } = panel;
-  const { view, error, reload } = panel.loaded;
-  if (!view)
-    return error ? (
-      <div className="tab-pad">
-        <ErrorBanner message={error.message} />
-        <button type="button" onClick={reload}>
-          Retry
-        </button>
-      </div>
-    ) : (
-      <div className="tab-pad muted">Loading…</div>
-    );
+  const { view } = panel.loaded;
+  if (!view) return <PanelLoading {...panel} />;
   const { run, now } = view;
   const step = run?.scheme.steps.find((s) => s.id === row.step);
   const button = (name: string, ask: (key: string) => Promise<void>) => (
@@ -287,10 +281,7 @@ function Step({ row, onOpenTask }: { row: InboxRow; onOpenTask: OpenTask }) {
   );
   return (
     <>
-      {error && <ErrorBanner message={error.message} />}
-      {view.error !== null && <ErrorBanner message={view.error} />}
-      <AskError ask={control} />
-      <AskError ask={answer} />
+      <PanelErrors {...panel} />
       {row.kind === "ready" &&
         line(
           "It stays until then, or until the task is done in Jira",
@@ -312,9 +303,7 @@ function Step({ row, onOpenTask }: { row: InboxRow; onOpenTask: OpenTask }) {
           now={now}
           step={step}
           {...panel}
-          onAnswered={(card) => {
-            if (card !== undefined) answered(card);
-          }}
+          onAnswered={answered}
           onOpenChat={(id) => onOpenTask(issue, "chats", id)}
           onOpenAnalysis={() => onOpenTask(issue, "analysis", null)}
           onOpenDiff={() => onOpenTask(issue, "diff", null)}

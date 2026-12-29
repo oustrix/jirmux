@@ -40,9 +40,8 @@ export function isBegun(id: string, version: number): boolean {
   const draft = peek<Draft>(id);
   if (!draft) return false;
   const { options, writing, text } = draft;
-  const chosen = options !== null && options.picks.length > 0;
   return (
-    (chosen && (options.version ?? 0) >= version) ||
+    (options !== null && (options.version ?? 0) >= version) ||
     (writing && text.trim() !== "")
   );
 }

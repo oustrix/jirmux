@@ -296,17 +296,15 @@ pub(super) fn now(run: &Run) -> Now {
 }
 
 fn can_hand_over(run: &Run) -> bool {
-    let mut steps = run.scheme.steps.iter();
-    !run.counts_for_user() && !run.issue.is_done() && steps.any(|s| s.kind == PipeKind::Approval)
+    !run.counts_for_user() && !run.issue.is_done() && run.approval_step().is_some()
 }
 
 fn decisions(run: &Run) -> Option<Decisions> {
     let solution = run.proposed().filter(|_| run.approved.is_none())?;
     let all = solution.decisions.as_ref()?;
-    let yours = all.iter().filter(|d| !d.is_clear()).count();
     Some(Decisions {
         all: all.len() as u32,
-        yours: yours as u32,
+        yours: solution.yours() as u32,
     })
 }
 
@@ -526,9 +524,11 @@ fn plan(agents: &AgentStore, scheme: &Path) -> Result<(Scheme, Vec<Agent>), Stri
 
 /// The worktrees of a solution jirmux accepts by itself.
 fn make_by_rule(st: &AppState, key: &str, wanted: &[WantedRepo]) -> Result<Vec<Place>, Hold> {
-    let names: Vec<_> = wanted.iter().map(|w| w.name.as_str()).collect();
-    let analysis = st.analysis.state(key);
-    let analysis = analysis.map_err(|e| places::not_made(&names, &e))?;
+    let not_made = |message| Hold::Worktree {
+        repo: None,
+        message,
+    };
+    let analysis = st.analysis.state(key).map_err(not_made)?;
     if analysis
         .as_ref()
         .is_some_and(|a| a.outdated || a.is_active())
@@ -541,8 +541,7 @@ fn make_by_rule(st: &AppState, key: &str, wanted: &[WantedRepo]) -> Result<Vec<P
     let (root, trees) = (repo_root(st), &st.worktrees.path);
     let cards = places::cards(wanted, root.as_deref(), key, trees);
     let choices = places::by_rule(&cards, &picked)?;
-    places::make(wanted, &choices, root.as_deref(), key, trees)
-        .map_err(|e| places::not_made(&names, &e.message))
+    places::make(wanted, &choices, root.as_deref(), key, trees).map_err(|e| not_made(e.message))
 }
 
 /// What the chat of a step is started with. `agent` has the access of the step.
@@ -1587,7 +1586,7 @@ pub(crate) mod tests {
         let Err(Hold::Worktree { repo, .. }) = make(picked) else {
             panic!("made twice");
         };
-        assert_eq!(repo, "api");
+        assert_eq!(repo.as_deref(), Some("api"));
     }
 
     #[test]

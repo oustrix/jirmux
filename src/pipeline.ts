@@ -52,16 +52,19 @@ export function taskLine(
   chat?: ActiveChat,
   pipeline?: PipelineSummary,
 ): TaskLine | undefined {
-  if (pipeline && !(chat && chatFirst(chat, pipeline.state))) {
-    const { issue, state } = pipeline;
-    return { issue, state, line: pipelineLine(pipeline) };
-  }
-  return chat && chatLine(chat);
+  if (!pipeline) return chat && chatLine(chat);
+  const state = callingState(pipeline);
+  if (chat && chatFirst(chat, state)) return chatLine(chat);
+  return { issue: pipeline.issue, state, line: callingLine(pipeline) };
 }
 
 /** One that holds no work calls nobody, whatever it asks. */
 export const callingState = (p: PipelineSummary): ChatState =>
   p.state === "needs_you" && !p.calls ? "not_running" : p.state;
+
+/** `pipelineLine`, but one that calls nobody does not say that it needs them. */
+export const callingLine = (p: PipelineSummary) =>
+  callingState(p) === p.state ? pipelineLine(p) : factoryLine(p);
 
 /** `taskLine` for the task's card, in the words of the factory. */
 export function cardLine(
@@ -248,7 +251,7 @@ export const isClear = (d: Decision) => whyYours(d) === "";
 export const pickedOption = (d: Decision, picks: Pick[]): number | null =>
   picks.find((p) => p.decision === d.id)?.option ?? d.recommended;
 
-/** What to send: the user's decisions, and the clear ones they have changed. */
+/** The option of every decision; whose choice it is, the backend tells. */
 export function pickOptions(
   decisions: Decision[],
   picks: Pick[],
@@ -257,8 +260,7 @@ export function pickOptions(
   for (const d of decisions) {
     const option = pickedOption(d, picks);
     if (option === null) return { problem: `Choose an option: ${d.question}` };
-    if (!isClear(d) || option !== d.recommended)
-      sent.push({ decision: d.id, option });
+    sent.push({ decision: d.id, option });
   }
   return { picks: sent };
 }
@@ -280,7 +282,9 @@ export function holdLine(hold: Hold): string | null {
     case "repos":
       return `the analysis did not pick ${joined(hold.names)}`;
     case "worktree":
-      return `${hold.repo}: ${hold.message}`;
+      return hold.repo === null
+        ? hold.message
+        : `${hold.repo}: ${hold.message}`;
   }
 }
 

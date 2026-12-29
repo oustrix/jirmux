@@ -900,13 +900,12 @@ impl Run {
 
     /// The approval, when it waits for the user.
     fn open_approval(&self) -> Option<String> {
-        let mut steps = self.scheme.steps.iter();
-        steps
-            .find(|s| s.kind == PipeKind::Approval && self.is(&s.id, PipeState::NeedsYou))
-            .map(|s| s.id.clone())
+        let approval = self.approval_step()?;
+        self.is(&approval.id, PipeState::NeedsYou)
+            .then(|| approval.id.clone())
     }
 
-    fn approval_step(&self) -> Option<&PipeStep> {
+    pub fn approval_step(&self) -> Option<&PipeStep> {
         let mut steps = self.scheme.steps.iter();
         steps.find(|s| s.kind == PipeKind::Approval)
     }
@@ -5478,7 +5477,7 @@ mod tests {
     fn what_the_check_finds_is_the_users() {
         let mut run = checking();
         let hold = Hold::Worktree {
-            repo: "api".into(),
+            repo: Some("api".into()),
             message: "there".into(),
         };
         let not = Event::NotAccepted {

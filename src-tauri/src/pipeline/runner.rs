@@ -307,25 +307,18 @@ impl Pipelines {
 
     /// The user hands the task over, whose pipeline is started if there is none.
     pub fn hand_over(&self, issue: &Issue) -> Result<(), String> {
-        if self.run(&issue.key).is_none() {
-            let started = self.wait_for(|answer| Message::Start {
-                issue: Box::new(issue.clone()),
-                again: false,
-                hand_over: true,
-                answer,
-            });
-            // It may have started by itself just now.
-            if started.is_ok() || self.run(&issue.key).is_none() {
-                return started;
-            }
-        }
-        self.ask(&issue.key, Event::HandOver)
+        self.wait_for(|answer| Message::Start {
+            issue: Box::new(issue.clone()),
+            again: false,
+            hand_over: true,
+            answer,
+        })
     }
 
     /// The user approves the solution they saw, the first or an offered one,
     /// and the worktrees in `choices`, which are made here: on the thread of who
     /// calls, with nothing locked. `plan_changed`: what they saw is no more.
-    /// `picks`: the options they take, where not what is recommended.
+    /// `picks`: the options they take; without one, what is recommended.
     pub fn approve(
         &self,
         key: &str,
@@ -592,20 +585,18 @@ impl Worker {
                 hand_over,
                 answer,
             } => {
-                let _ = answer.send(self.start(*issue, again, hand_over));
+                if hand_over && self.pipes.run(&issue.key).is_some() {
+                    self.handle(&issue.key, Event::HandOver, Some(answer));
+                } else {
+                    let _ = answer.send(self.start(*issue, again, hand_over));
+                }
             }
             Message::Close { key, answer } => {
                 let _ = answer.send(self.close(&key));
             }
             Message::AnalysisDone(key) => self.analysis_done(&key),
             Message::Observe(board) => self.observe(board),
-            Message::Seen(key) => self.edit(&key, |run| {
-                if run.is_ready() {
-                    // From before there was an Inbox: a look does not take it out.
-                    run.filed.get_or_insert(run.seen);
-                    run.seen = true;
-                }
-            }),
+            Message::Seen(key) => self.edit(&key, |run| run.seen |= run.is_ready()),
             Message::Tick => self.tick(),
             Message::Quit => {}
         }
@@ -744,14 +735,18 @@ impl Worker {
         let key = run.issue.key.clone();
         let wanted = run.proposed().map(|s| s.repos.clone()).unwrap_or_default();
         std::thread::spawn(move || {
-            let names: Vec<_> = wanted.iter().map(|w| w.name.as_str()).collect();
-            let not_made = |e: &str| Err(places::not_made(&names, e));
+            let not_made = |message| {
+                Err(Hold::Worktree {
+                    repo: None,
+                    message,
+                })
+            };
             let make = || match pipes.claim(&key, Doing::Making) {
                 Ok(_claim) => world.make_places(&key, &wanted),
-                Err(e) => not_made(&e.message),
+                Err(e) => not_made(e.message),
             };
             // The claim is given back by now: another check may follow at once.
-            let event = match caught(make).unwrap_or_else(|e| not_made(&e)) {
+            let event = match caught(make).unwrap_or_else(not_made) {
                 Ok(places) => Event::Accepted {
                     version,
                     check,
@@ -2060,10 +2055,14 @@ mod tests {
         f.end(&code, CODE);
         f.pipes.shutdown();
         let file = f.tmp.path().join("pipeline/K-1/run.json");
-        let mut old: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        assert!(old.as_object_mut().unwrap().remove("filed").is_some());
-        std::fs::write(&file, old.to_string()).unwrap();
+        let before_the_inbox = |seen: bool| {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let mut old: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert!(old.as_object_mut().unwrap().remove("filed").is_some());
+            old["seen"] = seen.into();
+            std::fs::write(&file, old.to_string()).unwrap();
+        };
+        before_the_inbox(false);
         f.restart();
         for _ in 0..2 {
             f.pipes.seen("K-1");
@@ -2071,6 +2070,11 @@ mod tests {
             let run = f.pipes.run("K-1").unwrap();
             assert_eq!((run.seen, run.filed), (true, Some(false)));
         }
+        // One that was looked at does not come back.
+        f.pipes.shutdown();
+        before_the_inbox(true);
+        f.restart();
+        assert_eq!(f.pipes.run("K-1").unwrap().filed, Some(true));
     }
 
     #[test]
@@ -2893,7 +2897,7 @@ mod tests {
     fn what_the_rule_refuses_is_the_users() {
         let mut f = Fixture::started();
         let there = super::Hold::Worktree {
-            repo: "api".into(),
+            repo: Some("api".into()),
             message: "there".into(),
         };
         *lock(&f.world.made) = Some(Err(there.clone()));

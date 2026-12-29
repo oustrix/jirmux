@@ -499,7 +499,7 @@ export const changeDecision = (
 export const fileReady = (key: string) => call<void>("file_ready", { key });
 
 /** Makes the worktrees in `choices`; `version` of the solution the user saw.
- * `picks`: the options taken where not the recommended ones. */
+ * `picks`: the options taken; without one, what is recommended. */
 export const approveSolution = (
   key: string,
   version: number,

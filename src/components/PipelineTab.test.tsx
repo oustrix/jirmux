@@ -440,9 +440,9 @@ describe("decisions", () => {
     expect(option(/^a3/).checked).toBe(true);
     fireEvent.click(option(/^b3/));
     click("Decide and start");
-    // What is only recommended is not said to be the user's choice.
     expect(sent()).toEqual([
       { decision: 3, option: 2 },
+      { decision: 4, option: 1 },
       { decision: 1, option: 1 },
     ]);
     await settle();
@@ -451,7 +451,7 @@ describe("decisions", () => {
   it("starts as before when no decision is the user's", async () => {
     show(deciding([clear]));
     fireEvent.click(await found("Approve and start"));
-    expect(sent()).toEqual([]);
+    expect(sent()).toEqual([{ decision: 3, option: 1 }]);
     await settle();
   });
 
@@ -519,7 +519,10 @@ describe("decisions", () => {
     expect(option(/^b2/).checked).toBe(true);
     expect(screen.getByText("You had chosen: Old question?: x")).toBeTruthy();
     click("Approve the new solution");
-    expect(sent()).toEqual([{ decision: 2, option: 2 }]);
+    expect(sent()).toEqual([
+      { decision: 3, option: 1 },
+      { decision: 2, option: 2 },
+    ]);
     await settle();
   });
 

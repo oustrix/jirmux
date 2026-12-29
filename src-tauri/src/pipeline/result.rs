@@ -66,6 +66,14 @@ impl Decision {
     }
 }
 
+impl Solution {
+    /// How many of its decisions are the user's.
+    pub fn yours(&self) -> usize {
+        let decisions = self.decisions.iter().flatten();
+        decisions.filter(|d| !d.is_clear()).count()
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
 pub struct RepoDone {

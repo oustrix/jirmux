@@ -37,8 +37,9 @@ pub enum Hold {
     Repos {
         names: Vec<String>,
     },
+    /// It could not be made, or may not be; `None`: not about one repository.
     Worktree {
-        repo: String,
+        repo: Option<String>,
         message: String,
     },
 }
@@ -72,14 +73,13 @@ pub struct Carried {
 
 /// What of the solution itself is for the user; the worktrees are looked at later.
 pub fn hold_of(solution: &Solution, handed: &HandOver, analysis_at: i64) -> Option<Hold> {
-    let Some(decisions) = &solution.decisions else {
-        return Some(Hold::NotListed);
-    };
-    if analysis_at > handed.analysis_at {
+    if solution.decisions.is_none() {
+        Some(Hold::NotListed)
+    } else if analysis_at > handed.analysis_at {
         Some(Hold::TaskChanged)
     } else if !solution.questions.is_empty() {
         Some(Hold::Questions)
-    } else if !decisions.iter().all(Decision::is_clear) {
+    } else if solution.yours() > 0 {
         Some(Hold::Decisions)
     } else {
         None
@@ -89,18 +89,17 @@ pub fn hold_of(solution: &Solution, handed: &HandOver, analysis_at: i64) -> Opti
 /// What of `hold` is true of `solution`: a later one may not have it any more.
 pub fn still(hold: &Hold, solution: &Solution, discussed: bool) -> Option<Hold> {
     let wants = |name: &String| solution.repos.iter().any(|r| r.name == *name);
-    let decisions = solution.decisions.as_ref();
     let holds = match hold {
-        Hold::Decisions => decisions.is_some_and(|all| !all.iter().all(Decision::is_clear)),
+        Hold::Decisions => solution.yours() > 0,
         Hold::Questions => !solution.questions.is_empty(),
-        Hold::NotListed => decisions.is_none(),
+        Hold::NotListed => solution.decisions.is_none(),
         Hold::TaskChanged => true,
         Hold::Discussed => discussed,
         Hold::Repos { names } => {
             let names: Vec<_> = names.iter().filter(|n| wants(n)).cloned().collect();
             return (!names.is_empty()).then_some(Hold::Repos { names });
         }
-        Hold::Worktree { repo, .. } => wants(repo),
+        Hold::Worktree { repo, .. } => repo.as_ref().is_none_or(wants),
     };
     holds.then(|| hold.clone())
 }
@@ -234,6 +233,18 @@ mod tests {
         ] {
             assert_eq!(hold(&solution(vec![one]), 5), Some(Hold::Decisions));
         }
+    }
+
+    #[test]
+    fn a_failure_of_no_one_repository_stays_told() {
+        let of = |repo: Option<&str>| {
+            let hold = Hold::Worktree {
+                repo: repo.map(String::from),
+                message: "jirmux is busy".into(),
+            };
+            still(&hold, &solution(vec![]), false).is_some()
+        };
+        assert!(of(None) && of(Some("api")) && !of(Some("web")));
     }
 
     #[test]

@@ -14,8 +14,6 @@ export function useChatsMoved(moved: () => void): void {
     known.current.set(id, now);
     moved();
   });
-  // A chat gets its title some time after it starts.
-  useSessionsChanged(moved);
 }
 
 /** Chats that work, wait for the user or have ended a turn unseen; the most
@@ -23,5 +21,7 @@ export function useChatsMoved(moved: () => void): void {
 export function useActiveChats(): ActiveChat[] {
   const [chats, load] = useReloaded<ActiveChat[]>(activeChats, []);
   useChatsMoved(load);
+  // A chat gets its title some time after it starts.
+  useSessionsChanged(load);
   return chats;
 }

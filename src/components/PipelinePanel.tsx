@@ -99,7 +99,7 @@ function useAsk(key: string, { readAt, error, reload }: Loaded) {
 }
 export type Ask = ReturnType<typeof useAsk>;
 
-export function AskError({ ask: { error, dismiss } }: { ask: Ask }) {
+function AskError({ ask: { error, dismiss } }: { ask: Ask }) {
   if (!error) return null;
   const message =
     error.code === "plan_changed"
@@ -107,6 +107,33 @@ export function AskError({ ask: { error, dismiss } }: { ask: Ask }) {
       : error.message;
   return (
     <ErrorBanner message={message} detail={error.detail} onDismiss={dismiss} />
+  );
+}
+
+type Panel = ReturnType<typeof usePipelinePanel>;
+
+/** In place of a panel whose view is not here yet. */
+export function PanelLoading({ loaded: { error, reload } }: Panel) {
+  if (!error) return <div className="tab-pad muted">Loading…</div>;
+  return (
+    <div className="tab-pad">
+      <ErrorBanner message={error.message} />
+      <button type="button" onClick={reload}>
+        Retry
+      </button>
+    </div>
+  );
+}
+
+export function PanelErrors({ loaded, control, answer }: Panel) {
+  const { view, error } = loaded;
+  return (
+    <>
+      {error && <ErrorBanner message={error.message} />}
+      {view?.error && <ErrorBanner message={view.error} />}
+      <AskError ask={control} />
+      <AskError ask={answer} />
+    </>
   );
 }
 
@@ -123,7 +150,8 @@ export function usePipelinePanel(key: string) {
   const [opened, setOpened] = useState<Record<string, number>>({});
   const onOpened = (card: string, version: number) =>
     setOpened((all) => ({ ...all, [card]: version }));
-  const answered = (card: string) => {
+  const answered = (card?: string) => {
+    if (card === undefined) return;
     forgetDraft(card);
     setOpened(({ [card]: _, ...others }) => others);
   };

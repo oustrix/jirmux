@@ -6,6 +6,7 @@ use ts_rs::TS;
 use super::commands::{NEW_SOLUTION, Now, Standing, now, word};
 use super::engine::{PipeState, Run, WaitsFor, Why};
 use super::factory::Hold;
+use super::result::Solution;
 use super::runner::priority_rank;
 use crate::chat::manager::{ActiveChat, Ask, ChatState};
 use crate::jira::Issue;
@@ -112,10 +113,9 @@ fn of_run(run: &Run) -> Vec<InboxRow> {
     let now = now(run);
     let row = |kind, step: &str, label| {
         let s = run.steps.get(step);
-        let offers = kind == InboxKind::Pipeline && is_offer(run, step);
+        let offers = is_offer(run, step);
         let since = s.and_then(|s| s.since.or(s.finished_at).or(s.started_at));
-        let question =
-            s.filter(|s| kind == InboxKind::Pipeline && !offers && s.why == Some(Why::Question));
+        let question = s.filter(|s| !offers && s.why == Some(Why::Question));
         InboxRow {
             issue: run.issue.clone(),
             kind,
@@ -139,8 +139,7 @@ fn of_run(run: &Run) -> Vec<InboxRow> {
         }
         return rows;
     }
-    let filed = run.filed.unwrap_or(run.seen);
-    if now.standing == Standing::Ready && !filed && !run.issue.is_done() {
+    if now.standing == Standing::Ready && run.filed != Some(true) && !run.issue.is_done() {
         return vec![row(InboxKind::Ready, &now.step, READY.into())];
     }
     Vec::new()
@@ -174,7 +173,7 @@ pub(super) fn agent_name<'a>(run: &'a Run, step: &str) -> Option<&'a str> {
 /// Why the rule did not hold; without one, the user approves.
 fn approval_label(run: &Run) -> String {
     match run.hold() {
-        Some(Hold::Decisions) => match yours(run) {
+        Some(Hold::Decisions) => match run.proposed().map_or(0, Solution::yours) {
             1 => "1 decision is yours".into(),
             n => format!("{n} decisions are yours"),
         },
@@ -183,22 +182,20 @@ fn approval_label(run: &Run) -> String {
         Some(Hold::TaskChanged) => "the task has changed since you handed it over".into(),
         Some(Hold::Discussed) => "you have discussed the solution".into(),
         Some(Hold::Repos { .. }) => "a repository the analysis did not pick".into(),
-        Some(Hold::Worktree { repo, .. }) => format!("worktree: {repo}"),
+        Some(Hold::Worktree { repo, .. }) => match repo {
+            Some(repo) => format!("worktree: {repo}"),
+            None => "its worktrees are not made".into(),
+        },
         None => word(Some(&Why::Approval)).into(),
     }
 }
 
-fn yours(run: &Run) -> usize {
-    let decisions = run.proposed().and_then(|s| s.decisions.as_ref());
-    let decisions = decisions.into_iter().flatten();
-    decisions.filter(|d| !d.is_clear()).count()
-}
-
 fn of_chat(runs: &[Run], chat: &ActiveChat) -> Option<InboxRow> {
-    let run = runs.iter().find(|run| run.chat_step(&chat.id).is_some());
-    let step = run.and_then(|run| run.chat_step(&chat.id));
+    let of_agent = runs
+        .iter()
+        .find_map(|run| Some((run, run.chat_step(&chat.id)?)));
     let failed = chat.state == ChatState::Failed;
-    if let (Some(run), Some(step)) = (run, step) {
+    if let Some((run, step)) = of_agent {
         // How a step that is not done goes on after a failure is told by its
         // pipeline.
         let told = failed
@@ -217,16 +214,13 @@ fn of_chat(runs: &[Run], chat: &ActiveChat) -> Option<InboxRow> {
         (ChatState::NeedsYou, _) => "asks",
         _ => return None,
     };
-    let who = match (run, step) {
-        (Some(run), Some(step)) => agent_name(run, step),
-        _ => None,
-    };
+    let who = of_agent.and_then(|(run, step)| agent_name(run, step));
     Some(InboxRow {
-        issue: run.map_or(&chat.issue, |run| &run.issue).clone(),
+        issue: of_agent.map_or(&chat.issue, |(run, _)| &run.issue).clone(),
         kind: InboxKind::Chat,
         label: format!("{} {does}", who.unwrap_or("a chat")),
         also: Vec::new(),
-        step: step.map(String::from),
+        step: of_agent.map(|(_, step)| step.into()),
         chat: Some(chat.id.clone()),
         since: None,
     })
@@ -391,7 +385,7 @@ mod tests {
             "a repository the analysis did not pick"
         );
         let hold = Hold::Worktree {
-            repo: "api".into(),
+            repo: Some("api".into()),
             message: "there".into(),
         };
         assert_eq!(held(hold, vec![]), "worktree: api");
@@ -518,15 +512,6 @@ mod tests {
         let mut paused = done(handed("code", NeedsYou, Some(Why::Question)));
         (paused.paused, paused.left_board) = (true, true);
         assert_eq!(inbox(&[paused], &[]).rows, []);
-    }
-
-    #[test]
-    fn ready_and_seen_before_the_update_is_gone() {
-        let mut run = ready();
-        run.filed = None;
-        assert_eq!(inbox(std::slice::from_ref(&run), &[]).rows.len(), 1);
-        run.seen = true;
-        assert_eq!(inbox(&[run], &[]).rows, []);
     }
 
     #[test]

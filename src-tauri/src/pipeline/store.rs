@@ -151,7 +151,7 @@ fn there(path: &Path) -> bool {
 
 fn read(path: &Path, key: &str) -> Result<Run, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let run: Run = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let mut run: Run = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     if run.issue.key != key {
         return Err(format!("it is the run of {}", run.issue.key));
     }
@@ -161,6 +161,8 @@ fn read(path: &Path, key: &str) -> Result<Run, String> {
     if let Some(step) = steps.find(|s| !run.steps.contains_key(&s.id)) {
         return Err(format!("it has nothing about the step `{}`", step.id));
     }
+    // From before there was an Inbox: one that was looked at is not to fill it.
+    run.filed.get_or_insert(run.seen);
     Ok(run)
 }
 

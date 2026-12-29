@@ -6,13 +6,8 @@ import {
   screen,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type {
-  ActiveChat,
-  AnalysisSummary,
-  ChatState,
-  Issue,
-  PipelineSummary,
-} from "../api";
+import type { ActiveChat, AnalysisSummary, ChatState, Issue } from "../api";
+import { pipeline } from "../chat.fixture";
 import { taskLine } from "../pipeline";
 import TaskCard from "./TaskCard";
 
@@ -114,7 +109,7 @@ describe("a task with a pipeline", () => {
   const line = (state: ChatState, label: string, chatState?: ChatState) => {
     const asks = chatState === "needs_you" ? "permission" : null;
     const chat = chatState && ({ issue, state: chatState, asks } as ActiveChat);
-    const does = taskLine(chat, { issue, state, label } as PipelineSummary);
+    const does = taskLine(chat, pipeline("A-1", { state, label }));
     const c = render(
       <TaskCard
         issue={issue}

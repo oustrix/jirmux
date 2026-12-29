@@ -32,7 +32,7 @@ use crate::analysis::agent::{Cancel, CancelReason};
 use crate::chat::manager::{ChatError, Quiet, Taken, TurnEnd};
 use crate::commands::{CmdError, safe_component};
 use crate::config::{PipelineConfig, lock};
-use crate::jira::Issue;
+use crate::jira::{Issue, TaskKind};
 use crate::{git, pulls, review};
 
 const TICK: Duration = Duration::from_secs(30);
@@ -56,8 +56,9 @@ const WORKER_FAILED: &str = "The factory could not do this: see its state and tr
 /// `post`, but to nothing that waits for that same thread (see `wait_for`).
 pub trait World: Send + Sync + 'static {
     fn config(&self) -> PipelineConfig;
-    /// The scheme, checked, and the agents it uses, all readable.
-    fn plan(&self) -> Result<(Scheme, Vec<Agent>), String>;
+    /// The scheme for a task of `kind`, checked, and the agents it uses, all
+    /// readable.
+    fn plan(&self, kind: TaskKind) -> Result<(Scheme, Vec<Agent>), String>;
     /// When the task's analysis was finished, and its file. The last one that
     /// was, also while it is made again: a step may start meanwhile.
     fn analysis(&self, key: &str) -> Option<(i64, PathBuf)>;
@@ -656,7 +657,8 @@ impl Worker {
             }
             Message::Start { issue, how, answer } => {
                 let hand_over = matches!(how, Begin::HandOver { .. });
-                if hand_over && self.pipes.run(&issue.key).is_some() {
+                let run = self.pipes.run(&issue.key);
+                if hand_over && run.is_some_and(|run| !run.is_not_for(issue.kind)) {
                     self.handle(&issue.key, Event::HandOver, Some(answer));
                 } else {
                     let _ = answer.send(self.start(*issue, how));
@@ -1020,7 +1022,8 @@ impl Worker {
         safe_component(&key)?;
         let old = self.pipes.run(&key);
         if let Some(run) = &old {
-            if how != Begin::Over {
+            let replaces = matches!(how, Begin::HandOver { .. }) && run.is_not_for(issue.kind);
+            if how != Begin::Over && !replaces {
                 return Err(format!("The factory has already started {key}"));
             }
             if run.approved.is_some() {
@@ -1041,7 +1044,7 @@ impl Worker {
             caught(|| {
                 let analysis = self.world.analysis(&key);
                 let (at, _) = analysis.ok_or(NOT_ANALYSED)?;
-                let (scheme, agents) = self.world.plan()?;
+                let (scheme, agents) = self.world.plan(issue.kind)?;
                 Ok::<_, String>(Run::new(issue, scheme, agents, at, self.world.now()))
             })??
         };
@@ -1491,14 +1494,17 @@ mod tests {
             lock(&self.config).clone()
         }
 
-        fn plan(&self) -> Result<(Scheme, Vec<Agent>), String> {
+        fn plan(&self, kind: TaskKind) -> Result<(Scheme, Vec<Agent>), String> {
             self.wait(&self.hold_plan);
             if let Some(e) = lock(&self.plan).clone() {
                 return Err(e);
             }
             let agents = AgentStore::new("/nowhere".into()).list().unwrap();
             let scheme = lock(&self.scheme).clone();
-            let scheme = scheme.unwrap_or_else(Scheme::plain);
+            let scheme = match kind {
+                TaskKind::Analytics => Scheme::analytics(),
+                _ => scheme.unwrap_or_else(Scheme::plain),
+            };
             Ok((scheme, agents.into_iter().map(|e| e.agent).collect()))
         }
 
@@ -1925,6 +1931,61 @@ mod tests {
         ends();
         assert!(f.pipes.run("K-1").unwrap().is_ready());
         assert_eq!(f.saved("K-1"), f.pipes.run("K-1").unwrap().at_rest());
+    }
+
+    const RESEARCH: &str = "```jirmux-result\n{\"text\": \"Now\", \"summary\": \"S\"}\n```";
+
+    fn analytics(key: &str) -> Issue {
+        Issue {
+            kind: TaskKind::Analytics,
+            ..issue(key, None)
+        }
+    }
+
+    #[test]
+    fn an_analytics_task_ends_in_its_research() {
+        let f = Fixture::started();
+        f.analysed("K-1");
+        f.pipes.observe(&[analytics("K-1")]);
+        f.pipes.analysis_done("K-1");
+        f.settle();
+        f.is("K-1", "research", Working, None);
+        let chat = f.chat("K-1", "research");
+        f.world.begin_turn(&chat);
+        f.world.end_turn(&chat, RESEARCH, false);
+        f.settle();
+        let version = f.pipes.run("K-1").unwrap().solution_version;
+        let accept = Event::ResearchAccepted { version };
+        f.pipes.ask("K-1", accept).unwrap();
+        assert!(f.pipes.run("K-1").unwrap().is_ready());
+        // Nothing was built on it.
+        f.pipes.start_over(&analytics("K-1")).unwrap();
+        f.settle();
+        f.is("K-1", "research", Working, None);
+        let run = f.pipes.run("K-1").unwrap();
+        assert!(run.factory.is_some() && run.solution_version == version);
+    }
+
+    #[test]
+    fn a_prepared_solution_of_an_analytics_task_gives_way() {
+        let f = Fixture::started();
+        let old = f.start("K-1");
+        f.world.begin_turn(&old);
+        f.world.end_turn(&old, SOLUTION, false);
+        f.settle();
+        f.is("K-1", "approval", NeedsYou, Some(Why::Approval));
+        // The board on the screen may be newer than the one seen last.
+        f.pipes.hand_over(&analytics("K-1"), false).unwrap();
+        f.settle();
+        f.is("K-1", "research", Working, None);
+        let run = f.pipes.run("K-1").unwrap();
+        assert!(run.factory.is_some() && run.research_step().is_some());
+        assert_eq!(run.issue.kind, TaskKind::Analytics);
+        // Once it is the right one, a click only hands it over.
+        let chat = f.chat("K-1", "research");
+        f.pipes.hand_over(&analytics("K-1"), false).unwrap();
+        f.settle();
+        assert_eq!(f.chat("K-1", "research"), chat);
     }
 
     #[test]

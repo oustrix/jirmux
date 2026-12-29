@@ -42,6 +42,10 @@ asks: string | null,
  */
 shown: boolean, 
 /**
+ * It ends in analytics, not in code.
+ */
+research: boolean, 
+/**
  * Those of a solution that is not approved yet.
  */
 decisions: Decisions | null, };

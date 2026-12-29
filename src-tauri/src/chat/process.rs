@@ -444,6 +444,7 @@ pub(crate) mod tests {
             access: Access::Read,
             note: String::new(),
             commands: Vec::new(),
+            all_repos: false,
             mcp: Vec::new(),
         };
         agent::launch(&chat, "{}", "atlassian", &[]).unwrap()

@@ -35,7 +35,7 @@ use crate::chat::feed::Item;
 use crate::chat::manager::{ChatError, ChatState, Manager, Quiet, Taken};
 use crate::commands::AppState;
 use crate::config::{PipelineConfig, lock};
-use crate::jira::Issue;
+use crate::jira::{Issue, TaskKind};
 use crate::sessions::{encode_project_name, projects_dir};
 use crate::testing::git;
 use crate::worktree::WorktreePlan;
@@ -65,8 +65,8 @@ impl World for Heard {
     fn config(&self) -> PipelineConfig {
         self.app.config()
     }
-    fn plan(&self) -> Result<(Scheme, Vec<Agent>), String> {
-        self.app.plan()
+    fn plan(&self, kind: TaskKind) -> Result<(Scheme, Vec<Agent>), String> {
+        self.app.plan(kind)
     }
     fn analysis(&self, key: &str) -> Option<(i64, PathBuf)> {
         self.app.analysis(key)
@@ -226,6 +226,7 @@ impl Live {
         let issue = Issue {
             key: key.into(),
             summary: summary.into(),
+            kind: TaskKind::of("", summary),
             status_category: "new".into(),
             ..Issue::default()
         };
@@ -739,6 +740,35 @@ fn live_factory_by_itself() {
     assert_eq!(greeting.trim(), "Hello, world");
     assert_eq!(git(&tree.path, &["status", "--porcelain"]), "");
     assert_eq!(*lock(&live.news), [News::Ready]);
+}
+
+/// An analytics task: no code, and no worktree.
+#[test]
+#[ignore = "runs the real claude"]
+fn live_analytics() {
+    let live = Live::new("sonnet", |_, _| {});
+    let issue = live.analysed_as(
+        KEY,
+        "[Analytics] Where is the greeting used, and may it name a person?",
+        "## Affected repositories\n\napi: `greeting.txt`. Nothing else was looked at.\n",
+    );
+    assert_eq!(issue.kind, TaskKind::Analytics);
+    live.hand_over(&issue);
+    let run = live.until(KEY, "researched", 2 * STEP, |run| {
+        is(run, "approval", PipeState::NeedsYou)
+    });
+    live.say(&format!("{:#?}", run.research().unwrap()));
+    let version = run.solution_version;
+    let pipes = &live.st.pipelines;
+    pipes.ask(KEY, Event::ResearchAccepted { version }).unwrap();
+    assert!(pipes.run(KEY).unwrap().is_ready());
+    assert!(run.places.is_empty());
+    assert_eq!(
+        git(&live.dir.join("repos/api"), &["branch"])
+            .lines()
+            .count(),
+        1
+    );
 }
 
 /// One that has to delete stored data waits for the user, and nothing is made.

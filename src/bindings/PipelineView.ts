@@ -4,6 +4,7 @@ import type { HandOverBy } from "./HandOverBy";
 import type { Hold } from "./Hold";
 import type { Now } from "./Now";
 import type { PlaceCard } from "./PlaceCard";
+import type { ResearchView } from "./ResearchView";
 import type { Run } from "./Run";
 
 /**
@@ -26,6 +27,14 @@ carried: Carried | null,
  * Why the solution to approve was not accepted by rule.
  */
 hold: Hold | null, 
+/**
+ * The last research, accepted or not.
+ */
+research: ResearchView | null, 
+/**
+ * The task is of another kind than the steps of `run`: it has to be made anew.
+ */
+other_kind: boolean, 
 /**
  * The results that are text, by step.
  */

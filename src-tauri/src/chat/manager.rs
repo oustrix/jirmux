@@ -4574,6 +4574,7 @@ echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'; echo x
             access,
             note: "Propose.".into(),
             commands: Vec::new(),
+            all_repos: false,
             mcp: Vec::new(),
         }
     }

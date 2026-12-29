@@ -13,16 +13,17 @@ use super::factory::{self, Choice, HandOver, Hold, Pick};
 use super::findings::{Book, Report};
 use super::fixing::{Fixing, LoopHold};
 use super::prompts;
-use super::result::{Block, Solution, StepResult, TestPlan, WantedRepo, read_block};
+use super::result::{Block, Research, Solution, StepResult, TestPlan, WantedRepo, read_block};
 use super::revmux::Failure;
 use super::scheme::{PipeKind, PipeStep, ResultKind, Scheme};
 use super::stored::Touched;
 use crate::chat::manager::{ChatError, Ran, Taken, TurnAnswer, TurnEnd};
-use crate::jira::Issue;
+use crate::jira::{Issue, TaskKind};
 
 mod checks;
 
 pub(super) const APPROVED: &str = "The solution is already approved";
+const OTHER_KIND: &str = "The kind of the task has changed: start over to have the steps for it";
 
 /// How often a bad result block, or uncommitted changes, are sent back.
 const SEND_BACK: u8 = 2;
@@ -306,7 +307,7 @@ pub struct Run {
     pub started_at: i64,
     pub paused: bool,
     pub steps: BTreeMap<String, StepRun>,
-    /// Grows with every new solution, also when the run is made anew.
+    /// Grows with every new solution or research, also when the run is made anew.
     pub solution_version: u32,
     pub approved: Option<Solution>,
     /// A later solution, which changes nothing until it is approved.
@@ -472,6 +473,10 @@ pub enum Event {
     },
     /// The user hands the task over, or lets one that was go on.
     HandOver,
+    /// The user takes the research as it is.
+    ResearchAccepted {
+        version: u32,
+    },
     /// The answers to `Action::Accept`, with its `version` and `check`.
     Accepted {
         version: u32,
@@ -879,6 +884,9 @@ impl Run {
     /// The solution an approval of `version` is about: the first one, or a later
     /// one that is offered.
     pub fn to_approve(&self, version: u32) -> Result<&Solution, String> {
+        if self.is_other_kind() {
+            return Err(OTHER_KIND.into());
+        }
         let solution = match self.open_approval() {
             Some(_) => self.proposed().ok_or("There is no solution to approve")?,
             None => {
@@ -1031,6 +1039,17 @@ impl Run {
                 let (plan, ran) = (self.test_plan()?, &self.steps.get(id)?.ran);
                 evidence::check_fault(check, plan, ran, &self.places, &agent.commands)
             }
+            StepResult::Research(research) => {
+                let lost = research.lost(self.research()?);
+                let lost: Vec<_> = lost.iter().map(u32::to_string).collect();
+                (!lost.is_empty()).then(|| {
+                    format!(
+                        "`points` has lost {}: every earlier point stays, with its `id`; settle \
+                         one that no longer matters",
+                        lost.join(", ")
+                    )
+                })
+            }
             StepResult::Code { answers, .. } if self.fixes_reviewed(id) => self.book.fault(answers),
             _ => None,
         }
@@ -1040,6 +1059,37 @@ impl Run {
     pub fn solution_step(&self) -> Option<(&PipeStep, &StepRun)> {
         let id = self.step_with(ResultKind::Solution)?;
         Some((self.scheme.step(&id)?, self.steps.get(&id)?))
+    }
+
+    /// The step that brings the analytics, in a task that ends in them.
+    pub fn research_step(&self) -> Option<(&PipeStep, &StepRun)> {
+        let id = self.step_with(ResultKind::Research)?;
+        Some((self.scheme.step(&id)?, self.steps.get(&id)?))
+    }
+
+    pub fn research(&self) -> Option<&Research> {
+        match &self.research_step()?.1.result {
+            Some(StepResult::Research(research)) => Some(research),
+            _ => None,
+        }
+    }
+
+    /// Its steps are not those for the task as it is now, and nothing is approved
+    /// yet: it leads nowhere until it is made anew.
+    pub fn is_other_kind(&self) -> bool {
+        self.is_not_for(self.issue.kind)
+    }
+
+    /// The same of a task that is of `kind`, whatever it was when last seen.
+    pub fn is_not_for(&self, kind: TaskKind) -> bool {
+        let approval = self.approval_step();
+        !approval.is_some_and(|s| self.is(&s.id, PipeState::Done))
+            && (kind == TaskKind::Analytics) != self.research_step().is_some()
+    }
+
+    /// The step whose result the user approves.
+    pub fn proposal_step(&self) -> Option<(&PipeStep, &StepRun)> {
+        self.solution_step().or_else(|| self.research_step())
     }
 
     /// The last solution, approved or not.
@@ -1070,6 +1120,9 @@ impl Run {
 
     /// Who approves the solution that has led to the approval.
     fn who_approves(&self) -> Approver {
+        if self.is_other_kind() {
+            return Approver::User(None);
+        }
         let Some(handed) = self.factory.as_ref().filter(|h| h.hold.is_none()) else {
             return Approver::User(None);
         };
@@ -1263,6 +1316,7 @@ impl Run {
                     self.take_on(now, actions)?;
                 }
             }
+            Event::ResearchAccepted { version } => self.accept_research(version, now, actions)?,
             Event::HandOver => self.hand_over(now, actions)?,
             Event::Accepted {
                 version,
@@ -1297,8 +1351,8 @@ impl Run {
                 }
                 let solution = self
                     .open_approval()
-                    .and_then(|_| self.step_with(ResultKind::Solution))
-                    .ok_or("No solution waits for an approval")?;
+                    .and_then(|_| Some(self.proposal_step()?.0.id.clone()))
+                    .ok_or("Nothing waits for an approval")?;
                 self.user_said(&solution, Owed::SentBack(comment), now, actions)?;
                 self.discussed = true;
             }
@@ -1395,6 +1449,27 @@ impl Run {
         Ok(())
     }
 
+    /// Nothing is made for it: the run is ready.
+    fn accept_research(
+        &mut self,
+        version: u32,
+        now: i64,
+        actions: &mut Vec<Action>,
+    ) -> Result<(), String> {
+        if self.is_other_kind() {
+            return Err(OTHER_KIND.into());
+        }
+        let approval = self.open_approval().filter(|_| self.research().is_some());
+        let approval = approval.ok_or("No research waits for you")?;
+        if version != self.solution_version {
+            return Err("The research has changed: look at the new one".into());
+        }
+        self.step_mut(&approval)?.finish(now);
+        // The user has seen the warning beside it.
+        self.task_changed = false;
+        self.take_on(now, actions)
+    }
+
     /// The user's first approval is a hand-over too: there is no other way to have
     /// the code written.
     fn take_on(&mut self, now: i64, actions: &mut Vec<Action>) -> Result<(), String> {
@@ -1423,7 +1498,10 @@ impl Run {
             return Err(APPROVED.into());
         }
         let first = self.enter_factory(now);
-        if first && let Some(approval) = self.open_approval() {
+        if first
+            && self.research_step().is_none()
+            && let Some(approval) = self.open_approval()
+        {
             // The rule looks at it first.
             self.step_mut(&approval)?.set(PipeState::Waiting, None);
         }
@@ -1954,7 +2032,12 @@ impl Run {
                 return self.resume(id, now, actions);
             }
             // More than its form may be wrong.
-            Block::Bad(e) if matches!(kind, Some(ResultKind::TestPlan | ResultKind::TestCheck)) => {
+            Block::Bad(e)
+                if matches!(
+                    kind,
+                    Some(ResultKind::Research | ResultKind::TestPlan | ResultKind::TestCheck)
+                ) =>
+            {
                 let message = format!("The result cannot be taken: {e}");
                 return s.need(id, Why::Failed { message }, actions);
             }
@@ -2026,6 +2109,17 @@ impl Run {
         s.accepted = false;
         let solution = match result {
             StepResult::Solution(solution) => solution,
+            StepResult::Research(_) => {
+                if last.as_ref() != Some(&result) {
+                    self.solution_version += 1;
+                    match approval {
+                        Some(approval) => actions.push(notify(News::Approval, &approval)),
+                        // Nothing was built on the one that was accepted.
+                        None => self.open_again(),
+                    }
+                }
+                return;
+            }
             StepResult::Code { answers, .. } => {
                 if self.fixes_reviewed(id) {
                     self.book.answer(&answers);
@@ -2060,6 +2154,14 @@ impl Run {
                 self.offered = Some(solution);
                 actions.push(notify(News::NeedsYou, id));
             }
+        }
+    }
+
+    /// `settle` goes on from here.
+    fn open_again(&mut self) {
+        let approval = self.approval_step().map(|s| s.id.clone());
+        if let Some(s) = approval.and_then(|id| self.steps.get_mut(&id)) {
+            s.set(PipeState::Waiting, None);
         }
     }
 
@@ -2289,7 +2391,11 @@ impl Run {
         self.analysis_at = at;
         let solution = self
             .step_with(ResultKind::Solution)
-            .filter(|_| self.approved.is_none());
+            .filter(|_| self.approved.is_none())
+            .or_else(|| {
+                let research = self.step_with(ResultKind::Research);
+                research.filter(|_| !self.is_ready())
+            });
         let Some(id) = solution else {
             self.task_changed = true;
             return;
@@ -5574,6 +5680,168 @@ mod tests {
         assert_eq!(run.startable(), ["code"]);
         let first = first_message(&run, "code");
         assert!(first.contains("Only new names"), "{first}");
+    }
+
+    /// The block of a research; a point is settled when `agreed` is not empty.
+    fn research(text: &str, points: &[(u32, &str)]) -> String {
+        let points = points.iter().map(|(id, agreed)| {
+            serde_json::json!({"id": id, "question": format!("Q{id}?"), "agreed": agreed})
+        });
+        let points: Vec<_> = points.collect();
+        let json = serde_json::json!({"text": text, "points": points, "summary": "S"});
+        format!("```jirmux-result\n{json}\n```")
+    }
+
+    fn analytics() -> Run {
+        let mut run = run_of(Scheme::analytics());
+        run.issue.kind = TaskKind::Analytics;
+        run
+    }
+
+    /// The research of one open point waits for the user, who has not asked for it.
+    fn researched() -> Run {
+        let mut run = analytics();
+        begin(&mut run, "research");
+        let actions = turn(&mut run, "research", &research("One", &[(1, "")]));
+        assert_eq!(actions, [notify(News::Approval, "approval")]);
+        run
+    }
+
+    fn research_accepted(version: u32) -> Event {
+        Event::ResearchAccepted { version }
+    }
+
+    fn accepted_research() -> Run {
+        let mut run = researched();
+        let actions = ok(&mut run, research_accepted(1));
+        assert_eq!(actions, [notify(News::Ready, "ready")]);
+        run
+    }
+
+    #[test]
+    fn only_the_user_accepts_a_research() {
+        let mut run = researched();
+        assert!(!run.counts_for_user());
+        // Handed over it only counts: no rule looks at it, and what is on the
+        // screen is not told as news.
+        assert_eq!(ok(&mut run, Event::HandOver), []);
+        assert!(run.counts_for_user());
+        is(&run, "approval", NeedsYou, Some(Why::Approval));
+        refused(&mut run, research_accepted(2));
+        refused(&mut run, approved(1));
+        let actions = ok(&mut run, research_accepted(1));
+        assert_eq!(actions, [notify(News::Ready, "ready")]);
+        assert!(run.is_ready() && run.places.is_empty() && run.approved.is_none());
+        refused(&mut run, research_accepted(1));
+        // The user's click is a hand-over by itself.
+        assert!(accepted_research().factory.is_some());
+        // Handed over while it is made: the same end.
+        let mut run = analytics();
+        ok(&mut run, Event::HandOver);
+        begin(&mut run, "research");
+        let actions = turn(&mut run, "research", &research("One", &[]));
+        assert_eq!(actions, [notify(News::Approval, "approval")]);
+    }
+
+    #[test]
+    fn a_research_goes_on_in_its_chat() {
+        let mut run = accepted_research();
+        // A mere talk, and the same said again.
+        turn(&mut run, "research", QUESTION);
+        turn(&mut run, "research", &research("One", &[(1, "")]));
+        assert!(run.is_ready() && run.solution_version == 1);
+        let actions = turn(
+            &mut run,
+            "research",
+            &research("Two", &[(1, "Yes"), (2, "")]),
+        );
+        assert_eq!(actions, [notify(News::Approval, "approval")]);
+        assert!(!run.is_ready() && run.solution_version == 2);
+        is(&run, "approval", NeedsYou, Some(Why::Approval));
+        // Another one while the user looks.
+        let actions = turn(
+            &mut run,
+            "research",
+            &research("Three", &[(1, "Yes"), (2, "")]),
+        );
+        assert_eq!(actions, [notify(News::Approval, "approval")]);
+        refused(&mut run, research_accepted(2));
+        ok(&mut run, research_accepted(3));
+        assert!(run.is_ready());
+        assert_eq!(run.filed, Some(false));
+    }
+
+    #[test]
+    fn a_research_is_sent_back() {
+        let mut run = researched();
+        let actions = ok(&mut run, sent_back());
+        let told = prompts::research_sent_back("Smaller, please");
+        assert_eq!(actions, [send("research", told)]);
+        is(&run, "approval", Waiting, None);
+    }
+
+    #[test]
+    fn a_research_keeps_its_points() {
+        let mut run = researched();
+        // In a discussion: what there is stays.
+        let actions = turn(&mut run, "research", &research("Two", &[(2, "")]));
+        let [Send { text, .. }] = &actions[..] else {
+            panic!("{actions:?}");
+        };
+        assert!(text.contains("`points` has lost 1"), "{text}");
+        assert_eq!(run.research().unwrap().text, "One");
+        // At work it is told so too, and the user in the end.
+        ok(&mut run, sent_back());
+        for _ in 0..2 {
+            turn(&mut run, "research", &research("Two", &[]));
+            is(&run, "research", Working, None);
+        }
+        turn(&mut run, "research", &research("Two", &[]));
+        let why = run.steps["research"].why.clone();
+        assert!(
+            matches!(&why, Some(Why::Failed { message }) if message.contains("has lost 1")),
+            "{why:?}"
+        );
+        // A new chat has to know them.
+        let first = first_message(&run, "research");
+        assert!(first.contains("1. Q1?"), "{first}");
+    }
+
+    #[test]
+    fn a_new_analysis_reaches_the_research_until_it_is_accepted() {
+        let mut run = researched();
+        let actions = ok(&mut run, Event::AnalysisRedone { at: 20 });
+        let told = prompts::analysis_redone_for_research();
+        assert_eq!(actions, [send("research", told)]);
+        let mut run = accepted_research();
+        assert_eq!(ok(&mut run, Event::AnalysisRedone { at: 20 }), []);
+        assert!(run.task_changed && run.is_ready());
+        turn(&mut run, "research", &research("Two", &[(1, "")]));
+        assert!(run.task_changed);
+        ok(&mut run, research_accepted(2));
+        assert!(!run.task_changed);
+    }
+
+    #[test]
+    fn a_task_of_another_kind_gets_no_code() {
+        // Tagged once the solution was there.
+        let mut run = at_approval();
+        run.issue.kind = TaskKind::Analytics;
+        assert!(run.is_other_kind());
+        refused(&mut run, approved(1));
+        // While the rule looks at it.
+        let mut run = checking();
+        run.issue.kind = TaskKind::Analytics;
+        ok(&mut run, accepted(1, 1));
+        is(&run, "approval", NeedsYou, Some(Why::Approval));
+        assert!(run.places.is_empty());
+        let mut run = researched();
+        run.issue.kind = TaskKind::Dev;
+        refused(&mut run, research_accepted(1));
+        // One that is approved goes on.
+        let mut run = in_first_code();
+        run.issue.kind = TaskKind::Analytics;
+        assert!(!run.is_other_kind());
     }
 
     /// The block of a solution with one decision, which `reversible` makes clear.

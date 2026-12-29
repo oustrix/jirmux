@@ -7,7 +7,9 @@ use super::engine::{Owed, Place, Run};
 use super::evidence;
 use super::factory::{self, Choice};
 use super::findings::{Finding, Severity, Stand};
-use super::result::{PointCheck, Solution, StepResult, TestCheck, TestPlan, Verdict, WantedRepo};
+use super::result::{
+    PointCheck, Research, Solution, StepResult, TestCheck, TestPlan, Verdict, WantedRepo,
+};
 use super::scheme::{PipeKind, PipeStep, ResultKind};
 use crate::chat::context::one_line;
 
@@ -41,6 +43,20 @@ pub const DECISIONS: &str = "`decisions` lists the choices the solution makes th
      `in_scope` (true only if it keeps to what the task asks) and `why` (one \
      line: why this option, or why the user has to choose). Do not repeat the chosen option in \
      `text`.";
+
+/// What the parts of a research are.
+const RESEARCH: &str = "`text`: how it works today and what is connected with it, in markdown, \
+     each connection with its evidence. `points`: what the user has to talk over with you. Each \
+     has an `id` (a number from 1), a `question`, `known` (what the sources say about it), \
+     `options` (may be empty), `recommended` (what you would do, and why) and `agreed` (what was \
+     settled; empty while it is open). `summary`: the analytics itself in markdown, as it goes \
+     into the Jira issue: it must be complete without the rest, and list the points that are \
+     still open as open questions. Write all of it in the language of the task.\n\n\
+     The user talks with you about single points. While you only talk, answer without the block. \
+     Once something is agreed, end that answer with the whole block again: with `agreed` filled, \
+     and `text` and `summary` brought in line. A point keeps its `id` and never goes: one that \
+     no longer matters is settled too, with the reason in `agreed`; a new one gets the next \
+     number.";
 
 /// The part of the note jirmux adds to any prompt; `kind` is unknown where the
 /// agent is shown outside a step.
@@ -88,6 +104,10 @@ pub fn fixed_text(access: Access, commands: &[String], kind: Option<ResultKind>)
              `questions` what must be answered before it can be approved and cannot be put as a \
              choice in `decisions` (empty if nothing).",
             r#"{"text": "What changes and why", "repos": [{"name": "api", "why": "the endpoint is there"}], "decisions": [{"question": "Where is the limit kept?", "options": ["In the config", "In the database"], "recommended": 1, "reversible": true, "in_scope": true, "why": "It changes with a release only"}], "questions": []}"#,
+        ),
+        Some(ResultKind::Research) => (
+            RESEARCH,
+            r###"{"text": "## How it works now\n…", "points": [{"id": 1, "question": "Is the flag set for a resource or for a project?", "known": "Each resource has a row of its own (`api: db/schema.sql:68`)", "options": ["For a resource", "For a project"], "recommended": "For a resource: the rows are edited one by one", "agreed": ""}], "summary": "## Result\n…"}"###,
         ),
         Some(ResultKind::Code) => (
             "For each repository: what was done and where you left the solution (empty if \
@@ -164,8 +184,15 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
         parts.push(places_to_check(&run.places));
     }
     if let Some(s) = run.steps.get(&step.id) {
+        // Its points keep their numbers, whoever goes on with them.
+        if let Some(result @ StepResult::Research(_)) = &s.result {
+            parts.push(format!(
+                "The research there is so far, which you go on with:\n\n{}",
+                result_text(result)
+            ));
+        }
         // What was sent back is known only to the chat that proposed it.
-        if let Some(result) = &s.result
+        else if let Some(result) = &s.result
             && s.owed.iter().any(|o| matches!(o, Owed::SentBack(_)))
         {
             parts.push(format!("You proposed before:\n\n{}", result_text(result)));
@@ -187,10 +214,15 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
 
 /// One message with all the chat of `step` is owed, but for its task.
 pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
+    let researches = run
+        .scheme
+        .step(step)
+        .is_some_and(|s| s.result_kind() == Some(ResultKind::Research));
     let mut parts: Vec<String> = owed
         .iter()
         .filter_map(|o| match o {
             Owed::Task | Owed::GoOn => None,
+            Owed::Analysis if researches => Some(analysis_redone_for_research()),
             Owed::Analysis => Some(analysis_redone()),
             Owed::Solution => {
                 let solution = run.approved.as_ref()?;
@@ -199,6 +231,7 @@ pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
                 let places = if edits { &run.places[..] } else { &[] };
                 Some(new_solution(solution, &run.choices, places))
             }
+            Owed::SentBack(comment) if researches => Some(research_sent_back(comment)),
             Owed::SentBack(comment) => Some(sent_back(comment)),
             Owed::ReposAdded(repos) => {
                 let mut places = run.places.clone();
@@ -234,6 +267,7 @@ pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
 fn result_text(result: &StepResult) -> String {
     match result {
         StepResult::Solution(s) => proposed_text(s),
+        StepResult::Research(research) => research_text(research),
         StepResult::Text { text } => text.clone(),
         StepResult::TestPlan(plan) => plan_text(plan),
         StepResult::TestCheck(check) => check
@@ -257,6 +291,28 @@ fn result_text(result: &StepResult) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
     }
+}
+
+fn research_text(r: &Research) -> String {
+    let mut text = format!("{}\n\nThe points:", r.text.trim());
+    if r.points.is_empty() {
+        text.push_str(" none");
+    }
+    for p in &r.points {
+        text.push_str(&format!("\n{}. {}", p.id, p.question));
+        for (what, said) in [
+            ("known", p.known.as_str()),
+            ("options", &p.options.join(" / ")),
+            ("recommended", &p.recommended),
+            ("agreed", &p.agreed),
+        ] {
+            if !said.is_empty() {
+                text.push_str(&format!("\n   {what}: {said}"));
+            }
+        }
+    }
+    text.push_str(&format!("\n\nThe summary:\n\n{}", r.summary.trim()));
+    text
 }
 
 fn plan_text(plan: &TestPlan) -> String {
@@ -473,6 +529,21 @@ pub fn sent_back(comment: &str) -> String {
     )
 }
 
+pub fn research_sent_back(comment: &str) -> String {
+    format!(
+        "The user did not accept the research and says:\n{}\n\nGo on with it, and end your answer \
+         with the whole `jirmux-result` block. The points keep their numbers.",
+        comment.trim()
+    )
+}
+
+pub fn analysis_redone_for_research() -> String {
+    "The task has changed and was analysed again: read the new analysis. Then bring the research \
+     in line with it, ending your answer with the whole `jirmux-result` block. The points keep \
+     their numbers."
+        .to_string()
+}
+
 pub fn analysis_redone() -> String {
     "The task has changed and was analysed again: read the new analysis. Then propose the \
      solution anew, ending your answer with the whole `jirmux-result` block."
@@ -638,6 +709,7 @@ mod tests {
         for access in [Access::Read, Access::Commands, Access::Edit] {
             for kind in [
                 ResultKind::Solution,
+                ResultKind::Research,
                 ResultKind::Code,
                 ResultKind::TestPlan,
                 ResultKind::TestCheck,

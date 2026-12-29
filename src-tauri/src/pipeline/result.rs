@@ -1,5 +1,7 @@
 //! The `jirmux-result` block: how an agent's answer says what it has done.
 
+use std::collections::HashSet;
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -84,6 +86,48 @@ pub struct RepoDone {
     pub done: String,
     #[serde(default)]
     pub deviations: Vec<String>,
+}
+
+/// What an analytics task brings: no code, but a text for its issue.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct Research {
+    /// How it works today and what is connected with it, in Markdown.
+    pub text: String,
+    /// Those that are settled stay among them.
+    pub points: Vec<ResearchPoint>,
+    /// What the user puts into the issue, in Markdown.
+    pub summary: String,
+}
+
+/// Something to talk about with the user.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct ResearchPoint {
+    /// Given by the agent, and the same in every later result.
+    #[serde(default)]
+    pub id: u32,
+    #[serde(default)]
+    pub question: String,
+    /// What the sources say about it.
+    #[serde(default)]
+    pub known: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub recommended: String,
+    /// What was settled; empty while it is open.
+    #[serde(default)]
+    pub agreed: String,
+}
+
+impl Research {
+    /// The numbers of the points of `old` that are not here any more.
+    pub fn lost(&self, old: &Research) -> Vec<u32> {
+        let here = |id| self.points.iter().any(|p| p.id == id);
+        let old = old.points.iter().map(|p| p.id);
+        old.filter(|id| !here(*id)).collect()
+    }
 }
 
 /// What the unit tests must check.
@@ -172,6 +216,7 @@ pub enum StepResult {
         #[serde(default)]
         answers: Vec<FindingAnswer>,
     },
+    Research(Research),
     TestPlan(TestPlan),
     TestCheck(TestCheck),
     Text {
@@ -303,7 +348,7 @@ fn read(json: &str, kind: ResultKind) -> Result<Block, String> {
                 questions: field(&value, "questions")?,
                 decisions: field(&value, "decisions")?,
             };
-            filled(&solution.text)?;
+            filled(&solution.text, "text")?;
             if solution.repos.is_empty() {
                 return Err("`repos` is empty: name each repository that has to change".into());
             }
@@ -312,6 +357,16 @@ fn read(json: &str, kind: ResultKind) -> Result<Block, String> {
                 decisions: Some(decided(solution.decisions)?),
                 ..solution
             })
+        }
+        ResultKind::Research => {
+            let research = Research {
+                text: field(&value, "text")?,
+                points: numbered(field(&value, "points")?)?,
+                summary: field(&value, "summary")?,
+            };
+            filled(&research.text, "text")?;
+            filled(&research.summary, "summary")?;
+            StepResult::Research(research)
         }
         ResultKind::Code => {
             let repos: Vec<RepoDone> = field(&value, "repos")?;
@@ -352,11 +407,37 @@ fn read(json: &str, kind: ResultKind) -> Result<Block, String> {
         }),
         ResultKind::Text => {
             let text: String = field(&value, "text")?;
-            filled(&text)?;
+            filled(&text, "text")?;
             StepResult::Text { text }
         }
     };
     Ok(Block::Result(result))
+}
+
+fn numbered(mut points: Vec<ResearchPoint>) -> Result<Vec<ResearchPoint>, String> {
+    let mut seen = HashSet::new();
+    for point in &mut points {
+        let id = point.id;
+        if id == 0 {
+            return Err("`points`: each one needs an `id`, a number from 1".into());
+        }
+        if !seen.insert(id) {
+            return Err(format!("`points`: the id {id} is used twice"));
+        }
+        for text in [
+            &mut point.question,
+            &mut point.known,
+            &mut point.recommended,
+            &mut point.agreed,
+        ] {
+            *text = text.trim().into();
+        }
+        if point.question.is_empty() {
+            return Err(format!("`points`: the point {id} has no `question`"));
+        }
+        point.options.retain(|o| !o.trim().is_empty());
+    }
+    Ok(points)
 }
 
 fn decided(decisions: Option<Vec<Decision>>) -> Result<Vec<Decision>, String> {
@@ -387,9 +468,9 @@ fn decided(decisions: Option<Vec<Decision>>) -> Result<Vec<Decision>, String> {
     Ok(decisions)
 }
 
-fn filled(text: &str) -> Result<(), String> {
+fn filled(text: &str, field: &str) -> Result<(), String> {
     if text.trim().is_empty() {
-        return Err("`text` is empty".into());
+        return Err(format!("`{field}` is empty"));
     }
     Ok(())
 }
@@ -455,6 +536,49 @@ mod tests {
 
     fn text(of: &str) -> Block {
         Block::Result(StepResult::Text { text: of.into() })
+    }
+
+    #[test]
+    fn a_research_is_read() {
+        let read = |json: &str| read_block(&block(json), ResultKind::Research);
+        let full = r#"{"text": "Now", "summary": "For Jira", "points": [
+            {"id": 2, "question": " Which? ", "known": "Two", "options": ["a", " "],
+             "recommended": "a"},
+            {"id": 1, "question": "New API?", "agreed": "No"}]}"#;
+        let Block::Result(StepResult::Research(research)) = read(full) else {
+            panic!("{:?}", read(full));
+        };
+        assert_eq!((&*research.text, &*research.summary), ("Now", "For Jira"));
+        let [open, settled] = &research.points[..] else {
+            panic!("{research:?}");
+        };
+        assert_eq!((open.id, &*open.question, &*open.agreed), (2, "Which?", ""));
+        assert_eq!(open.options, ["a"]);
+        assert_eq!((settled.id, &*settled.agreed), (1, "No"));
+        // Nothing may be left to talk about.
+        let bare = r#"{"text": "Now", "summary": "For Jira"}"#;
+        assert!(matches!(read(bare), Block::Result(_)));
+        for (json, fault) in [
+            (r#"{"summary": "S"}"#, "`text`"),
+            (r#"{"text": "T", "summary": " "}"#, "`summary`"),
+            (
+                r#"{"text": "T", "summary": "S", "points": [{"question": "Q"}]}"#,
+                "`id`",
+            ),
+            (
+                r#"{"text": "T", "summary": "S", "points": [{"id": 1}]}"#,
+                "`question`",
+            ),
+            (
+                r#"{"text": "T", "summary": "S", "points": [{"id": 1, "question": "Q"}, {"id": 1, "question": "R"}]}"#,
+                "twice",
+            ),
+        ] {
+            match read(json) {
+                Block::Bad(e) => assert!(e.contains(fault), "{e}"),
+                other => panic!("{json}: {other:?}"),
+            }
+        }
     }
 
     #[test]

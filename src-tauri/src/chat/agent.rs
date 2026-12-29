@@ -64,6 +64,9 @@ pub struct AgentChat {
     /// Used with `Commands` only, see `pipeline::agents::Agent`.
     #[serde(default)]
     pub commands: Vec<String>,
+    /// Git that reads is for every repository of the root, not only the task's.
+    #[serde(default)]
+    pub all_repos: bool,
     /// Not used with `Edit`.
     pub mcp: Vec<McpServer>,
 }
@@ -230,6 +233,7 @@ mod tests {
             access,
             note: "Propose one solution.".into(),
             commands: vec!["go test".into()],
+            all_repos: false,
             mcp: mcp.to_vec(),
         }
     }

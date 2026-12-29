@@ -73,7 +73,7 @@ pub struct AgentEntry {
     pub error: Option<String>,
 }
 
-const BUILT_IN: [&str; 3] = ["architect", "implementer", "unit-qa"];
+const BUILT_IN: [&str; 4] = ["architect", "implementer", "unit-qa", "analyst"];
 const TEST_COMMANDS: [&str; 4] = ["go test", "make test", "mise run test", "npm test"];
 
 fn built_in(id: &str) -> Option<Agent> {
@@ -119,6 +119,28 @@ fn built_in(id: &str) -> Option<Agent> {
                  Name behaviour, not functions: the code may turn out otherwise than you expect.\n\
                  Few points that matter are better than many that do not.",
                 Access::Commands,
+            )
+        }),
+        "analyst" => Some(Agent {
+            model: ModelChoice {
+                model: Some("opus".into()),
+                effort: Some("high".into()),
+            },
+            mcp: vec![McpServer::CodebaseMemory, McpServer::Jira],
+            ..agent(
+                "Analyst",
+                "You research a task that has to end in analytics, not in code, and talk it over \
+                 with the user.\n\
+                 The analysis is where you start, not where you stop. It looked at three \
+                 repositories at most: go into any other that is connected.\n\
+                 Look for:\n\
+                 - who uses what the task is about, and what that uses in turn, across repositories;\n\
+                 - the data it touches: tables, topics, protos, configuration, schedules;\n\
+                 - linked and earlier issues, and the pages with the requirements.\n\
+                 Name the evidence of every connection: a place in the code, an issue or a page.\n\
+                 Say what you looked for and did not find, and what you could not check.\n\
+                 Answer from the sources what can be answered there. Ask the user only about the rest.",
+                Access::Read,
             )
         }),
         _ => None,
@@ -546,7 +568,10 @@ mod tests {
     fn built_ins_need_no_files() {
         let (_tmp, store) = store();
         let list = store.list().unwrap();
-        assert_eq!(ids(&store), ["architect", "implementer", "unit-qa"]);
+        assert_eq!(
+            ids(&store),
+            ["architect", "implementer", "unit-qa", "analyst"]
+        );
         assert!(
             list.iter()
                 .all(|e| e.builtin && !e.changed && e.error.is_none())
@@ -649,7 +674,7 @@ mod tests {
         allow(0o700);
         let error = list.unwrap_err();
         assert!(error.contains(&store.dir.display().to_string()), "{error}");
-        assert_eq!(store.list().unwrap().len(), 4);
+        assert_eq!(store.list().unwrap().len(), 5);
     }
 
     #[test]
@@ -691,7 +716,7 @@ mod tests {
         put(&store, "notes.txt", "x");
 
         let list = store.list().unwrap();
-        let custom = &list[3..];
+        let custom = &list[4..];
         let mut names: Vec<_> = custom.iter().map(|e| e.agent.id.as_str()).collect();
         names.sort();
         assert_eq!(
@@ -721,7 +746,10 @@ mod tests {
         std::fs::create_dir_all(store.dir.join("architect.md")).unwrap();
         assert!(entry(&store, "architect").error.is_some());
         assert!(store.get("architect").is_err());
-        assert_eq!(ids(&store), ["architect", "implementer", "unit-qa"]);
+        assert_eq!(
+            ids(&store),
+            ["architect", "implementer", "unit-qa", "analyst"]
+        );
     }
 
     #[test]
@@ -738,7 +766,15 @@ mod tests {
         }
         assert_eq!(
             ids(&store),
-            ["architect", "implementer", "unit-qa", "b", "c", "a"]
+            [
+                "architect",
+                "implementer",
+                "unit-qa",
+                "analyst",
+                "b",
+                "c",
+                "a"
+            ]
         );
     }
 

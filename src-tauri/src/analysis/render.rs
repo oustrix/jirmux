@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use ammonia::{Builder, UrlRelative};
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd, html};
 
-const OPTIONS: Options = Options::ENABLE_TABLES
+pub(super) const OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_STRIKETHROUGH)
     .union(Options::ENABLE_TASKLISTS);
 
@@ -13,6 +13,18 @@ const OPTIONS: Options = Options::ENABLE_TABLES
 /// `http`, `https` and `mailto`; relative links are dropped.
 pub fn to_html(md: &str) -> String {
     clean(Parser::new_ext(md, OPTIONS))
+}
+
+/// The same, with HTML shown as the text it was meant as: `<T>` in a sentence
+/// must not vanish.
+pub fn to_shown_html(md: &str) -> String {
+    let events = Parser::new_ext(md, OPTIONS).map(|event| match event {
+        Event::Html(text) | Event::InlineHtml(text) => Event::Text(text),
+        Event::Start(Tag::HtmlBlock) => Event::Start(Tag::Paragraph),
+        Event::End(TagEnd::HtmlBlock) => Event::End(TagEnd::Paragraph),
+        event => event,
+    });
+    clean(events)
 }
 
 /// For a text the user approves and an agent is then sent as it is: nothing of
@@ -136,6 +148,19 @@ fn clean<'a>(events: impl Iterator<Item = Event<'a>>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_is_shown_as_text() {
+        let out = to_shown_html("A `x` List<T> [a](https://x)\n\n<b>B</b>\n");
+        assert!(
+            out.contains("List&lt;T&gt;") && out.contains("&lt;b&gt;B&lt;/b&gt;"),
+            "{out}"
+        );
+        assert!(
+            out.contains("href=\"https://x\"") && !out.contains("(https"),
+            "{out}"
+        );
+    }
 
     #[test]
     fn renders_headings_lists_code() {

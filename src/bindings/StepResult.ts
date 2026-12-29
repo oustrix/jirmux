@@ -2,6 +2,7 @@
 import type { FindingAnswer } from "./FindingAnswer";
 import type { RepoDone } from "./RepoDone";
 import type { Report } from "./Report";
+import type { Research } from "./Research";
 import type { Solution } from "./Solution";
 import type { TestCheck } from "./TestCheck";
 import type { TestPlan } from "./TestPlan";
@@ -10,4 +11,4 @@ export type StepResult = { "kind": "solution" } & Solution | { "kind": "code", r
 /**
  * To the findings of the review it was sent.
  */
-answers: Array<FindingAnswer>, } | { "kind": "test_plan" } & TestPlan | { "kind": "test_check" } & TestCheck | { "kind": "text", text: string, } | { "kind": "review", reports: Array<Report>, };
+answers: Array<FindingAnswer>, } | { "kind": "research" } & Research | { "kind": "test_plan" } & TestPlan | { "kind": "test_check" } & TestCheck | { "kind": "text", text: string, } | { "kind": "review", reports: Array<Report>, };

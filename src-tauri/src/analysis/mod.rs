@@ -5,6 +5,7 @@ pub mod render;
 pub mod runner;
 pub mod schedule;
 pub mod store;
+pub mod wiki;
 
 /// The part of a chat's context that points at the task analysis file.
 /// `None` when there is no analysis yet.

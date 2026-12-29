@@ -3,7 +3,7 @@
 use serde::Serialize;
 use ts_rs::TS;
 
-use super::commands::{NEW_SOLUTION, Now, Standing, now, word};
+use super::commands::{NEW_SOLUTION, Now, Standing, now, word_of};
 use super::engine::{PipeState, Run, WaitsFor, Why};
 use super::factory::Hold;
 use super::fixing::{LoopHold, ROUNDS};
@@ -56,6 +56,7 @@ pub enum InboxKind {
 
 const LEFT_BOARD: &str = "paused: the task left the board";
 const READY: &str = "ready for a pull request";
+const RESEARCHED: &str = "analytics is ready";
 
 /// Everything that waits for the user; `chats` with the most urgent first.
 pub fn inbox(runs: &[Run], chats: &[ActiveChat]) -> Inbox {
@@ -147,7 +148,11 @@ fn of_run(run: &Run) -> Vec<InboxRow> {
         return rows;
     }
     if now.standing == Standing::Ready && run.filed != Some(true) && !run.issue.is_done() {
-        return vec![row(InboxKind::Ready, &now.step, READY.into())];
+        let ready = match run.research_step() {
+            Some(_) => RESEARCHED,
+            None => READY,
+        };
+        return vec![row(InboxKind::Ready, &now.step, ready.into())];
     }
     Vec::new()
 }
@@ -175,7 +180,7 @@ fn label(run: &Run, step: &str) -> String {
         }
         Some(Why::Findings) if run.can_settle() => count(run.left().1, "dispute"),
         None if run.offered.is_some() => NEW_SOLUTION.into(),
-        why => word(why).into(),
+        why => word_of(run, why).into(),
     }
 }
 
@@ -205,7 +210,7 @@ fn approval_label(run: &Run) -> String {
             Some(repo) => format!("worktree: {repo}"),
             None => "its worktrees are not made".into(),
         },
-        None => word(Some(&Why::Approval)).into(),
+        None => word_of(run, Some(&Why::Approval)).into(),
     }
 }
 
@@ -250,7 +255,8 @@ fn of_chat(runs: &[Run], chat: &ActiveChat) -> Option<InboxRow> {
 mod tests {
     use super::*;
     use crate::chat::manager::Ask;
-    use crate::pipeline::commands::tests::{issue, run_at, solution};
+    use crate::pipeline::commands::tests::{issue, researched, run_at, solution};
+    use crate::pipeline::engine::Event;
     use crate::pipeline::engine::PipeState::{self, Done, Interrupted, NeedsYou, Waiting, Working};
     use crate::pipeline::factory::HandOver;
     use crate::pipeline::result::{Decision, StepResult};
@@ -292,6 +298,24 @@ mod tests {
             asks: (state == ChatState::NeedsYou).then_some(Ask::Permission),
             agent,
         }
+    }
+
+    #[test]
+    fn a_research_waits_and_is_ready_in_its_own_words() {
+        let mut run = researched();
+        // Only prepared.
+        assert_eq!(inbox(&[run.clone()], &[]).rows, []);
+        run.apply(Event::HandOver, 20).unwrap();
+        let rows = inbox(&[run.clone()], &[]).rows;
+        assert_eq!(rows[0].label, "research to discuss");
+        assert_eq!(rows[0].step.as_deref(), Some("approval"));
+        let version = run.solution_version;
+        run.apply(Event::ResearchAccepted { version }, 30).unwrap();
+        let rows = inbox(&[run], &[]).rows;
+        assert_eq!(
+            (rows[0].kind, &*rows[0].label),
+            (InboxKind::Ready, "analytics is ready")
+        );
     }
 
     fn keys(inbox: &Inbox) -> Vec<&str> {

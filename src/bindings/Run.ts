@@ -16,7 +16,7 @@ export type Run = { issue: Issue,
  */
 scheme: Scheme, agents: Array<Agent>, analysis_at: number, started_at: number, paused: boolean, steps: { [key in string]: StepRun }, 
 /**
- * Grows with every new solution, also when the run is made anew.
+ * Grows with every new solution or research, also when the run is made anew.
  */
 solution_version: number, approved: Solution | null, 
 /**

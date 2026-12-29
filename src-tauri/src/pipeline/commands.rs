@@ -22,11 +22,12 @@ use super::prompts;
 use super::result::{StepResult, WantedRepo};
 use super::revmux::{self, Failure, Job, Reviewer};
 use super::runner::{self, APPROVED, NOT_ANALYSED, Pipelines, World};
-use super::scheme::{PipeKind, PipeStep, Scheme, SchemeError};
+use super::scheme::{PipeKind, PipeStep, ResultKind, Scheme, SchemeError};
 use super::store::lock_alone;
 use crate::analysis::agent::{CLAUDE_NOT_FOUND, Cancel};
-use crate::analysis::render::to_full_html;
+use crate::analysis::render::{to_full_html, to_shown_html};
 use crate::analysis::store::Store;
+use crate::analysis::wiki::to_wiki;
 use crate::chat::agent::AgentChat;
 use crate::chat::commands::{Chats, SharedChats, check_start};
 use crate::chat::manager::{ChatError, ChatState, Manager, Quiet, Taken};
@@ -34,7 +35,7 @@ use crate::chat::model::ModelChoice;
 use crate::chat::notify;
 use crate::commands::{AppState, CmdError, Shared, blocking, safe_component, update_shared};
 use crate::config::{self, PipelineConfig, lock};
-use crate::jira::Issue;
+use crate::jira::{Issue, TaskKind};
 use crate::launch::find_claude;
 
 /// At most so many tasks or architects at once.
@@ -54,6 +55,16 @@ pub enum HandOverBy {
     Approval,
 }
 
+/// The parts of a research that are Markdown, as they are shown and copied.
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct ResearchView {
+    pub text_html: String,
+    pub summary_html: String,
+    /// In the markup of Jira.
+    pub summary_wiki: String,
+}
+
 /// What the Factory tab shows of a task.
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
@@ -68,6 +79,10 @@ pub struct PipelineView {
     pub carried: Option<Carried>,
     /// Why the solution to approve was not accepted by rule.
     pub hold: Option<Hold>,
+    /// The last research, accepted or not.
+    pub research: Option<ResearchView>,
+    /// The task is of another kind than the steps of `run`: it has to be made anew.
+    pub other_kind: bool,
     /// The results that are text, by step.
     pub text_html: BTreeMap<String, String>,
     /// The repositories the user is asked about and the run has no worktree of:
@@ -158,6 +173,8 @@ pub struct PipelineSummary {
     pub asks: Option<String>,
     /// Not when it is ready and was looked at.
     pub shown: bool,
+    /// It ends in analytics, not in code.
+    pub research: bool,
     /// Those of a solution that is not approved yet.
     pub decisions: Option<Decisions>,
 }
@@ -239,6 +256,14 @@ pub(super) fn word(why: Option<&Why>) -> &'static str {
     }
 }
 
+/// `word`, of what the run asks about.
+pub(super) fn word_of(run: &Run, why: Option<&Why>) -> &'static str {
+    match why {
+        Some(Why::Approval) if run.research_step().is_some() => "research to discuss",
+        why => word(why),
+    }
+}
+
 fn stands<'a>(run: &Run, step: &'a PipeStep, s: &'a StepRun) -> Option<Stands<'a>> {
     let named = || {
         // Until the user hands it over, a solution is only prepared.
@@ -249,7 +274,7 @@ fn stands<'a>(run: &Run, step: &'a PipeStep, s: &'a StepRun) -> Option<Stands<'a
         };
         format!("{what}: {}", step.name.to_lowercase())
     };
-    let why = || word(s.why.as_ref()).to_string();
+    let why = || word_of(run, s.why.as_ref()).to_string();
     let (how, label) = match s.state {
         PipeState::NeedsYou => (Standing::NeedsYou, why()),
         // It waits for Continue; what the user stopped, and a limit, do not
@@ -347,7 +372,8 @@ fn can_hand_over(run: &Run) -> bool {
 }
 
 fn hand_over_by(run: &Run) -> Option<HandOverBy> {
-    if !run.counts_for_user() && run.open_approval().is_some() {
+    // One of another kind is made anew instead.
+    if !run.is_other_kind() && !run.counts_for_user() && run.open_approval().is_some() {
         Some(HandOverBy::Approval)
     } else {
         can_hand_over(run).then_some(HandOverBy::Rule)
@@ -384,6 +410,7 @@ fn summary(run: &Run) -> Option<(bool, PipelineSummary)> {
         calls: run.counts_for_user() && state != ChatState::Working,
         asks,
         shown: !(run.is_ready() && run.seen && run.offered.is_none()),
+        research: run.research_step().is_some(),
         decisions: decisions(run),
     };
     Some((first, summary))
@@ -400,7 +427,7 @@ fn summaries(runs: &[Run]) -> Vec<PipelineSummary> {
 /// proposed the solution.
 fn chat_of<'a>(run: &'a Run, step: &str) -> Option<&'a str> {
     let s = match run.scheme.step(step)?.kind {
-        PipeKind::Approval => run.solution_step()?.1,
+        PipeKind::Approval => run.proposal_step()?.1,
         _ => run.steps.get(step)?,
     };
     s.chat.as_deref()
@@ -409,7 +436,7 @@ fn chat_of<'a>(run: &'a Run, step: &str) -> Option<&'a str> {
 /// What the news `NeedsYou` about a step is called.
 fn news_label(run: &Run, step: &str) -> &'static str {
     match run.steps.get(step) {
-        Some(s) if s.state == PipeState::NeedsYou => word(s.why.as_ref()),
+        Some(s) if s.state == PipeState::NeedsYou => word_of(run, s.why.as_ref()),
         _ if run.offered.is_some() => NEW_SOLUTION,
         s => word(s.and_then(|s| s.why.as_ref())),
     }
@@ -446,6 +473,8 @@ fn view(
         offered_html: None,
         carried: None,
         hold: None,
+        research: None,
+        other_kind: false,
         text_html: BTreeMap::new(),
         cards: Vec::new(),
         moved: Vec::new(),
@@ -458,6 +487,12 @@ fn view(
     };
     view.hand_over = hand_over_by(&run);
     view.hold = run.hold();
+    view.other_kind = run.is_other_kind();
+    view.research = run.research().map(|r| ResearchView {
+        text_html: to_shown_html(&r.text),
+        summary_html: to_shown_html(&r.summary),
+        summary_wiki: to_wiki(&r.summary),
+    });
     if let (Some(old), Some(new)) = (&run.approved, &run.offered) {
         view.carried = Some(factory::carried(old, &run.choices, new));
     }
@@ -491,17 +526,16 @@ fn why_not(st: &AppState, agents: &AgentStore, scheme: &Path, key: &str) -> Opti
     }
     let board = lock(&st.board);
     let issue = board.iter().find(|i| i.key == key);
-    if issue
-        .or(run.as_ref().map(|r| &r.issue))
-        .is_some_and(Issue::is_done)
-    {
+    let issue = issue.or(run.as_ref().map(|r| &r.issue));
+    if issue.is_some_and(Issue::is_done) {
         return Some(DONE.into());
     }
+    let kind = issue.map(|i| i.kind).unwrap_or_default();
     drop(board);
     if last_analysis(st.analysis.store(), key).is_none() {
         return Some(NOT_ANALYSED.into());
     }
-    plan(agents, scheme).err()
+    plan(agents, scheme, kind).err()
 }
 
 fn repo_root(st: &AppState) -> Option<PathBuf> {
@@ -539,16 +573,20 @@ fn last_analysis(store: &Store, key: &str) -> Option<(i64, PathBuf)> {
     Some((at.timestamp(), path))
 }
 
-/// The scheme of the file `scheme` with the agents its steps use, if it can be
+/// The scheme for tasks of `kind`, that of the file `scheme` but for analytics, with the agents its steps use, if it can be
 /// run; else why not, with the scheme if the file can be read as one.
 fn read_plan(
     agents: &AgentStore,
     scheme: &Path,
+    kind: TaskKind,
 ) -> Result<(Scheme, Vec<Agent>), (Option<Scheme>, SchemeError)> {
-    let scheme = Scheme::load(scheme).map_err(|message| {
-        let step = None;
-        (None, SchemeError { step, message })
-    })?;
+    let scheme = match kind {
+        TaskKind::Analytics => Scheme::analytics(),
+        _ => Scheme::load(scheme).map_err(|message| {
+            let step = None;
+            (None, SchemeError { step, message })
+        })?,
+    };
     let mut used: Vec<Agent> = Vec::new();
     let mut error = None;
     for step in &scheme.steps {
@@ -572,8 +610,12 @@ fn read_plan(
     }
 }
 
-fn plan(agents: &AgentStore, scheme: &Path) -> Result<(Scheme, Vec<Agent>), String> {
-    read_plan(agents, scheme).map_err(|(_, SchemeError { step, message })| match step {
+fn plan(
+    agents: &AgentStore,
+    scheme: &Path,
+    kind: TaskKind,
+) -> Result<(Scheme, Vec<Agent>), String> {
+    read_plan(agents, scheme, kind).map_err(|(_, SchemeError { step, message })| match step {
         Some(step) => format!("The factory's step `{step}`: {message}"),
         None => format!("The factory cannot be run: {message}"),
     })
@@ -616,6 +658,7 @@ fn agent_chat(
         title: step.name.clone(),
         access: agent.access,
         note: prompts::note(agent, skills, *result),
+        all_repos: *result == ResultKind::Research,
         commands: agent.commands.clone(),
         mcp: agent.mcp.clone(),
     })
@@ -742,8 +785,8 @@ impl World for AppWorld {
         lock(&self.state.config).pipeline.clone()
     }
 
-    fn plan(&self) -> Result<(Scheme, Vec<Agent>), String> {
-        plan(&self.agents, &self.scheme)
+    fn plan(&self, kind: TaskKind) -> Result<(Scheme, Vec<Agent>), String> {
+        plan(&self.agents, &self.scheme, kind)
     }
 
     fn analysis(&self, key: &str) -> Option<(i64, PathBuf)> {
@@ -942,6 +985,12 @@ pub async fn send_back_solution(
     ask(state, key, Event::SentBack { comment }).await
 }
 
+/// Only behind the user's click, with the research of `version` on the screen.
+#[tauri::command]
+pub async fn accept_research(state: Shared<'_>, key: String, version: u32) -> Result<(), CmdError> {
+    ask(state, key, Event::ResearchAccepted { version }).await
+}
+
 /// The approved solution stays.
 #[tauri::command]
 pub async fn drop_offer(state: Shared<'_>, key: String) -> Result<(), CmdError> {
@@ -1118,9 +1167,9 @@ pub async fn set_pipeline_settings(
 }
 
 #[tauri::command]
-pub async fn pipeline_scheme() -> Result<PipelineScheme, CmdError> {
-    blocking(|| {
-        let (scheme, error) = match read_plan(&agent_store(), &scheme_path()) {
+pub async fn pipeline_scheme(kind: TaskKind) -> Result<PipelineScheme, CmdError> {
+    blocking(move || {
+        let (scheme, error) = match read_plan(&agent_store(), &scheme_path(), kind) {
             Ok((scheme, _)) => (Some(scheme), None),
             Err((scheme, error)) => (scheme, Some(error)),
         };
@@ -1139,7 +1188,7 @@ pub(crate) mod tests {
     use crate::pipeline::factory::{Choice, HandOver};
     use crate::pipeline::places::PlaceState;
     use crate::pipeline::result::{Decision, Solution};
-    use crate::pipeline::scheme::ResultKind;
+
     use crate::pipeline::store::RunStore;
     use crate::testing::git;
 
@@ -1159,9 +1208,13 @@ pub(crate) mod tests {
         fn config(&self) -> PipelineConfig {
             PipelineConfig::default()
         }
-        fn plan(&self) -> Result<(Scheme, Vec<Agent>), String> {
-            let (_, agents) = plan(&nowhere(), Path::new("/nowhere/pipeline.toml"))?;
-            Ok((Scheme::plain(), agents))
+        fn plan(&self, kind: TaskKind) -> Result<(Scheme, Vec<Agent>), String> {
+            let (_, agents) = plan(&nowhere(), Path::new("/nowhere/pipeline.toml"), kind)?;
+            let scheme = match kind {
+                TaskKind::Analytics => Scheme::analytics(),
+                _ => Scheme::plain(),
+            };
+            Ok((scheme, agents))
         }
         fn analysis(&self, _key: &str) -> Option<(i64, PathBuf)> {
             Some((1, "/a.md".into()))
@@ -1229,7 +1282,7 @@ pub(crate) mod tests {
     }
 
     fn run_of(key: &str) -> Run {
-        let (scheme, agents) = Quiet.plan().unwrap();
+        let (scheme, agents) = Quiet.plan(TaskKind::Other).unwrap();
         Run::new(issue(key), scheme, agents, 5, 10)
     }
 
@@ -1258,6 +1311,56 @@ pub(crate) mod tests {
             questions: Vec::new(),
             decisions: Some(Vec::new()),
         }
+    }
+
+    /// A research of one point, which waits for the user.
+    pub(crate) fn researched() -> Run {
+        let (scheme, agents) = Quiet.plan(TaskKind::Analytics).unwrap();
+        let issue = Issue {
+            kind: TaskKind::Analytics,
+            ..issue("K-1")
+        };
+        let mut run = Run::new(issue, scheme, agents, 5, 10);
+        let research = serde_json::json!({
+            "kind": "research", "text": "**Now** `a|b`", "summary": "## All\n\n**x**",
+            "points": [{"id": 1, "question": "Which?"}]
+        });
+        for id in ["analysis", "research"] {
+            run.steps.get_mut(id).unwrap().state = PipeState::Done;
+        }
+        let s = run.steps.get_mut("research").unwrap();
+        s.chat = Some("research".into());
+        s.result = Some(serde_json::from_value(research).unwrap());
+        let s = run.steps.get_mut("approval").unwrap();
+        (s.state, s.why) = (PipeState::NeedsYou, Some(Why::Approval));
+        run
+    }
+
+    #[test]
+    fn a_research_is_shown_and_told() {
+        let run = researched();
+        let shown = view(Some(run.clone()), None, None, |_| panic!("no worktrees"));
+        let research = shown.research.unwrap();
+        assert!(research.text_html.contains("<strong>Now</strong>"));
+        assert_eq!(research.summary_wiki, "h2. All\n\n*x*");
+        assert!(!shown.other_kind);
+        assert_eq!(shown.hand_over, Some(HandOverBy::Approval));
+        let told = summary(&run).unwrap().1;
+        assert!(told.research && !told.calls);
+        assert_eq!(told.asks.as_deref(), Some("research to discuss"));
+        assert_eq!(told.chat.as_deref(), Some("research"));
+        assert_eq!(news_label(&run, "approval"), "research to discuss");
+    }
+
+    #[test]
+    fn a_run_of_another_kind_can_only_be_made_anew() {
+        let mut run = run_at("approval", PipeState::NeedsYou, Some(Why::Approval));
+        let code = StepResult::Solution(solution("One", &["api"]));
+        run.steps.get_mut("solution").unwrap().result = Some(code);
+        run.issue.kind = TaskKind::Analytics;
+        let shown = view(Some(run), None, None, |_| panic!("no worktrees"));
+        assert!(shown.other_kind);
+        assert_eq!(shown.hand_over, Some(HandOverBy::Rule));
     }
 
     #[test]
@@ -1740,8 +1843,8 @@ pub(crate) mod tests {
             fn config(&self) -> PipelineConfig {
                 Quiet.config()
             }
-            fn plan(&self) -> Result<(Scheme, Vec<Agent>), String> {
-                Quiet.plan()
+            fn plan(&self, kind: TaskKind) -> Result<(Scheme, Vec<Agent>), String> {
+                Quiet.plan(kind)
             }
             fn analysis(&self, key: &str) -> Option<(i64, PathBuf)> {
                 Quiet.analysis(key)
@@ -1946,7 +2049,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_chat_is_told_the_access_of_its_step() {
-        let (scheme, mut agents) = Quiet.plan().unwrap();
+        let (scheme, mut agents) = Quiet.plan(TaskKind::Other).unwrap();
         let step = scheme.step("code").unwrap();
         let agent = agents.iter_mut().find(|a| a.id == "implementer").unwrap();
         let edits = agent_chat(&issue("K-1"), step, agent, &[]).unwrap();
@@ -2028,7 +2131,7 @@ pub(crate) mod tests {
             }
         }
         std::fs::write(&path, toml::to_string(&scheme).unwrap()).unwrap();
-        assert!(plan(&agents, &path).is_ok());
+        assert!(plan(&agents, &path, TaskKind::Other).is_ok());
         let e = delete_unused(&agents, &path, "my-helper").unwrap_err();
         assert!(e.contains("Solution"), "{e}");
         std::fs::write(&path, "steps = 1").unwrap();
@@ -2049,11 +2152,14 @@ pub(crate) mod tests {
         let mut scheme = Scheme::default_scheme();
         scheme.steps.retain(|s| s.id != "ready");
         std::fs::write(&path, toml::to_string(&scheme).unwrap()).unwrap();
-        let (read, error) = read_plan(&agents, &path).unwrap_err();
+        let (read, error) = read_plan(&agents, &path, TaskKind::Other).unwrap_err();
         assert_eq!(read, Some(scheme));
         assert!(error.message.contains("no Ready"));
         std::fs::write(&path, "nonsense").unwrap();
-        assert_eq!(read_plan(&agents, &path).unwrap_err().0, None);
+        assert_eq!(
+            read_plan(&agents, &path, TaskKind::Other).unwrap_err().0,
+            None
+        );
     }
 
     #[test]
@@ -2064,8 +2170,8 @@ pub(crate) mod tests {
             fn config(&self) -> PipelineConfig {
                 Quiet.config()
             }
-            fn plan(&self) -> Result<(Scheme, Vec<Agent>), String> {
-                Quiet.plan()
+            fn plan(&self, kind: TaskKind) -> Result<(Scheme, Vec<Agent>), String> {
+                Quiet.plan(kind)
             }
             fn analysis(&self, _: &str) -> Option<(i64, PathBuf)> {
                 Some((50, "/a.md".into()))

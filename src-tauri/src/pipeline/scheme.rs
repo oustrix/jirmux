@@ -57,6 +57,8 @@ pub enum PipeKind {
 #[ts(export)]
 pub enum ResultKind {
     Solution,
+    /// What an analytics task ends in: never code.
+    Research,
     Code,
     /// What the unit tests must check.
     TestPlan,
@@ -111,9 +113,15 @@ fn parse_step(number: usize, value: toml::Value) -> Result<PipeStep, String> {
             return Err(format!("{step}: unknown key `{key}`"));
         }
     }
-    toml::Value::Table(table)
+    let read: PipeStep = toml::Value::Table(table)
         .try_into()
-        .map_err(|e: toml::de::Error| format!("{step}: {}", e.message()))
+        .map_err(|e: toml::de::Error| format!("{step}: {}", e.message()))?;
+    if read.result_kind() == Some(ResultKind::Research) {
+        return Err(format!(
+            "{step}: `research` is only for the built-in steps of analytics tasks"
+        ));
+    }
+    Ok(read)
 }
 
 impl Scheme {
@@ -198,6 +206,38 @@ impl Scheme {
                     &["test-check", "review"],
                     PipeKind::Ready,
                 ),
+            ],
+        }
+    }
+
+    /// Of a task that has to end in analytics. No file changes it.
+    pub fn analytics() -> Scheme {
+        let step = |x, id: &str, name: &str, after: &[&str], kind| PipeStep {
+            id: id.into(),
+            name: name.into(),
+            after: after.iter().map(|a| a.to_string()).collect(),
+            pos: [x, 0],
+            kind,
+        };
+        let research = PipeKind::Agent {
+            agent: "analyst".into(),
+            task: "Research the task and write its analytics.".into(),
+            access: None,
+            result: ResultKind::Research,
+            receives: Vec::new(),
+        };
+        Scheme {
+            steps: vec![
+                step(0, "analysis", "Analysis", &[], PipeKind::Analysis),
+                step(128, "research", "Research", &["analysis"], research),
+                step(
+                    256,
+                    "approval",
+                    "Approval",
+                    &["research"],
+                    PipeKind::Approval,
+                ),
+                step(384, "ready", "Ready", &["approval"], PipeKind::Ready),
             ],
         }
     }
@@ -377,11 +417,29 @@ impl Scheme {
         let solution = |s: &PipeStep| brings(s, ResultKind::Solution);
         for (kind, name) in [
             (ResultKind::Solution, "solution"),
+            (ResultKind::Research, "research"),
             (ResultKind::TestPlan, "test plan"),
             (ResultKind::TestCheck, "test check"),
         ] {
             if let Some(second) = self.steps.iter().filter(|s| brings(s, kind)).nth(1) {
                 return Err(at(second, format!("only one {name} step is supported yet")));
+            }
+        }
+        let research = |s: &PipeStep| brings(s, ResultKind::Research);
+        if self.steps.iter().any(research) {
+            let works = |s: &&PipeStep| {
+                let access = self.access_of(&s.id, agents);
+                solution(s) || access.is_some_and(Access::uses_places)
+            };
+            if let Some(step) = self.steps.iter().find(works) {
+                let message = "a research ends in no code, so nothing may lead to it";
+                return Err(at(step, message.into()));
+            }
+            if !self.steps.iter().any(|s| s.kind == PipeKind::Approval) {
+                return Err(SchemeError {
+                    step: None,
+                    message: "only the user accepts a research: it needs an approval".into(),
+                });
             }
         }
         let review = |s: &&PipeStep| s.kind == PipeKind::Revmux;
@@ -407,11 +465,11 @@ impl Scheme {
             if !step
                 .after
                 .iter()
-                .any(|id| self.step(id).is_some_and(solution))
+                .any(|id| self.step(id).is_some_and(|s| solution(s) || research(s)))
             {
                 return Err(at(
                     step,
-                    "an approval must come right after a solution step".into(),
+                    "an approval must come right after a solution step, or a research".into(),
                 ));
             }
         }
@@ -584,6 +642,43 @@ mod tests {
             kind: PipeKind::Revmux,
             ..agent_step(id, before, "", ResultKind::Text)
         }
+    }
+
+    #[test]
+    fn the_scheme_for_analytics_ends_in_no_code() {
+        let scheme = Scheme::analytics();
+        assert_eq!(scheme.check(&agents()), Ok(()));
+        let fault = |change: &dyn Fn(&mut Scheme)| {
+            let mut scheme = Scheme::analytics();
+            change(&mut scheme);
+            scheme.check(&agents()).unwrap_err().message
+        };
+        let before_ready = |s: &mut Scheme, new: PipeStep| {
+            after(s, "ready", &["approval", &new.id]);
+            s.steps.push(new);
+        };
+        for (agent, result) in [
+            ("architect", ResultKind::Solution),
+            ("implementer", ResultKind::Code),
+        ] {
+            let e = fault(&|s| before_ready(s, agent_step("more", &["approval"], agent, result)));
+            assert!(e.contains("no code"), "{e}");
+        }
+        let e = fault(&|s| {
+            s.steps.retain(|s| s.kind != PipeKind::Approval);
+            after(s, "ready", &["research"]);
+        });
+        assert!(e.contains("approval"), "{e}");
+        let e = fault(&|s| after(s, "approval", &["analysis"]));
+        assert!(!e.is_empty());
+        // A run keeps its scheme.
+        let json = serde_json::to_string(&scheme).unwrap();
+        assert_eq!(serde_json::from_str::<Scheme>(&json).unwrap(), scheme);
+        let e = Scheme::parse(
+            "[[steps]]\nid = \"r\"\nname = \"R\"\nkind = \"agent\"\nagent = \"analyst\"\n\
+             task = \"Do.\"\nresult = \"research\"\n",
+        );
+        assert!(e.unwrap_err().contains("built-in"));
     }
 
     #[test]

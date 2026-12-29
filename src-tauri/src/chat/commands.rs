@@ -94,6 +94,19 @@ fn context_of(st: &AppState, issue: &Issue, cwd: &Path, work: Work) -> ChatConte
     ChatContext { note, settings }
 }
 
+/// Where an agent may use git that reads.
+fn repos_for(st: &AppState, agent: &AgentChat) -> Vec<PathBuf> {
+    let mut repos = repos_of(st, &agent.key);
+    if agent.all_repos {
+        let root = lock(&st.config).root();
+        let all = root.iter().flat_map(|root| worktree::list_repos(root));
+        repos.extend(all.map(|r| r.path));
+        repos.sort();
+        repos.dedup();
+    }
+    repos
+}
+
 /// The checkouts the note of the chat names: those the analysis picked, and the
 /// task's worktrees.
 fn repos_of(st: &AppState, key: &str) -> Vec<PathBuf> {
@@ -147,7 +160,7 @@ impl AppHost {
             None => None,
             Some(a) => {
                 context.note = format!("{}\n{}", context.note, a.note);
-                let repos = repos_of(&self.state, &a.key);
+                let repos = repos_for(&self.state, a);
                 let launch = agent::launch(a, claude_json, &jira, &repos);
                 Some(launch.map_err(|e| ChatError::new("error", e))?)
             }
@@ -726,8 +739,25 @@ pub(crate) mod tests {
             access: Access::Read,
             note: "Propose one solution.".into(),
             commands: Vec::new(),
+            all_repos: false,
             mcp: vec![McpServer::Jira],
         }
+    }
+
+    #[test]
+    fn a_research_may_ask_git_in_every_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(dir.path().join("wt")));
+        let root = dir.path().join("repos");
+        for repo in ["api", "web"] {
+            std::fs::create_dir_all(root.join(repo).join(".git")).unwrap();
+        }
+        lock(&state.config).repo_root = Some(root.clone());
+        let mut agent = architect();
+        assert_eq!(repos_for(&state, &agent), [] as [PathBuf; 0]);
+        agent.all_repos = true;
+        let all = ["api", "web"].map(|r| root.join(r));
+        assert_eq!(repos_for(&state, &agent), all);
     }
 
     #[test]

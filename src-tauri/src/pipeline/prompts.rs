@@ -33,8 +33,10 @@ pub const DECISIONS: &str = "`decisions` lists the choices the solution makes th
      would ask about, not every detail; it is an empty list if there was nothing to choose. Each \
      has a `question`, at least two `options` in words, `recommended` (the number of the option \
      you recommend, from 1; leave it out if you recommend none), `reversible` (true only if the \
-     choice can be undone later without loss: one about stored data, a public contract or a \
-     migration cannot), `in_scope` (true only if it keeps to what the task asks) and `why` (one \
+     choice can be undone later without loss. It is false for every choice that changes, moves \
+     or deletes stored data, or a public contract, or is made in a migration: also when the data \
+     is kept elsewhere or the option is the careful one, and also when you are not sure), \
+     `in_scope` (true only if it keeps to what the task asks) and `why` (one \
      line: why this option, or why the user has to choose). Do not repeat the chosen option in \
      `text`.";
 

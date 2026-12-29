@@ -43,7 +43,7 @@ import {
 } from "../pipeline";
 import { usePipeline } from "../usePipelines";
 import { useWork } from "../useWork";
-import ApprovalCard, { forgetDraft, isBegun, Questions } from "./ApprovalCard";
+import ApprovalCard, { begun, forgetDraft, Questions } from "./ApprovalCard";
 import { TakenDecisions } from "./Decisions";
 import ErrorBanner from "./ErrorBanner";
 import JiraHtml from "./JiraHtml";
@@ -63,9 +63,12 @@ export const solutionCard = (key: string) => `pipeline-solution/${key}`;
  * or written on the card of its solution. Without one, a draft is of a closed
  * pipeline. */
 export async function toFactory(issue: Issue, version: number): Promise<void> {
-  if (version > 0 && isBegun(solutionCard(issue.key))) {
+  const left = version > 0 ? begun(solutionCard(issue.key)) : null;
+  if (left) {
     const message =
-      "You have begun to answer the solution: approve it or send it back in the Pipeline tab";
+      left === "answer"
+        ? "You have begun to answer the solution: approve it or send it back in the Pipeline tab"
+        : "You have chosen where its worktrees come from: approve the solution yourself, or choose the default again on its card";
     throw { code: "error", message } satisfies ApiError;
   }
   await handOver(issue);

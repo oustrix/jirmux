@@ -60,7 +60,9 @@ vi.mock("../api", () => api);
 const dialog = vi.hoisted(() => ({ confirmClosePipeline: vi.fn() }));
 vi.mock("../dialog", () => dialog);
 
+import { begun } from "./ApprovalCard";
 import { ChatSwitch } from "./ChatSwitcher";
+import { solutionCard } from "./PipelinePanel";
 import PipelineTab from "./PipelineTab";
 
 const go = {
@@ -491,6 +493,12 @@ describe("decisions", () => {
     expect(
       screen.getByRole<HTMLSelectElement>("combobox", { name: /api/ }).value,
     ).toBe("release");
+    // To factory minds it, until the default is chosen again.
+    expect(begun(solutionCard("K-1"))).toBe("places");
+    fireEvent.change(screen.getByRole("combobox", { name: /api/ }), {
+      target: { value: "master" },
+    });
+    expect(begun(solutionCard("K-1"))).toBeNull();
   });
 
   it("tells that a new version has dropped them, also after a while elsewhere", async () => {

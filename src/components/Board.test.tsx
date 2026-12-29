@@ -306,7 +306,9 @@ describe("To factory", () => {
     act(() => keep(solutionCard("A-1"), base));
     show({}, { can_hand_over: true, solution_version: 2 });
     fireEvent.click(button() as Element);
-    await screen.findByRole("alert");
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "You have chosen where its worktrees come from",
+    );
     expect(api.handOver).not.toHaveBeenCalled();
     cleanup();
     act(() => keep(solutionCard("A-1"), draft));

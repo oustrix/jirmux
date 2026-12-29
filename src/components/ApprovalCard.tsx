@@ -38,17 +38,15 @@ export function forgetDraft(id: string, sentBack = false) {
   keep(id, { ...EMPTY, picks });
 }
 
-/** Whether the user has chosen options, also of an older solution, or where the
- * worktrees come from, or is writing a reply. */
-export function isBegun(id: string): boolean {
+/** What of an answer the user has not sent: options, also of an older solution,
+ * or a reply, or only where the worktrees come from, which stays chosen when a
+ * solution is sent back. */
+export function begun(id: string): "answer" | "places" | null {
   const draft = peek<Draft>(id);
-  if (!draft) return false;
+  if (!draft) return null;
   const { picks, options, writing, text } = draft;
-  return (
-    Object.keys(picks).length > 0 ||
-    options !== null ||
-    (writing && text.trim() !== "")
-  );
+  if (options !== null || (writing && text.trim() !== "")) return "answer";
+  return Object.keys(picks).length > 0 ? "places" : null;
 }
 
 interface Props {
@@ -124,8 +122,13 @@ export default function ApprovalCard(p: Props) {
     "problem" in decided
       ? decided.problem
       : answers.flatMap((a) => ("problem" in a ? [a.problem] : []))[0];
-  const pick = (what: string, value: string) =>
-    setDraft((old) => ({ ...old, picks: { ...old.picks, [what]: value } }));
+  // Null: the default again.
+  const pick = (what: string, value: string | null) =>
+    setDraft((old) => {
+      const { [what]: _, ...others } = old.picks;
+      const picks = value === null ? others : { ...others, [what]: value };
+      return { ...old, picks };
+    });
 
   return (
     <section className="pl-panel needs_you" aria-label={p.title}>
@@ -296,7 +299,7 @@ function PlaceRow({
   card: PlaceCard;
   picks: Picks;
   busy: boolean;
-  onPick: (what: string, value: string) => void;
+  onPick: (what: string, value: string | null) => void;
 }) {
   const name = <RepoCell name={repo} why={why} />;
   if (state.kind === "problem")
@@ -357,7 +360,9 @@ function PlaceRow({
               aria-label={`Branch to start from in ${repo}`}
               value={pickedBase(repo, plan, picks) ?? ""}
               disabled={busy}
-              onChange={(e) => onPick(`base/${repo}`, e.target.value)}
+              onChange={({ target: { value } }) =>
+                onPick(`base/${repo}`, value === plan.base ? null : value)
+              }
             >
               <option value="" disabled>
                 Choose a branch…

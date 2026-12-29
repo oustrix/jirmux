@@ -156,6 +156,13 @@ pub struct PipelineConfig {
     /// Architects at once, before it.
     #[serde(default = "d_pipeline_limit")]
     pub architects: u32,
+    /// Reviews of code at once: each has several reviewers.
+    #[serde(default = "d_reviews")]
+    pub reviews: u32,
+}
+
+fn d_reviews() -> u32 {
+    1
 }
 
 fn d_pipeline_limit() -> u32 {
@@ -168,6 +175,7 @@ impl Default for PipelineConfig {
             auto: d_true(),
             tasks: d_pipeline_limit(),
             architects: d_pipeline_limit(),
+            reviews: d_reviews(),
         }
     }
 }

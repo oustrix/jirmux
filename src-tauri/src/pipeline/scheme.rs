@@ -180,7 +180,7 @@ impl Scheme {
                     },
                 ),
                 step(
-                    [512, 40],
+                    [512, 0],
                     "test-check",
                     "Check the tests",
                     &["test-plan", "code"],
@@ -190,21 +190,33 @@ impl Scheme {
                         ResultKind::TestCheck,
                     ),
                 ),
+                step([512, 80], "review", "Review", &["code"], PipeKind::Revmux),
                 step(
                     [640, 40],
                     "ready",
                     "Ready",
-                    &["test-check"],
+                    &["test-check", "review"],
                     PipeKind::Ready,
                 ),
             ],
         }
     }
 
-    /// Without Unit QA, as the default of 0.9.0 was.
+    /// As the default was before there was a review.
+    #[cfg(test)]
+    pub fn without_review() -> Scheme {
+        let mut scheme = Scheme::default_scheme();
+        scheme.steps.retain(|s| s.kind != PipeKind::Revmux);
+        for step in &mut scheme.steps {
+            step.after.retain(|id| id != "review");
+        }
+        scheme
+    }
+
+    /// Without Unit QA too, as the default of 0.9.0 was.
     #[cfg(test)]
     pub fn plain() -> Scheme {
-        let mut scheme = Scheme::default_scheme();
+        let mut scheme = Scheme::without_review();
         scheme.steps.retain(|s| !s.id.starts_with("test-"));
         for step in &mut scheme.steps {
             if let PipeKind::Agent { receives, .. } = &mut step.kind {
@@ -602,9 +614,9 @@ mod tests {
         assert!(e.contains("`agent`"), "{e}");
     }
 
-    /// The default with a second step beside `code`, leading to `ready`.
+    /// The default without a review, with a second step beside `code`, leading to `ready`.
     fn with_beside(extra: PipeStep) -> Scheme {
-        let mut s = Scheme::default_scheme();
+        let mut s = Scheme::without_review();
         let id = extra.id.clone();
         step(&mut s, "ready").after.push(id);
         s.steps.push(extra);
@@ -663,6 +675,7 @@ mod tests {
                 "test-plan",
                 "code",
                 "test-check",
+                "review",
                 "ready"
             ]
         );
@@ -980,7 +993,7 @@ mod tests {
         ];
         let agents = agents();
         for (case, change, steps, message) in table {
-            let mut scheme = Scheme::default_scheme();
+            let mut scheme = Scheme::without_review();
             change(&mut scheme);
             let error = scheme.check(&agents).expect_err(case);
             match &error.step {
@@ -993,7 +1006,7 @@ mod tests {
 
     #[test]
     fn edit_steps_one_after_another_are_fine() {
-        let mut scheme = Scheme::default_scheme();
+        let mut scheme = Scheme::without_review();
         scheme.steps.push(agent_step(
             "more",
             &["test-check"],
@@ -1039,7 +1052,7 @@ mod tests {
     fn a_cycle_ends() {
         let mut scheme = Scheme::default_scheme();
         after(&mut scheme, "analysis", &["analysis", "ready"]);
-        assert_eq!(scheme.ancestors("code").len(), 7);
+        assert_eq!(scheme.ancestors("code").len(), 8);
         assert!(scheme.past_approval("analysis"));
         assert_eq!(scheme.access_of("code", &agents()), Some(Access::Edit));
         assert!(scheme.check(&agents()).is_err());

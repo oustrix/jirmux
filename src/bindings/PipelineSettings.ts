@@ -15,4 +15,8 @@ tasks: number,
 /**
  * Architects at once, before it.
  */
-architects: number, };
+architects: number, 
+/**
+ * Reviews of code at once: each has several reviewers.
+ */
+reviews: number, };

@@ -90,7 +90,10 @@ pub fn inbox(runs: &[Run], chats: &[ActiveChat]) -> Inbox {
 /// At work, or being looked at by jirmux itself.
 fn works(run: &Run) -> bool {
     let mut steps = run.scheme.steps.iter();
-    run.is_at_work() || steps.any(|s| run.waits_for(&s.id) == Some(WaitsFor::Rule))
+    let found = run.steps.values().any(|s| s.state == PipeState::Found);
+    run.is_at_work()
+        || found && !run.paused
+        || steps.any(|s| run.waits_for(&s.id) == Some(WaitsFor::Rule))
 }
 
 fn is_queued(run: &Run) -> bool {
@@ -294,6 +297,8 @@ mod tests {
             Some(Why::ChatDeleted),
             Some(Why::Repos { repos: Vec::new() }),
             Some(Why::Tests),
+            Some(Why::Findings),
+            Some(Why::NoRevmux),
             Some(Why::StoredData { files: Vec::new() }),
             Some(Why::Restarted),
             Some(Why::Limit { until: 5, of: None }),
@@ -552,5 +557,28 @@ mod tests {
         ];
         let inbox = inbox(&runs, &[]);
         assert_eq!((inbox.working, inbox.queued), (2, 1));
+    }
+
+    #[test]
+    fn the_review_has_its_words() {
+        let label = |why| {
+            inbox(&[handed("code", NeedsYou, Some(why))], &[]).rows[0]
+                .label
+                .clone()
+        };
+        assert_eq!(label(Why::Findings), "findings of the review");
+        assert_eq!(label(Why::NoRevmux), "revmux is not installed");
+    }
+
+    #[test]
+    fn what_was_found_before_the_other_check_ends_asks_nobody() {
+        let run = handed("code", PipeState::Found, None);
+        let all = inbox(std::slice::from_ref(&run), &[]);
+        assert_eq!((all.rows.len(), all.working), (0, 1));
+        let paused = Run {
+            paused: true,
+            ..run
+        };
+        assert_eq!(inbox(&[paused], &[]).working, 0);
     }
 }

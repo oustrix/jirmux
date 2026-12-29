@@ -84,6 +84,7 @@ export const stepRun = (over: Partial<StepRun> = {}): StepRun => ({
   tokens: 0,
   result: null,
   accepted: false,
+  skipped: false,
   ...over,
 });
 
@@ -147,6 +148,7 @@ export const pipeRun = (
     offered: null,
     places: [],
     task_changed: false,
+    book: { findings: [], last_id: 0, tokens: 0 },
     seen: false,
     factory: null,
     choices: [],

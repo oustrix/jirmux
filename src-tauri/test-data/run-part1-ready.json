@@ -1,0 +1,431 @@
+{
+  "issue": {
+    "key": "K-1",
+    "summary": "Add a field",
+    "status": "",
+    "status_category": "",
+    "issue_type": "",
+    "priority": null,
+    "updated": "",
+    "sprints": []
+  },
+  "scheme": {
+    "steps": [
+      {
+        "id": "analysis",
+        "name": "Analysis",
+        "after": [],
+        "pos": [
+          0,
+          40
+        ],
+        "kind": "analysis"
+      },
+      {
+        "id": "solution",
+        "name": "Solution",
+        "after": [
+          "analysis"
+        ],
+        "pos": [
+          128,
+          40
+        ],
+        "kind": "agent",
+        "agent": "architect",
+        "task": "Propose a solution.",
+        "access": null,
+        "result": "solution"
+      },
+      {
+        "id": "approval",
+        "name": "Approval",
+        "after": [
+          "solution"
+        ],
+        "pos": [
+          256,
+          40
+        ],
+        "kind": "approval"
+      },
+      {
+        "id": "test-plan",
+        "name": "Test plan",
+        "after": [
+          "approval"
+        ],
+        "pos": [
+          384,
+          0
+        ],
+        "kind": "agent",
+        "agent": "unit-qa",
+        "task": "Plan what the unit tests of this task must check. Its code is being written at the same time: do not look for it.",
+        "access": "read",
+        "result": "test_plan"
+      },
+      {
+        "id": "code",
+        "name": "Code",
+        "after": [
+          "approval"
+        ],
+        "pos": [
+          384,
+          80
+        ],
+        "kind": "agent",
+        "agent": "implementer",
+        "task": "Implement the approved solution.",
+        "access": null,
+        "result": "code",
+        "receives": [
+          "test-plan"
+        ]
+      },
+      {
+        "id": "test-check",
+        "name": "Check the tests",
+        "after": [
+          "test-plan",
+          "code"
+        ],
+        "pos": [
+          512,
+          40
+        ],
+        "kind": "agent",
+        "agent": "unit-qa",
+        "task": "Check that the unit tests cover every point of the test plan, and run them.",
+        "access": null,
+        "result": "test_check"
+      },
+      {
+        "id": "ready",
+        "name": "Ready",
+        "after": [
+          "test-check"
+        ],
+        "pos": [
+          640,
+          40
+        ],
+        "kind": "ready"
+      }
+    ]
+  },
+  "agents": [
+    {
+      "id": "architect",
+      "name": "Architect",
+      "prompt": "Read the analysis and the code it points to. Propose one solution, in half a page:\nwhat changes and where, why so, what it does not cover.\nName the repositories to change. Ask only what blocks the work.",
+      "model": {
+        "model": "opus",
+        "effort": "high"
+      },
+      "access": "read",
+      "skills": [],
+      "commands": [],
+      "mcp": [
+        "codebase_memory",
+        "jira"
+      ]
+    },
+    {
+      "id": "implementer",
+      "name": "Implementer",
+      "prompt": "Implement the approved solution, with unit tests.\nCommit by the rules of the repository.\nSay plainly where you had to leave the solution, and why.",
+      "model": {
+        "model": null,
+        "effort": null
+      },
+      "access": "edit",
+      "skills": [],
+      "commands": [],
+      "mcp": []
+    },
+    {
+      "id": "unit-qa",
+      "name": "Unit QA",
+      "prompt": "You answer for the unit tests of a task whose code another agent writes.\nThink of what may break: the borders, the errors, the old behaviour that must stay.\nName behaviour, not functions: the code may turn out otherwise than you expect.\nFew points that matter are better than many that do not.",
+      "model": {
+        "model": null,
+        "effort": null
+      },
+      "access": "commands",
+      "skills": [],
+      "commands": [
+        "go test",
+        "make test",
+        "mise run test",
+        "npm test"
+      ],
+      "mcp": [
+        "codebase_memory",
+        "jira"
+      ]
+    }
+  ],
+  "analysis_at": 5,
+  "started_at": 10,
+  "paused": false,
+  "steps": {
+    "analysis": {
+      "state": "done",
+      "why": null,
+      "chat": null,
+      "started_at": null,
+      "finished_at": 5,
+      "worked": 0,
+      "tokens": 0,
+      "result": null,
+      "since": null,
+      "last_turn": 0,
+      "bad_blocks": 0,
+      "dirty": 0,
+      "retried": false,
+      "check": 0,
+      "reopened": false,
+      "owed": [],
+      "said": [],
+      "ran": [],
+      "checked": {},
+      "accepted": false
+    },
+    "approval": {
+      "state": "done",
+      "why": null,
+      "chat": null,
+      "started_at": 100,
+      "finished_at": 100,
+      "worked": 0,
+      "tokens": 0,
+      "result": null,
+      "since": 100,
+      "last_turn": 0,
+      "bad_blocks": 0,
+      "dirty": 0,
+      "retried": false,
+      "check": 0,
+      "reopened": false,
+      "owed": [],
+      "said": [],
+      "ran": [],
+      "checked": {},
+      "accepted": false
+    },
+    "code": {
+      "state": "done",
+      "why": null,
+      "chat": "code",
+      "started_at": 100,
+      "finished_at": 100,
+      "worked": 0,
+      "tokens": 20,
+      "result": {
+        "kind": "code",
+        "repos": [
+          {
+            "repo": "api",
+            "done": "All",
+            "deviations": []
+          }
+        ]
+      },
+      "since": 100,
+      "last_turn": 100,
+      "bad_blocks": 0,
+      "dirty": 0,
+      "retried": false,
+      "check": 1,
+      "reopened": false,
+      "owed": [],
+      "said": [],
+      "ran": [],
+      "checked": {},
+      "accepted": false
+    },
+    "ready": {
+      "state": "done",
+      "why": null,
+      "chat": null,
+      "started_at": 100,
+      "finished_at": 100,
+      "worked": 0,
+      "tokens": 0,
+      "result": null,
+      "since": 100,
+      "last_turn": 0,
+      "bad_blocks": 0,
+      "dirty": 0,
+      "retried": false,
+      "check": 0,
+      "reopened": false,
+      "owed": [],
+      "said": [],
+      "ran": [],
+      "checked": {},
+      "accepted": false
+    },
+    "solution": {
+      "state": "done",
+      "why": null,
+      "chat": "solution",
+      "started_at": 100,
+      "finished_at": 100,
+      "worked": 0,
+      "tokens": 10,
+      "result": {
+        "kind": "solution",
+        "text": "One",
+        "repos": [
+          {
+            "name": "api",
+            "why": ""
+          }
+        ],
+        "questions": [],
+        "decisions": []
+      },
+      "since": 100,
+      "last_turn": 100,
+      "bad_blocks": 0,
+      "dirty": 0,
+      "retried": false,
+      "check": 0,
+      "reopened": false,
+      "owed": [],
+      "said": [],
+      "ran": [],
+      "checked": {},
+      "accepted": false
+    },
+    "test-check": {
+      "state": "done",
+      "why": null,
+      "chat": "test-check",
+      "started_at": 100,
+      "finished_at": 100,
+      "worked": 0,
+      "tokens": 10,
+      "result": {
+        "kind": "test_check",
+        "points": [
+          {
+            "id": 1,
+            "verdict": "passed",
+            "test": "TestA",
+            "note": "",
+            "repo": "api",
+            "check": "Empty is refused"
+          },
+          {
+            "id": 2,
+            "verdict": "passed",
+            "test": "TestB",
+            "note": "",
+            "repo": "api",
+            "check": "Old names stay"
+          }
+        ],
+        "failures": []
+      },
+      "since": 100,
+      "last_turn": 100,
+      "bad_blocks": 0,
+      "dirty": 0,
+      "retried": false,
+      "check": 1,
+      "reopened": false,
+      "owed": [],
+      "said": [],
+      "ran": [
+        {
+          "command": "cd /w/K-1/api && go test ./...",
+          "ok": true
+        }
+      ],
+      "checked": {
+        "api": "a"
+      },
+      "accepted": false
+    },
+    "test-plan": {
+      "state": "done",
+      "why": null,
+      "chat": "test-plan",
+      "started_at": 100,
+      "finished_at": 100,
+      "worked": 0,
+      "tokens": 20,
+      "result": {
+        "kind": "test_plan",
+        "points": [
+          {
+            "id": 1,
+            "repo": "api",
+            "check": "Empty is refused",
+            "why": ""
+          },
+          {
+            "id": 2,
+            "repo": "api",
+            "check": "Old names stay",
+            "why": ""
+          }
+        ],
+        "text": ""
+      },
+      "since": 100,
+      "last_turn": 100,
+      "bad_blocks": 0,
+      "dirty": 0,
+      "retried": false,
+      "check": 0,
+      "reopened": false,
+      "owed": [],
+      "said": [],
+      "ran": [],
+      "checked": {},
+      "accepted": false
+    }
+  },
+  "solution_version": 1,
+  "approved": {
+    "text": "One",
+    "repos": [
+      {
+        "name": "api",
+        "why": ""
+      }
+    ],
+    "questions": [],
+    "decisions": []
+  },
+  "offered": null,
+  "offered_at": 0,
+  "places": [
+    {
+      "repo": "api",
+      "path": "/w/K-1/api",
+      "start": "abc"
+    }
+  ],
+  "commits": {
+    "api": "a"
+  },
+  "task_changed": false,
+  "seen": false,
+  "factory": {
+    "at": 1,
+    "analysis_at": 5,
+    "hold": {
+      "kind": "decisions"
+    }
+  },
+  "discussed": false,
+  "choices": [],
+  "left_board": false,
+  "filed": false
+}

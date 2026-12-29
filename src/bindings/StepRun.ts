@@ -11,4 +11,8 @@ worked: number, tokens: number, result: StepResult | null,
 /**
  * The user has taken what the check found as it is.
  */
-accepted: boolean, };
+accepted: boolean, 
+/**
+ * The user lets the code go on without this review.
+ */
+skipped: boolean, };

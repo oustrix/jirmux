@@ -14,13 +14,16 @@ use ts_rs::TS;
 use super::agents::{self, Access, Agent, AgentEntry, AgentStore, Skill};
 use super::engine::{Event, News, PipeState, Place, Run, StepRun, WaitsFor, Why};
 use super::factory::{self, Carried, Hold, Pick};
+use super::findings::Report;
 use super::inbox::{self, Inbox};
 use super::places::{self, PlaceCard, PlaceChoice};
 use super::prompts;
 use super::result::{StepResult, WantedRepo};
+use super::revmux::{self, Failure, Job, Reviewer};
 use super::runner::{APPROVED, NOT_ANALYSED, Pipelines, World};
 use super::scheme::{PipeKind, PipeStep, Scheme, SchemeError};
 use super::store::lock_alone;
+use crate::analysis::agent::{CLAUDE_NOT_FOUND, Cancel};
 use crate::analysis::render::to_full_html;
 use crate::analysis::store::Store;
 use crate::chat::agent::AgentChat;
@@ -31,6 +34,7 @@ use crate::chat::notify;
 use crate::commands::{AppState, CmdError, Shared, blocking, safe_component, update_shared};
 use crate::config::{self, PipelineConfig, lock};
 use crate::jira::Issue;
+use crate::launch::find_claude;
 
 /// At most so many tasks or architects at once.
 const MOST_AT_ONCE: u32 = 9;
@@ -200,6 +204,8 @@ pub(super) fn word(why: Option<&Why>) -> &'static str {
         Some(Why::Question) => "question",
         Some(Why::Repos { .. }) => "another repository",
         Some(Why::Tests) => "tests to look at",
+        Some(Why::Findings) => "findings of the review",
+        Some(Why::NoRevmux) => "revmux is not installed",
         Some(Why::StoredData { .. }) => "the code changes stored data",
         Some(Why::Stopped | Why::Restarted | Why::Limit { .. }) => "interrupted",
         Some(Why::Failed { .. } | Why::NoBlock | Why::ChatDeleted) | None => "failed",
@@ -216,12 +222,13 @@ fn stands<'a>(run: &Run, step: &'a PipeStep, s: &'a StepRun) -> Option<Stands<'a
         PipeState::Interrupted if s.why == Some(Why::Restarted) && !run.paused => {
             (Standing::NeedsYou, why())
         }
-        PipeState::Interrupted | PipeState::Waiting if run.paused => {
+        PipeState::Interrupted | PipeState::Waiting | PipeState::Found if run.paused => {
             (Standing::Paused, PAUSED.into())
         }
         PipeState::Interrupted => (Standing::Interrupted, why()),
         PipeState::Working if s.is_silent() => (Standing::Working, "silent".into()),
-        PipeState::Working => (Standing::Working, named()),
+        // The other check is still to come.
+        PipeState::Working | PipeState::Found => (Standing::Working, named()),
         PipeState::Waiting => (Standing::Waiting, named()),
         PipeState::Done if step.kind == PipeKind::Ready => (Standing::Ready, "ready".into()),
         PipeState::Done => return None,
@@ -727,6 +734,25 @@ impl World for AppWorld {
         make_by_rule(&self.state, key, wanted)
     }
 
+    fn review(
+        &self,
+        key: &str,
+        job: &Job,
+        cancel: &Cancel,
+        on_stage: &dyn Fn(&str),
+    ) -> Result<Report, Failure> {
+        let other = |e: String| Failure::Other(e);
+        let dir = self.state.pipelines.dir(key);
+        let reviewer = Reviewer {
+            revmux: revmux::find().ok_or(Failure::Missing)?,
+            claude: find_claude().ok_or_else(|| other(CLAUDE_NOT_FOUND.into()))?,
+            env: lock(&self.state.config).agent_env.clone(),
+            dir: dir.map_err(|e| other(e.to_string()))?.join("revmux"),
+            timeout: revmux::TIMEOUT,
+        };
+        reviewer.run(job, cancel, on_stage)
+    }
+
     fn changed(&self, key: &str) {
         if let Some(app) = &self.app {
             let _ = app.emit("pipeline-changed", key);
@@ -929,7 +955,7 @@ pub async fn retry_step(state: Shared<'_>, key: String, step: String) -> Result<
     ask(state, key, Event::Retry { step }).await
 }
 
-/// What the check of the tests has found, to the one who writes the code.
+/// What the checks have found, to the one who writes the code.
 #[tauri::command]
 pub async fn send_findings(state: Shared<'_>, key: String, step: String) -> Result<(), CmdError> {
     ask(state, key, Event::SendFindings { step }).await
@@ -939,6 +965,23 @@ pub async fn send_findings(state: Shared<'_>, key: String, step: String) -> Resu
 #[tauri::command]
 pub async fn go_on_with_data(state: Shared<'_>, key: String, step: String) -> Result<(), CmdError> {
     ask(state, key, Event::StoredDataSeen { step }).await
+}
+
+/// The code goes on without a review that cannot be made.
+#[tauri::command]
+pub async fn skip_review(state: Shared<'_>, key: String, step: String) -> Result<(), CmdError> {
+    ask(state, key, Event::SkipReview { step }).await
+}
+
+/// The disputed findings in `fix` have to be fixed after all, by number; with the
+/// Implementer's reasons for the others the user agrees.
+#[tauri::command]
+pub async fn settle_disputes(
+    state: Shared<'_>,
+    key: String,
+    fix: Vec<u32>,
+) -> Result<(), CmdError> {
+    ask(state, key, Event::Disputes { fix }).await
 }
 
 /// It is taken as it is.
@@ -994,6 +1037,7 @@ pub async fn set_pipeline_settings(
         c.pipeline = PipelineConfig {
             tasks: settings.tasks.clamp(1, MOST_AT_ONCE),
             architects: settings.architects.clamp(1, MOST_AT_ONCE),
+            reviews: settings.reviews.clamp(1, MOST_AT_ONCE),
             ..settings
         };
         Ok(())
@@ -1068,6 +1112,15 @@ pub(crate) mod tests {
         }
         fn make_places(&self, _: &str, _: &[WantedRepo]) -> Result<Vec<Place>, Hold> {
             Ok(Vec::new())
+        }
+        fn review(
+            &self,
+            _: &str,
+            _: &Job,
+            _: &Cancel,
+            _: &dyn Fn(&str),
+        ) -> Result<Report, Failure> {
+            unreachable!()
         }
         fn changed(&self, _: &str) {}
         fn notify(&self, _: &Issue, _: News, _: &str) {}
@@ -1628,6 +1681,15 @@ pub(crate) mod tests {
             fn make_places(&self, _: &str, _: &[WantedRepo]) -> Result<Vec<Place>, Hold> {
                 panic!("worktrees were made")
             }
+            fn review(
+                &self,
+                _: &str,
+                _: &Job,
+                _: &Cancel,
+                _: &dyn Fn(&str),
+            ) -> Result<Report, Failure> {
+                unreachable!()
+            }
             fn changed(&self, _: &str) {}
             fn notify(&self, _: &Issue, _: News, _: &str) {}
             fn now(&self) -> i64 {
@@ -1940,6 +2002,15 @@ pub(crate) mod tests {
             }
             fn make_places(&self, _: &str, _: &[WantedRepo]) -> Result<Vec<Place>, Hold> {
                 panic!("worktrees were made")
+            }
+            fn review(
+                &self,
+                _: &str,
+                _: &Job,
+                _: &Cancel,
+                _: &dyn Fn(&str),
+            ) -> Result<Report, Failure> {
+                unreachable!()
             }
             fn changed(&self, key: &str) {
                 lock(&self.0).push(key.into());

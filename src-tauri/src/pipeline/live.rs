@@ -18,11 +18,14 @@ use super::agents::{Agent, AgentStore};
 use super::commands::{AppWorld, load, look};
 use super::engine::{Event, News, PipeState, Place, Run, Why};
 use super::factory::Hold;
+use super::findings::Report;
 use super::places::{PlaceChoice, PlaceState};
 use super::result::WantedRepo;
+use super::revmux::{Failure, Job};
 use super::runner::{Pipelines, World};
 use super::scheme::{PipeKind, PipeStep, ResultKind, Scheme};
 use super::store::RunStore;
+use crate::analysis::agent::Cancel;
 use crate::analysis::runner::Runner;
 use crate::analysis::store::{AnalysisState, Status, Store};
 use crate::chat::commands::tests::manager;
@@ -76,6 +79,15 @@ impl World for Heard {
     }
     fn make_places(&self, key: &str, wanted: &[WantedRepo]) -> Result<Vec<Place>, Hold> {
         self.app.make_places(key, wanted)
+    }
+    fn review(
+        &self,
+        key: &str,
+        job: &Job,
+        cancel: &Cancel,
+        on_stage: &dyn Fn(&str),
+    ) -> Result<Report, Failure> {
+        self.app.review(key, job, cancel, on_stage)
     }
     fn changed(&self, key: &str) {
         self.app.changed(key);
@@ -615,7 +627,7 @@ fn live_unit_qa() {
         git(&api, &["add", "."]);
         git(&api, &["commit", "-q", "-m", "Greet by name"]);
         git(&api, &["push", "-q"]);
-        *scheme = Scheme::default_scheme();
+        *scheme = Scheme::without_review();
         let within = "This is a rehearsal in throwaway repositories: use no MCP tools and look \
                       nowhere else.";
         also(scheme, "solution", within);

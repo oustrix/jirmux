@@ -158,6 +158,8 @@ pub fn run() {
             pipeline::commands::retry_step,
             pipeline::commands::send_findings,
             pipeline::commands::accept_findings,
+            pipeline::commands::skip_review,
+            pipeline::commands::settle_disputes,
             pipeline::commands::go_on_with_data,
             pipeline::commands::list_agents,
             pipeline::commands::save_agent,

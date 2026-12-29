@@ -554,6 +554,17 @@ export const goOnWithData = (key: string, step: string) =>
 export const acceptFindings = (key: string, step: string) =>
   call<void>("accept_findings", { key, step });
 
+/** The code goes on without a review that cannot be made. */
+export const skipReview = (key: string, step: string) =>
+  call<void>("skip_review", { key, step });
+
+/**
+ * The disputed findings in `fix` have to be fixed after all, by number; with the
+ * reasons for the others the user agrees.
+ */
+export const settleDisputes = (key: string, fix: number[]) =>
+  call<void>("settle_disputes", { key, fix });
+
 /** The pipeline of the task with this key has changed. */
 export const onPipelineChanged = (
   cb: (key: string) => void,

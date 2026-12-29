@@ -57,7 +57,7 @@ impl RunStore {
     }
 
     /// The task's own folder: its key may not lead anywhere else.
-    fn dir(&self, key: &str) -> io::Result<PathBuf> {
+    pub fn dir(&self, key: &str) -> io::Result<PathBuf> {
         safe_component(key).map_err(io::Error::other)?;
         Ok(self.root.join(key))
     }

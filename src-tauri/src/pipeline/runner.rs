@@ -18,14 +18,17 @@ use std::time::{Duration, Instant};
 
 use super::agents::Agent;
 pub(super) use super::engine::APPROVED;
-use super::engine::{Action, Commits, Event, News, Owed, PipeState, Place, Run, StepRun};
+use super::engine::{Action, Commits, Event, News, Owed, PipeState, Place, Reviewed, Run, StepRun};
 use super::factory::{self, Hold, Pick};
+use super::findings::Report;
 use super::places::{self, PlaceChoice};
 use super::prompts;
 use super::result::WantedRepo;
+use super::revmux::{Failure, Job};
 use super::scheme::{PipeKind, PipeStep, Scheme};
 use super::store::RunStore;
 use super::stored::{self, Touched};
+use crate::analysis::agent::{Cancel, CancelReason};
 use crate::chat::manager::{ChatError, Quiet, Taken, TurnEnd};
 use crate::commands::{CmdError, safe_component};
 use crate::config::{PipelineConfig, lock};
@@ -49,7 +52,7 @@ pub(super) const NOT_ANALYSED: &str = "The task has to be analysed first";
 const WORKER_FAILED: &str = "The pipeline could not do this: see its state and try again";
 
 /// The rest of the app, as the pipelines see it. Called on the worker's thread
-/// with nothing locked, but for `make_places`. The calls may be slow and may lead to `chat_event` or
+/// with nothing locked, but for `make_places` and `review`. The calls may be slow and may lead to `chat_event` or
 /// `post`, but to nothing that waits for that same thread (see `wait_for`).
 pub trait World: Send + Sync + 'static {
     fn config(&self) -> PipelineConfig;
@@ -78,6 +81,15 @@ pub trait World: Send + Sync + 'static {
     /// The worktrees of the repositories an accepted solution needs, made if the
     /// rule lets them be. Called on a thread of its own: git may be slow.
     fn make_places(&self, key: &str, wanted: &[WantedRepo]) -> Result<Vec<Place>, Hold>;
+    /// Has the commits of one repository reviewed; what is stopped by `cancel` leaves
+    /// nothing running. Called on a thread of its own: it takes minutes.
+    fn review(
+        &self,
+        key: &str,
+        job: &Job,
+        cancel: &Cancel,
+        on_stage: &dyn Fn(&str),
+    ) -> Result<Report, Failure>;
     /// The task's run or error is another one now.
     fn changed(&self, key: &str);
     /// `step`: the id of the step the news is about.
@@ -150,6 +162,10 @@ pub struct Pipelines {
     idle: Condvar,
     /// The tasks whose worktrees are being made, or whose pipeline is closed.
     claims: Mutex<BTreeMap<String, Doing>>,
+    /// The reviews that go on, by task. One that was stopped is here until its last
+    /// process is gone.
+    reviews: Mutex<BTreeMap<String, Cancel>>,
+    review_over: Condvar,
     tick: Duration,
 }
 
@@ -169,6 +185,19 @@ struct Claim<'a> {
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
         lock(&self.pipes.claims).remove(&self.key);
+    }
+}
+
+/// A review that goes on, until it is dropped.
+struct Reviewing {
+    pipes: Arc<Pipelines>,
+    key: String,
+}
+
+impl Drop for Reviewing {
+    fn drop(&mut self) {
+        lock(&self.pipes.reviews).remove(&self.key);
+        self.pipes.review_over.notify_all();
     }
 }
 
@@ -198,6 +227,8 @@ impl Pipelines {
             gate: Mutex::default(),
             idle: Condvar::new(),
             claims: Mutex::default(),
+            reviews: Mutex::default(),
+            review_over: Condvar::new(),
             tick,
         })
     }
@@ -455,15 +486,40 @@ impl Pipelines {
     }
 
     /// From here on no event is taken, nothing is saved and nothing is sent:
-    /// the chats a quit stops would pass for stopped by the user. Returns when
-    /// what is being done is over, or after a short wait.
+    /// the chats a quit stops would pass for stopped by the user. The reviews are
+    /// stopped. Returns when what is being done is over, or after a short wait.
     pub fn shutdown(&self) {
         let mut gate = lock(&self.gate);
         gate.stopped = true;
         self.tell(Message::Quit);
-        let _ = self
+        let end = Instant::now() + SHUTDOWN_WAIT;
+        let waited = self
             .idle
             .wait_timeout_while(gate, SHUTDOWN_WAIT, |gate| gate.busy);
+        drop(waited);
+        // From here on none begins.
+        let reviews = lock(&self.reviews);
+        for cancel in reviews.values() {
+            cancel.cancel(CancelReason::Shutdown);
+        }
+        // They get their time also after a slow end of the rest.
+        let wait = end
+            .saturating_duration_since(Instant::now())
+            .max(SHUTDOWN_WAIT);
+        let _ = self
+            .review_over
+            .wait_timeout_while(reviews, wait, |reviews| !reviews.is_empty());
+    }
+
+    fn stop_review(&self, key: &str) {
+        if let Some(cancel) = lock(&self.reviews).get(key) {
+            cancel.cancel(CancelReason::User);
+        }
+    }
+
+    /// The folder of the task's run.
+    pub fn dir(&self, key: &str) -> std::io::Result<PathBuf> {
+        self.store.dir(key)
     }
 
     /// Whoever asks learns of a lost message by the answer that never comes.
@@ -724,6 +780,14 @@ impl Worker {
             }
             // What cannot be read now is told when the step ends.
             Action::ReadCommits => commits(&run.places).ok().map(Event::Commits),
+            Action::Review { step, check } => {
+                self.review(&run, step, check);
+                None
+            }
+            Action::StopReview => {
+                self.pipes.stop_review(key);
+                None
+            }
             Action::Accept { version, check } => {
                 self.accept(&run, version, check);
                 None
@@ -771,6 +835,47 @@ impl Worker {
         });
     }
 
+    /// Has all commits of the run reviewed, on a thread of its own, which always
+    /// answers. One review is begun of a task at a time: see `next`.
+    fn review(&self, run: &Run, step: String, check: u32) {
+        let (pipes, world, run) = (self.pipes.clone(), self.world.clone(), run.clone());
+        let key = run.issue.key.clone();
+        let cancel = Cancel::default();
+        lock(&pipes.reviews).insert(key.clone(), cancel.clone());
+        let going_on = Reviewing {
+            pipes: pipes.clone(),
+            key: key.clone(),
+        };
+        std::thread::spawn(move || {
+            let look = || {
+                review_all(&run, |job| {
+                    if cancel.is_cancelled() {
+                        return Err(Failure::Stopped);
+                    }
+                    let on_stage = |stage: &str| {
+                        let event = Event::ReviewStage {
+                            step: step.clone(),
+                            check,
+                            repo: job.repo.clone(),
+                            stage: stage.into(),
+                        };
+                        pipes.post(&key, event);
+                    };
+                    world.review(&key, job, &cancel, &on_stage)
+                })
+            };
+            let outcome = caught(look).unwrap_or_else(|e| Err(Failure::Other(e)));
+            // The answer lets the worker begin another at once.
+            drop(going_on);
+            let event = Event::ReviewEnded {
+                step,
+                check,
+                outcome,
+            };
+            pipes.post(&key, event);
+        });
+    }
+
     fn send(
         &self,
         run: &Run,
@@ -793,6 +898,9 @@ impl Worker {
             return false;
         };
         let key = &run.issue.key;
+        if step.kind == PipeKind::Revmux {
+            return self.handle(key, Event::ReviewBegan { step: step.id }, None);
+        }
         let (chat, analysis) = match self.chat_for(&run, &step) {
             Some(Ok(found)) => found,
             Some(Err(message)) => {
@@ -848,6 +956,11 @@ impl Worker {
             }
         }
         let config = self.world.config();
+        let reviews: BTreeSet<_> = lock(&self.pipes.reviews).keys().cloned().collect();
+        let may_review = |run: &Run, id: &str| {
+            let free = reviews.len() < config.reviews.max(1) as usize;
+            run.review_step().as_deref() != Some(id) || free && !reviews.contains(&run.issue.key)
+        };
         let has_place = |run: &Run, id: &str| match run.scheme.past_approval(id) {
             true => tasks.contains(&run.issue.key) || tasks.len() < config.tasks.max(1) as usize,
             false => architects < config.architects.max(1),
@@ -857,7 +970,7 @@ impl Worker {
             .flat_map(|run| run.startable().into_iter().map(move |id| (run, id)))
             // Queued before the task was done.
             .filter(|(run, id)| !run.held_as_done(id))
-            .filter(|(run, id)| has_place(run, id))
+            .filter(|(run, id)| has_place(run, id) && may_review(run, id))
             .map(|(run, id)| {
                 let rank = priority_rank(run.issue.priority.as_deref());
                 ((rank, run.started_at), run, id)
@@ -964,6 +1077,7 @@ impl Worker {
         lock(&self.pipes.runs).remove(key);
         lock(&self.pipes.troubles).remove(key);
         self.changed(key);
+        self.pipes.stop_review(key);
         // All of them: one that is done may have left a command running.
         for chat in run.iter().flat_map(|r| r.steps.values()) {
             if let Some(chat) = &chat.chat {
@@ -1121,6 +1235,53 @@ fn commits(places: &[Place]) -> Result<Commits, String> {
     places.iter().map(read).collect()
 }
 
+/// What the review of the run has to look at: the commits since the last one, or
+/// all of them when there was none, or it was of a history that is gone.
+fn job_of(run: &Run, place: &Place, to: &str) -> Job {
+    let Place { repo, path, start } = place;
+    let last = run.book.reviewed.get(repo).filter(|at| {
+        // What git cannot tell is not left out.
+        let args = ["merge-base", "--is-ancestor", at, to];
+        !run.book.whole && git::git(path, &args).is_ok_and(|o| o.status.success())
+    });
+    let from = last.unwrap_or(start).clone();
+    Job {
+        repo: repo.clone(),
+        tree: path.clone(),
+        goal: prompts::review_goal(run),
+        scope: prompts::review_scope(run, place, &from, to),
+        whole: last.is_none(),
+        from,
+        to: to.into(),
+    }
+}
+
+/// One repository after another. A result holds only for commits that stayed.
+fn review_all(
+    run: &Run,
+    review: impl Fn(&Job) -> Result<Report, Failure>,
+) -> Result<Reviewed, Failure> {
+    let look = || commits(&run.places).map_err(Failure::Other);
+    let commits = look()?;
+    let mut reports = Vec::new();
+    for place in &run.places {
+        let job = job_of(run, place, &commits[&place.repo]);
+        reports.push(match job.from == job.to {
+            true => Report {
+                repo: job.repo,
+                from: job.from,
+                to: job.to,
+                ..Report::default()
+            },
+            false => review(&job)?,
+        });
+    }
+    if look()? != commits {
+        return Err(Failure::Other("New commits came while it worked".into()));
+    }
+    Ok(Reviewed { reports, commits })
+}
+
 /// The smaller, the sooner.
 pub(super) fn priority_rank(priority: Option<&str>) -> u8 {
     match priority.unwrap_or_default().to_lowercase().as_str() {
@@ -1156,6 +1317,8 @@ mod tests {
     use crate::pipeline::agents::{Access, AgentStore};
     use crate::pipeline::engine::PipeState::{Done, Interrupted, NeedsYou, Waiting, Working};
     use crate::pipeline::engine::Why;
+    use crate::pipeline::findings::tests::finding;
+    use crate::pipeline::findings::{Finding, Severity};
     use crate::pipeline::places::PlaceState;
     use crate::pipeline::scheme::ResultKind;
     use crate::testing::{git, script};
@@ -1210,6 +1373,13 @@ mod tests {
         /// What comes of making worktrees; without it, a panic.
         made: Mutex<Option<Result<Vec<Place>, super::Hold>>>,
         hold_places: Mutex<Option<Hold>>,
+        /// The reviews begun, with their tasks.
+        reviews: Mutex<Vec<(String, Job)>>,
+        /// How the next ones end; then with nothing found.
+        reviewed: Mutex<VecDeque<Result<Vec<Finding>, Failure>>>,
+        /// A review goes on until it is stopped, and for a while after that.
+        long_review: AtomicBool,
+        stopped_reviews: AtomicI64,
         let_go: AtomicBool,
     }
 
@@ -1375,6 +1545,33 @@ mod tests {
             self.wait(&self.hold_places);
             assert_eq!(wanted[0].name, "api");
             lock(&self.made).clone().expect("git broke")
+        }
+
+        fn review(
+            &self,
+            key: &str,
+            job: &Job,
+            cancel: &Cancel,
+            on_stage: &dyn Fn(&str),
+        ) -> Result<Report, Failure> {
+            on_stage("find");
+            lock(&self.reviews).push((key.into(), job.clone()));
+            while self.long_review.load(SeqCst) {
+                if cancel.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(100));
+                    self.stopped_reviews.fetch_add(1, SeqCst);
+                    return Err(Failure::Stopped);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let found = lock(&self.reviewed).pop_front();
+            Ok(Report {
+                repo: job.repo.clone(),
+                from: job.from.clone(),
+                to: job.to.clone(),
+                findings: found.unwrap_or_else(|| Ok(Vec::new()))?,
+                ..Report::default()
+            })
         }
 
         fn changed(&self, _key: &str) {}
@@ -1627,7 +1824,7 @@ mod tests {
     #[test]
     fn the_tests_are_checked_on_what_is_committed() {
         let f = Fixture::started();
-        *lock(&f.world.scheme) = Some(Scheme::default_scheme());
+        *lock(&f.world.scheme) = Some(Scheme::without_review());
         let api = f.tmp.path().join("api");
         repo(&api);
         let commit = || git(&api, &["commit", "-q", "--allow-empty", "-m", "more"]);
@@ -3100,5 +3297,266 @@ mod tests {
             assert_eq!(rank(name), expected, "{name}");
         }
         assert_eq!(priority_rank(None), 3);
+    }
+
+    // ---- the review ----
+
+    impl Fixture {
+        /// With a review after the code, and nothing else.
+        fn reviewing() -> Fixture {
+            let f = Fixture::started();
+            let mut scheme = Scheme::default_scheme();
+            scheme.steps.retain(|s| !s.id.starts_with("test-"));
+            for step in &mut scheme.steps {
+                step.after.retain(|id| !id.starts_with("test-"));
+                if let PipeKind::Agent { receives, .. } = &mut step.kind {
+                    receives.clear();
+                }
+            }
+            *lock(&f.world.scheme) = Some(scheme);
+            f
+        }
+
+        /// The code is done, with one more commit in the worktree that is returned.
+        fn coded(&self, key: &str) -> PathBuf {
+            let api = self.tmp.path().join(key);
+            repo(&api);
+            let start = head(&api);
+            let chat = self.start(key);
+            self.end(&chat, SOLUTION);
+            let places = vec![Place {
+                repo: "api".into(),
+                path: api.clone(),
+                start,
+            }];
+            let approved = Event::Approved {
+                version: 1,
+                places,
+                picks: Vec::new(),
+            };
+            self.pipes.ask(key, approved).unwrap();
+            self.settle();
+            commit(&api);
+            self.end(&self.chat(key, "code"), CODE);
+            api
+        }
+
+        /// The user has the Implementer do something more.
+        fn more_code(&self, key: &str) {
+            let code = self.chat(key, "code");
+            self.world.begin_turn(&code);
+            self.end(&code, CODE);
+        }
+
+        fn wait(&self, what: &str, wanted: impl Fn() -> bool) {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !wanted() {
+                assert!(Instant::now() < end, "{what}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            self.settle();
+        }
+
+        fn jobs(&self) -> Vec<(String, Job)> {
+            lock(&self.world.reviews).clone()
+        }
+
+        fn begun(&self, n: usize) {
+            self.wait("no review", || self.jobs().len() == n);
+        }
+    }
+
+    fn head(repo: &Path) -> String {
+        git(repo, &["rev-parse", "HEAD"]).trim().into()
+    }
+
+    fn commit(repo: &Path) {
+        git(repo, &["commit", "-q", "--allow-empty", "-m", "more"]);
+    }
+
+    #[test]
+    fn the_commits_are_reviewed_and_then_those_of_the_fix() {
+        let f = Fixture::reviewing();
+        let found = finding(Severity::Major, "It is lost");
+        lock(&f.world.reviewed).push_back(Ok(vec![found]));
+        let api = f.coded("K-1");
+        let start = git(&api, &["rev-parse", "HEAD~1"]).trim().to_string();
+        f.until("K-1", |run| run.steps["review"].state == NeedsYou);
+        let first = head(&api);
+        let (_, job) = f.jobs().remove(0);
+        assert_eq!((&job.from, &job.to, job.whole), (&start, &first, true));
+        assert_eq!((job.repo.as_str(), &job.tree), ("api", &api));
+        assert!(job.scope.contains(&format!("git diff {start} {first}")));
+        assert!(job.goal.contains("One"), "{}", job.goal);
+        assert_eq!(f.step("K-1", "review").why, Some(Why::Findings));
+
+        let step = "review".to_string();
+        f.pipes.ask("K-1", Event::SendFindings { step }).unwrap();
+        f.settle();
+        commit(&api);
+        let answer = r#"{"repos": [{"repo": "api", "done": "All"}], "answers": [{"finding": 1, "answer": "fixed"}]}"#;
+        f.end(
+            &f.chat("K-1", "code"),
+            &format!("```jirmux-result\n{answer}\n```"),
+        );
+        f.until("K-1", Run::is_ready);
+        let (_, job) = f.jobs().remove(1);
+        assert_eq!(
+            (&job.from, &job.to, job.whole),
+            (&first, &head(&api), false)
+        );
+        assert!(job.scope.contains("R1") && job.scope.contains("It is lost"));
+        assert_eq!(f.jobs().len(), 2);
+    }
+
+    #[test]
+    fn a_rewritten_history_is_reviewed_whole() {
+        let f = Fixture::reviewing();
+        let api = f.coded("K-1");
+        let start = git(&api, &["rev-parse", "HEAD~1"]).trim().to_string();
+        f.until("K-1", Run::is_ready);
+        git(
+            &api,
+            &["commit", "-q", "--allow-empty", "--amend", "-m", "other"],
+        );
+        f.more_code("K-1");
+        f.until("K-1", Run::is_ready);
+        let (_, job) = f.jobs().remove(1);
+        assert_eq!((&job.from, &job.to, job.whole), (&start, &head(&api), true));
+    }
+
+    #[test]
+    fn without_commits_there_is_nothing_to_review() {
+        let f = Fixture::reviewing();
+        let api = f.tmp.path().join("api");
+        repo(&api);
+        let chat = f.start("K-1");
+        f.end(&chat, SOLUTION);
+        f.may_make(&api);
+        let places = lock(&f.world.made).clone().unwrap().unwrap();
+        let approved = Event::Approved {
+            version: 1,
+            places,
+            picks: Vec::new(),
+        };
+        f.pipes.ask("K-1", approved).unwrap();
+        f.settle();
+        f.end(&f.chat("K-1", "code"), CODE);
+        f.until("K-1", Run::is_ready);
+        assert!(f.jobs().is_empty());
+    }
+
+    #[test]
+    fn one_review_at_once() {
+        let f = Fixture::reviewing();
+        lock(&f.world.config).tasks = 9;
+        f.world.long_review.store(true, SeqCst);
+        f.coded("K-1");
+        f.begun(1);
+        f.coded("K-2");
+        f.is("K-1", "review", Working, None);
+        f.is("K-2", "review", Waiting, None);
+        assert_eq!(f.jobs().len(), 1);
+        f.world.long_review.store(false, SeqCst);
+        f.until("K-2", Run::is_ready);
+        // As many as the user says.
+        f.world.long_review.store(true, SeqCst);
+        lock(&f.world.config).reviews = 2;
+        for key in ["K-3", "K-4", "K-5"] {
+            f.coded(key);
+        }
+        f.begun(4);
+        f.is("K-4", "review", Working, None);
+        f.is("K-5", "review", Waiting, None);
+        f.world.long_review.store(false, SeqCst);
+        f.until("K-5", Run::is_ready);
+    }
+
+    #[test]
+    fn another_review_waits_for_the_end_of_the_stopped_one() {
+        let f = Fixture::reviewing();
+        lock(&f.world.config).reviews = 9;
+        f.world.long_review.store(true, SeqCst);
+        let api = f.coded("K-1");
+        f.begun(1);
+        commit(&api);
+        f.more_code("K-1");
+        f.begun(2);
+        assert_eq!(f.world.stopped_reviews.load(SeqCst), 1);
+        f.world.long_review.store(false, SeqCst);
+        f.until("K-1", Run::is_ready);
+        assert_eq!(f.pipes.run("K-1").unwrap().commits["api"], head(&api));
+    }
+
+    #[test]
+    fn commits_that_come_meanwhile_make_it_void() {
+        let f = Fixture::reviewing();
+        f.world.long_review.store(true, SeqCst);
+        let api = f.coded("K-1");
+        f.begun(1);
+        commit(&api);
+        f.world.long_review.store(false, SeqCst);
+        f.until("K-1", Run::is_ready);
+        assert_eq!(f.jobs().len(), 2);
+        assert_eq!(f.jobs()[1].1.to, head(&api));
+    }
+
+    #[test]
+    fn a_quit_stops_the_review() {
+        let mut f = Fixture::reviewing();
+        f.world.long_review.store(true, SeqCst);
+        f.coded("K-1");
+        f.begun(1);
+        f.pipes.shutdown();
+        // It has waited for its end.
+        assert_eq!(f.world.stopped_reviews.load(SeqCst), 1);
+        assert_eq!(f.saved("K-1").steps["review"].state, Working);
+        // And begins it anew by itself.
+        f.world.long_review.store(false, SeqCst);
+        f.restart();
+        f.until("K-1", Run::is_ready);
+    }
+
+    #[test]
+    fn closing_stops_the_review() {
+        let f = Fixture::reviewing();
+        f.world.long_review.store(true, SeqCst);
+        f.coded("K-1");
+        f.begun(1);
+        f.pipes.close("K-1").unwrap();
+        f.wait("it goes on", || f.world.stopped_reviews.load(SeqCst) == 1);
+        assert_eq!(f.pipes.run("K-1"), None);
+    }
+
+    #[test]
+    fn a_failed_review_is_tried_once_more() {
+        let f = Fixture::reviewing();
+        let broken = || Err(Failure::Other("it broke".into()));
+        lock(&f.world.reviewed).extend([broken(), broken()]);
+        f.coded("K-1");
+        f.until("K-1", |run| run.steps["review"].state == NeedsYou);
+        f.is("K-1", "review", NeedsYou, failed("it broke"));
+        assert_eq!(f.jobs().len(), 2);
+        let step = "review".to_string();
+        f.pipes.ask("K-1", Event::Retry { step }).unwrap();
+        f.until("K-1", Run::is_ready);
+    }
+
+    #[test]
+    fn a_limit_of_a_review_holds_everyone() {
+        let f = Fixture::reviewing();
+        let of = Some("seven_day".to_string());
+        let limit = Failure::Limit {
+            until: Some(2000),
+            of,
+        };
+        lock(&f.world.reviewed).push_back(Err(limit));
+        f.coded("K-1");
+        f.until("K-1", |run| run.steps["review"].state == Interrupted);
+        f.start_waiting("K-2");
+        f.world.clock.store(2001, SeqCst);
+        f.tick();
+        f.until("K-1", Run::is_ready);
+        f.is("K-2", "solution", Working, None);
     }
 }

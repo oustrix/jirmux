@@ -185,6 +185,8 @@ export function stateOf(s: StepRun, live: StepNow): string {
       return "needs you";
     case "interrupted":
       return s.why?.kind === "limit" ? "usage limit" : "interrupted";
+    case "found":
+      return "waits for the other check";
     case "done":
       return "done";
   }

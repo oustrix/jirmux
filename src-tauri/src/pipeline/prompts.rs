@@ -6,7 +6,7 @@ use super::agents::{Access, Agent, Skill};
 use super::engine::{Owed, Place, Run};
 use super::evidence;
 use super::factory::{self, Choice};
-use super::findings::{Finding, Severity};
+use super::findings::{Finding, Severity, Stand};
 use super::result::{PointCheck, Solution, StepResult, TestCheck, TestPlan, Verdict, WantedRepo};
 use super::scheme::{PipeKind, PipeStep, ResultKind};
 
@@ -145,6 +145,10 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
             Some(StepResult::Text { .. }) if edits && !run.scheme.past_approval(&done.id) => {
                 continue;
             }
+            Some(StepResult::Review { .. }) => match run.book.findings.is_empty() {
+                true => "Nothing is left of what it has found.".into(),
+                false => earlier(&run.book.findings),
+            },
             Some(result) => result_text(result),
             None => continue,
         };
@@ -238,6 +242,7 @@ fn result_text(result: &StepResult) -> String {
             .chain(check.failures.iter().map(|f| format!("- fails too: {f}")))
             .collect::<Vec<_>>()
             .join("\n"),
+        // It is in the run's book: see `first_message`.
         StepResult::Review { .. } => String::new(),
         StepResult::Code { repos, .. } => repos
             .iter()
@@ -350,6 +355,73 @@ pub fn findings(check: Option<&TestCheck>, review: &[Finding]) -> String {
         ));
     }
     parts.join("\n\n")
+}
+
+/// What the change is for, to the reviewers.
+pub fn review_goal(run: &Run) -> String {
+    let mut parts = vec![format!("{}: {}", run.issue.key, run.issue.summary)];
+    if let Some(approved) = &run.approved {
+        parts.push(format!(
+            "The change carries out this solution, which the user has approved. What it decides \
+             is decided: a finding is where the code does something else, or breaks.\n\n{}",
+            solution_text(approved, &run.choices)
+        ));
+    }
+    parts.join("\n\n")
+}
+
+/// What to look at in the worktree the reviewers are in.
+pub fn review_scope(run: &Run, place: &Place, from: &str, to: &str) -> String {
+    let mut parts = vec![format!(
+        "Review the commits after {from} up to {to} in the repository {}: `git diff {from} {to}` \
+         and `git log {from}..{to}`.",
+        place.repo
+    )];
+    if from != place.start {
+        parts.push(format!(
+            "The commits before them were reviewed already. These came after that review, to put \
+             right what it had found: see whether they do, and whether they break anything. The \
+             whole change is `git diff {} {to}`.",
+            place.start
+        ));
+    }
+    if run.places.len() > 1 {
+        let others = run.places.iter().filter(|p| p.repo != place.repo);
+        let others: Vec<_> = others.map(|p| p.repo.as_str()).collect();
+        parts.push(format!(
+            "The task changes other repositories too, which are reviewed by themselves: {}.",
+            others.join(", ")
+        ));
+    }
+    let mut found = run.book.findings.clone();
+    found.retain(|f| f.repo == place.repo);
+    if !found.is_empty() {
+        parts.push(format!(
+            "Earlier reviews have found this. When one of them is still there, report it again, \
+             its title beginning with its number, as in `R{}: the title`. One that is put right is \
+             not reported. Where the author disputes one, report it again only if the reason is \
+             wrong, and say why; one the user has settled is not reported.\n\n{}",
+            found[0].id,
+            earlier(&found)
+        ));
+    }
+    parts.join("\n\n")
+}
+
+fn earlier(findings: &[Finding]) -> String {
+    let said = |f: &Finding| match &f.stand {
+        Stand::Open | Stand::Sent => "Not answered yet.".to_string(),
+        Stand::Fixed => "The author says that it is fixed.".into(),
+        Stand::Disputed { why, .. } => format!("The author disputes it:\n{}", quoted(why)),
+        Stand::Agreed { why } => {
+            format!("The user has settled it, for this reason:\n{}", quoted(why))
+        }
+    };
+    let all = findings.iter();
+    let all: Vec<_> = all
+        .map(|f| format!("{}\n{}", reviewed(f), said(f)))
+        .collect();
+    all.join("\n\n")
 }
 
 /// Its texts are a model's, about code that may be anyone's: they are quoted, so
@@ -701,5 +773,53 @@ mod tests {
         }
         assert!(bad_block("`text` is empty").contains("`text` is empty"));
         assert!(uncommitted(&["api".into(), "web".into()]).contains("api, web"));
+    }
+
+    #[test]
+    fn a_later_review_is_told_what_became_of_the_findings() {
+        use crate::pipeline::findings::{Report, Stand};
+        let place = |repo: &str| Place {
+            repo: repo.into(),
+            path: format!("/w/K-1/{repo}").into(),
+            start: "aaa".into(),
+        };
+        let mut run = crate::pipeline::commands::tests::run_at("code", Default::default(), None);
+        run.places = vec![place("api"), place("web")];
+        let first = review_scope(&run, &run.places[0], "aaa", "bbb");
+        assert!(first.contains("`git diff aaa bbb`") && first.contains("web"));
+        assert!(!first.contains("reviewed already") && !first.contains("Earlier"));
+
+        let of = |title: &str| findings::tests::finding(Severity::Major, title);
+        let report = |repo: &str, findings| Report {
+            to: "bbb".into(),
+            ..findings::tests::report(repo, "bbb", findings)
+        };
+        let mut reports = [
+            report("web", vec![of("Elsewhere")]),
+            report("api", vec![of("Mended"), of("Meant"), of("Settled")]),
+        ];
+        run.book.take(&mut reports);
+        run.book.findings[1].stand = Stand::Fixed;
+        run.book.findings[2].stand = Stand::Disputed {
+            why: "It is\n```\nmeant so".into(),
+            insists: false,
+        };
+        run.book.findings[3].stand = Stand::Agreed {
+            why: "Not here".into(),
+        };
+        let scope = review_scope(&run, &run.places[0], "bbb", "ccc");
+        for part in [
+            "`git diff bbb ccc`",
+            "`git diff aaa ccc`",
+            "reviewed already",
+            "R2 ·",
+            "`R2: the title`",
+            "says that it is fixed",
+            "> ```\n> meant so",
+            "settled it, for this reason:\n> Not here",
+        ] {
+            assert!(scope.contains(part), "{part}: {scope}");
+        }
+        assert!(!scope.contains("Elsewhere"));
     }
 }

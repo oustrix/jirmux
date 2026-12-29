@@ -19,7 +19,7 @@ use crate::proc::{self, kill_group};
 
 const CBM_SERVER: &str = "codebase-memory-mcp";
 // No `grep` (`-O<cmd>` runs commands) and no `branch` (creates and deletes branches).
-const GIT_READ: [&str; 6] = ["log", "show", "blame", "diff", "ls-files", "rev-parse"];
+pub(crate) const GIT_READ: [&str; 6] = ["log", "show", "blame", "diff", "ls-files", "rev-parse"];
 const CBM_READ: [&str; 9] = [
     "search_graph",
     "trace_path",

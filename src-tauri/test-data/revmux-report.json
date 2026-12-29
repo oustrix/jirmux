@@ -1,0 +1,244 @@
+{
+ "scope": {
+  "task": "api",
+  "run": "01",
+  "scope_path": "/x/input/scope.md"
+ },
+ "sources": {
+  "expected": 4,
+  "reported": 4,
+  "degraded": [],
+  "agents": [
+   {
+    "name": "bugs+impl",
+    "lenses": [
+     "bugs"
+    ],
+    "executor": "claude",
+    "requested_model": "haiku",
+    "actual_model": "claude-haiku-5-5",
+    "effort": "low",
+    "tokens": 34428,
+    "raised": 1,
+    "degraded": false
+   },
+   {
+    "name": "adversarial",
+    "lenses": [
+     "bugs"
+    ],
+    "executor": "claude",
+    "requested_model": "haiku",
+    "actual_model": "claude-haiku-5-5",
+    "effort": "low",
+    "tokens": 34428,
+    "raised": 1,
+    "degraded": false
+   },
+   {
+    "name": "arch+quality",
+    "lenses": [
+     "bugs"
+    ],
+    "executor": "claude",
+    "requested_model": "haiku",
+    "actual_model": "claude-haiku-5-5",
+    "effort": "low",
+    "tokens": 34428,
+    "raised": 1,
+    "degraded": false
+   },
+   {
+    "name": "docs+tests",
+    "lenses": [
+     "bugs"
+    ],
+    "executor": "claude",
+    "requested_model": "haiku",
+    "actual_model": "claude-haiku-5-5",
+    "effort": "low",
+    "tokens": 34428,
+    "raised": 1,
+    "degraded": false
+   }
+  ]
+ },
+ "findings": [
+  {
+   "id": "lenses-1",
+   "file": "div.js",
+   "line": 2,
+   "end_line": 0,
+   "severity": "major",
+   "confidence": 95,
+   "title": "`last` returns undefined",
+   "body": "It reads one\u200b past the end.",
+   "fix": "Use `xs[xs.length - 1]`.",
+   "sources": [
+    "lenses"
+   ],
+   "lenses": [
+    "bugs"
+   ],
+   "verdict": "confirmed"
+  },
+  {
+   "id": "a",
+   "file": "div.js",
+   "line": 2,
+   "end_line": 0,
+   "severity": "critical",
+   "confidence": 95,
+   "title": "Refined",
+   "body": "Refined",
+   "fix": "Use `xs[xs.length - 1]`.",
+   "sources": [
+    "lenses"
+   ],
+   "lenses": [
+    "bugs"
+   ],
+   "verdict": "refined"
+  },
+  {
+   "id": "b",
+   "file": "div.js",
+   "line": 2,
+   "end_line": 0,
+   "severity": "minor",
+   "confidence": 95,
+   "title": "Not confirmed",
+   "body": "Not confirmed",
+   "fix": "Use `xs[xs.length - 1]`.",
+   "sources": [
+    "lenses"
+   ],
+   "lenses": [
+    "bugs"
+   ],
+   "verdict": "unverified"
+  },
+  {
+   "id": "c",
+   "file": "div.js",
+   "line": 2,
+   "end_line": 0,
+   "severity": "major",
+   "confidence": 95,
+   "title": "Wrong",
+   "body": "Wrong",
+   "fix": "Use `xs[xs.length - 1]`.",
+   "sources": [
+    "lenses"
+   ],
+   "lenses": [
+    "bugs"
+   ],
+   "verdict": "rejected"
+  },
+  {
+   "id": "d",
+   "file": "div.js",
+   "line": 2,
+   "end_line": 0,
+   "severity": "blocker",
+   "confidence": 95,
+   "title": "Of a new kind",
+   "body": "Of a new kind",
+   "fix": "Use `xs[xs.length - 1]`.",
+   "sources": [
+    "lenses"
+   ],
+   "lenses": [
+    "bugs"
+   ],
+   "verdict": ""
+  }
+ ],
+ "open_questions": [
+  {
+   "id": "q",
+   "file": "div.js",
+   "line": 0,
+   "end_line": 0,
+   "severity": "minor",
+   "confidence": 95,
+   "title": "Is the limit meant?",
+   "body": "It says 10.",
+   "fix": "Use `xs[xs.length - 1]`.",
+   "sources": [
+    "lenses"
+   ],
+   "lenses": [
+    "bugs"
+   ],
+   "verdict": ""
+  }
+ ],
+ "pre_existing": [
+  {
+   "id": "e",
+   "file": "div.js",
+   "line": 2,
+   "end_line": 0,
+   "severity": "major",
+   "confidence": 95,
+   "title": "Older",
+   "body": "Older",
+   "fix": "Use `xs[xs.length - 1]`.",
+   "sources": [
+    "lenses"
+   ],
+   "lenses": [
+    "bugs"
+   ],
+   "verdict": "pre_existing"
+  }
+ ],
+ "immaterial": [
+  {
+   "id": "g",
+   "file": "div.js",
+   "line": 2,
+   "end_line": 0,
+   "severity": "minor",
+   "confidence": 95,
+   "title": "Nothing much",
+   "body": "Nothing much",
+   "fix": "Use `xs[xs.length - 1]`.",
+   "sources": [
+    "lenses"
+   ],
+   "lenses": [
+    "bugs"
+   ],
+   "verdict": "immaterial"
+  }
+ ],
+ "stats": {
+  "started_at": "2026-12-29T05:36:19.664796+03:00",
+  "finished_at": "2026-12-29T05:36:35.004671+03:00",
+  "duration_ms": 15339,
+  "tokens": 70029,
+  "stages": [
+   {
+    "name": "find",
+    "duration_ms": 7108
+   },
+   {
+    "name": "synthesis",
+    "duration_ms": 2957,
+    "executor": "claude",
+    "model": "haiku",
+    "effort": "low"
+   },
+   {
+    "name": "verify",
+    "duration_ms": 5271,
+    "executor": "claude",
+    "model": "haiku",
+    "effort": "low"
+   }
+  ]
+ }
+}

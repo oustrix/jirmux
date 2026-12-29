@@ -15,6 +15,8 @@ mod live;
 pub mod places;
 pub mod prompts;
 pub mod result;
+#[cfg_attr(not(test), expect(dead_code))]
+mod revmux;
 pub mod runner;
 pub mod scheme;
 pub mod store;

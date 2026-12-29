@@ -2,7 +2,7 @@
 //! snapshot and then numbered updates; everything about a running chat lives
 //! here, so it goes on when its page is closed.
 
-use super::account::{self, Limits};
+use super::account::{self, Limits, Rejected};
 use super::agent::{AgentChat, AgentLaunch};
 use super::context::ChatContext;
 use super::feed::{self, ActionOutput, Feed, Item, Request, str_of};
@@ -397,13 +397,6 @@ struct Sent {
     read: bool,
     /// Claude Code has put it in its queue.
     queued: bool,
-}
-
-/// The limit that has refused the turn, as far as Claude Code told.
-#[derive(Clone)]
-struct Rejected {
-    resets_at: Option<i64>,
-    kind: Option<String>,
 }
 
 struct Read {
@@ -1819,13 +1812,7 @@ impl Manager {
                 if let Some(limits) = account::event_limits(v) {
                     self.host.limits(limits);
                 }
-                let info = v.get("rate_limit_info").unwrap_or(&Value::Null);
-                if str_of(info, "status") == Some("rejected") {
-                    c.limit = Some(Rejected {
-                        resets_at: info.get("resetsAt").and_then(Value::as_i64),
-                        kind: str_of(info, "rateLimitType").map(String::from),
-                    });
-                }
+                c.limit = account::rejected(v).or(c.limit.take());
             }
             "result" => {
                 let picked = c.model.is_pending();

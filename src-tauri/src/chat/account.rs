@@ -156,6 +156,26 @@ fn usage_limit(v: Option<&Value>) -> Option<Limit> {
     })
 }
 
+/// A limit that has refused a turn, as far as Claude Code told.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rejected {
+    pub resets_at: Option<i64>,
+    pub kind: Option<String>,
+}
+
+/// What a line of the stream says of it.
+pub fn rejected(v: &Value) -> Option<Rejected> {
+    if v["type"] != "rate_limit_event" {
+        return None;
+    }
+    let info = v.get("rate_limit_info")?;
+    let text = |k: &str| info.get(k).and_then(Value::as_str);
+    (text("status") == Some("rejected")).then(|| Rejected {
+        resets_at: info.get("resetsAt").and_then(Value::as_i64),
+        kind: text("rateLimitType").map(String::from),
+    })
+}
+
 /// The limits a `rate_limit_event` brings with every turn: shares of one and
 /// Unix seconds.
 pub fn event_limits(v: &Value) -> Option<Limits> {

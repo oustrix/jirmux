@@ -242,7 +242,7 @@ fn last_block(answer: &str) -> Option<Result<String, String>> {
 
 /// A model writes the JSON: a `null` is taken as a field left out. And what the
 /// user approves is sent on: it may hold nothing they cannot see.
-fn tidy(value: &mut Value) {
+pub(super) fn tidy(value: &mut Value) {
     match value {
         Value::Object(map) => {
             map.retain(|_, v| !v.is_null());

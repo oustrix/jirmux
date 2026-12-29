@@ -88,7 +88,7 @@ export async function toFactory(
   if (left) {
     const message =
       left === "answer"
-        ? "You have begun to answer the solution: approve it or send it back in the Factory tab"
+        ? "You have begun to answer what its agent proposes: go on in the Factory tab"
         : "You have chosen where its worktrees come from: approve the solution yourself, or choose the default again on its card";
     throw { code: "error", message } satisfies ApiError;
   }

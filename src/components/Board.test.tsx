@@ -298,7 +298,7 @@ describe("To factory", () => {
     show({}, { can_hand_over: true, solution_version: 2 });
     fireEvent.click(button() as Element);
     expect((await screen.findByRole("alert")).textContent).toContain(
-      "You have begun to answer the solution",
+      "You have begun to answer what its agent proposes",
     );
     expect(api.handOver).not.toHaveBeenCalled();
     cleanup();

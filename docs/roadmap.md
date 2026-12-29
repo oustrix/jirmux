@@ -526,6 +526,18 @@ The design: `docs/superpowers/specs/2026-12-29-factory-only-design.md`.
       approves it too. Start and Take out of factory are gone
 - [x] The UI says Factory; files, commands and the code keep "pipeline"
 
+### Analytics tasks (done, a real task is to be tried)
+
+The design: `docs/superpowers/specs/2026-12-29-analytics-factory-design.md`.
+
+- [x] An analytics task has a scheme of its own, Analysis → Research → Approval → Ready:
+      an Analyst brings a text for Jira, and nothing is written in any repository
+- [x] Single points are discussed in its chat and keep their numbers; only the user accepts
+- [x] Copy for both modes of Jira's editor. Tried in a web view of macOS, not yet in Jira
+
+Tried with Sonnet (`cargo test live_analytics -- --ignored`): a research with three points
+in 42 seconds.
+
 ## Project rules to revisit
 
 `AGENTS.md` describes today's app. Change each rule with the stage that needs it:

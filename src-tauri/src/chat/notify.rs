@@ -50,7 +50,10 @@ fn text(chat: &ActiveChat) -> (String, String) {
 /// `label`: what the pipeline waits for, with `NeedsYou`.
 fn pipeline_text(issue: &Issue, news: News, label: &str) -> (String, String) {
     let what = match news {
-        News::Approval => "Approve the solution".into(),
+        News::Approval => {
+            let (first, rest) = label.split_at_checked(1).unwrap_or_default();
+            first.to_uppercase() + rest
+        }
         News::NeedsYou => format!("Needs you: {label}"),
         News::Ready => "Ready".into(),
         News::Silent => "Silent for 10 minutes or more".to_string(),
@@ -175,7 +178,7 @@ mod tests {
             ..Default::default()
         };
         for (news, title) in [
-            (News::Approval, "K-1 · Approve the solution"),
+            (News::Approval, "K-1 · Question"),
             (News::NeedsYou, "K-1 · Needs you: question"),
             (News::Ready, "K-1 · Ready"),
             (News::Silent, "K-1 · Silent for 10 minutes or more"),

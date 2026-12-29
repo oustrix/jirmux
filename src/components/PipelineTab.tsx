@@ -87,7 +87,11 @@ function Pipeline(props: PanelProps) {
     <button
       type="button"
       className="primary"
-      title="To a ready branch: jirmux accepts the solution by itself when it leaves nothing for you to decide"
+      title={
+        issue.kind === "analytics"
+          ? "To a text for Jira: an Analyst researches the task, and you accept what it brings"
+          : "To a ready branch: jirmux accepts the solution by itself when it leaves nothing for you to decide"
+      }
       // The answer on its way may be the approval.
       disabled={control.busy || answer.busy || view.hand_over !== "rule"}
       onClick={() =>

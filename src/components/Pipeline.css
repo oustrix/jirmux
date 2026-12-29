@@ -171,6 +171,8 @@
 .pl-found .minor {
   color: var(--muted);
 }
+.pl-decision code,
+.pl-panel > ul code,
 .pl-found code {
   font: 12px var(--mono);
 }

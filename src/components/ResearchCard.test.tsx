@@ -95,8 +95,10 @@ it("shows what to discuss, what was settled and the texts", async () => {
   screen.getByText("Analyst has finished the research");
   screen.getByText("1 point still open");
   const point = screen.getByRole("region", { name: "Point 3" });
-  within(point).getByText("3. Per project?");
-  within(point).getByText("Recommended: Resource");
+  const said = point.textContent ?? "";
+  expect(said).toContain("3. Per project?");
+  expect(said).toContain("Recommended: Resource");
+  expect(within(point).getByText("quota").tagName).toBe("CODE");
   // A settled one keeps its number too.
   expect(screen.getByText("No").parentElement?.textContent).toBe(
     "2. New API? No",

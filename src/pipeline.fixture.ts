@@ -185,7 +185,7 @@ export const researchRun = (
           {
             id: 3,
             question: "Per project?",
-            known: "Rows are per resource",
+            known: "Rows of `quota` are per resource",
             options: ["Resource", "Project"],
             recommended: "Resource",
             agreed: "",

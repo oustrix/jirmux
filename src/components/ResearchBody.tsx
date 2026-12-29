@@ -13,6 +13,14 @@ export function draftAbout(chat: string, { id, question }: ResearchPoint) {
   keep(draftKey(chat), old === "" ? about : `${old}\n\n${about}`);
 }
 
+/** A line of text whose `code` is shown as such. */
+function Line({ text }: { text: string }) {
+  return text.split(/`([^`]+)`/).map((part, i) =>
+    // biome-ignore lint/suspicious/noArrayIndexKey: the parts have no other name
+    i % 2 === 1 ? <code key={i}>{part}</code> : part,
+  );
+}
+
 /** What an Analyst has found, the open points first. */
 export default function ResearchBody({
   research: { points },
@@ -36,24 +44,35 @@ export default function ResearchBody({
           aria-label={`Point ${p.id}`}
         >
           <div className="pl-top">
-            <b>{`${p.id}. ${p.question}`}</b>
+            <b>
+              {`${p.id}. `}
+              <Line text={p.question} />
+            </b>
             {onDiscuss && (
               <button type="button" onClick={() => onDiscuss(p)}>
                 Discuss
               </button>
             )}
           </div>
-          {p.known && <p>{p.known}</p>}
+          {p.known && (
+            <p>
+              <Line text={p.known} />
+            </p>
+          )}
           {p.options.length > 0 && (
             <ul>
               {p.options.map((o, i) => (
                 // biome-ignore lint/suspicious/noArrayIndexKey: an agent may offer the same twice
-                <li key={i}>{o}</li>
+                <li key={i}>
+                  <Line text={o} />
+                </li>
               ))}
             </ul>
           )}
           {p.recommended && (
-            <p className="muted">{`Recommended: ${p.recommended}`}</p>
+            <p className="muted">
+              Recommended: <Line text={p.recommended} />
+            </p>
           )}
         </section>
       ))}
@@ -63,8 +82,11 @@ export default function ResearchBody({
           <ul>
             {settled.map((p) => (
               <li key={p.id}>
-                {`${p.id}. ${p.question} `}
-                <b>{p.agreed}</b>
+                {`${p.id}. `}
+                <Line text={p.question} />{" "}
+                <b>
+                  <Line text={p.agreed} />
+                </b>
               </li>
             ))}
           </ul>

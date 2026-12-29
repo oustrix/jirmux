@@ -828,6 +828,7 @@ pub(crate) mod tests {
                 path: api.clone(),
                 start: "abc".into(),
             }],
+            picks: Vec::new(),
         };
         st.pipelines.ask("K-1", approved).unwrap();
         until(&st, "the code", |run| is(run, "code", PipeState::Working));

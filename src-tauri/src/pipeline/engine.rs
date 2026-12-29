@@ -9,11 +9,14 @@ use ts_rs::TS;
 
 use super::agents::{Access, Agent};
 use super::evidence;
+use super::factory::{self, Choice, HandOver, Hold, Pick};
 use super::prompts;
 use super::result::{Block, Solution, StepResult, TestCheck, TestPlan, WantedRepo, read_block};
 use super::scheme::{PipeKind, PipeStep, ResultKind, Scheme};
 use crate::chat::manager::{ChatError, Ran, Taken, TurnAnswer, TurnEnd};
 use crate::jira::Issue;
+
+pub(super) const APPROVED: &str = "The solution is already approved";
 
 /// How often a bad result block, or uncommitted changes, are sent back.
 const SEND_BACK: u8 = 2;
@@ -105,6 +108,8 @@ pub enum Owed {
     Recheck,
     /// What the check of the tests has found.
     Findings(String),
+    /// The solution was made before one listed its decisions.
+    ListDecisions,
 }
 
 impl Owed {
@@ -209,7 +214,8 @@ pub struct Live {
     /// The last turn whose end has come: the chat manager counts anew for a new
     /// chat and after a restart.
     pub ended: u64,
-    /// Whether the answer to the last `StepRun::check` is still awaited.
+    /// Whether the answer to the last `StepRun::check` is still awaited; of the
+    /// approval, that to `Action::Accept`.
     pub checking: bool,
     /// Sent, and not settled by the end of a turn yet.
     pub letters: Vec<Letter>,
@@ -231,6 +237,8 @@ pub enum WaitsFor {
     Continue,
     /// A place among the agents at work, or the end of a usage limit.
     Turn,
+    /// jirmux, which looks whether it may accept the solution by itself.
+    Rule,
 }
 
 /// A worktree the pipeline works in.
@@ -275,6 +283,20 @@ pub struct Run {
     pub task_changed: bool,
     /// The user has looked at it since it became ready.
     pub seen: bool,
+
+    /// Until the solution is approved the user may take it out again.
+    #[serde(default)]
+    pub factory: Option<HandOver>,
+    /// Those taken with `approved`.
+    #[serde(default)]
+    pub choices: Vec<Choice>,
+    /// It is paused because the task left the board, and not by the user.
+    #[serde(default)]
+    pub left_board: bool,
+    /// The user has taken it out of the Inbox since it became ready. `None`: it
+    /// was ready before there was an Inbox.
+    #[serde(default)]
+    pub filed: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -340,6 +362,27 @@ pub enum Event {
     Approved {
         version: u32,
         places: Vec<Place>,
+        picks: Vec<Pick>,
+    },
+    /// The user hands the task over, or lets one that was go on.
+    HandOver,
+    TakeOut,
+    /// The answers to `Action::Accept`, with its `version` and `check`.
+    Accepted {
+        version: u32,
+        check: u32,
+        places: Vec<Place>,
+    },
+    NotAccepted {
+        version: u32,
+        check: u32,
+        hold: Hold,
+    },
+    /// Another option of a decision that was taken; both by number.
+    ChangeDecision {
+        version: u32,
+        decision: u32,
+        option: u32,
     },
     SentBack {
         comment: String,
@@ -362,6 +405,10 @@ pub enum Event {
         step: String,
     },
     Pause,
+    /// The task is not on the board any more.
+    LeftBoard,
+    /// The user takes the ready pipeline out of the Inbox.
+    File,
     Continue,
     Stop,
     Retry {
@@ -397,6 +444,11 @@ pub enum Action {
         check: u32,
     },
     ReadCommits,
+    /// Make the worktrees of the solution, if the rule for them holds.
+    Accept {
+        version: u32,
+        check: u32,
+    },
     Notify {
         news: News,
         step: String,
@@ -616,6 +668,10 @@ impl Run {
             commits: Commits::new(),
             task_changed: false,
             seen: false,
+            factory: None,
+            choices: Vec::new(),
+            left_board: false,
+            filed: Some(false),
         }
     }
 
@@ -703,6 +759,11 @@ impl Run {
             .all(|id| self.is(id, PipeState::Done))
     }
 
+    /// Before that it holds no work: only the user looks at it when they want.
+    pub fn counts_for_user(&self) -> bool {
+        self.factory.is_some() || self.approved.is_some()
+    }
+
     pub fn is_at_work(&self) -> bool {
         self.steps.values().any(|s| s.state == PipeState::Working)
     }
@@ -740,6 +801,8 @@ impl Run {
                 WaitsFor::TaskDone
             } else if self.paused {
                 WaitsFor::Continue
+            } else if self.scheme.step(id).map(|s| &s.kind) == Some(&PipeKind::Approval) {
+                WaitsFor::Rule
             } else {
                 WaitsFor::Turn
             }
@@ -819,6 +882,44 @@ impl Run {
         steps
             .find(|s| s.kind == PipeKind::Approval && self.is(&s.id, PipeState::NeedsYou))
             .map(|s| s.id.clone())
+    }
+
+    fn approval_step(&self) -> Option<&PipeStep> {
+        let mut steps = self.scheme.steps.iter();
+        steps.find(|s| s.kind == PipeKind::Approval)
+    }
+
+    /// Who approves the solution that has led to the approval.
+    fn who_approves(&self) -> Approver {
+        let Some(handed) = self.factory.as_ref().filter(|h| h.hold.is_none()) else {
+            return Approver::User(None);
+        };
+        let Some((_, step)) = self.solution_step() else {
+            return Approver::User(None);
+        };
+        // What is being said in the Architect's chat may change the solution.
+        if self.paused || self.issue.is_done() || step.live.turn_to_come() {
+            return Approver::Later;
+        }
+        let hold = match self.proposed() {
+            Some(solution) => factory::hold_of(solution, handed, self.analysis_at),
+            None => Some(Hold::NotListed),
+        };
+        hold.map_or(Approver::Rule, |hold| Approver::User(Some(hold)))
+    }
+
+    /// The end of a check of the rule: whether what it has found is about the
+    /// solution there is, and still counts.
+    fn end_check(&mut self, version: u32, check: u32) -> bool {
+        let Some(id) = self.approval_step().map(|s| s.id.clone()) else {
+            return false;
+        };
+        let led_to = self.led_to(&id);
+        let Some(s) = self.steps.get_mut(&id).filter(|s| s.awaits(check)) else {
+            return false;
+        };
+        s.live.checking = false;
+        led_to && version == self.solution_version && self.who_approves() == Approver::Rule
     }
 
     fn step_mut(&mut self, id: &str) -> Result<&mut StepRun, String> {
@@ -923,7 +1024,48 @@ impl Run {
                     s.need(&step, Why::Failed { message }, actions);
                 }
             }
-            Event::Approved { version, places } => self.approve(version, places, now, actions)?,
+            Event::Approved {
+                version,
+                places,
+                picks,
+            } => {
+                let solution = self.to_approve(version)?.clone();
+                self.approve(solution, places, &picks, now, actions)?;
+            }
+            Event::HandOver => self.hand_over(now, actions)?,
+            Event::TakeOut => {
+                if self.approved.is_some() {
+                    return Err(APPROVED.into());
+                }
+                self.factory = None;
+            }
+            Event::Accepted {
+                version,
+                check,
+                places,
+            } => {
+                if self.end_check(version, check)
+                    && let Some(solution) = self.proposed().cloned()
+                {
+                    self.approve(solution, places, &[], now, actions)?;
+                }
+            }
+            Event::NotAccepted {
+                version,
+                check,
+                hold,
+            } => {
+                if self.end_check(version, check)
+                    && let Some(handed) = &mut self.factory
+                {
+                    handed.hold = Some(hold);
+                }
+            }
+            Event::ChangeDecision {
+                version,
+                decision,
+                option,
+            } => self.change_decision(version, decision, option, actions)?,
             Event::SentBack { comment } => {
                 if comment.trim().is_empty() {
                     return Err("Say what should be different".into());
@@ -960,16 +1102,24 @@ impl Run {
                 s.accepted = true;
                 s.finish(now);
             }
-            Event::Pause => self.paused = true,
-            Event::Continue => {
-                self.paused = false;
-                for id in self.ids(StepRun::stands) {
-                    self.step_mut(&id)?.start_counting_again();
-                    self.resume(&id, now, actions);
-                }
+            Event::Pause => {
+                self.paused = true;
+                self.left_board = false;
             }
+            Event::LeftBoard => {
+                self.left_board |= !self.paused;
+                self.paused = true;
+            }
+            Event::File => {
+                if !self.is_ready() {
+                    return Err("The pipeline has not ended".into());
+                }
+                self.filed = Some(true);
+            }
+            Event::Continue => self.go_on(now, actions)?,
             Event::Stop => {
                 self.paused = true;
+                self.left_board = false;
                 // A discussion of a step that is done is stopped as well.
                 let runs = |s: &StepRun| s.state == PipeState::Working || s.live.goes_on();
                 for id in self.ids(runs) {
@@ -1011,6 +1161,47 @@ impl Run {
         Ok(())
     }
 
+    fn go_on(&mut self, now: i64, actions: &mut Vec<Action>) -> Result<(), String> {
+        self.paused = false;
+        self.left_board = false;
+        for id in self.ids(StepRun::stands) {
+            self.step_mut(&id)?.start_counting_again();
+            self.resume(&id, now, actions);
+        }
+        Ok(())
+    }
+
+    fn hand_over(&mut self, now: i64, actions: &mut Vec<Action>) -> Result<(), String> {
+        if self.approved.is_some() {
+            return Err(APPROVED.into());
+        }
+        if self.approval_step().is_none() {
+            return Err("The pipeline has no approval step".into());
+        }
+        let first = self.factory.is_none();
+        if first {
+            self.factory = Some(HandOver {
+                at: now,
+                analysis_at: self.analysis_at,
+                hold: None,
+            });
+            if let Some(approval) = self.open_approval() {
+                // The rule looks at it first.
+                self.step_mut(&approval)?.set(PipeState::Waiting, None);
+            }
+        }
+        self.go_on(now, actions)?;
+        let older = self.proposed().is_some_and(|s| s.decisions.is_none());
+        let architect = self.step_with(ResultKind::Solution);
+        if let Some(id) = architect.filter(|id| first && older && self.is(id, PipeState::Done)) {
+            let s = self.step_mut(&id)?;
+            s.start_counting_again();
+            s.owe(Owed::ListDecisions);
+            self.resume(&id, now, actions);
+        }
+        Ok(())
+    }
+
     /// In the order of the scheme.
     fn ids(&self, wanted: impl Fn(&StepRun) -> bool) -> Vec<String> {
         self.scheme
@@ -1033,17 +1224,34 @@ impl Run {
                 }
             }
         }
+        let approver = self.who_approves();
+        let version = self.solution_version;
         for step in self.scheme.steps.clone() {
             let led_to = self.led_to(&step.id);
             let Some(s) = self.steps.get_mut(&step.id) else {
                 continue;
             };
             match (&step.kind, s.state) {
-                (PipeKind::Approval, PipeState::Waiting) if led_to => {
-                    s.started_at.get_or_insert(now);
-                    s.set(PipeState::NeedsYou, Some(Why::Approval));
-                    actions.push(notify(News::Approval, &step.id));
-                }
+                (PipeKind::Approval, PipeState::Waiting) if led_to => match &approver {
+                    Approver::Later => {}
+                    // A check of an older solution ends first.
+                    Approver::Rule if s.live.checking => {}
+                    Approver::Rule => {
+                        s.started_at.get_or_insert(now);
+                        s.check += 1;
+                        s.live.checking = true;
+                        let check = s.check;
+                        actions.push(Action::Accept { version, check });
+                    }
+                    Approver::User(hold) => {
+                        s.started_at.get_or_insert(now);
+                        s.set(PipeState::NeedsYou, Some(Why::Approval));
+                        if let (Some(handed), Some(_)) = (&mut self.factory, hold) {
+                            handed.hold = hold.clone();
+                        }
+                        actions.push(notify(News::Approval, &step.id));
+                    }
+                },
                 (PipeKind::Approval, PipeState::NeedsYou) if !led_to => {
                     s.set(PipeState::Waiting, None);
                 }
@@ -1051,6 +1259,7 @@ impl Run {
                     s.started_at.get_or_insert(now);
                     s.finish(now);
                     self.seen = false;
+                    self.filed = Some(false);
                     actions.push(notify(News::Ready, &step.id));
                 }
                 (PipeKind::Ready, PipeState::Done) if !led_to => {
@@ -1668,22 +1877,59 @@ impl Run {
         }
     }
 
+    /// The first solution, or a later one that is offered.
     fn approve(
         &mut self,
-        version: u32,
+        solution: Solution,
         places: Vec<Place>,
+        picks: &[Pick],
         now: i64,
         actions: &mut Vec<Action>,
     ) -> Result<(), String> {
-        self.approved = Some(self.to_approve(version)?.clone());
+        self.choices = factory::choose(&solution, picks)?;
+        let first = self.approved.replace(solution).is_none();
         self.add_places(places);
-        if let Some(approval) = self.open_approval() {
+        if first {
+            let approval = self.approval_step().map(|s| s.id.clone());
+            let approval = approval.ok_or("The pipeline has no approval step")?;
             self.step_mut(&approval)?.finish(now);
         } else {
             self.offered = None;
             self.task_changed &= self.offered_at <= self.analysis_at;
             self.replace_solution(actions);
         }
+        Ok(())
+    }
+
+    /// For the agents it is a new solution.
+    fn change_decision(
+        &mut self,
+        version: u32,
+        decision: u32,
+        option: u32,
+        actions: &mut Vec<Action>,
+    ) -> Result<(), String> {
+        let solution = self.approved.as_ref();
+        let solution = solution.ok_or("The solution is not approved yet")?;
+        if self.offered.is_some() {
+            return Err("First approve or drop the new solution".into());
+        }
+        if version != self.solution_version {
+            return Err("The solution has changed: look at the new one".into());
+        }
+        let new = Choice {
+            decision,
+            option,
+            by_user: true,
+        };
+        let known = factory::in_words(solution, &new).is_some();
+        let taken = self.choices.iter_mut().find(|c| c.decision == decision);
+        let taken = taken.filter(|_| known).ok_or("There is no such option")?;
+        if taken.option == option {
+            return Err("This option is already taken".into());
+        }
+        *taken = new;
+        self.replace_solution(actions);
         Ok(())
     }
 
@@ -1818,6 +2064,8 @@ impl Run {
             return;
         }
         s.start_counting_again();
+        // A new one lists them.
+        s.owed.retain(|o| *o != Owed::ListDecisions);
         s.owe(Owed::Analysis);
         match s.state {
             PipeState::Working => self.tell(&id, actions),
@@ -1826,6 +2074,18 @@ impl Run {
             _ => s.set(PipeState::Waiting, None),
         }
     }
+}
+
+/// Who a solution waits for.
+#[derive(Debug, PartialEq)]
+enum Approver {
+    /// Nobody yet: the pipeline is paused, the task done, or its solution talked
+    /// about.
+    Later,
+    /// jirmux, if the worktrees can be made by rule too.
+    Rule,
+    /// And why, if the rule says so for the first time.
+    User(Option<Hold>),
 }
 
 /// The last block of the turns that ended together. An answer without one, as to
@@ -1855,7 +2115,7 @@ mod tests {
 
     use super::*;
     use crate::pipeline::agents::AgentStore;
-    use Action::{CheckClean, ReadCommits, Send, StopChat};
+    use Action::{Accept, CheckClean, ReadCommits, Send, StopChat};
     use PipeState::{Done, Interrupted, NeedsYou, Waiting, Working};
 
     const QUESTION: &str = "Which of the two?";
@@ -2088,6 +2348,7 @@ mod tests {
         Event::Approved {
             version,
             places: vec![place("api")],
+            picks: Vec::new(),
         }
     }
 
@@ -2493,6 +2754,7 @@ mod tests {
         let event = Event::Approved {
             version: 2,
             places: vec![api, place("web")],
+            picks: Vec::new(),
         };
         let actions = ok(&mut run, event);
         let places = [place("api"), place("web")];
@@ -2500,7 +2762,7 @@ mod tests {
         assert_eq!(two.text, "Two");
         assert_eq!(
             actions,
-            [send("code", prompts::new_solution(&two, &places))]
+            [send("code", prompts::new_solution(&two, &[], &places))]
         );
         assert_eq!(run.places, places);
         assert_eq!(run.offered, None);
@@ -2540,7 +2802,7 @@ mod tests {
         turn(&mut run, "solution", &proposal("Two"));
         let actions = ok(&mut run, approved(2));
         let told = |chat, run: &Run| {
-            let text = prompts::new_solution(run.approved.as_ref().unwrap(), &run.places);
+            let text = prompts::new_solution(run.approved.as_ref().unwrap(), &[], &run.places);
             send(chat, text)
         };
         assert_eq!(actions, [stop("code2"), told("code", &run)]);
@@ -2600,7 +2862,7 @@ mod tests {
             turn(run, "solution", &proposal("Two"));
         };
         let told = |run: &Run| {
-            let text = prompts::new_solution(run.approved.as_ref().unwrap(), &run.places);
+            let text = prompts::new_solution(run.approved.as_ref().unwrap(), &[], &run.places);
             send("code", text)
         };
         // A limit still has to pass.
@@ -2640,7 +2902,7 @@ mod tests {
         ok(&mut run, stopped("code"));
         assert_eq!(ok(&mut run, approved(2)), []);
         let actions = ok(&mut run, Event::Continue);
-        let text = prompts::new_solution(run.approved.as_ref().unwrap(), &run.places);
+        let text = prompts::new_solution(run.approved.as_ref().unwrap(), &[], &run.places);
         assert_eq!(actions, [send("code", text)]);
     }
 
@@ -4963,5 +5225,399 @@ mod tests {
         assert_eq!(run.startable(), ["code"]);
         let first = first_message(&run, "code");
         assert!(first.contains("Only new names"), "{first}");
+    }
+
+    /// The block of a solution with one decision, which `reversible` makes clear.
+    fn choosing(text: &str, reversible: bool) -> String {
+        let decision = format!(
+            r#"{{"question": "Where?", "options": ["here", "there"], "recommended": 1,
+                "reversible": {reversible}, "in_scope": true}}"#
+        );
+        proposal(text).replace("\"decisions\": []", &format!("\"decisions\": [{decision}]"))
+    }
+
+    /// Handed over in the first turn of the Architect.
+    fn handed_over() -> Run {
+        let mut run = new_run();
+        begin(&mut run, "solution");
+        ok(&mut run, started("solution"));
+        assert_eq!(ok(&mut run, Event::HandOver), []);
+        run
+    }
+
+    fn accepted(version: u32, check: u32) -> Event {
+        Event::Accepted {
+            version,
+            check,
+            places: vec![place("api")],
+        }
+    }
+
+    fn accept(version: u32, check: u32) -> Action {
+        Accept { version, check }
+    }
+
+    fn held(run: &Run) -> Option<&Hold> {
+        run.factory.as_ref().unwrap().hold.as_ref()
+    }
+
+    fn change(version: u32, decision: u32, option: u32) -> Event {
+        Event::ChangeDecision {
+            version,
+            decision,
+            option,
+        }
+    }
+
+    /// Handed over, and jirmux checks the first solution.
+    fn checking() -> Run {
+        let mut run = handed_over();
+        let actions = ok(&mut run, end("solution", &choosing("One", true)));
+        assert_eq!(actions, [accept(1, 1)]);
+        run
+    }
+
+    #[test]
+    fn a_clear_solution_is_accepted_by_rule() {
+        let mut run = checking();
+        is(&run, "approval", Waiting, None);
+        assert_eq!(run.waits_for("approval"), Some(WaitsFor::Rule));
+        // Asked once.
+        assert_eq!(ok(&mut run, Event::Tick), []);
+        refused(&mut run, approved(1));
+        assert_eq!(ok(&mut run, accepted(1, 1)), []);
+        is(&run, "approval", Done, None);
+        assert!(!run.choices[0].by_user);
+        assert_eq!(run.places, [place("api")]);
+        assert_eq!(run.startable(), ["code"]);
+        let first = first_message(&run, "code");
+        assert!(first.contains("Decided: Where?: here"), "{first}");
+    }
+
+    #[test]
+    fn a_decision_of_the_user_waits() {
+        let mut run = handed_over();
+        let actions = ok(&mut run, end("solution", &choosing("One", false)));
+        assert_eq!(actions, [notify(News::Approval, "approval")]);
+        is(&run, "approval", NeedsYou, Some(Why::Approval));
+        assert_eq!(held(&run), Some(&Hold::Decisions));
+    }
+
+    #[test]
+    fn once_the_users_it_stays_the_users() {
+        let mut run = handed_over();
+        ok(&mut run, end("solution", &choosing("One", false)));
+        ok(&mut run, sent_back());
+        let actions = turn(&mut run, "solution", &choosing("Two", true));
+        assert_eq!(actions, [notify(News::Approval, "approval")]);
+        is(&run, "approval", NeedsYou, Some(Why::Approval));
+        // Nor after a talk, a second click or a restart.
+        turn(&mut run, "solution", &choosing("Three", true));
+        let mut run = run.at_rest();
+        for event in [Event::Restarted, Event::HandOver, Event::Tick] {
+            assert_eq!(ok(&mut run, event), []);
+            is(&run, "approval", NeedsYou, Some(Why::Approval));
+        }
+        // Handed over anew, the rule decides anew.
+        ok(&mut run, Event::TakeOut);
+        assert_eq!(ok(&mut run, Event::HandOver), [accept(3, 1)]);
+    }
+
+    #[test]
+    fn a_changed_solution_is_not_approved_by_an_old_check() {
+        let mut run = checking();
+        assert_eq!(turn(&mut run, "solution", &choosing("Two", true)), []);
+        assert_eq!(ok(&mut run, accepted(1, 1)), [accept(2, 2)]);
+        assert_eq!((&run.approved, &run.places[..]), (&None, &[][..]));
+        // Nor does an answer to it count that comes again.
+        ignored(&mut run, accepted(1, 1));
+        ignored(&mut run, accepted(2, 1));
+        ok(&mut run, accepted(2, 2));
+        assert_eq!(run.approved.unwrap().text, "Two");
+
+        // What an old check has found is not held against the new one.
+        let mut run = checking();
+        turn(&mut run, "solution", &choosing("Two", true));
+        let not = Event::NotAccepted {
+            version: 1,
+            check: 1,
+            hold: Hold::Questions,
+        };
+        assert_eq!(ok(&mut run, not), [accept(2, 2)]);
+        assert_eq!(held(&run), None);
+    }
+
+    #[test]
+    fn nothing_is_accepted_while_the_user_talks_to_the_architect() {
+        let mut run = checking();
+        ok(&mut run, started("solution"));
+        assert_eq!(ok(&mut run, accepted(1, 1)), []);
+        assert_eq!(run.approved, None);
+        let actions = ok(&mut run, end("solution", &choosing("Two", true)));
+        assert_eq!(actions, [accept(2, 2)]);
+    }
+
+    #[test]
+    fn what_the_check_finds_is_the_users() {
+        let mut run = checking();
+        let hold = Hold::Worktree {
+            repo: "api".into(),
+            message: "there".into(),
+        };
+        let not = Event::NotAccepted {
+            version: 1,
+            check: 1,
+            hold: hold.clone(),
+        };
+        assert_eq!(ok(&mut run, not), [notify(News::Approval, "approval")]);
+        assert_eq!(held(&run), Some(&hold));
+        let event = Event::Approved {
+            version: 1,
+            places: vec![place("api")],
+            picks: Vec::new(),
+        };
+        ok(&mut run, event);
+        is(&run, "approval", Done, None);
+    }
+
+    #[test]
+    fn a_task_changed_since_the_hand_over_waits() {
+        // Before the first solution.
+        let mut run = handed_over();
+        ok(&mut run, Event::AnalysisRedone { at: 50 });
+        let actions = ok(&mut run, end("solution", &choosing("One", true)));
+        assert_eq!(actions, [notify(News::Approval, "approval")]);
+        assert_eq!(held(&run), Some(&Hold::TaskChanged));
+
+        // While jirmux checks: the solution is of the older text.
+        let mut run = checking();
+        ok(&mut run, Event::AnalysisRedone { at: 50 });
+        assert_eq!(ok(&mut run, accepted(1, 1)), []);
+        assert_eq!(run.approved, None);
+        let actions = turn(&mut run, "solution", &choosing("Two", true));
+        assert_eq!(actions, [notify(News::Approval, "approval")]);
+        assert_eq!(held(&run), Some(&Hold::TaskChanged));
+    }
+
+    #[test]
+    fn a_pause_puts_the_check_off() {
+        let mut run = handed_over();
+        ok(&mut run, Event::Pause);
+        assert_eq!(ok(&mut run, end("solution", &choosing("One", true))), []);
+        is(&run, "approval", Waiting, None);
+        assert_eq!(run.waits_for("approval"), Some(WaitsFor::Continue));
+        assert_eq!(ok(&mut run, Event::Continue), [accept(1, 1)]);
+        // In the middle of it too.
+        ok(&mut run, Event::Pause);
+        assert_eq!(ok(&mut run, accepted(1, 1)), []);
+        assert_eq!((&run.approved, held(&run)), (&None, None));
+        assert_eq!(ok(&mut run, Event::Continue), [accept(1, 2)]);
+
+        let mut run = run.at_rest();
+        assert_eq!(ok(&mut run, Event::Restarted), [accept(1, 3)]);
+
+        let mut run = handed_over();
+        run.issue.status_category = "done".into();
+        assert_eq!(ok(&mut run, end("solution", &choosing("One", true))), []);
+        assert_eq!(run.waits_for("approval"), Some(WaitsFor::TaskDone));
+    }
+
+    #[test]
+    fn handing_over_twice_is_harmless() {
+        let mut run = checking();
+        ignored(&mut run, Event::HandOver);
+        let mut run = handed_over();
+        ignored(&mut run, Event::HandOver);
+    }
+
+    #[test]
+    fn not_once_approved() {
+        for event in [Event::HandOver, Event::TakeOut] {
+            refused(&mut in_code(), event);
+        }
+        let mut run = checking();
+        ok(&mut run, accepted(1, 1));
+        refused(&mut run, Event::HandOver);
+        refused(&mut run, Event::TakeOut);
+
+        // Nor where nothing is approved.
+        let mut scheme = Scheme::plain();
+        scheme.steps.retain(|s| s.kind != PipeKind::Approval);
+        let mut run = Run::new(Issue::default(), scheme, agents(), 5, 10);
+        refused(&mut run, Event::HandOver);
+    }
+
+    #[test]
+    fn handing_over_continues() {
+        // The solution waits for the user, in a paused run.
+        let mut run = new_run();
+        begin(&mut run, "solution");
+        turn(&mut run, "solution", &choosing("One", true));
+        ok(&mut run, Event::Pause);
+        assert_eq!(ok(&mut run, Event::HandOver), [accept(1, 1)]);
+        assert!(!run.paused);
+        let handed = run.factory.unwrap();
+        assert_eq!((handed.at, handed.analysis_at), (100, 5));
+
+        // Also one that was handed over before.
+        let mut run = handed_over();
+        ok(&mut run, Event::Stop);
+        ok(&mut run, stopped("solution"));
+        assert_eq!(run.startable(), [""; 0]);
+        ok(&mut run, Event::HandOver);
+        assert_eq!(run.startable(), ["solution"]);
+    }
+
+    #[test]
+    fn taken_out_the_user_approves() {
+        let mut run = checking();
+        let actions = ok(&mut run, Event::TakeOut);
+        assert_eq!(actions, [notify(News::Approval, "approval")]);
+        assert!(!run.counts_for_user());
+        ignored(&mut run, accepted(1, 1));
+        ok(&mut run, approved(1));
+        is(&run, "approval", Done, None);
+        assert!(run.counts_for_user());
+    }
+
+    #[test]
+    fn an_older_solution_is_asked_for_its_decisions() {
+        let mut run = at_approval();
+        let step = run.steps.get_mut("solution").unwrap();
+        let Some(StepResult::Solution(solution)) = &mut step.result else {
+            unreachable!();
+        };
+        solution.decisions = None;
+        let actions = ok(&mut run, Event::HandOver);
+        says(&actions, "solution", &["`decisions`", "`reversible`"]);
+        is(&run, "solution", Working, None);
+        // The one from before it was asked is not taken.
+        let actions = turn(&mut run, "solution", &proposal("One"));
+        assert_eq!(actions, [accept(2, 1)]);
+
+        // It says no more than that: the user has to look.
+        let mut run = at_approval();
+        let step = run.steps.get_mut("solution").unwrap();
+        if let Some(StepResult::Solution(solution)) = &mut step.result {
+            solution.decisions = None;
+        }
+        ok(&mut run, Event::HandOver);
+        turn(&mut run, "solution", QUESTION);
+        is(&run, "solution", NeedsYou, Some(Why::Question));
+        // The task has changed since: then all is asked for anew.
+        let actions = ok(&mut run, Event::AnalysisRedone { at: 50 });
+        assert_eq!(actions, [send("solution", prompts::analysis_redone())]);
+    }
+
+    #[test]
+    fn a_changed_decision_reaches_the_implementer() {
+        let mut run = checking();
+        refused(&mut run, change(1, 1, 2));
+        ok(&mut run, accepted(1, 1));
+        begin_told(&mut run, "code");
+        for wrong in [
+            change(1, 1, 1),
+            change(0, 1, 2),
+            change(1, 2, 1),
+            change(1, 1, 3),
+        ] {
+            refused(&mut run, wrong);
+        }
+        let actions = ok(&mut run, change(1, 1, 2));
+        says(&actions, "code", &["a decision in it", "Where?: there"]);
+        assert_eq!((run.choices[0].option, run.choices[0].by_user), (2, true));
+        // Back to what was recommended is the user's too.
+        let actions = ok(&mut run, change(1, 1, 1));
+        says(&actions, "code", &["Where?: here"]);
+        assert!(run.choices[0].by_user);
+
+        turn(&mut run, "code", CODE);
+        clean(&mut run, "code");
+        assert!(run.is_ready());
+        ok(&mut run, change(1, 1, 2));
+        assert!(!run.is_ready());
+        is(&run, "code", Working, None);
+
+        // First the offer.
+        turn(&mut run, "solution", &choosing("Two", true));
+        refused(&mut run, change(2, 1, 1));
+        ok(&mut run, Event::OfferDropped);
+        ok(&mut run, change(2, 1, 1));
+    }
+
+    #[test]
+    fn the_approval_needs_every_decision() {
+        let open = choosing("One", false).replace("\"recommended\": 1,", "");
+        let mut run = new_run();
+        begin(&mut run, "solution");
+        turn(&mut run, "solution", &open);
+        refused(&mut run, approved(1));
+        let event = |option| Event::Approved {
+            version: 1,
+            places: vec![place("api")],
+            picks: vec![Pick {
+                decision: 1,
+                option,
+            }],
+        };
+        refused(&mut run, event(3));
+        ok(&mut run, event(2));
+        assert_eq!((run.choices[0].option, run.choices[0].by_user), (2, true));
+    }
+
+    #[test]
+    fn leaving_the_board_is_not_the_users_pause() {
+        let mut run = handed_over();
+        ok(&mut run, Event::LeftBoard);
+        assert!(run.paused && run.left_board);
+        for event in [Event::Pause, Event::Continue, Event::Stop, Event::HandOver] {
+            let mut run = run.clone();
+            ok(&mut run, event);
+            assert!(!run.left_board);
+        }
+        ok(&mut run, Event::Pause);
+        ok(&mut run, Event::LeftBoard);
+        assert!(run.paused && !run.left_board);
+    }
+
+    #[test]
+    fn ready_again_is_not_filed() {
+        let mut run = in_code();
+        refused(&mut run, Event::File);
+        ok(&mut run, end("code", CODE));
+        clean(&mut run, "code");
+        assert_eq!(run.filed, Some(false));
+        ok(&mut run, Event::File);
+        assert_eq!(run.filed, Some(true));
+        turn(&mut run, "code", "Done.");
+        clean(&mut run, "code");
+        assert!(run.is_ready());
+        assert_eq!(run.filed, Some(false));
+    }
+
+    #[test]
+    fn a_run_of_0_10_0_loads() {
+        let mut run = at_approval();
+        let mut old = serde_json::to_value(&run).unwrap();
+        let fields = old.as_object_mut().unwrap();
+        for new in ["factory", "choices", "left_board", "filed"] {
+            assert!(fields.remove(new).is_some(), "{new}");
+        }
+        let result = &mut old["steps"]["solution"]["result"];
+        assert!(
+            result
+                .as_object_mut()
+                .unwrap()
+                .remove("decisions")
+                .is_some()
+        );
+        let mut loaded: Run = serde_json::from_value(old).unwrap();
+        assert_eq!((&loaded.factory, loaded.filed), (&None, None));
+        // Its open approval still works.
+        ok(&mut loaded, Event::Restarted);
+        ok(&mut loaded, approved(1));
+        is(&loaded, "approval", Done, None);
+        ok(&mut run, approved(1));
+        assert_eq!(run.choices, []);
     }
 }

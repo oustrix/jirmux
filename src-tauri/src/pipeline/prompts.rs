@@ -5,6 +5,7 @@ use std::path::Path;
 use super::agents::{Access, Agent, Skill};
 use super::engine::{Owed, Place, Run};
 use super::evidence;
+use super::factory::{self, Choice};
 use super::result::{PointCheck, Solution, StepResult, TestCheck, TestPlan, Verdict, WantedRepo};
 use super::scheme::{PipeKind, PipeStep, ResultKind};
 
@@ -124,8 +125,8 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
     ));
     if let Some(approved) = &run.approved {
         parts.push(format!(
-            "The solution the user approved:\n\n{}",
-            solution_text(approved)
+            "The approved solution:\n\n{}",
+            solution_text(approved, &run.choices)
         ));
     }
     let before = run.scheme.ancestors(&step.id);
@@ -188,7 +189,7 @@ pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
                 // Who plans the tests does not look at the code.
                 let edits = run.scheme.access_of(step, &run.agents) == Some(Access::Edit);
                 let places = if edits { &run.places[..] } else { &[] };
-                Some(new_solution(solution, places))
+                Some(new_solution(solution, &run.choices, places))
             }
             Owed::SentBack(comment) => Some(sent_back(comment)),
             Owed::ReposAdded(repos) => {
@@ -202,10 +203,12 @@ pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
             Owed::TestPlan => run.test_plan().map(new_test_plan),
             Owed::Recheck => Some(recheck(
                 run.approved.as_ref()?,
+                &run.choices,
                 run.test_plan()?,
                 &run.places,
             )),
             Owed::Findings(findings) => Some(findings.clone()),
+            Owed::ListDecisions => Some(list_decisions()),
         })
         .collect();
     // A check that is made anew does not go on from anywhere.
@@ -222,7 +225,7 @@ pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
 
 fn result_text(result: &StepResult) -> String {
     match result {
-        StepResult::Solution(s) => solution_text(s),
+        StepResult::Solution(s) => proposed_text(s),
         StepResult::Text { text } => text.clone(),
         StepResult::TestPlan(plan) => plan_text(plan),
         StepResult::TestCheck(check) => check
@@ -297,10 +300,15 @@ const LOOK_ANEW: &str = "The code, the solution or the test plan may have change
      looked: what you found then no longer counts, nor do the commands you ran. Check every point \
      anew and run the tests again, each command with its `cd`.";
 
-pub fn recheck(solution: &Solution, plan: &TestPlan, places: &[Place]) -> String {
+pub fn recheck(
+    solution: &Solution,
+    choices: &[Choice],
+    plan: &TestPlan,
+    places: &[Place],
+) -> String {
     format!(
         "{LOOK_ANEW}\n\nThe approved solution:\n\n{}\n\n{}\n\n{}\n\n{END}",
-        solution_text(solution),
+        solution_text(solution, choices),
         plan_text(plan),
         places_to_check(places)
     )
@@ -330,6 +338,14 @@ pub fn analysis_redone() -> String {
     "The task has changed and was analysed again: read the new analysis. Then propose the \
      solution anew, ending your answer with the whole `jirmux-result` block."
         .to_string()
+}
+
+pub fn list_decisions() -> String {
+    format!(
+        "jirmux now needs to know the decisions in your solution. {DECISIONS}\n\nEnd your answer \
+         with the whole `jirmux-result` block again: the solution unchanged, with `decisions` \
+         added."
+    )
 }
 
 pub fn bad_block(error: &str) -> String {
@@ -397,7 +413,41 @@ fn repo_reason(r: &WantedRepo) -> String {
 }
 
 /// The user has seen all of it on the card, see `to_full_html`.
-fn solution_text(s: &Solution) -> String {
+fn solution_text(s: &Solution, choices: &[Choice]) -> String {
+    let mut text = plain_solution(s);
+    let decided = choices.iter().filter_map(|c| factory::in_words(s, c));
+    let decided: Vec<_> = decided
+        .map(|(question, option)| format!("- Decided: {question}: {option}"))
+        .collect();
+    if !decided.is_empty() {
+        let decided = decided.join("\n");
+        text.push_str(&format!(
+            "\n\nThese decisions win over the text above:\n{decided}"
+        ));
+    }
+    text
+}
+
+/// One that nothing was decided about yet.
+fn proposed_text(s: &Solution) -> String {
+    let mut text = plain_solution(s);
+    let decisions = s.decisions.as_deref().unwrap_or_default();
+    if !decisions.is_empty() {
+        text.push_str("\n\nDecisions in it:");
+    }
+    for d in decisions {
+        let recommended = d.recommended.and_then(|number| d.option(number));
+        text.push_str(&format!(
+            "\n- {} Options: {}. Recommended: {}.",
+            d.question,
+            d.options.join(" / "),
+            recommended.unwrap_or("none")
+        ));
+    }
+    text
+}
+
+fn plain_solution(s: &Solution) -> String {
     let repos: Vec<_> = s.repos.iter().map(repo_reason).collect();
     let mut text = format!(
         "{}\n\nRepositories to change:\n{}",
@@ -411,15 +461,15 @@ fn solution_text(s: &Solution) -> String {
     text
 }
 
-pub fn new_solution(s: &Solution, places: &[Place]) -> String {
+pub fn new_solution(s: &Solution, choices: &[Choice], places: &[Place]) -> String {
     let places = match places {
         [] => String::new(),
         _ => format!("Work in:\n{}\n\n", places_list(places)),
     };
     format!(
-        "The user approved a new solution. It replaces the one you worked from.\n\n{}\n\n\
-         {places}{END}",
-        solution_text(s)
+        "The solution, or a decision in it, has changed. It replaces the one you worked from.\n\n\
+         {}\n\n{places}{END}",
+        solution_text(s, choices)
     )
 }
 
@@ -511,12 +561,12 @@ mod tests {
             questions: Vec::new(),
             decisions: Some(Vec::new()),
         };
-        assert!(!new_solution(&solution, &places).contains("open"));
+        assert!(!new_solution(&solution, &[], &places).contains("open"));
         let solution = Solution {
             questions: vec!["Which limit?".into(), "Since when?".into()],
             ..solution
         };
-        let told = new_solution(&solution, &places);
+        let told = new_solution(&solution, &[], &places);
         assert!(
             told.contains("still open:\n- Which limit?\n- Since when?"),
             "{told}"

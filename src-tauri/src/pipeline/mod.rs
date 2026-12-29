@@ -5,6 +5,7 @@ pub mod agents;
 pub mod commands;
 pub mod engine;
 mod evidence;
+pub mod factory;
 #[cfg(test)]
 mod live;
 pub mod places;

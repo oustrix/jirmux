@@ -1278,6 +1278,7 @@ pub(crate) mod tests {
         let approved = Event::Approved {
             version: 1,
             places: Vec::new(),
+            picks: Vec::new(),
         };
         st.pipelines.ask("K-1", approved).unwrap();
         until(&st, "the code", |run| is(run, "code", PipeState::Working));
@@ -1429,6 +1430,7 @@ pub(crate) mod tests {
         let approved = Event::Approved {
             version: 1,
             places: Vec::new(),
+            picks: Vec::new(),
         };
         st.pipelines.ask("K-1", approved).unwrap();
         let why = why_not(&st, &nowhere(), Path::new("/no.toml"), "K-1");

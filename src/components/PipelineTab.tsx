@@ -555,6 +555,7 @@ const WAITS_FOR: Record<WaitsFor, string> = {
   task_done: "The task is done in Jira: the step does not start.",
   continue: "The pipeline is paused: the step starts once you continue.",
   turn: "Waits for its turn: other tasks are at work, or the usage limit is reached.",
+  rule: "jirmux checks whether the solution needs you.",
 };
 
 /** Why the step stands where it does, and the buttons that lead on. */

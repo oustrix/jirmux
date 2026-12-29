@@ -17,6 +17,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::agents::Agent;
+pub(super) use super::engine::APPROVED;
 use super::engine::{Action, Commits, Event, News, Owed, PipeState, Place, Run, StepRun};
 use super::places::{self, PlaceChoice};
 use super::prompts;
@@ -43,7 +44,6 @@ const ANSWER_POLL: Duration = Duration::from_millis(100);
 const NOT_STARTED: &str = "The pipelines are not loaded yet";
 const QUITTING: &str = "jirmux is quitting";
 pub(super) const NOT_ANALYSED: &str = "The task has to be analysed first";
-pub(super) const APPROVED: &str = "The solution is already approved";
 const WORKER_FAILED: &str = "The pipeline could not do this: see its state and try again";
 
 /// The rest of the app, as the pipelines see it. Called on the worker's thread
@@ -311,7 +311,11 @@ impl Pipelines {
     ) -> Result<(), CmdError> {
         let wanted = |run: &Run| Some(run.to_approve(version).ok()?.repos.clone());
         self.agree(key, choices, root, worktrees_root, wanted, |places| {
-            Event::Approved { version, places }
+            Event::Approved {
+                version,
+                places,
+                picks: Vec::new(),
+            }
         })
     }
 
@@ -683,6 +687,7 @@ impl Worker {
             }
             // What cannot be read now is told when the step ends.
             Action::ReadCommits => commits(&run.places).ok().map(Event::Commits),
+            Action::Accept { .. } => None,
             Action::Notify { news, step } => {
                 let _ = caught(|| self.world.notify(&run.issue, news, &step));
                 None
@@ -1367,7 +1372,11 @@ mod tests {
                 start: "abc".into(),
             }];
             let version = self.pipes.run(key).unwrap().solution_version;
-            let approved = Event::Approved { version, places };
+            let approved = Event::Approved {
+                version,
+                places,
+                picks: Vec::new(),
+            };
             self.pipes.ask(key, approved).unwrap();
         }
 

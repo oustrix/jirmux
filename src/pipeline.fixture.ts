@@ -132,6 +132,10 @@ export const pipeRun = (
     places: [],
     task_changed: false,
     seen: false,
+    factory: null,
+    choices: [],
+    left_board: false,
+    filed: false,
     ...over,
   };
 };

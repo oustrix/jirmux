@@ -76,7 +76,7 @@ impl Wiki {
             Event::HardBreak => self.out.push_str("\\\\ "),
             Event::Rule => {
                 self.block();
-                self.out.push_str("----");
+                self.out.push_str("----\n");
             }
             Event::TaskListMarker(done) => {
                 self.out
@@ -163,6 +163,8 @@ impl Wiki {
                 self.line();
                 self.out.push_str("{quote}");
             }
+            // Without a paragraph the text of a list item follows at once.
+            TagEnd::Heading(_) => self.line(),
             TagEnd::CodeBlock => {
                 self.line();
                 self.out.push_str("{noformat}");
@@ -230,7 +232,7 @@ impl Wiki {
                 .min()
         {
             let (before, rest) = text.split_at(at);
-            let end = rest.find(|c: char| c.is_whitespace() || "<>\"".contains(c));
+            let end = rest.find(|c: char| c.is_whitespace() || "<>\"«»“”„‘’—–…".contains(c));
             let url = &rest[..end.unwrap_or(rest.len())];
             let url = url.trim_end_matches(['.', ',', ';', ':', '!', '?']);
             let url = match url.contains('(') {
@@ -283,6 +285,8 @@ fn target(url: &str) -> String {
         .replace('[', "%5B")
         .replace(']', "%5D")
         .replace(' ', "%20")
+        .replace('{', "%7B")
+        .replace('}', "%7D")
 }
 
 /// The first character an event puts on the line.
@@ -407,6 +411,10 @@ mod tests {
                 "[https://x/~a b](https://y)",
                 "[https://x/\\~a b|https://y]",
             ),
+            ("- # H\n  text", "* h1. H\ntext"),
+            ("- a\n  ***\n  text", "* a\n----\ntext"),
+            ("«https://x/y»—z", "«[https://x/y|https://x/y]»—z"),
+            ("https://x/{id}", "[https://x/\\{id\\}|https://x/%7Bid%7D]"),
             ("- [x] done", "* \\[x\\] done"),
         ] {
             assert_eq!(to_wiki(md), wiki, "{md}");

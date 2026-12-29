@@ -71,8 +71,7 @@ pub enum Why {
     NoRevmux,
     /// The reviews have used what the settings allow.
     NoTokens,
-    /// The loop has called the user; on the steps that have found something, or on
-    /// the review that is not made.
+    /// The loop has called the user; on the steps that have found something.
     Loop {
         hold: LoopHold,
     },
@@ -448,7 +447,8 @@ pub enum Event {
         step: String,
     },
     /// The answer to `Action::ReadCommits`, if they can be read.
-    Commits(Commits),
+    /// `touched`: as in `Clean`.
+    Commits(Commits, Vec<Touched>),
     /// Whether everything is committed could not be found out.
     CheckFailed {
         step: String,
@@ -1156,7 +1156,7 @@ impl Run {
                 check,
                 outcome,
             } => self.review_ended(&step, check, outcome, now, actions)?,
-            Event::SkipReview { step } => self.skip_review(&step, now)?,
+            Event::SkipReview { step } => self.skip_review(&step, now, actions)?,
             Event::CheckAgain => {
                 if !self.is_ready() {
                     return Err("The pipeline is not ready".into());
@@ -1196,7 +1196,7 @@ impl Run {
                 }
                 self.seen_data.extend(files);
             }
-            Event::Commits(commits) => self.look_from(commits, actions),
+            Event::Commits(commits, touched) => self.come_beside(commits, touched, actions),
             Event::Dirty { step, check, repos } => {
                 let edits = self.edits(&step);
                 let s = self.step_mut(&step)?;
@@ -1484,17 +1484,13 @@ impl Run {
         &mut self,
         id: &str,
         commits: Commits,
-        mut touched: Vec<Touched>,
+        touched: Vec<Touched>,
         now: i64,
         actions: &mut Vec<Action>,
     ) {
         let checks = self.checks_tests(id);
         let before = std::mem::replace(&mut self.commits, commits.clone());
-        let was_seen = |t: &Touched| {
-            let mut seen = self.seen_data.iter();
-            seen.any(|s| s.repo == t.repo && s.file == t.file)
-        };
-        touched.retain(|t| self.looks_for_data(id) && !was_seen(t));
+        let touched = self.unseen(id, touched);
         let Some(s) = self.steps.get_mut(id) else {
             return;
         };
@@ -1517,6 +1513,31 @@ impl Run {
         }
         s.checked = commits;
         self.conclude(id, now, actions);
+    }
+
+    /// The files the user has to look at before the code of this step is run.
+    fn unseen(&self, id: &str, mut touched: Vec<Touched>) -> Vec<Touched> {
+        let was_seen = |t: &Touched| {
+            let mut seen = self.seen_data.iter();
+            seen.any(|s| s.repo == t.repo && s.file == t.file)
+        };
+        touched.retain(|t| self.looks_for_data(id) && !was_seen(t));
+        touched
+    }
+
+    /// The commits as they were read for the checks. Those made beside the pipeline
+    /// may change stored data as well: then the checks wait.
+    fn come_beside(&mut self, commits: Commits, touched: Vec<Touched>, actions: &mut Vec<Action>) {
+        for id in self.ids(|s| s.state == PipeState::Done) {
+            let files = self.unseen(&id, touched.clone());
+            if !files.is_empty()
+                && let Some(s) = self.steps.get_mut(&id)
+            {
+                self.commits = commits;
+                return s.need(&id, Why::StoredData { files }, actions);
+            }
+        }
+        self.look_from(commits, actions);
     }
 
     fn look_at_commits(&self, id: &str, actions: &mut Vec<Action>) {
@@ -5162,7 +5183,7 @@ mod tests {
     fn commits_made_before_the_check_are_checked() {
         let mut run = in_check();
         // The answer to `ReadCommits`.
-        ok(&mut run, Event::Commits(at("mine")));
+        ok(&mut run, Event::Commits(at("mine"), Vec::new()));
         checks(&mut run, PASSED);
         clean_at(&mut run, "test-check", "mine");
         assert!(run.is_ready());
@@ -5249,7 +5270,7 @@ mod tests {
                 ok(&mut run, end("code", "Done."));
                 clean_at(&mut run, "code", "b");
             } else {
-                ok(&mut run, Event::Commits(at("b")));
+                ok(&mut run, Event::Commits(at("b"), Vec::new()));
                 // The one of the user's.
                 ok(&mut run, end("test-check", "Because."));
                 ok(&mut run, started("test-check"));
@@ -5299,7 +5320,7 @@ mod tests {
         ok(&mut run, Event::Restarted);
         ok(&mut run, Event::Continue);
         begin_check(&mut run);
-        let actions = ok(&mut run, Event::Commits(at("b")));
+        let actions = ok(&mut run, Event::Commits(at("b"), Vec::new()));
         says(&actions[1..], "test-check", &["no longer counts"]);
 
         // By the death of its process, twice; then the user writes to it.
@@ -5323,7 +5344,7 @@ mod tests {
             }
         }
         ok(&mut run, started("test-check"));
-        ok(&mut run, Event::Commits(at("b")));
+        ok(&mut run, Event::Commits(at("b"), Vec::new()));
         assert_eq!(run.steps["test-check"].ran, []);
         let actions = ok(&mut run, end("test-check", PASSED));
         let looks = |a: &Action| matches!(a, CheckClean { .. });
@@ -5378,15 +5399,15 @@ mod tests {
         run.apply(Event::Tick, 600).unwrap();
         is(&run, "test-check", Working, None);
         // The same ones change nothing.
-        assert_eq!(ok(&mut run, Event::Commits(at("a"))), []);
-        let actions = ok(&mut run, Event::Commits(at("b")));
+        assert_eq!(ok(&mut run, Event::Commits(at("a"), Vec::new())), []);
+        let actions = ok(&mut run, Event::Commits(at("b"), Vec::new()));
         says(&actions[1..], "test-check", &["no longer counts"]);
         assert_eq!(run.steps["test-check"].ran, []);
 
         // The user puts right by hand what was found, and says so in the chat.
         let mut run = with_findings();
         ok(&mut run, started("test-check"));
-        let actions = ok(&mut run, Event::Commits(at("mine")));
+        let actions = ok(&mut run, Event::Commits(at("mine"), Vec::new()));
         says(&actions[1..], "test-check", &["no longer counts"]);
         assert_eq!(run.steps["test-check"].result, None);
     }

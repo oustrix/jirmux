@@ -90,7 +90,7 @@ const DATA: [&str; 10] = [
     "хранилищ",
 ];
 /// Whole words: "данный" is no data.
-const DATA_WORDS: [&str; 5] = ["данные", "данных", "данным", "данными", "бд"];
+const DATA_WORDS: [&str; 6] = ["data", "данные", "данных", "данным", "данными", "бд"];
 /// A new one is a migration as well.
 const ADDS: [&str; 4] = ["add", "добав", "созда", "нов"];
 const COLUMN: [&str; 3] = ["column", "колон", "столб"];
@@ -320,13 +320,14 @@ fn is_apart(path: &str) -> bool {
         || name.ends_with(".md")
 }
 
-/// SQL that goes on in the next line: "UPDATE visits", but not "FOR UPDATE NOWAIT".
-fn begins_update(line: &str) -> bool {
+/// SQL told by one word: "UPDATE visits", whose rest is in the next line, but not
+/// "FOR UPDATE NOWAIT", and "TRUNCATE visits".
+fn is_shouted(line: &str) -> bool {
     let words = words(line);
     let mut pairs = words.windows(2).enumerate();
     pairs.any(|(i, pair)| {
         let locks = i > 0 && words[i - 1].eq_ignore_ascii_case("for");
-        pair[0] == "UPDATE" && !locks
+        pair[0] == "TRUNCATE" || pair[0] == "UPDATE" && !locks
     })
 }
 
@@ -336,7 +337,7 @@ fn of_line(line: &str) -> Option<String> {
     let in_words = || {
         let small = words(&lower);
         let mut from = small.iter().skip_while(|w| **w != "update").skip(1);
-        statement(&small).is_some() || from.any(|w| *w == "set") || begins_update(line)
+        statement(&small).is_some() || from.any(|w| *w == "set") || is_shouted(line)
     };
     let is_sign =
         CALLS.iter().any(|call| lower.contains(call)) || line.contains(DELETES) || in_words();
@@ -394,6 +395,7 @@ mod tests {
             "Rename the column `at`",
             "Rows older than a year are deleted",
             "Move the stored data to another table",
+            "Delete the expired data of the users nightly",
             "Update all records to the new status",
             "Add a column for the limit",
         ] {
@@ -500,6 +502,7 @@ mod tests {
             "+CREATE TABLE IF NOT EXISTS visits (",
             "+UPDATE visits SET at = 1",
             "+TRUNCATE TABLE visits",
+            "+db.Exec(`TRUNCATE visits CASCADE`)",
             "+db.AutoMigrate(&Visit{})",
             "+m.DropColumn(&Visit{}, \"at\")",
             "+m.DropTable(\"visits\")",
@@ -513,7 +516,12 @@ mod tests {
                 "{line}"
             );
         }
-        for line in ["+x := table.Update()", "+// the set of rows", "-return nil"] {
+        for line in [
+            "+slug.truncate(60)",
+            "+x := table.Update()",
+            "+// the set of rows",
+            "-return nil",
+        ] {
             assert_eq!(sign("a.go", line), None, "{line}");
         }
     }

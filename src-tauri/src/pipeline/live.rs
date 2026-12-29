@@ -1,6 +1,6 @@
 //! The pipeline with the real `claude`, run by hand:
 //! `cargo test live_ -- --ignored --nocapture`. It needs `claude` logged in and
-//! costs a few turns.
+//! `revmux`, and costs a few turns; a real review, some 300 thousand tokens.
 //!
 //! The runs, the chats and their hosts are those of the app. Only the window and
 //! the notifications are missing, and the board and the analysis are made up.

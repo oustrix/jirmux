@@ -1009,7 +1009,8 @@ pub async fn loop_on(state: Shared<'_>, key: String) -> Result<(), CmdError> {
 /// The commits that came after a ready run was checked are checked too.
 #[tauri::command]
 pub async fn check_again(state: Shared<'_>, key: String) -> Result<(), CmdError> {
-    ask(state, key, Event::CheckAgain).await
+    let st = state.inner().clone();
+    blocking(move || Ok(st.pipelines.check_again(&key)?)).await
 }
 
 /// Whether the reviews can run: revmux is installed.

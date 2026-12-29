@@ -487,3 +487,83 @@ fn after_the_user_has_decided_the_loop_is_theirs() {
     is(&run, "review", NeedsYou, Some(Why::Findings));
     assert!(run.can_loop_on("review"));
 }
+
+#[test]
+fn stored_data_in_commits_made_beside_waits_too() {
+    let touched = || {
+        vec![crate::pipeline::stored::Touched {
+            repo: "api".into(),
+            file: "m.sql".into(),
+            sign: "x".into(),
+        }]
+    };
+    let asks = || Some(Why::StoredData { files: touched() });
+    let mut run = looping();
+    tests_end(&mut run, PASSED, "a");
+    review(&mut run, "a", vec![]);
+    assert!(run.is_ready());
+    ok(&mut run, Event::CheckAgain);
+    let actions = ok(&mut run, Event::Commits(at("b"), touched()));
+    assert_eq!(actions, [notify(News::NeedsYou, "code")]);
+    is(&run, "code", NeedsYou, asks());
+    is(&run, "test-check", Waiting, None);
+    assert!(!run.is_ready() && run.startable().is_empty());
+    let actions = ok(&mut run, Event::StoredDataSeen { step: of("code") });
+    says(&actions[1..], "test-check", &["no longer counts"]);
+    // Once is enough.
+    ok(&mut run, Event::Commits(at("c"), touched()));
+    is(&run, "code", Done, None);
+
+    // Both checks are stopped, whatever they do.
+    let mut run = looping();
+    let actions = ok(&mut run, Event::Commits(at("b"), touched()));
+    assert!(actions.contains(&Action::StopReview), "{actions:?}");
+    assert!(actions.contains(&StopChat {
+        chat: "test-check".into()
+    }));
+    is(&run, "code", NeedsYou, asks());
+
+    // The user works beside it: nothing is asked without the hand-over.
+    let mut run = in_both_checks();
+    ok(&mut run, Event::Commits(at("b"), touched()));
+    is(&run, "code", Done, None);
+}
+
+#[test]
+fn new_commits_do_not_wipe_what_the_tests_miss() {
+    let mut run = in_code_of_both();
+    hand(&mut run);
+    turn(&mut run, "code", CODE);
+    clean_at(&mut run, "code", "a");
+    super::checks::begin_check(&mut run);
+    tests_end(&mut run, MISSING, "a");
+    is(&run, "test-check", Found, None);
+    begin_review(&mut run);
+    // The user has committed something meanwhile.
+    let actions = ok(&mut run, Event::Commits(at("b"), Vec::new()));
+    says(&actions[1..], "test-check", &["no longer counts"]);
+    is(&run, "test-check", Working, None);
+    review(&mut run, "b", vec![]);
+    assert!(!run.is_ready());
+}
+
+#[test]
+fn a_review_that_is_skipped_leaves_the_disputes() {
+    let mut run = looping();
+    found(&mut run, "a", vec![major("One"), major("Two")]);
+    ok(&mut run, started("code"));
+    let both = format!("{DISPUTED}, {{\"finding\": 2, \"answer\": \"fixed\"}}");
+    ok(&mut run, end("code", &answers(&both)));
+    clean_at(&mut run, "code", "b");
+    begin_review(&mut run);
+    tests_end(&mut run, PASSED, "b");
+    review_fails(&mut run, Failure::Missing);
+    let step = of("review");
+    let actions = ok(&mut run, Event::SkipReview { step });
+    assert_eq!(actions, [notify(News::NeedsYou, "review")]);
+    is(&run, "review", NeedsYou, Some(Why::Findings));
+    // What is called fixed is what the user goes without.
+    assert!(run.can_settle());
+    ok(&mut run, Event::Disputes { fix: vec![] });
+    assert!(run.is_ready() && run.steps["review"].skipped);
+}

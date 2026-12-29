@@ -359,6 +359,12 @@ pub fn findings(check: Option<&TestCheck>, review: &[Finding]) -> String {
 }
 
 /// What the change is for, to the reviewers.
+/// The conventions a reviewer goes by: `claude` is started without the settings of
+/// the project, so it is not told them by itself.
+pub const REVIEW_RULES: &str = "The rules of this project are in the files `AGENTS.md` and `CLAUDE.md` at the \
+     root of the repository and in the folders of the changed files, where there are any. Read \
+     them before you judge the code; where they disagree with your taste, they win.\n";
+
 pub fn review_goal(run: &Run) -> String {
     let mut parts = vec![format!("{}: {}", run.issue.key, run.issue.summary)];
     if let Some(approved) = &run.approved {

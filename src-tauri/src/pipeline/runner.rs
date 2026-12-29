@@ -318,6 +318,14 @@ impl Pipelines {
         })
     }
 
+    /// By the user, who is told when it cannot be.
+    pub fn check_again(&self, key: &str) -> Result<(), String> {
+        if let Some(run) = self.run(key) {
+            commits(&run.places)?;
+        }
+        self.ask(key, Event::CheckAgain)
+    }
+
     /// Does not wait. The end of a turn that belongs to no step is given back
     /// to its chat (`World::unheard`), other events of such chats are dropped.
     pub fn chat_event(&self, chat: &str, event: Event) {
@@ -775,7 +783,7 @@ impl Worker {
                 })
             }
             // What cannot be read now is told when the step ends.
-            Action::ReadCommits => commits(&run.places).ok().map(Event::Commits),
+            Action::ReadCommits => come_beside(&run).ok(),
             Action::Review { step, check } => {
                 self.review(&run, step, check);
                 None
@@ -1223,14 +1231,29 @@ fn touched(places: &[Place]) -> Result<Vec<Touched>, String> {
     Ok(all)
 }
 
+/// The commits there are now; when they are others, also what they change.
+fn come_beside(run: &Run) -> Result<Event, String> {
+    let commits = commits(&run.places)?;
+    let look = run.factory.is_some() && commits != run.commits;
+    let touched = match look {
+        true => touched(&run.places)?,
+        false => Vec::new(),
+    };
+    Ok(Event::Commits(commits, touched))
+}
+
 /// What each of them has checked out.
 fn commits(places: &[Place]) -> Result<Commits, String> {
     let read = |place: &Place| {
-        let at = git::line(&place.path, &["rev-parse", "HEAD"]);
+        let at = commit_of(place);
         let at = at.ok_or_else(|| format!("{}: its commit cannot be read", place.repo))?;
         Ok((place.repo.clone(), at))
     };
     places.iter().map(read).collect()
+}
+
+fn commit_of(place: &Place) -> Option<String> {
+    git::line(&place.path, &["rev-parse", "HEAD"])
 }
 
 /// The repositories of a ready run whose commits are not those that were checked.
@@ -1238,12 +1261,12 @@ pub(super) fn moved(run: &Run) -> Vec<String> {
     if !run.is_ready() || !run.has_checks() {
         return Vec::new();
     }
-    let now = commits(&run.places).unwrap_or_default();
-    let moved = now.into_iter().filter(|(repo, at)| {
-        let checked = run.commits.get(repo);
-        checked.is_some_and(|checked| checked != at)
+    // The user may have removed a worktree they need no more.
+    let moved = run.places.iter().filter(|place| {
+        let (now, checked) = (commit_of(place), run.commits.get(&place.repo));
+        now.is_some() && checked.is_some() && now.as_ref() != checked
     });
-    moved.map(|(repo, _)| repo).collect()
+    moved.map(|place| place.repo.clone()).collect()
 }
 
 /// What the review of the run has to look at: the commits since the last one, or
@@ -3564,10 +3587,54 @@ mod tests {
         assert_eq!(moved(), [""; 0]);
         commit(&api);
         assert_eq!(moved(), ["api"]);
-        f.pipes.ask("K-1", Event::CheckAgain).unwrap();
+        f.pipes.check_again("K-1").unwrap();
         f.wait("not checked", || moved().is_empty());
         f.until("K-1", Run::is_ready);
         assert_eq!(f.jobs().last().unwrap().1.to, head(&api));
+    }
+
+    #[test]
+    fn a_worktree_that_is_gone_hides_no_other() {
+        let f = Fixture::reviewing();
+        let api = f.coded("K-1");
+        f.until("K-1", Run::is_ready);
+        let mut run = f.pipes.run("K-1").unwrap();
+        run.places.insert(
+            0,
+            Place {
+                repo: "web".into(),
+                path: f.tmp.path().join("gone"),
+                start: "abc".into(),
+            },
+        );
+        commit(&api);
+        assert_eq!(moved(&run), ["api"]);
+        std::fs::remove_dir_all(&api).unwrap();
+        let said = f.pipes.check_again("K-1").unwrap_err();
+        assert!(said.contains("api"), "{said}");
+    }
+
+    #[test]
+    fn commits_made_beside_are_looked_at_for_stored_data() {
+        let f = Fixture::reviewing();
+        let api = f.tmp.path().join("api");
+        repo(&api);
+        let chat = f.start("K-1");
+        f.end(&chat, SOLUTION);
+        f.pipes.ask("K-1", Event::HandOver).unwrap();
+        f.ask_approval_from("K-1", &api, &head(&api));
+        f.settle();
+        commit(&api);
+        f.end(&f.chat("K-1", "code"), CODE);
+        f.until("K-1", Run::is_ready);
+        std::fs::create_dir_all(api.join("migrations")).unwrap();
+        std::fs::write(api.join("migrations/1.sql"), "x").unwrap();
+        git(&api, &["add", "."]);
+        commit(&api);
+        f.pipes.check_again("K-1").unwrap();
+        f.until("K-1", |run| {
+            matches!(run.steps["code"].why, Some(Why::StoredData { .. }))
+        });
     }
 
     #[test]

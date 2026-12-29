@@ -215,11 +215,15 @@ impl Run {
     /// The result of a check that is known says how the step stands.
     pub(super) fn conclude(&mut self, id: &str, now: i64, actions: &mut Vec<Action>) {
         let review = self.is_review(id);
-        if review {
+        let skipped = self.steps.get(id).is_some_and(|s| s.skipped);
+        if review && !skipped {
             // No other commits have come, so nothing is fixed.
             self.book.reopen();
         }
-        let left = self.book.open().next().is_some() || self.book.disputes().next().is_some();
+        // Without a review the user takes what is called fixed for fixed, and what
+        // is minor for nothing. The rest is still theirs to decide about.
+        let mut open = self.book.open().filter(|f| !skipped || f.is_grave());
+        let left = open.next().is_some() || self.book.disputes().next().is_some();
         let Some(s) = self.steps.get_mut(id) else {
             return;
         };
@@ -228,7 +232,7 @@ impl Run {
             Some(StepResult::TestCheck(check)) => !check.is_good(),
             _ => return s.need(id, Why::Question, actions),
         };
-        if !found || s.accepted || s.skipped {
+        if !found || s.accepted {
             s.finish(now);
         } else {
             s.owed.clear();
@@ -265,7 +269,7 @@ impl Run {
         // One that was cut may have read its task already.
         let begins = s.owes_task() && !s.owed.contains(&Owed::GoOn);
         let begins = begins || s.owed.contains(&Owed::Recheck);
-        if s.chat.is_none() || begins || s.state == PipeState::Done {
+        if s.chat.is_none() || begins || s.state == PipeState::Done || s.has_found() {
             return;
         }
         s.check_anew();
@@ -439,7 +443,12 @@ impl Run {
         Ok(())
     }
 
-    pub(super) fn skip_review(&mut self, id: &str, now: i64) -> Result<(), String> {
+    pub(super) fn skip_review(
+        &mut self,
+        id: &str,
+        now: i64,
+        actions: &mut Vec<Action>,
+    ) -> Result<(), String> {
         let commits = self.commits.clone();
         let review = self.is_review(id);
         let s = self.step_mut(id)?;
@@ -451,11 +460,11 @@ impl Run {
         s.forget_check();
         s.checked = commits;
         s.skipped = true;
-        s.finish(now);
         if no_tokens {
             // The user goes on without what the loop goes by.
             self.fixing.users = true;
         }
+        self.conclude(id, now, actions);
         Ok(())
     }
 

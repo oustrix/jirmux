@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::findings::{Finding, Report, Severity, Stand};
+use super::prompts;
 use super::result::tidy;
 use crate::analysis::agent::{CLAUDE_NOT_FOUND, Cancel, GIT_ENV, GIT_READ, Tools, read_tools};
 use crate::analysis::store::{private_dir, write_atomic};
@@ -77,12 +78,6 @@ pub fn find() -> Option<PathBuf> {
 /// Stands in for `codex`, whose rights nobody has narrowed.
 const REFUSE: &str = "#!/bin/zsh -f\nprint -ru2 -- 'jirmux: only claude reviews'\nexit 64\n";
 
-/// The conventions a reviewer goes by: `claude` is started without the settings of
-/// the project, so it is not told them by itself.
-const RULES: &str = "The rules of this project are in the files `AGENTS.md` and `CLAUDE.md` at the \
-     root of the repository and in the folders of the changed files, where there are any. Read \
-     them before you judge the code; where they disagree with your taste, they win.\n";
-
 /// Where a round is kept, and what it prints.
 struct Round {
     name: String,
@@ -142,7 +137,8 @@ impl Reviewer {
         Err(why_failed(&round.dir).unwrap_or(Failure::Other(failure)))
     }
 
-    /// Its exit code. Whatever ends it, nothing that it has started goes on.
+    /// Its exit code. When jirmux ends it, nothing that it has started goes on. When
+    /// it ends by itself it has ended its reviewers; killed by another it leaves them.
     fn wait(
         &self,
         child: &mut Child,
@@ -191,7 +187,7 @@ impl Reviewer {
         private_dir(&input)?;
         fs::write(input.join("goal.md"), &job.goal)?;
         fs::write(input.join("scope.md"), &job.scope)?;
-        fs::write(input.join("profile.md"), RULES)?;
+        fs::write(input.join("profile.md"), prompts::REVIEW_RULES)?;
         Ok(Round { name, dir })
     }
 
@@ -452,6 +448,9 @@ impl RawFinding {
 
 fn read_report(text: &str, job: &Job) -> Result<Report, String> {
     let bad = |e: serde_json::Error| format!("The report of revmux cannot be read: {e}");
+    // Before it stands what the files of the user's shell print.
+    let from = text.find("\n{").filter(|_| !text.starts_with('{'));
+    let text = from.map_or(text, |at| &text[at..]);
     let mut value: Value = serde_json::from_str(text).map_err(bad)?;
     tidy(&mut value);
     let raw: Raw = serde_json::from_value(value).map_err(bad)?;
@@ -776,6 +775,12 @@ mod tests {
             };
             assert!(e.contains("reviewers"), "{e}");
         }
+    }
+
+    #[test]
+    fn what_the_shell_prints_is_no_report() {
+        let f = fixture(&format!("echo 'node {{20}} is used'; {PRINT}"), "");
+        f.run().unwrap();
     }
 
     #[test]

@@ -512,13 +512,13 @@ fn commits_the_other_check_was_not_made_on_have_it_made_anew() {
     tests_end(&mut run, PASSED, "a");
     is(&run, "test-check", Done, None);
     begin_review(&mut run);
-    let actions = ok(&mut run, Event::Commits(at("b")));
+    let actions = ok(&mut run, Event::Commits(at("b"), Vec::new()));
     says(&actions[1..], "test-check", &["no longer counts"]);
     is(&run, "test-check", Working, None);
     // And the other way round.
     let mut run = in_both_checks();
     review(&mut run, "a", vec![]);
-    ok(&mut run, Event::Commits(at("b")));
+    ok(&mut run, Event::Commits(at("b"), Vec::new()));
     is(&run, REVIEW, Waiting, None);
     assert_eq!(run.startable(), [REVIEW]);
 }
@@ -589,10 +589,10 @@ fn check_again_checks_both_anew() {
     assert!(run.is_ready());
     // Nothing has come.
     assert_eq!(ok(&mut run, Event::CheckAgain), [ReadCommits]);
-    ok(&mut run, Event::Commits(at("a")));
+    ok(&mut run, Event::Commits(at("a"), Vec::new()));
     assert!(run.is_ready());
     ok(&mut run, Event::CheckAgain);
-    let actions = ok(&mut run, Event::Commits(at("b")));
+    let actions = ok(&mut run, Event::Commits(at("b"), Vec::new()));
     assert!(matches!(&actions[..], [ReadCommits, Send { chat, .. }] if chat == "test-check"));
     is(&run, REVIEW, Waiting, None);
     begin_review(&mut run);
@@ -624,4 +624,20 @@ fn commits_the_review_has_seen_first_do_not_count_for_the_tests() {
     checks(&mut run, PASSED);
     let actions = review(&mut run, "b", vec![]);
     says(&actions[1..], "test-check", &["Check every point anew"]);
+}
+
+#[test]
+fn a_review_that_is_skipped_leaves_what_is_open() {
+    let mut run = review_found(vec![major("One"), finding(Severity::Minor, "Small")]);
+    // Something else is committed.
+    turn(&mut run, "code", "Done.");
+    clean_at(&mut run, "code", "b");
+    begin_review(&mut run);
+    tests_end(&mut run, PASSED, "b");
+    review_fails(&mut run, Failure::Missing);
+    let step = of(REVIEW);
+    ok(&mut run, Event::SkipReview { step });
+    is(&run, REVIEW, NeedsYou, Some(Why::Findings));
+    ok(&mut run, accept_findings(REVIEW));
+    assert!(run.is_ready());
 }

@@ -425,7 +425,7 @@ export const pipeView = (
   moved: [],
   error: null,
   can_start: null,
-  can_hand_over:
-    run === null || (run.approved === null && run.factory === null),
+  hand_over:
+    run === null ? "rule" : run.approved || run.factory ? null : "approval",
   ...over,
 });

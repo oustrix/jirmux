@@ -4,7 +4,7 @@
 //! its step is being started waits until the step knows its chat.
 //!
 //! No lock is held while the worker calls the `World`, and nothing but what goes
-//! through `wait_for` (`ask`, `start`, `hand_over`, `close`, and `approve` and
+//! through `wait_for` (`ask`, `start_over`, `hand_over`, `close`, and `approve` and
 //! `add_repos`, which ask) waits for the worker: the chat manager calls
 //! `chat_event` with a chat locked.
 
@@ -99,6 +99,18 @@ pub trait World: Send + Sync + 'static {
 
 type Answer = Sender<Result<(), String>>;
 
+/// Why a run is made.
+#[derive(Clone, Copy, PartialEq)]
+enum Begin {
+    /// Only a solution, by itself after an analysis.
+    Prepare,
+    /// Anew, handed over if the run there was is.
+    Over,
+    /// The user has the task done. `replace_broken`: they were told that the run
+    /// there is cannot be read.
+    HandOver { replace_broken: bool },
+}
+
 enum Message {
     Event {
         key: String,
@@ -111,9 +123,7 @@ enum Message {
     },
     Start {
         issue: Box<Issue>,
-        again: bool,
-        /// Handed over from the start.
-        hand_over: bool,
+        how: Begin,
         answer: Answer,
     },
     Close {
@@ -335,25 +345,28 @@ impl Pipelines {
         });
     }
 
-    /// `again` replaces a run whose solution is not approved yet.
-    pub fn start(&self, issue: &Issue, again: bool) -> Result<(), String> {
+    /// Replaces a run whose solution is not approved yet.
+    pub fn start_over(&self, issue: &Issue) -> Result<(), String> {
+        self.begin(issue, Begin::Over)
+    }
+
+    #[cfg(test)]
+    pub fn prepare(&self, issue: &Issue) -> Result<(), String> {
+        self.begin(issue, Begin::Prepare)
+    }
+
+    fn begin(&self, issue: &Issue, how: Begin) -> Result<(), String> {
         self.wait_for(|answer| Message::Start {
             issue: Box::new(issue.clone()),
-            again,
-            hand_over: false,
+            how,
             answer,
         })
     }
 
     /// The user hands the task over, whose pipeline is started if there is none;
-    /// `again`: also in place of one that cannot be read.
-    pub fn hand_over(&self, issue: &Issue, again: bool) -> Result<(), String> {
-        self.wait_for(|answer| Message::Start {
-            issue: Box::new(issue.clone()),
-            again,
-            hand_over: true,
-            answer,
-        })
+    /// `replace_broken`: also in place of one that cannot be read.
+    pub fn hand_over(&self, issue: &Issue, replace_broken: bool) -> Result<(), String> {
+        self.begin(issue, Begin::HandOver { replace_broken })
     }
 
     /// The user approves the solution they saw, the first or an offered one,
@@ -641,16 +654,12 @@ impl Worker {
                     _ => {}
                 }
             }
-            Message::Start {
-                issue,
-                again,
-                hand_over,
-                answer,
-            } => {
+            Message::Start { issue, how, answer } => {
+                let hand_over = matches!(how, Begin::HandOver { .. });
                 if hand_over && self.pipes.run(&issue.key).is_some() {
                     self.handle(&issue.key, Event::HandOver, Some(answer));
                 } else {
-                    let _ = answer.send(self.start(*issue, again, hand_over));
+                    let _ = answer.send(self.start(*issue, how));
                 }
             }
             Message::Close { key, answer } => {
@@ -1006,19 +1015,22 @@ impl Worker {
         Some(caught(found).unwrap_or_else(Err))
     }
 
-    fn start(&self, issue: Issue, again: bool, hand_over: bool) -> Result<(), String> {
+    fn start(&self, issue: Issue, how: Begin) -> Result<(), String> {
         let key = issue.key.clone();
         safe_component(&key)?;
         let old = self.pipes.run(&key);
         if let Some(run) = &old {
-            if !again {
+            if how != Begin::Over {
                 return Err(format!("The factory has already started {key}"));
             }
             if run.approved.is_some() {
                 return Err(APPROVED.into());
             }
         }
-        if hand_over && !again && old.is_none() && self.pipes.store.has(&key) {
+        let unasked = Begin::HandOver {
+            replace_broken: false,
+        };
+        if how == unasked && old.is_none() && self.pipes.store.has(&key) {
             // The click may be on a card, which does not tell of it.
             return Err(format!(
                 "The state of {key} cannot be read. Look at its Factory tab: To factory there begins anew"
@@ -1038,7 +1050,7 @@ impl Worker {
             run.solution_version = old.solution_version;
         }
         // Nothing follows from it: the run has done nothing yet.
-        if hand_over {
+        if matches!(how, Begin::HandOver { .. }) {
             run.apply(Event::HandOver, self.world.now())?;
         } else if old.as_ref().is_some_and(|old| old.factory.is_some()) {
             // The user looks at the task as it is now. Without an approval in the
@@ -1112,7 +1124,7 @@ impl Worker {
         if let Some(issue) = issue.filter(|i| !i.is_done()) {
             // Nobody asked: why it cannot start is told where the user would
             // start it.
-            let _ = self.start(issue.clone(), false, false);
+            let _ = self.start(issue.clone(), Begin::Prepare);
         }
     }
 
@@ -1684,7 +1696,7 @@ mod tests {
         /// Its first message is sent.
         fn start(&self, key: &str) -> String {
             self.analysed(key);
-            self.pipes.start(&issue(key, None), false).unwrap();
+            self.pipes.prepare(&issue(key, None)).unwrap();
             self.settle();
             self.chat(key, "solution")
         }
@@ -1710,7 +1722,7 @@ mod tests {
 
         fn start_waiting(&self, key: &str) {
             self.analysed(key);
-            self.pipes.start(&issue(key, None), false).unwrap();
+            self.pipes.prepare(&issue(key, None)).unwrap();
             self.settle();
             self.is(key, "solution", Waiting, None);
         }
@@ -1952,7 +1964,7 @@ mod tests {
         let first = f.start("K-0");
         for (key, priority) in [("K-1", Some("Low")), ("K-2", Some("High")), ("K-3", None)] {
             f.analysed(key);
-            f.pipes.start(&issue(key, priority), false).unwrap();
+            f.pipes.prepare(&issue(key, priority)).unwrap();
         }
         f.settle();
         assert_eq!(f.started_chats(), ["K-0-solution-0"]);
@@ -2326,7 +2338,7 @@ mod tests {
         let f = Fixture::started();
         f.world.no_chats.store(true, SeqCst);
         f.analysed("K-1");
-        f.pipes.start(&issue("K-1", None), false).unwrap();
+        f.pipes.prepare(&issue("K-1", None)).unwrap();
         f.settle();
         f.is("K-1", "solution", NeedsYou, failed("No chats today"));
         assert_eq!(f.sent(), []);
@@ -2546,7 +2558,7 @@ mod tests {
         f.pipes.observe(&[issue("K-1", None)]);
         f.pipes.analysis_done("K-1");
         f.settle();
-        let start = || f.pipes.start(&issue("K-1", None), false);
+        let start = || f.pipes.prepare(&issue("K-1", None));
         let error = start().unwrap_err();
         mode(0o700);
         assert!(error.contains("aside"), "{error}");
@@ -2604,7 +2616,7 @@ mod tests {
         // It has its place in the limits.
         lock(&f.world.config).architects = 1;
         f.analysed("K-2");
-        f.pipes.start(&issue("K-2", None), false).unwrap();
+        f.pipes.prepare(&issue("K-2", None)).unwrap();
         f.settle();
         f.is("K-2", "solution", Waiting, None);
         let quiet = Quiet {
@@ -2668,11 +2680,11 @@ mod tests {
         lock(&f.world.fails).insert("K-1".into(), "error");
         f.analysed("K-1");
         f.analysed("K-2");
-        f.pipes.start(&issue("K-1", None), false).unwrap();
+        f.pipes.prepare(&issue("K-1", None)).unwrap();
         began.recv().unwrap();
         // The worker is busy: these wait behind the message.
         let pipes = f.pipes.clone();
-        let asks = std::thread::spawn(move || pipes.start(&issue("K-2", None), false));
+        let asks = std::thread::spawn(move || pipes.prepare(&issue("K-2", None)));
         f.pipes.post("K-1", Event::Pause);
         let (pipes, world) = (f.pipes.clone(), f.world.clone());
         let quits = std::thread::spawn(move || {
@@ -2702,7 +2714,7 @@ mod tests {
         let (began, go) = hold(&f.world.hold_plan);
         f.analysed("K-1");
         let pipes = f.pipes.clone();
-        let asks = std::thread::spawn(move || pipes.start(&issue("K-1", None), false));
+        let asks = std::thread::spawn(move || pipes.prepare(&issue("K-1", None)));
         began.recv().unwrap();
         let pipes = f.pipes.clone();
         let quits = std::thread::spawn(move || pipes.shutdown());
@@ -2723,7 +2735,7 @@ mod tests {
     fn who_asks_never_hangs() {
         let f = Fixture::new();
         f.analysed("K-1");
-        let start = || f.pipes.start(&issue("K-1", None), false);
+        let start = || f.pipes.prepare(&issue("K-1", None));
         assert_eq!(start(), Err(NOT_STARTED.into()));
         let ask = |event| f.pipes.ask("K-1", event);
         assert_eq!(ask(Event::Pause), Err(NOT_STARTED.into()));
@@ -2790,7 +2802,14 @@ mod tests {
         let chat = f.start("K-1");
         f.analysed("K-2");
         *lock(&f.world.plan) = Some("no Ready step".into());
-        let start = |key, again| f.pipes.start(&issue(key, None), again);
+        let start = |key, again| {
+            let issue = issue(key, None);
+            if again {
+                f.pipes.start_over(&issue)
+            } else {
+                f.pipes.prepare(&issue)
+            }
+        };
         assert_eq!(start("K-2", false), Err("no Ready step".into()));
         let before = f.pipes.run("K-1");
         assert_eq!(start("K-1", true), Err("no Ready step".into()));
@@ -2805,7 +2824,14 @@ mod tests {
     fn a_run_is_replaced_only_before_its_approval() {
         let f = Fixture::started();
         let old = f.start("K-1");
-        let start = |key, again| f.pipes.start(&issue(key, None), again);
+        let start = |key, again| {
+            let issue = issue(key, None);
+            if again {
+                f.pipes.start_over(&issue)
+            } else {
+                f.pipes.prepare(&issue)
+            }
+        };
         assert!(start("K-1", false).unwrap_err().contains("already started"));
         assert!(start("K-2", false).unwrap_err().contains("analysed first"));
         assert!(start("../K-1", false).unwrap_err().contains("invalid name"));
@@ -3026,7 +3052,7 @@ mod tests {
         f.repo("api");
         f.proposed("K-1");
         let choices = f.choices("K-1", &["api"]);
-        f.pipes.start(&issue("K-1", None), true).unwrap();
+        f.pipes.start_over(&issue("K-1", None)).unwrap();
         f.settle();
         f.end(&f.chat("K-1", "solution"), &solution("Two", &["api"]));
         assert_eq!(f.click("K-1", 1, &choices), Err("plan_changed".into()));
@@ -3276,12 +3302,12 @@ mod tests {
     fn starting_over_keeps_the_hand_over() {
         let f = Fixture::started();
         f.start("K-1");
-        f.pipes.start(&issue("K-1", None), true).unwrap();
+        f.pipes.start_over(&issue("K-1", None)).unwrap();
         assert_eq!(f.pipes.run("K-1").unwrap().factory, None);
         f.pipes.hand_over(&issue("K-1", None), false).unwrap();
         // Of the analysis there is now, and with nothing held.
         lock(&f.world.analyses).insert("K-1".into(), 6);
-        f.pipes.start(&issue("K-1", None), true).unwrap();
+        f.pipes.start_over(&issue("K-1", None)).unwrap();
         let handed = f.saved("K-1").factory.unwrap();
         assert_eq!((handed.analysis_at, handed.hold), (6, None));
     }

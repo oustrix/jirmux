@@ -88,7 +88,7 @@ function Pipeline(props: PanelProps) {
       className="primary"
       title="To a ready branch: jirmux accepts the solution by itself when it leaves nothing for you to decide"
       // The answer on its way may be the approval.
-      disabled={control.busy || answer.busy || !view.can_hand_over}
+      disabled={control.busy || answer.busy || view.hand_over !== "rule"}
       onClick={() =>
         void control.run(() =>
           toFactory(issue, run?.solution_version ?? 0, view.error !== null),
@@ -123,16 +123,12 @@ function Pipeline(props: PanelProps) {
     );
 
   const steps = run.scheme.steps;
-  // The card of the solution has the button, with what is chosen there.
-  const onCard = steps.some(
-    (s) => s.kind === "approval" && run.steps[s.id]?.state === "needs_you",
-  );
   const step =
     steps.find((s) => s.id === chosen) ?? steps.find((s) => s.id === now.step);
   return (
     <>
       <Header run={run} now={now} control={control} close={close}>
-        {view.can_hand_over && !onCard && factory}
+        {view.hand_over === "rule" && factory}
       </Header>
       {errors}
       <Requests run={run} onOpenChat={props.onOpenChat} />

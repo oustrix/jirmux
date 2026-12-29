@@ -61,7 +61,11 @@ it("calls the commands of the pipeline with the names they take", async () => {
       { key, version: 2, choices, picks },
     ],
     [() => api.getInbox(), "inbox"],
-    [() => api.handOver(issue, true), "hand_over", { issue, again: true }],
+    [
+      () => api.handOver(issue, true),
+      "hand_over",
+      { issue, replaceBroken: true },
+    ],
     [
       () => api.changeDecision(key, 2, 1, 3),
       "change_decision",

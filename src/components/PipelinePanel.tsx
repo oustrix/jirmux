@@ -73,11 +73,11 @@ export interface PanelProps {
 export const solutionCard = (key: string) => `pipeline-solution/${key}`;
 /** Hands the task over, unless jirmux would pass over what the user has chosen
  * or written on the card of its solution. Without one, a draft is of a closed
- * pipeline. `again`: also in place of a run that cannot be read. */
+ * pipeline. `replaceBroken`: also in place of a run that cannot be read. */
 export async function toFactory(
   issue: Issue,
   version: number,
-  again = false,
+  replaceBroken = false,
 ): Promise<void> {
   const left = version > 0 ? begun(solutionCard(issue.key)) : null;
   if (left) {
@@ -87,7 +87,7 @@ export async function toFactory(
         : "You have chosen where its worktrees come from: approve the solution yourself, or choose the default again on its card";
     throw { code: "error", message } satisfies ApiError;
   }
-  await handOver(issue, again);
+  await handOver(issue, replaceBroken);
 }
 export const offerCard = (key: string) => `pipeline-offer/${key}`;
 /** The card of the repositories a step asks for. */
@@ -162,8 +162,8 @@ export function PanelErrors({ loaded, control, answer }: Panel) {
  * change while mounted. */
 export function usePipelinePanel(key: string) {
   const loaded = usePipeline(key);
-  /** Start, Close, Pause, Continue and Stop. The last three are not held up by
-   * a slow approval; Start and Close would race with it. */
+  /** To factory, Start over, Close, Pause, Continue and Stop. The last three
+   * are not held up by a slow approval; the others would race with it. */
   const control = useAsk(`pipeline-control/${key}`, loaded);
   /** The answers to a step. */
   const answer = useAsk(`pipeline-answer/${key}`, loaded);
@@ -222,13 +222,13 @@ export function StepPanel(p: StepProps) {
     const card = solutionCard(key);
     const { result } = proposal;
     const proposed = result?.kind === "solution" ? result : null;
+    const handsOver = view.hand_over === "approval";
+    // Nothing starts by an approval then, but a hand-over lets it go on.
+    const waits = run.paused && !handsOver;
     const approve = proposed?.decisions?.some((d) => !isClear(d))
       ? "Decide"
       : "Approve";
-    // The approval of a task that is not in the factory yet hands it over, and
-    // lets a paused one go on.
-    const waits = run.factory !== null && run.paused;
-    const label = waits ? approve : `${approve} and start`;
+    const answers = waits ? approve : `${approve} and start`;
     return (
       <ApprovalCard
         key={card}
@@ -241,10 +241,9 @@ export function StepPanel(p: StepProps) {
         questions={proposed?.questions}
         decisions={proposed?.decisions}
         hold={view.hold && holdLine(view.hold)}
-        // Paused, nothing starts by an approval.
         then={waits ? `${next} starts once you continue` : `starts ${next}`}
         busy={answer.busy || p.control.busy}
-        approve={run.factory === null ? "To factory" : label}
+        approve={handsOver ? "To factory" : answers}
         onApprove={(choices, picks) =>
           send(card, () =>
             approveSolution(key, run.solution_version, choices, picks),

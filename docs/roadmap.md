@@ -329,7 +329,7 @@ analysis → solution → approval ─┬→ unit test plan ┄(while it works)�
                                    Manual QA
 ```
 
-The design and the mockups were approved on 2026-12-23. They are not in git:
+The design and the mockups were approved on 2026-12-23; of these only the design is in git:
 `docs/superpowers/specs/2026-12-23-agent-pipeline-design.md`, the plan of part 5a
 `docs/superpowers/plans/2026-12-23-agent-pipeline-part1.md` and the mockups in
 `.superpowers/brainstorm/`, all in the worktree `agent-factory`. Copy them out before
@@ -437,7 +437,7 @@ approved the solution and looked at the result.
 After one click a task goes from its solution to a branch that is ready for a pull
 request. The user gets only what holds it, in one place.
 
-The design and the plan of part 1 were approved on 2026-12-29. They are not in git:
+The design and the plan of part 1 were approved on 2026-12-29; of these only the design is in git:
 `docs/superpowers/specs/2026-12-29-factory-part1-design.md`,
 `docs/superpowers/plans/2026-12-29-factory-part1.md` and the mockup
 `factory-inbox.html` in `.superpowers/brainstorm/`, all in the worktree
@@ -461,7 +461,7 @@ about 20 seconds.
 ### Part 2: review and the loop (done, a real task is to be tried)
 
 The design and the plan: `docs/superpowers/specs/2026-12-29-factory-part2-design.md`,
-`docs/superpowers/plans/2026-12-29-factory-part2.md`, not in git, in the worktree
+`docs/superpowers/plans/2026-12-29-factory-part2.md`; the plan is not in git, in the worktree
 `factory-part2`.
 
 - [x] revmux reviews the commits beside Unit QA; its reviewers only read
@@ -499,8 +499,7 @@ An agent for failures. It may not approve solutions.
   prompt the boundary, and a daemon would need a rewrite of processes and chats first
 - The factory ends with a branch on this Mac; push and pull request stay behind the
   user's click
-- Once the approval has called the user, it is theirs until they start over or hand the
-  task over anew
+- Once the approval has called the user, it is theirs until they start over
 
 ### Only the factory (done, a real task is to be tried)
 

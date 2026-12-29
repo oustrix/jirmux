@@ -1056,7 +1056,7 @@ impl Run {
     }
 
     /// The approval, when it waits for the user.
-    fn open_approval(&self) -> Option<String> {
+    pub fn open_approval(&self) -> Option<String> {
         let approval = self.approval_step()?;
         self.is(&approval.id, PipeState::NeedsYou)
             .then(|| approval.id.clone())
@@ -1397,22 +1397,24 @@ impl Run {
     /// The user's first approval is a hand-over too: there is no other way to have
     /// the code written.
     fn take_on(&mut self, now: i64, actions: &mut Vec<Action>) -> Result<(), String> {
-        if let Some(handed) = &mut self.factory {
-            // Not in one handed over before there was a loop.
-            handed.fixes = true;
-            return Ok(());
+        if self.enter_factory(now) {
+            self.go_on(now, actions)?;
         }
-        self.factory = Some(self.handed(now));
-        self.go_on(now, actions)
+        Ok(())
     }
 
-    fn handed(&self, now: i64) -> HandOver {
-        HandOver {
+    /// Whether it was not there yet. One handed over before there was a loop of
+    /// fixes has it from now on.
+    fn enter_factory(&mut self, now: i64) -> bool {
+        let first = self.factory.is_none();
+        let handed = self.factory.get_or_insert(HandOver {
             at: now,
             analysis_at: self.analysis_at,
             hold: None,
             fixes: true,
-        }
+        });
+        handed.fixes = true;
+        first
     }
 
     fn hand_over(&mut self, now: i64, actions: &mut Vec<Action>) -> Result<(), String> {
@@ -1422,13 +1424,10 @@ impl Run {
         if self.approval_step().is_none() {
             return Err("The factory has no approval step".into());
         }
-        let first = self.factory.is_none();
-        if first {
-            self.factory = Some(self.handed(now));
-            if let Some(approval) = self.open_approval() {
-                // The rule looks at it first.
-                self.step_mut(&approval)?.set(PipeState::Waiting, None);
-            }
+        let first = self.enter_factory(now);
+        if first && let Some(approval) = self.open_approval() {
+            // The rule looks at it first.
+            self.step_mut(&approval)?.set(PipeState::Waiting, None);
         }
         self.go_on(now, actions)?;
         let older = self.proposed().is_some_and(|s| s.decisions.is_none());
@@ -6021,7 +6020,6 @@ mod tests {
     #[test]
     fn an_older_run_is_not_handed_over_by_an_offer() {
         let mut run = in_code();
-        run.factory = None;
         turn(&mut run, "solution", &proposal("Two"));
         ok(&mut run, approved(2));
         assert_eq!(run.solution_version, 2);

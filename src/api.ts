@@ -484,10 +484,10 @@ export const startOver = (issue: Issue) => call<void>("start_over", { issue });
 export const getInbox = () => call<Inbox>("inbox");
 
 /** The task goes to a ready branch by itself; its pipeline starts if there is
- * none, and goes on if it is paused. `again`: also in place of one that cannot
+ * none, and goes on if it is paused. `replaceBroken`: also in place of one that cannot
  * be read. */
-export const handOver = (issue: Issue, again: boolean) =>
-  call<void>("hand_over", { issue, again });
+export const handOver = (issue: Issue, replaceBroken: boolean) =>
+  call<void>("hand_over", { issue, replaceBroken });
 
 /** Another option of a decision that was taken; both by number. */
 export const changeDecision = (

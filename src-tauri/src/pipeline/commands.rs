@@ -43,6 +43,17 @@ const MOST_AT_ONCE: u32 = 9;
 /// For how long the last jirmux may still be quitting.
 const LOCK_WAIT: Duration = Duration::from_secs(3);
 
+/// Where the tab has To factory.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum HandOverBy {
+    /// A button of its own: the rule looks at the solution.
+    Rule,
+    /// On the card of the solution, which it approves as the user has it there.
+    Approval,
+}
+
 /// What the Factory tab shows of a task.
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
@@ -68,8 +79,7 @@ pub struct PipelineView {
     pub error: Option<String>,
     /// Why it cannot be started, or started over; `None` when it can.
     pub can_start: Option<String>,
-    /// To the factory, from the start or as it is.
-    pub can_hand_over: bool,
+    pub hand_over: Option<HandOverBy>,
 }
 
 /// What a pipeline does or waits for, and what the user can do about it.
@@ -336,6 +346,14 @@ fn can_hand_over(run: &Run) -> bool {
     !run.counts_for_user() && !run.issue.is_done() && run.approval_step().is_some()
 }
 
+fn hand_over_by(run: &Run) -> Option<HandOverBy> {
+    if !run.counts_for_user() && run.open_approval().is_some() {
+        Some(HandOverBy::Approval)
+    } else {
+        can_hand_over(run).then_some(HandOverBy::Rule)
+    }
+}
+
 fn decisions(run: &Run) -> Option<Decisions> {
     let solution = run.proposed().filter(|_| run.approved.is_none())?;
     let all = solution.decisions.as_ref()?;
@@ -431,14 +449,14 @@ fn view(
         text_html: BTreeMap::new(),
         cards: Vec::new(),
         moved: Vec::new(),
-        can_hand_over: can_start.is_none(),
+        hand_over: can_start.is_none().then_some(HandOverBy::Rule),
         error,
         can_start,
     };
     let Some(run) = run else {
         return view;
     };
-    view.can_hand_over = can_hand_over(&run);
+    view.hand_over = hand_over_by(&run);
     view.hold = run.hold();
     if let (Some(old), Some(new)) = (&run.approved, &run.offered) {
         view.carried = Some(factory::carried(old, &run.choices, new));
@@ -841,16 +859,20 @@ pub async fn inbox(state: Shared<'_>, chats: SharedChats<'_>) -> Result<Inbox, C
 }
 
 /// Only behind the user's click, which stands for the approval of a solution
-/// that leaves nothing to decide. `again`: the user has seen that the run there
+/// that leaves nothing to decide. `replace_broken`: the user has seen that the run there
 /// is cannot be read, and begins anew.
 #[tauri::command]
-pub async fn hand_over(state: Shared<'_>, issue: Issue, again: bool) -> Result<(), CmdError> {
+pub async fn hand_over(
+    state: Shared<'_>,
+    issue: Issue,
+    replace_broken: bool,
+) -> Result<(), CmdError> {
     let st = state.inner().clone();
     blocking(move || {
         if issue.is_done() {
             return Err(DONE.to_string().into());
         }
-        Ok(st.pipelines.hand_over(&issue, again)?)
+        Ok(st.pipelines.hand_over(&issue, replace_broken)?)
     })
     .await
 }
@@ -886,7 +908,7 @@ pub async fn start_over(state: Shared<'_>, issue: Issue) -> Result<(), CmdError>
         if issue.is_done() {
             return Err(DONE.to_string().into());
         }
-        Ok(st.pipelines.start(&issue, true)?)
+        Ok(st.pipelines.start_over(&issue)?)
     })
     .await
 }
@@ -1510,7 +1532,7 @@ pub(crate) mod tests {
     fn state(dir: &Path) -> Arc<AppState> {
         let st = Arc::new(AppState::for_tests(dir.join("wt")));
         st.pipelines.startup(Arc::new(Quiet));
-        st.pipelines.start(&issue("K-1"), false).unwrap();
+        st.pipelines.prepare(&issue("K-1")).unwrap();
         until(&st, "the Architect", |run| {
             is(run, "solution", PipeState::Working)
         });
@@ -1537,6 +1559,9 @@ pub(crate) mod tests {
         let s = summed(&run);
         assert_eq!(s.decisions, Some(Decisions { all: 2, yours: 1 }));
         assert!(s.can_hand_over && !s.factory && !s.calls && s.shown);
+        assert_eq!(hand_over_by(&run), Some(HandOverBy::Approval));
+        let working = run_at("solution", PipeState::Working, None);
+        assert_eq!(hand_over_by(&working), Some(HandOverBy::Rule));
         assert_eq!(s.agent, None);
         let mut done = run.clone();
         done.issue.status_category = "done".into();
@@ -1550,6 +1575,7 @@ pub(crate) mod tests {
         });
         let s = summed(&run);
         assert!(!s.can_hand_over && s.factory && s.calls);
+        assert_eq!(hand_over_by(&run), None);
         assert_eq!(s.asks.as_deref(), Some("1 decision is yours"));
 
         let mut run = run_at("code", PipeState::Working, None);
@@ -1771,7 +1797,7 @@ pub(crate) mod tests {
         load_alone(pipes, world.clone(), &file, Duration::ZERO);
         let elsewhere = |told: String| assert!(told.contains("Another jirmux"), "{told}");
         elsewhere(pipes.ask("K-1", Event::Continue).unwrap_err());
-        elsewhere(pipes.start(&issue("K-2"), false).unwrap_err());
+        elsewhere(pipes.prepare(&issue("K-2")).unwrap_err());
         elsewhere(pipes.close("K-1").unwrap_err().message);
         let trees = tmp.path().join("wt");
         elsewhere(

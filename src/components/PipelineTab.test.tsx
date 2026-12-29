@@ -136,7 +136,7 @@ describe("without a run", () => {
     show(
       pipeView(null, {
         can_start: "The task has to be analysed first",
-        can_hand_over: false,
+        hand_over: null,
       }),
     );
     expect((await found("To factory")).disabled).toBe(true);
@@ -677,7 +677,7 @@ describe("the factory", () => {
       solution: { state: "working", result: null },
       approval: { state: "waiting", why: null },
     });
-    show(pipeView({ ...run, factory: null }));
+    show(pipeView({ ...run, factory: null }, { hand_over: "rule" }));
     fireEvent.click(await found("To factory"));
     expect(api.handOver).toHaveBeenCalledWith(ISSUE, false);
     await changes(pipeView({ ...run, factory }));

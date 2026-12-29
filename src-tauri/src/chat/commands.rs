@@ -811,7 +811,7 @@ pub(crate) mod tests {
         }
         let st = host.state.clone();
         st.pipelines.startup(Arc::new(Quiet));
-        st.pipelines.start(&issue(), false).unwrap();
+        st.pipelines.prepare(&issue()).unwrap();
         until(&st, "the Architect", |run| {
             is(run, "solution", PipeState::Working)
         });
@@ -884,7 +884,7 @@ pub(crate) mod tests {
         host.state = Arc::new(state);
         let st = host.state.clone();
         st.pipelines.startup(Arc::new(Quiet));
-        st.pipelines.start(&issue(), false).unwrap();
+        st.pipelines.prepare(&issue()).unwrap();
         // Its chat is called `solution`.
         until(&st, "the Architect", |run| {
             is(run, "solution", PipeState::Working)

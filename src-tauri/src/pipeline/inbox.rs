@@ -181,6 +181,7 @@ fn approval_label(run: &Run) -> String {
             n => format!("{n} decisions are yours"),
         },
         Some(Hold::Questions) => "open questions".into(),
+        Some(Hold::StoredData { .. }) => "stored data changes".into(),
         Some(Hold::NotListed) => "its decisions are not listed".into(),
         Some(Hold::TaskChanged) => "the task has changed or was analysed again".into(),
         Some(Hold::Discussed) => "the Architect's chat went on after the solution".into(),
@@ -393,6 +394,13 @@ mod tests {
             message: "there".into(),
         };
         assert_eq!(held(hold, vec![]), "worktree: api");
+        let mut run = handed("approval", NeedsYou, Some(Why::Approval));
+        let words = vec!["migration".into()];
+        run.factory.as_mut().unwrap().hold = Some(Hold::StoredData { words });
+        let mut proposed = solution("A migration", &["api"]);
+        proposed.decisions = Some(vec![]);
+        run.steps.get_mut("solution").unwrap().result = Some(StepResult::Solution(proposed));
+        assert_eq!(label(run), "stored data changes");
     }
 
     #[test]

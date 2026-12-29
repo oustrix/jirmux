@@ -5347,6 +5347,22 @@ mod tests {
     }
 
     #[test]
+    fn stored_data_holds_a_clear_solution() {
+        let mut run = handed_over();
+        let text = choosing("A migration drops the visits", true);
+        let actions = ok(&mut run, end("solution", &text));
+        assert_eq!(actions, [notify(News::Approval, "approval")]);
+        is(&run, "approval", NeedsYou, Some(Why::Approval));
+        let words = vec!["migration".to_string()];
+        assert_eq!(held(&run), Some(&Hold::StoredData { words }));
+        // Later it is still theirs.
+        ok(&mut run, sent_back());
+        ok(&mut run, end("solution", &choosing("One", true)));
+        is(&run, "approval", NeedsYou, Some(Why::Approval));
+        assert_eq!(run.hold(), None);
+    }
+
+    #[test]
     fn a_decision_of_the_user_waits() {
         let mut run = handed_over();
         let actions = ok(&mut run, end("solution", &choosing("One", false)));

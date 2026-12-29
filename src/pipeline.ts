@@ -288,6 +288,8 @@ export function holdLine(hold: Hold): string | null {
       return null;
     case "questions":
       return "the solution has open questions";
+    case "stored_data":
+      return `it seems to change stored data: ${hold.words.map((w) => `“${w}”`).join(", ")}`;
     case "not_listed":
       return "the solution does not list its decisions";
     case "task_changed":

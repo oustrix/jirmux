@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::result::{Decision, Solution};
+use super::stored;
 
 /// The user has handed the task over: its first solution may be accepted by rule.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
@@ -27,6 +28,11 @@ pub enum Hold {
     /// Not all of them are clear.
     Decisions,
     Questions,
+    /// It tells of a migration or of a change of stored data, in these words: the
+    /// model's word that it can be undone is not enough.
+    StoredData {
+        words: Vec<String>,
+    },
     /// It does not list its decisions.
     NotListed,
     /// The task was analysed again since the hand-over, or its analysis is of an
@@ -80,11 +86,18 @@ pub fn hold_of(solution: &Solution, handed: &HandOver, analysis_at: i64) -> Opti
         Some(Hold::TaskChanged)
     } else if !solution.questions.is_empty() {
         Some(Hold::Questions)
+    } else if let Some(hold) = stored_data(solution) {
+        Some(hold)
     } else if solution.yours() > 0 {
         Some(Hold::Decisions)
     } else {
         None
     }
+}
+
+fn stored_data(solution: &Solution) -> Option<Hold> {
+    let words = stored::in_solution(solution);
+    (!words.is_empty()).then_some(Hold::StoredData { words })
 }
 
 /// What of `hold` is true of `solution`: a later one may not have it any more.
@@ -93,6 +106,7 @@ pub fn still(hold: &Hold, solution: &Solution, discussed: bool) -> Option<Hold> 
     let holds = match hold {
         Hold::Decisions => solution.yours() > 0,
         Hold::Questions => !solution.questions.is_empty(),
+        Hold::StoredData { .. } => return stored_data(solution),
         Hold::NotListed => solution.decisions.is_none(),
         Hold::TaskChanged => true,
         Hold::Discussed => discussed,
@@ -226,6 +240,21 @@ mod tests {
         assert_eq!(hold(&bad, 6), Some(Hold::TaskChanged));
         bad.decisions = None;
         assert_eq!(hold(&bad, 6), Some(Hold::NotListed));
+
+        // Whatever its decisions say.
+        for decisions in [vec![clear(1)], vec![decision(1, None, true, true)]] {
+            let mut stored = solution(decisions);
+            stored.text = "A migration drops it".into();
+            let words = vec!["migration".to_string()];
+            let held = Hold::StoredData { words };
+            assert_eq!(hold(&stored, 5), Some(held.clone()));
+            assert_eq!(still(&held, &stored, false), Some(held.clone()));
+            stored.text = "Do X".into();
+            assert_eq!(still(&held, &stored, false), None);
+            stored.text = "A migration drops it".into();
+            stored.questions = vec!["Which?".into()];
+            assert_eq!(hold(&stored, 5), Some(Hold::Questions));
+        }
 
         for one in [
             decision(1, None, true, true),

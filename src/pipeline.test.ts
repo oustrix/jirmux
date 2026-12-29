@@ -9,6 +9,7 @@ import {
   choose,
   edgePath,
   factoryLine,
+  holdLine,
   joined,
   spent,
   stepLine,
@@ -38,6 +39,15 @@ const solved = (over: Partial<PipelineSummary> = {}) =>
     decisions: { all: 4, yours: 0 },
     ...over,
   });
+
+describe("holdLine", () => {
+  it("says which words tell of stored data", () => {
+    const words = ["migration", "Drop … column"];
+    expect(holdLine({ kind: "stored_data", words })).toBe(
+      "it seems to change stored data: “migration”, “Drop … column”",
+    );
+  });
+});
 
 describe("factoryLine", () => {
   it("says what a solution leaves to the user", () => {

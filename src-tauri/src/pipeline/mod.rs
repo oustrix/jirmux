@@ -15,3 +15,4 @@ pub mod result;
 pub mod runner;
 pub mod scheme;
 pub mod store;
+mod stored;

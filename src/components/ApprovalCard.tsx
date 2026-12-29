@@ -92,7 +92,7 @@ interface Props {
 }
 
 /** Asks the user for worktrees: of a solution, an offered one, or a step that
- * needs one more repository. */
+ * needs one more repository. A research is asked about without any. */
 export default function ApprovalCard(p: Props) {
   const { cards = [], kept = [], busy, reply, noun = "solution" } = p;
   const line = useId();

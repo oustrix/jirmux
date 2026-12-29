@@ -322,7 +322,7 @@ pub struct Run {
     #[ts(skip)]
     pub commits: Commits,
     /// The task was analysed again after the approval, and no solution made
-    /// since was approved.
+    /// since was approved, or research accepted.
     pub task_changed: bool,
     /// What the reviews have found.
     #[serde(default)]
@@ -2079,6 +2079,7 @@ impl Run {
         if self.uses_places(id) {
             return;
         }
+        let researches = self.research_step().is_some_and(|(step, _)| step.id == id);
         let Some(s) = self.steps.get_mut(id) else {
             return;
         };
@@ -2091,6 +2092,14 @@ impl Run {
             Block::Result(result) => {
                 s.bad_blocks = 0;
                 self.take_result(id, result, actions);
+            }
+            // What was agreed is not in the one on the card.
+            Block::Bad(e) if researches => {
+                let message = format!("The result cannot be taken: {e}");
+                s.need(id, Why::Failed { message }, actions);
+                if self.open_approval().is_none() {
+                    self.open_again();
+                }
             }
             _ => {}
         }
@@ -5798,6 +5807,20 @@ mod tests {
         };
         assert!(text.contains("`points` has lost 1"), "{text}");
         assert_eq!(run.research().unwrap().text, "One");
+        // The user is told when it goes on so, also of one that was accepted.
+        for (mut run, turns) in [(run.clone(), 2), (accepted_research(), 3)] {
+            for _ in 0..turns {
+                turn(&mut run, "research", &research("Two", &[(2, "")]));
+            }
+            let why = &run.steps["research"].why;
+            assert!(matches!(why, Some(Why::Failed { .. })), "{why:?}");
+            assert!(!run.is_ready() && !run.is("approval", NeedsYou));
+            let version = run.solution_version;
+            assert!(run.apply(research_accepted(version), 20).is_err());
+            turn(&mut run, "research", &research("Two", &[(1, "Yes")]));
+            is(&run, "approval", NeedsYou, Some(Why::Approval));
+            assert_eq!(run.research().unwrap().text, "Two");
+        }
         // At work it is told so too, and the user in the end.
         ok(&mut run, sent_back());
         for _ in 0..2 {

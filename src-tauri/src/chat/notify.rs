@@ -48,7 +48,7 @@ fn text(chat: &ActiveChat) -> (String, String) {
     (format!("{} · {what}", chat.issue.key), body(title))
 }
 
-/// `label`: what the pipeline waits for, with `NeedsYou`.
+/// `label`: what the pipeline waits for, with `NeedsYou` and `Approval`.
 fn pipeline_text(issue: &Issue, news: News, label: &str) -> (String, String) {
     let what = match news {
         News::Approval => capitalized(label),

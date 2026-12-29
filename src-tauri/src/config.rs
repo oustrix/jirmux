@@ -153,7 +153,7 @@ pub struct PipelineConfig {
     /// Tasks at once past the approval.
     #[serde(default = "d_pipeline_limit")]
     pub tasks: u32,
-    /// Architects at once, before it.
+    /// Architects and Analysts at once, before it.
     #[serde(default = "d_pipeline_limit")]
     pub architects: u32,
     /// Reviews of code at once: each has several reviewers.

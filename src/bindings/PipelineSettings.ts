@@ -13,7 +13,7 @@ auto: boolean,
  */
 tasks: number, 
 /**
- * Architects at once, before it.
+ * Architects and Analysts at once, before it.
  */
 architects: number, 
 /**

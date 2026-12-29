@@ -25,7 +25,7 @@ solution_version: number, approved: Solution | null,
 offered: Solution | null, places: Array<Place>, 
 /**
  * The task was analysed again after the approval, and no solution made
- * since was approved.
+ * since was approved, or research accepted.
  */
 task_changed: boolean, 
 /**

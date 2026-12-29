@@ -88,8 +88,8 @@ it("saves a limit on blur, once, and on Enter", async () => {
   fireEvent.blur(limit("Tasks after approval"));
   await act(async () => {});
   fireEvent.blur(limit("Tasks after approval"));
-  type("Architects", "9");
-  fireEvent.keyDown(limit("Architects"), { key: "Enter" });
+  type("Architects and Analysts", "9");
+  fireEvent.keyDown(limit("Architects and Analysts"), { key: "Enter" });
   await act(async () => {});
   expect(api.setPipelineSettings.mock.calls).toEqual([
     [{ auto: true, tasks: 3, architects: 2, reviews: 1, review_tokens: 15 }],
@@ -100,10 +100,12 @@ it("saves a limit on blur, once, and on Enter", async () => {
 it("does not send a bad limit, says why and keeps it", async () => {
   await open();
   for (const bad of ["", "0", "10", "1.5", "two"]) {
-    type("Architects", bad);
-    fireEvent.blur(limit("Architects"));
-    expect(limit("Architects").value).toBe(bad);
-    expect(limit("Architects").getAttribute("aria-invalid")).toBe("true");
+    type("Architects and Analysts", bad);
+    fireEvent.blur(limit("Architects and Analysts"));
+    expect(limit("Architects and Analysts").value).toBe(bad);
+    expect(limit("Architects and Analysts").getAttribute("aria-invalid")).toBe(
+      "true",
+    );
     expect(screen.getByText("Whole numbers from 1 to 9")).toBeTruthy();
   }
   expect(api.setPipelineSettings).not.toHaveBeenCalled();
@@ -113,7 +115,7 @@ it("does not send a bad limit, says why and keeps it", async () => {
     ...SAVED,
     auto: false,
   });
-  expect(limit("Architects").value).toBe("two");
+  expect(limit("Architects and Analysts").value).toBe("two");
 });
 
 it("a failure is told, and the toggle shows what is saved", async () => {
@@ -132,7 +134,7 @@ it("a failure is told, and the toggle shows what is saved", async () => {
 
 it("saves a typed limit when it is left without a blur", async () => {
   const view = await open();
-  type("Architects", "4");
+  type("Architects and Analysts", "4");
   view.rerender(<Screen active={false} />);
   expect(api.setPipelineSettings).toHaveBeenLastCalledWith({
     ...SAVED,
@@ -140,7 +142,7 @@ it("saves a typed limit when it is left without a blur", async () => {
   });
   await act(async () => {});
   view.rerender(<Screen />);
-  type("Architects", "5");
+  type("Architects and Analysts", "5");
   view.unmount();
   expect(api.setPipelineSettings).toHaveBeenCalledTimes(2);
   await act(async () => {});

@@ -2,7 +2,7 @@
 
 use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd, TextMergeStream};
 
-use super::render::OPTIONS;
+use super::render::{OPTIONS, is_outside};
 
 /// What Jira takes for pictures, wherever it stands.
 const FACES: [&str; 6] = [":)", ":(", ":P", ":D", ";)", ":-)"];
@@ -25,14 +25,22 @@ pub fn to_wiki(md: &str) -> String {
 #[derive(Default)]
 struct Wiki {
     out: String,
-    /// The mark of each open list.
-    lists: Vec<char>,
-    /// The first block of a list item follows its mark.
-    fresh_item: bool,
+    lists: Vec<List>,
+    /// Where the text of the last list item begins: its first block follows the
+    /// mark.
+    item_at: usize,
     in_code_block: bool,
     in_head: bool,
     /// The marks that close what is open: emphasis, links.
     closes: Vec<String>,
+}
+
+enum List {
+    /// By the mark of its items.
+    Marked(char),
+    /// Jira counts from 1 only: any other number is written out, the next one is
+    /// this.
+    Numbered(u64),
 }
 
 impl Wiki {
@@ -48,11 +56,19 @@ impl Wiki {
                 self.out.push_str(&text);
             }
             Event::Code(code) => {
-                let code = escaped(code, Some(' '), Some(' '));
-                // The braces of the marks would run into those of the code.
-                let edge = |b: bool| if b { " " } else { "" };
-                let (a, z) = (edge(code.starts_with("\\{")), edge(code.ends_with('}')));
-                self.out.push_str(&format!("{{{{{a}{code}{z}}}}}"));
+                // Braces as such would run into those of the mark.
+                let code = escaped(code, Some(' '), Some(' '))
+                    .replace("\\{", "&#123;")
+                    .replace("\\}", "&#125;");
+                // Next to a letter Jira does not know the mark.
+                let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+                let glued = word(self.last()) || word(rest.first().and_then(first_char));
+                let code = if glued {
+                    code
+                } else {
+                    format!("{{{{{code}}}}}")
+                };
+                self.out.push_str(&code);
             }
             Event::SoftBreak => self.out.push(' '),
             Event::HardBreak => self.out.push_str("\\\\ "),
@@ -88,13 +104,26 @@ impl Wiki {
                 if self.lists.is_empty() {
                     self.block();
                 }
-                self.lists.push(if first.is_some() { '#' } else { '*' });
+                self.lists.push(match first {
+                    None => List::Marked('*'),
+                    Some(1) => List::Marked('#'),
+                    Some(first) => List::Numbered(*first),
+                });
             }
             Tag::Item => {
                 self.line();
-                self.out.extend(&self.lists);
-                self.out.push(' ');
-                self.fresh_item = true;
+                if let Some(List::Numbered(next)) = self.lists.last_mut() {
+                    self.out.push_str(&format!("{next}. "));
+                    *next += 1;
+                } else {
+                    let marks = self.lists.iter().filter_map(|l| match l {
+                        List::Marked(mark) => Some(mark),
+                        List::Numbered(_) => None,
+                    });
+                    self.out.extend(marks);
+                    self.out.push(' ');
+                }
+                self.item_at = self.out.len();
             }
             Tag::Table(_) => self.block(),
             Tag::TableHead => self.in_head = true,
@@ -112,7 +141,7 @@ impl Wiki {
                 link_type,
                 dest_url,
                 ..
-            } => self.link(*link_type, dest_url, rest),
+            } => self.link(*link_type, dest_url),
             // Its text stands for it.
             Tag::Image { dest_url, .. } => {
                 let url = escaped(dest_url, Some('('), Some(')'));
@@ -134,7 +163,6 @@ impl Wiki {
                 self.in_code_block = false;
             }
             TagEnd::List(_) => _ = self.lists.pop(),
-            TagEnd::Item => self.fresh_item = false,
             TagEnd::TableHead => {
                 self.out.push_str("||");
                 self.in_head = false;
@@ -165,7 +193,7 @@ impl Wiki {
 
     /// A new block. An empty line would end a list, so inside one there is none.
     fn block(&mut self) {
-        if std::mem::take(&mut self.fresh_item) || self.out.is_empty() {
+        if self.out.len() == self.item_at {
             return;
         }
         let in_new_quote = self.out.ends_with("{quote}\n");
@@ -188,14 +216,13 @@ impl Wiki {
         self.closes.push(mark);
     }
 
-    fn link(&mut self, kind: LinkType, url: &str, rest: &[Event]) {
-        let known = ["http://", "https://", "mailto:"];
+    fn link(&mut self, kind: LinkType, url: &str) {
         let url: String = match kind {
             LinkType::Email => format!("mailto:{url}"),
             _ => url.into(),
         };
         // Jira would look for a page of that name.
-        if !known.iter().any(|k| url.starts_with(k)) {
+        if !is_outside(&url) {
             let url = escaped(&url, Some('('), Some(')'));
             return self.closes.push(format!(" ({url})"));
         }
@@ -204,13 +231,8 @@ impl Wiki {
             .replace('[', "%5B")
             .replace(']', "%5D")
             .replace(' ', "%20");
-        let bare = matches!(rest.first(), Some(Event::Text(t)) if **t == *url)
-            && matches!(rest.get(1), Some(Event::End(TagEnd::Link)));
         self.out.push('[');
-        self.closes.push(match bare {
-            true => "]".into(),
-            false => format!("|{url}]"),
-        });
+        self.closes.push(format!("|{url}]"));
     }
 }
 
@@ -304,8 +326,8 @@ mod tests {
                 "| a | b |\n|---|---|\n| 1 |  |\n| x \\| y | `c` |",
                 "||a||b||\n|1| |\n|x \\| y|{{c}}|",
             ),
-            ("`a|b{c}d`", "{{a\\|b\\{c\\}d}}"),
-            ("`{id}`", "{{ \\{id\\} }}"),
+            ("`a|b{c}d`", "{{a\\|b&#123;c&#125;d}}"),
+            ("`{id}`", "{{&#123;id&#125;}}"),
             (
                 "```go\nif a[0] { *b }\n```\n\nEnd",
                 "{noformat}\nif a[0] { *b }\n{noformat}\n\nEnd",
@@ -313,13 +335,18 @@ mod tests {
             ("- a\n\n  ```\n  x\n  ```", "* a\n{noformat}\nx\n{noformat}"),
             (
                 "[t](https://x/y_z) <https://x>",
-                "[t|https://x/y_z] [https://x]",
+                "[t|https://x/y_z] [https://x|https://x]",
             ),
             ("[x](docs/a.md)", "x (docs/a.md)"),
             ("![alt](https://x/a.png)", "alt (https://x/a.png)"),
             ("> q\n>\n> r\n\nEnd", "{quote}\nq\n\nr\n{quote}\n\nEnd"),
             ("a\n\n---\n\nb", "a\n\n----\n\nb"),
             ("a  \nb", "a\\\\ b"),
+            ("3. a\n4. b", "3. a\n4. b"),
+            ("1. a\n\ntext\n\n2. b\n   - c", "# a\n\ntext\n\n2. b\n* c"),
+            ("- a\n  # H\n  | b |\n  |---|", "* a\nh1. H\n||b||"),
+            ("`enum`s `x`, **`y`**", "enums {{x}}, *{{y}}*"),
+            ("<https://x/~me>", "[https://x/\\~me|https://x/~me]"),
             ("- [x] done", "* \\[x\\] done"),
         ] {
             assert_eq!(to_wiki(md), wiki, "{md}");

@@ -15,7 +15,7 @@ import { Group, type PaneProps, Row, SaveMark, Toggle } from "./ui";
 type Limit = "tasks" | "architects" | "reviews" | "review_tokens";
 const LIMITS: [Limit, string][] = [
   ["tasks", "Tasks after approval"],
-  ["architects", "Architects"],
+  ["architects", "Architects and Analysts"],
   ["reviews", "Reviews"],
 ];
 /** In millions. */

@@ -12,7 +12,8 @@ export type PipelineSummary = { issue: Issue,
  */
 step: string, state: ChatState, label: string, 
 /**
- * Of the step; the Architect's when a solution waits for the user.
+ * Of the step; the Architect's when a solution waits for the user, the
+ * Analyst's when a research does.
  */
 chat: string | null, 
 /**

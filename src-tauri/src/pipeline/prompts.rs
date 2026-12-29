@@ -51,7 +51,7 @@ const RESEARCH: &str = "`text`: how it works today and what is connected with it
      `options` (may be empty), `recommended` (what you would do, and why) and `agreed` (what was \
      settled; empty while it is open). `summary`: the analytics itself in markdown, as it goes \
      into the Jira issue: it must be complete without the rest, and list the points that are \
-     still open as open questions. Write all of it in the language of the task.\n\n\
+     still open as open questions. A `|` in a cell of a table is written `\\|`, in code too. Write all of it in the language of the task.\n\n\
      The user talks with you about single points. While you only talk, answer without the block. \
      Once something is agreed, end that answer with the whole block again: with `agreed` filled, \
      and `text` and `summary` brought in line. A point keeps its `id` and never goes: one that \

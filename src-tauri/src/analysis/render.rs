@@ -15,16 +15,51 @@ pub fn to_html(md: &str) -> String {
     clean(Parser::new_ext(md, OPTIONS))
 }
 
-/// The same, with HTML shown as the text it was meant as: `<T>` in a sentence
-/// must not vanish.
+/// The same, with what it would drop shown as text: HTML (`<T>` in a sentence),
+/// images, checkboxes and the targets no link may have. Reads as `to_wiki` does.
 pub fn to_shown_html(md: &str) -> String {
-    let events = Parser::new_ext(md, OPTIONS).map(|event| match event {
-        Event::Html(text) | Event::InlineHtml(text) => Event::Text(text),
-        Event::Start(Tag::HtmlBlock) => Event::Start(Tag::Paragraph),
-        Event::End(TagEnd::HtmlBlock) => Event::End(TagEnd::Paragraph),
-        event => event,
-    });
-    clean(events)
+    let mut out = Vec::new();
+    // Of each open link or image: what is told after it.
+    let mut targets = Vec::new();
+    for event in Parser::new_ext(md, OPTIONS) {
+        let shown = match event {
+            Event::Html(text) | Event::InlineHtml(text) => Event::Text(text),
+            Event::Start(Tag::HtmlBlock) => Event::Start(Tag::Paragraph),
+            Event::End(TagEnd::HtmlBlock) => Event::End(TagEnd::Paragraph),
+            Event::TaskListMarker(done) => Event::Text(if done { "[x] " } else { "[ ] " }.into()),
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                targets.push(target(&dest_url, ""));
+                continue;
+            }
+            Event::Start(Tag::Link {
+                link_type,
+                ref dest_url,
+                ..
+            }) => {
+                let opens = link_type == LinkType::Email || is_outside(dest_url);
+                targets.push(if opens {
+                    String::new()
+                } else {
+                    target(dest_url, "")
+                });
+                event
+            }
+            Event::End(TagEnd::Image) => Event::Text(targets.pop().unwrap_or_default().into()),
+            Event::End(TagEnd::Link) => {
+                out.push(event);
+                Event::Text(targets.pop().unwrap_or_default().into())
+            }
+            event => event,
+        };
+        out.push(shown);
+    }
+    clean(out.into_iter())
+}
+
+/// A link that opens from anywhere.
+pub(super) fn is_outside(url: &str) -> bool {
+    let known = ["http://", "https://", "mailto:"];
+    known.iter().any(|k| url.starts_with(k))
 }
 
 /// For a text the user approves and an agent is then sent as it is: nothing of
@@ -158,6 +193,25 @@ mod tests {
         );
         assert!(
             out.contains("href=\"https://x\"") && !out.contains("(https"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn nothing_a_link_or_a_checkbox_says_is_lost() {
+        let out = to_shown_html(
+            "- [x] done\n- [ ] not\n\n![alt](https://x/a.png) [x](docs/a.md) <a@b.c>",
+        );
+        for text in [
+            "[x] done",
+            "[ ] not",
+            "alt (https://x/a.png)",
+            "(docs/a.md)",
+        ] {
+            assert!(out.contains(text), "{text}: {out}");
+        }
+        assert!(
+            !out.contains("(a@b.c)") && !out.contains("(mailto"),
             "{out}"
         );
     }

@@ -155,7 +155,8 @@ pub struct PipelineSummary {
     pub step: String,
     pub state: ChatState,
     pub label: String,
-    /// Of the step; the Architect's when a solution waits for the user.
+    /// Of the step; the Architect's when a solution waits for the user, the
+    /// Analyst's when a research does.
     pub chat: Option<String>,
     /// When the turn that runs began, else when the step ended or began; `None`
     /// for a silent step, whose time tells nothing.
@@ -430,8 +431,8 @@ fn summaries(runs: &[Run]) -> Vec<PipelineSummary> {
     all.into_iter().map(|(_, s)| s).collect()
 }
 
-/// Where the user sees what a step does; for the approval, the chat that has
-/// proposed the solution.
+/// Where the user sees what a step does; for the approval, the chat whose
+/// result the user approves.
 fn chat_of<'a>(run: &'a Run, step: &str) -> Option<&'a str> {
     let s = match run.scheme.step(step)?.kind {
         PipeKind::Approval => run.proposal_step()?.1,
@@ -440,7 +441,7 @@ fn chat_of<'a>(run: &'a Run, step: &str) -> Option<&'a str> {
     s.chat.as_deref()
 }
 
-/// What the news `NeedsYou` about a step is called.
+/// What the news `NeedsYou` and `Approval` about a step are called.
 fn news_label(run: &Run, step: &str) -> &'static str {
     match run.steps.get(step) {
         Some(s) if s.state == PipeState::NeedsYou => word_of(run, s.why.as_ref()),
@@ -2074,6 +2075,18 @@ pub(crate) mod tests {
         assert_ne!(reads.note, edits.note);
         let approval = scheme.step("approval").unwrap();
         assert!(agent_chat(&issue("K-1"), approval, agent, &[]).is_err());
+        // Only the Analyst may use git in every repository.
+        for (kind, step, all) in [
+            (TaskKind::Other, "solution", false),
+            (TaskKind::Other, "code", false),
+            (TaskKind::Analytics, "research", true),
+        ] {
+            let (scheme, agents) = Quiet.plan(kind).unwrap();
+            let agent = scheme.agent_of(step, &agents).unwrap();
+            let step = scheme.step(step).unwrap();
+            let chat = agent_chat(&issue("K-1"), step, agent, &[]).unwrap();
+            assert_eq!(chat.all_repos, all);
+        }
     }
 
     #[test]

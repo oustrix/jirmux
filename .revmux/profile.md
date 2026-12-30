@@ -5,7 +5,7 @@
 - Kanban of the user's tasks in the active Jira sprint (corporate Jira Server/DC, PAT auth); per task, git worktrees at `~/.jirmux/worktrees/<KEY>/<repo>` and chats with Claude Code. A chat is an ordinary Claude Code session that jirmux runs as a background `claude -p` process speaking `stream-json` both ways; it can also be continued in a terminal.
 - `claude` runs in three ways: the task analysis (read-only sandbox), the user's chats (the user's own settings, may change files), and the chats of a pipeline's agents, with one of two accesses: Read (the analysis's boundary) or Edit (the user's settings plus bans: no push, no worktrees, no writing to Jira or Bitbucket).
 - The pipeline leads a task through agents: analysis, a solution the user approves together with its worktrees, the code, a check that all is committed, ready. `src-tauri/src/pipeline`: a pure engine, one worker thread, runs saved in `~/.jirmux/pipeline`.
-- Agent notes: `AGENTS.md`. Plans: `docs/roadmap.md`.
+- Agent notes: `AGENTS.md`, and the file in `docs/agents` of each part the change touches. Plans: `docs/roadmap.md`.
 
 ## What a real failure is here
 - Anything that writes to Jira (only `GET /rest/api/2/search` and `/rest/api/2/field` are allowed).

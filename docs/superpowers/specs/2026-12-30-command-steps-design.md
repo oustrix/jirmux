@@ -41,3 +41,5 @@ when_file = ".golangci.yml"
 - A linter that cannot load the code or its own settings fails with a code like any other: it goes to the Implementer. So does a pattern of files in the command that matches none.
 - A command beside the check of the tests sees the files the tests write, and the other way round.
 - After a crash of jirmux a command it had started runs on without a limit of time, and the next start begins another beside it. A normal quit ends it.
+- A program that is missing behind a leading `!` passes, as `!` turns 127 into 0. Such a command needs a guard: `command -v rg >/dev/null || exit 127; ! rg TODO src`.
+- `=name` for a program that only the user's profile puts in PATH is refused as a command that cannot be run: the look at the syntax does not read the profile.

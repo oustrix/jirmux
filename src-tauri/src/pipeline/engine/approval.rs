@@ -162,18 +162,20 @@ impl Run {
     /// The first solution, or a later one that is offered.
     pub(super) fn approve(
         &mut self,
-        solution: Solution,
+        mut solution: Solution,
         places: Vec<Place>,
         picks: &[Pick],
         now: i64,
         actions: &mut Vec<Action>,
     ) -> Result<(), String> {
+        self.drop_parts(&mut solution);
         let kept = self.approved.as_ref();
         let kept = kept.map(|old| factory::carried(old, &self.choices, &solution));
         let kept = kept.unwrap_or_default().picks;
         self.choices = factory::choose(&solution, picks, &kept)?;
         let first = self.approved.replace(solution).is_none();
         self.add_places(places);
+        self.divide();
         if first {
             let approval = self.approval_step().map(|s| s.id.clone());
             let approval = approval.ok_or("The factory has no approval step")?;

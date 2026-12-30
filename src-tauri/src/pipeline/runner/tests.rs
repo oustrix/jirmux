@@ -2601,3 +2601,40 @@ fn a_command_does_not_go_on_to_commits_that_came_meanwhile() {
     assert!(matches!(ended, Err(Broken::Other(e)) if e.contains("New commits came")));
     assert_eq!(*lock(&ran), ["api"]);
 }
+
+const PARTS: &str = "```jirmux-result\n{\"text\": \"One\", \"repos\": [{\"name\": \"a\"}, {\"name\": \"b\"}, \
+     {\"name\": \"c\"}, {\"name\": \"d\"}], \"decisions\": [], \"parts\": [{\"repo\": \"a\", \"does\": \"A\"}, \
+     {\"repo\": \"b\", \"does\": \"B\"}, {\"repo\": \"c\", \"does\": \"C\"}, {\"repo\": \"d\", \"does\": \"D\"}]}\n```";
+
+#[test]
+fn parts_are_written_side_by_side_and_looked_at_alone() {
+    let f = Fixture::started();
+    let chat = f.start("K-1");
+    f.end(&chat, PARTS);
+    let places = ["a", "b", "c", "d"].map(|name| {
+        let path = f.tmp.path().join(name);
+        repo(&path);
+        let start = git(&path, &["rev-parse", "HEAD"]).trim().to_string();
+        let repo = name.into();
+        Place { repo, path, start }
+    });
+    let approved = Event::Approved {
+        version: 1,
+        places: places.to_vec(),
+        picks: Vec::new(),
+    };
+    f.pipes.ask("K-1", approved).unwrap();
+    f.settle();
+    let state = |id: &str| f.step("K-1", id).state;
+    let all = ["code/a", "code/b", "code/c", "code/d"];
+    assert_eq!(all.map(state), [Working, Working, Working, Waiting]);
+    // What another part has not committed yet does not hold this one up.
+    std::fs::write(places[1].path.join("new.txt"), "x").unwrap();
+    f.end(&f.chat("K-1", "code/a"), CODE);
+    assert_eq!(all.map(state), [Done, Working, Working, Working]);
+    f.sent();
+    f.end(&f.chat("K-1", "code/b"), CODE);
+    assert!(f.sent()[0].1.contains("uncommitted changes in: b"));
+    let run = f.saved("K-1");
+    assert_eq!(run.commits.keys().collect::<Vec<_>>(), ["a"]);
+}

@@ -747,6 +747,50 @@ fn live_factory_by_itself() {
     assert_eq!(*lock(&live.news), [News::Ready]);
 }
 
+/// A task in two repositories, one after the other, each by an agent of its own.
+#[test]
+#[ignore = "runs the real claude"]
+fn live_a_task_in_parts() {
+    let live = Live::new("sonnet", |scheme, dir| {
+        git(&dir.join("repos"), &["clone", "-q", "../origin.git", "web"]);
+        let web = dir.join("repos/web");
+        for (name, value) in [
+            ("user.name", "Live"),
+            ("user.email", "live@example.invalid"),
+        ] {
+            git(&web, &["config", name, value]);
+        }
+        let large = "Treat this as a large task: divide it into `parts`, `web` after `api`.";
+        also(scheme, "solution", &format!("{WITHIN} {large}"));
+        also(scheme, "code", &format!("{WITHIN} No tests are needed."));
+    });
+    let text = "The file `greeting.txt` is in the repositories `api` and `web`, with the one line \
+                `Hello`. In `api` it has to hold the one line `Hello, world` instead. In `web` it \
+                has to hold what it holds in `api` once that is done, with `!` at its end.\n";
+    let issue = live.analysed(KEY, text);
+    let store = live.st.analysis.store();
+    let mut state = store.load(KEY).unwrap();
+    let mut second = state.repos[0].clone();
+    second.name = "web".into();
+    state.repos.push(second);
+    store.save(&state).unwrap();
+    live.hand_over(&issue);
+    let run = live.until(KEY, "ready", 4 * STEP, Run::is_ready);
+    live.say(&format!("{:#?}", run.approved));
+    for (repo, wanted) in [("api", "Hello, world"), ("web", "Hello, world!")] {
+        let step = format!("code/{repo}");
+        live.say(&format!("{step}: {} tokens", run.steps[&step].tokens));
+        assert_eq!(run.places_of(&step).len(), 1);
+        let tree = &run.places_of(&step)[0];
+        let text = std::fs::read_to_string(tree.path.join("greeting.txt")).unwrap();
+        assert_eq!(text.trim(), wanted);
+        assert_eq!(git(&tree.path, &["status", "--porcelain"]), "");
+    }
+    let [api, web] = ["code/api", "code/web"].map(|id| &run.steps[id]);
+    assert!(api.finished_at <= web.started_at);
+    assert_eq!(*lock(&live.news), [News::Ready]);
+}
+
 /// An analytics task: no code, and no worktree.
 #[test]
 #[ignore = "runs the real claude"]

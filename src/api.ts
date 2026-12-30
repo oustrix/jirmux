@@ -104,6 +104,7 @@ export type { ModelChoice } from "./bindings/ModelChoice";
 export type { ModelInfo } from "./bindings/ModelInfo";
 export type { Now } from "./bindings/Now";
 export type { OpenChat } from "./bindings/OpenChat";
+export type { Part } from "./bindings/Part";
 export type { Pick } from "./bindings/Pick";
 export type { PipeKind } from "./bindings/PipeKind";
 export type { PipelineScheme } from "./bindings/PipelineScheme";

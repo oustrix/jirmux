@@ -37,7 +37,9 @@ impl Run {
                     )
                 })
             }
-            StepResult::Code { answers, .. } if self.fixes_reviewed(id) => self.book.fault(answers),
+            StepResult::Code { answers, .. } if self.fixes_reviewed(id) => {
+                self.book.fault(answers, |repo| self.owns(id, repo))
+            }
             _ => None,
         }
     }
@@ -229,6 +231,12 @@ impl Run {
             && let Some(fault) = self.fault(&id, result)
         {
             block = Block::Bad(fault);
+        }
+        if let Block::NeedsRepos(repos) = &block {
+            let taken = self.not_free(&id, repos);
+            if !taken.is_empty() {
+                block = Block::Bad(prompts::another_part_has(&taken));
+            }
         }
         match state {
             PipeState::Working if end.stopped => {
@@ -427,6 +435,9 @@ impl Run {
         if let (StepResult::TestCheck(check), Some(plan)) = (&mut result, self.test_plan()) {
             check.name_points(plan);
         }
+        if let StepResult::Solution(solution) = &mut result {
+            self.drop_parts(solution);
+        }
         let Some(s) = self.steps.get_mut(id) else {
             return;
         };
@@ -450,7 +461,8 @@ impl Run {
             }
             StepResult::Code { answers, .. } => {
                 if self.fixes_reviewed(id) {
-                    self.book.answer(&answers);
+                    let (scheme, book) = (&self.scheme, &mut self.book);
+                    book.answer(&answers, |repo| parts::owns(scheme, id, repo));
                 }
                 return;
             }

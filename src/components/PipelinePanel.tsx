@@ -52,7 +52,12 @@ import {
 import { plural } from "../plural";
 import { usePipeline } from "../usePipelines";
 import { useWork } from "../useWork";
-import ApprovalCard, { begun, forgetDraft, Questions } from "./ApprovalCard";
+import ApprovalCard, {
+  begun,
+  forgetDraft,
+  Parts,
+  Questions,
+} from "./ApprovalCard";
 import { Commanded, CommandResult } from "./CommandPanel";
 import { TakenDecisions } from "./Decisions";
 import ErrorBanner from "./ErrorBanner";
@@ -308,6 +313,7 @@ export function StepPanel(p: StepProps) {
         cards={cardsFor(view.cards, proposed?.repos ?? [], run.places)}
         html={view.solution_html}
         questions={proposed?.questions}
+        parts={proposed?.parts}
         decisions={proposed?.decisions}
         hold={view.hold && holdLine(view.hold)}
         then={waits ? `${next} starts once you continue` : `starts ${next}`}
@@ -375,6 +381,7 @@ export function StepPanel(p: StepProps) {
           kept={keptOf(view.cards, offered.repos, run.places)}
           html={view.offered_html}
           questions={offered.questions}
+          parts={offered.parts}
           decisions={offered.decisions}
           carried={view.carried}
           then={`${next} gets it in place of the approved one`}
@@ -532,7 +539,7 @@ const WAITS_FOR: Record<WaitsFor, string> = {
     "Has finished but for the test plan: goes on by itself once the plan is there.",
   task_done: "The task is done in Jira: the step does not start.",
   continue: "The factory is paused: the step starts once you continue.",
-  turn: "Waits for its turn: other tasks are at work, or the usage limit is reached.",
+  turn: "Waits for its turn: other tasks or parts are at work, or the usage limit is reached.",
   rule: "jirmux checks whether the solution needs you.",
 };
 
@@ -792,6 +799,8 @@ function Result({
   switch (result?.kind) {
     case "solution": {
       const open = !view.run?.approved && result.questions.length > 0;
+      // The one whose text is shown.
+      const shown = view.run?.approved ?? result;
       return (
         <>
           {view.run?.offered && <h4>The approved solution</h4>}
@@ -799,6 +808,7 @@ function Result({
           {view.solution_html !== null && (
             <JiraHtml html={view.solution_html} />
           )}
+          {shown.parts.length > 0 && <Parts all={shown.parts} />}
         </>
       );
     }

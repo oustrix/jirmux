@@ -52,6 +52,7 @@ fn agent_step(id: &str, after: &[&str], agent: &str, result: ResultKind) -> Pipe
             access: None,
             result,
             receives: Vec::new(),
+            repos: Vec::new(),
         },
     }
 }
@@ -659,7 +660,7 @@ fn a_later_solution_is_only_offered() {
     assert_eq!(two.text, "Two");
     assert_eq!(
         actions,
-        [send("code", prompts::new_solution(&two, &[], &places))]
+        [send("code", prompts::new_solution(&two, &[], &places, ""))]
     );
     assert_eq!(run.places, places);
     assert_eq!(run.offered, None);
@@ -699,7 +700,7 @@ fn a_new_solution_goes_to_one_edit_step_after_another() {
     turn(&mut run, "solution", &proposal("Two"));
     let actions = ok(&mut run, approved(2));
     let told = |chat, run: &Run| {
-        let text = prompts::new_solution(run.approved.as_ref().unwrap(), &[], &run.places);
+        let text = prompts::new_solution(run.approved.as_ref().unwrap(), &[], &run.places, "");
         send(chat, text)
     };
     assert_eq!(actions, [stop("code2"), told("code", &run)]);
@@ -759,7 +760,7 @@ fn a_new_solution_reaches_a_step_that_stands() {
         turn(run, "solution", &proposal("Two"));
     };
     let told = |run: &Run| {
-        let text = prompts::new_solution(run.approved.as_ref().unwrap(), &[], &run.places);
+        let text = prompts::new_solution(run.approved.as_ref().unwrap(), &[], &run.places, "");
         send("code", text)
     };
     // A limit still has to pass.
@@ -799,7 +800,7 @@ fn a_new_solution_waits_for_continue() {
     ok(&mut run, stopped("code"));
     assert_eq!(ok(&mut run, approved(2)), []);
     let actions = ok(&mut run, Event::Continue);
-    let text = prompts::new_solution(run.approved.as_ref().unwrap(), &[], &run.places);
+    let text = prompts::new_solution(run.approved.as_ref().unwrap(), &[], &run.places, "");
     assert_eq!(actions, [send("code", text)]);
 }
 
@@ -4002,3 +4003,4 @@ fn a_run_of_0_10_0_loads() {
 mod checks;
 mod commands;
 mod fixing;
+mod parts;

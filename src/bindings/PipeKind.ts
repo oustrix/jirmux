@@ -14,7 +14,12 @@ access: Access | null, result: ResultKind,
 /**
  * The steps whose results it is told while it works.
  */
-receives?: Array<string>, } | { "kind": "approval" } | { "kind": "revmux" } | { "kind": "command", 
+receives?: Array<string>, 
+/**
+ * It is one part of a task that was divided, see `parts`: it changes these
+ * repositories and no other. Never in the user's file.
+ */
+repos?: Array<string>, } | { "kind": "approval" } | { "kind": "revmux" } | { "kind": "command", 
 /**
  * For the shell, in the worktree.
  */

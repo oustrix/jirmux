@@ -2,6 +2,7 @@ import { type ReactNode, useEffect, useId, useRef } from "react";
 import type {
   Carried,
   Decision,
+  Part,
   Pick,
   PlaceCard,
   PlaceChoice,
@@ -10,6 +11,7 @@ import type {
 } from "../api";
 import {
   choose,
+  joined,
   type Picks,
   pickedBase,
   pickedTree,
@@ -63,6 +65,7 @@ interface Props {
   /** In place of what a solution consists of. */
   body?: ReactNode;
   questions?: string[];
+  parts?: Part[];
   decisions?: Decision[] | null;
   /** The choices the decisions start from, and those that found no place. */
   carried?: Carried | null;
@@ -237,6 +240,7 @@ export default function ApprovalCard(p: Props) {
       />
       {p.body}
       {p.html && <JiraHtml html={p.html} />}
+      {!!p.parts?.length && <Parts all={p.parts} />}
       {cards.length + kept.length > 0 && (
         <>
           <h4>Worktrees</h4>
@@ -264,6 +268,30 @@ export default function ApprovalCard(p: Props) {
         </>
       )}
     </section>
+  );
+}
+
+/** How a large task is divided: each part is sent to its agent as it stands here. */
+export function Parts({ all }: { all: Part[] }) {
+  return (
+    <>
+      <h4>Parts, each by an agent of its own</h4>
+      <table className="pl-table">
+        <tbody>
+          {all.map(({ repo, does, after }) => (
+            <tr key={repo}>
+              <td>
+                <b>{repo}</b>
+              </td>
+              <td className="pl-does">{does}</td>
+              <td className="muted">
+                {after.length > 0 ? `after ${joined(after)}` : "at once"}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </>
   );
 }
 

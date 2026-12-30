@@ -334,19 +334,27 @@ impl Run {
         Ok(all)
     }
 
-    /// The step that is sent what this one has found.
-    fn fixes(&self, id: &str) -> Option<&str> {
+    /// The steps that are sent what this one has found: one, or all parts of the
+    /// task, each what is of its repositories.
+    fn fixes(&self, id: &str) -> Vec<&str> {
         let before = self.scheme.ancestors(id);
-        let mut steps = self.scheme.steps.iter().rev();
         let writes = |s: &&PipeStep| s.result_kind() == Some(ResultKind::Code);
-        let code = steps.find(|s| before.contains(&s.id) && writes(s))?;
-        Some(&code.id)
+        let steps = self.scheme.steps.iter();
+        let mut code: Vec<_> = steps
+            .filter(|s| before.contains(&s.id) && writes(s))
+            .collect();
+        if code.last().is_some_and(|last| last.is_part()) {
+            code.retain(|s| s.is_part());
+        } else {
+            code.drain(..code.len().saturating_sub(1));
+        }
+        code.into_iter().map(|s| s.id.as_str()).collect()
     }
 
     /// The step answers the findings of the review.
     pub(super) fn fixes_reviewed(&self, id: &str) -> bool {
         let review = self.review_step();
-        review.is_some_and(|review| self.fixes(&review) == Some(id))
+        review.is_some_and(|review| self.fixes(&review).contains(&id))
     }
 
     /// The agent that would be sent what this check and the others have found.
@@ -356,7 +364,8 @@ impl Run {
         if !all.iter().any(|id| open || !self.is_review(id)) {
             return None;
         }
-        let agent = self.scheme.agent_of(self.fixes(id)?, &self.agents)?;
+        let code = *self.fixes(id).first()?;
+        let agent = self.scheme.agent_of(code, &self.agents)?;
         Some(&agent.name)
     }
 
@@ -376,8 +385,10 @@ impl Run {
 
     fn send_all(&mut self, id: &str, now: i64, actions: &mut Vec<Action>) -> Result<(), String> {
         let all = self.found_with(id)?;
-        let code = self.fixes(id).ok_or("No step before it writes code")?;
-        let code = code.to_string();
+        let to: Vec<String> = self.fixes(id).into_iter().map(String::from).collect();
+        if to.is_empty() {
+            return Err("No step before it writes code".into());
+        }
         let review = match all.iter().any(|id| self.is_review(id)) {
             true => self.book.send(),
             false => Vec::new(),
@@ -392,12 +403,46 @@ impl Run {
         if check.is_none() && review.is_empty() && commands.is_empty() {
             return Err("Nothing is left to send".into());
         }
-        let findings = Owed::Findings(prompts::findings(check, &commands, &review));
-        let s = self.step_mut(&code)?;
-        s.start_counting_again();
-        s.owe(findings);
-        self.resume(&code, now, actions);
+        let mut messages = Vec::new();
+        for code in to {
+            let own = |repo: &str| self.owns(&code, repo);
+            let check = check.map(|check| self.check_for(&code, check));
+            let check = check.filter(|check| !check.is_good());
+            let mut commands = commands.clone();
+            commands.retain(|(_, run)| own(&run.repo));
+            let mut review = review.clone();
+            review.retain(|f| own(&f.repo));
+            if check.is_some() || !commands.is_empty() || !review.is_empty() {
+                let text = prompts::findings(check.as_ref(), &commands, &review);
+                messages.push((code, Owed::Findings(text)));
+            }
+        }
+        // None is done any more before the first goes on: a part waits for those
+        // before it.
+        for (code, findings) in &messages {
+            let s = self.step_mut(code)?;
+            s.start_counting_again();
+            s.owe(findings.clone());
+            s.set(PipeState::Waiting, None);
+        }
+        for (code, _) in messages {
+            self.resume(&code, now, actions);
+        }
         Ok(())
+    }
+
+    /// What of the check of the tests is for the step. A failure outside the plan is
+    /// a text: it is for the parts whose repositories it names, or for all.
+    pub(super) fn check_for(&self, id: &str, check: &TestCheck) -> TestCheck {
+        let mut check = check.clone();
+        check.points.retain(|p| self.owns(id, &p.repo));
+        let parts = || self.scheme.steps.iter().filter(|s| s.is_part());
+        let names = |s: &PipeStep, text: &str| s.repos().iter().any(|r| is_named(text, r));
+        check.failures.retain(|text| {
+            let mine = parts().any(|s| s.id == id && names(s, text));
+            mine || !parts().any(|s| names(s, text))
+        });
+        check
     }
 
     pub(super) fn accept_findings(&mut self, id: &str, now: i64) -> Result<(), String> {
@@ -413,7 +458,7 @@ impl Run {
     /// The findings a new chat of this step has to answer, and knows nothing of.
     pub(super) fn unanswered(&self, id: &str) -> Option<Owed> {
         let mut sent = self.book.findings.clone();
-        sent.retain(|f| f.stand == Stand::Sent);
+        sent.retain(|f| f.stand == Stand::Sent && self.owns(id, &f.repo));
         let some = !sent.is_empty() && self.fixes_reviewed(id);
         some.then(|| Owed::Findings(prompts::findings(None, &[], &sent)))
     }
@@ -581,4 +626,13 @@ impl Run {
         self.conclude(&id, now, actions);
         Ok(())
     }
+}
+
+/// Whether the text has the name as a word of its own: `api` is not in `api-gateway`.
+fn is_named(text: &str, repo: &str) -> bool {
+    let inside = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+    text.match_indices(repo).any(|(at, _)| {
+        let (before, after) = (&text[..at], &text[at + repo.len()..]);
+        !before.ends_with(inside) && !after.starts_with(inside)
+    })
 }

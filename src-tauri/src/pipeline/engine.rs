@@ -13,6 +13,7 @@ use super::evidence;
 use super::factory::{self, Choice, HandOver, Hold, Pick};
 use super::findings::{Book, Report};
 use super::fixing::{Fixing, LoopHold};
+use super::parts;
 use super::prompts;
 use super::result::{Block, Research, Solution, StepResult, TestPlan, WantedRepo, read_block};
 use super::revmux::Failure;
@@ -23,6 +24,7 @@ use crate::jira::{Issue, TaskKind};
 
 mod approval;
 mod checks;
+mod divide;
 mod queries;
 mod resume;
 mod turns;
@@ -65,6 +67,7 @@ impl Run {
         Run {
             issue,
             scheme,
+            undivided: None,
             agents,
             analysis_at,
             started_at: now,
@@ -331,8 +334,16 @@ impl Run {
                 {
                     return Err(format!("The step `{step}` asks for other repositories"));
                 }
-                let repos = places.iter().map(|p| p.repo.clone()).collect();
+                let taken = self.not_free(&step, asked);
+                if !taken.is_empty() {
+                    return Err(format!(
+                        "Another part of the task has {} by now: refuse it",
+                        taken.join(", ")
+                    ));
+                }
+                let repos: Vec<_> = places.iter().map(|p| p.repo.clone()).collect();
                 self.add_places(places);
+                self.give(&step, &repos);
                 self.user_said(&step, Owed::ReposAdded(repos), now, actions)?;
             }
             Event::ReposRefused { step, comment } => {
@@ -476,9 +487,11 @@ impl Run {
         actions: &mut Vec<Action>,
     ) {
         let checks = self.checks_tests(id);
-        let before = std::mem::replace(&mut self.commits, commits.clone());
+        let before = self.commits.clone();
+        // A part tells only of its own repositories.
+        self.commits.extend(commits.clone());
         if self.looks_for_data(id) {
-            self.scanned = commits.clone();
+            self.scanned.extend(commits.clone());
         }
         let touched = self.unseen(id, touched);
         let Some(s) = self.steps.get_mut(id) else {

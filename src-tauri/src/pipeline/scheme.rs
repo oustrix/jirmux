@@ -45,6 +45,10 @@ pub enum PipeKind {
         /// The steps whose results it is told while it works.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         receives: Vec<String>,
+        /// It is one part of a task that was divided, see `parts`: it changes these
+        /// repositories and no other. Never in the user's file.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        repos: Vec<String>,
     },
     Approval,
     /// The code is reviewed with revmux, which only reads.
@@ -96,6 +100,24 @@ impl PipeStep {
             PipeKind::Agent { receives, .. } => receives,
             _ => &[],
         }
+    }
+
+    /// Those a part of a divided task may change; empty for any other step.
+    pub fn repos(&self) -> &[String] {
+        match &self.kind {
+            PipeKind::Agent { repos, .. } => repos,
+            _ => &[],
+        }
+    }
+
+    pub fn is_part(&self) -> bool {
+        !self.repos().is_empty()
+    }
+
+    /// Both are parts, and neither changes what the other does.
+    fn is_apart_from(&self, other: &PipeStep) -> bool {
+        let shares = |repo| other.repos().contains(repo);
+        self.is_part() && other.is_part() && !self.repos().iter().any(shares)
     }
 }
 
@@ -163,6 +185,7 @@ fn agent(agent: &str, task: &str, result: ResultKind) -> PipeKind {
         access: None,
         result,
         receives: Vec::new(),
+        repos: Vec::new(),
     }
 }
 
@@ -200,6 +223,7 @@ impl Scheme {
                         access: Some(Access::Read),
                         result: ResultKind::TestPlan,
                         receives: Vec::new(),
+                        repos: Vec::new(),
                     },
                 ),
                 step(
@@ -213,6 +237,7 @@ impl Scheme {
                         access: None,
                         result: ResultKind::Code,
                         receives: vec!["test-plan".into()],
+                        repos: Vec::new(),
                     },
                 ),
                 step(
@@ -618,7 +643,10 @@ impl Scheme {
         }
         for (i, (second, before_second)) in edits.iter().enumerate() {
             for (first, before_first) in &edits[..i] {
-                if !before_second.contains(&first.id) && !before_first.contains(&second.id) {
+                if !before_second.contains(&first.id)
+                    && !before_first.contains(&second.id)
+                    && !first.is_apart_from(second)
+                {
                     return Err(at(
                         second,
                         format!(
@@ -709,6 +737,7 @@ mod tests {
                 access: None,
                 result,
                 receives: Vec::new(),
+                repos: Vec::new(),
             },
         }
     }

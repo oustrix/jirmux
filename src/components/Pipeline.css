@@ -316,6 +316,10 @@
 .pl-table tr:first-child td {
   border-top: 0;
 }
+/* As the agent wrote it. */
+.pl-table .pl-does {
+  white-space: pre-wrap;
+}
 .pl-panel select {
   max-width: 260px;
   padding: 2px 6px;

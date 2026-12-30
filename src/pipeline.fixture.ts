@@ -98,7 +98,43 @@ export const solution = (...names: string[]): Solution => ({
   repos: names.map((name) => ({ name, why: `why ${name}` })),
   questions: [],
   decisions: [],
+  parts: [],
 });
+
+/** Approved in parts, `web` after `api`; `steps` says how they stand. */
+export const partsRun = (steps: Record<string, Partial<StepRun>> = {}): Run => {
+  const run = codeRun();
+  const part = (repo: string, after: string[], x: number): PipeStep => {
+    const code = STEPS[3];
+    if (code.kind !== "agent") throw new Error("not the code");
+    return {
+      ...code,
+      id: `code/${repo}`,
+      name: repo,
+      after: ["approval", ...after],
+      pos: [x, 0],
+      repos: [repo],
+    };
+  };
+  const [ready] = STEPS.slice(-1);
+  const { code: _, ...others } = run.steps;
+  return {
+    ...run,
+    scheme: {
+      steps: [
+        ...STEPS.slice(0, 3),
+        part("api", [], 384),
+        part("web", ["code/api"], 512),
+        { ...ready, after: ["code/web"], pos: [640, 0] },
+      ],
+    },
+    steps: {
+      ...others,
+      "code/api": stepRun({ state: "working", chat: "a", ...steps.api }),
+      "code/web": stepRun({ ...steps.web }),
+    },
+  };
+};
 
 /** Clear, unless `over` says otherwise; its options are "a<id>" and "b<id>". */
 export const decision = (

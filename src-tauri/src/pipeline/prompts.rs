@@ -45,6 +45,17 @@ pub const DECISIONS: &str = "`decisions` lists the choices the solution makes th
      line: why this option, or why the user has to choose). Do not repeat the chosen option in \
      `text`.";
 
+/// What `parts` of a solution is.
+const PARTS: &str = "`parts` divides a large task among several agents, one for each repository. \
+     Leave it out unless the work in at least two repositories is large enough for an agent of \
+     its own: a small task is done faster by one. When it is there, every repository of `repos` \
+     has exactly one part: `repo`, `does` (what is to be done there) and `after` (the repositories \
+     whose parts have to be done first, as those whose code it uses; empty if none). Parts that \
+     do not wait for each other are written at the same time by agents that do not see each \
+     other's work: settle in `text` whatever has to fit together between them, such as names, \
+     types and formats. Example: `\"parts\": [{\"repo\": \"proto\", \"does\": \"Add the field\", \
+     \"after\": []}, {\"repo\": \"api\", \"does\": \"Fill the field\", \"after\": [\"proto\"]}]`.";
+
 /// What the parts of a research are.
 const RESEARCH: &str = "`text`: how it works today and what is connected with it, in markdown, \
      each connection with its evidence. `points`: what the user has to talk over with you. Each \
@@ -96,7 +107,7 @@ pub fn fixed_text(access: Access, commands: &[String], kind: Option<ResultKind>)
         );
     }
     if kind == Some(ResultKind::Solution) {
-        text.push_str(&format!("\n{DECISIONS}\n"));
+        text.push_str(&format!("\n{DECISIONS}\n\n{PARTS}\n"));
     }
     let (about, example) = match kind {
         None => return text,
@@ -125,7 +136,8 @@ pub fn fixed_text(access: Access, commands: &[String], kind: Option<ResultKind>)
             "`points`: one for each point of the test plan, by its number. `verdict` is `passed` \
              (a test checks just that, and passes), `failed` (it does not pass, or does not check \
              what it should) or `missing` (there is no such test); `test` is the name of the \
-             test. `failures`: what else fails, empty if nothing does.",
+             test. `failures`: what else fails, each beginning with the name of its repository; empty \
+             if nothing does.",
             r#"{"points": [{"id": 1, "verdict": "passed", "test": "TestCreate/empty_name", "note": ""}, {"id": 2, "verdict": "missing", "test": "", "note": "Only the happy path is tested"}], "failures": []}"#,
         ),
         Some(ResultKind::Text) => ("`text` is markdown.", r#"{"text": "What you found"}"#),
@@ -171,6 +183,7 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
                 true => "Nothing is left of what it has found.".into(),
                 false => earlier(&run.book.findings),
             },
+            Some(StepResult::TestPlan(plan)) => plan_text(&plan_for(run, &step.id, plan)),
             Some(result) => result_text(result),
             None => continue,
         };
@@ -180,7 +193,11 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
         ));
     }
     if edits {
-        parts.push(format!("Work in:\n{}", places_list(&run.places)));
+        parts.push(part_text(run, &step.id));
+        parts.push(format!(
+            "Work in:\n{}",
+            places_list(&run.places_of(&step.id))
+        ));
         parts.push(commands_after(run, &step.id));
     } else if run.scheme.access_of(&step.id, &run.agents) == Some(Access::Commands) {
         parts.push(places_to_check(&run.places));
@@ -230,8 +247,9 @@ fn commands_after(run: &Run, id: &str) -> String {
     if lines.is_empty() {
         return String::new();
     }
-    let places = run.places.iter();
+    let places = run.places_of(id);
     let starts: Vec<_> = places
+        .iter()
         .map(|p| format!("{} in {}", p.start, p.repo))
         .collect();
     format!(
@@ -258,8 +276,11 @@ pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
                 let solution = run.approved.as_ref()?;
                 // Who plans the tests does not look at the code.
                 let edits = run.scheme.access_of(step, &run.agents) == Some(Access::Edit);
-                let places = if edits { &run.places[..] } else { &[] };
-                Some(new_solution(solution, &run.choices, places))
+                let (places, part) = match edits {
+                    true => (run.places_of(step), part_text(run, step)),
+                    false => Default::default(),
+                };
+                Some(new_solution(solution, &run.choices, &places, &part))
             }
             Owed::SentBack(comment) => Some(sent_back(comment, researches)),
             Owed::ReposAdded(repos) => {
@@ -270,7 +291,10 @@ pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
             Owed::ReposRefused(comment) => Some(repos_refused(comment)),
             Owed::BadBlock(error) => Some(bad_block(error)),
             Owed::Uncommitted(repos) => Some(uncommitted(repos)),
-            Owed::TestPlan => run.test_plan().map(new_test_plan),
+            Owed::TestPlan => {
+                let plan = run.test_plan()?;
+                Some(new_test_plan(&plan_for(run, step, plan)))
+            }
             Owed::Recheck => Some(recheck(
                 run.approved.as_ref()?,
                 &run.choices,
@@ -291,6 +315,62 @@ pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
         });
     }
     parts.join("\n\n")
+}
+
+/// The points of the plan that the step has to have tests for.
+fn plan_for(run: &Run, id: &str, plan: &TestPlan) -> TestPlan {
+    let mut plan = plan.clone();
+    plan.points.retain(|p| run.owns(id, &p.repo));
+    plan
+}
+
+/// What the agent of one part of the task has to know of the others; empty where
+/// one agent does it all.
+fn part_text(run: &Run, id: &str) -> String {
+    let Some(step) = run.scheme.step(id).filter(|s| s.is_part()) else {
+        return String::new();
+    };
+    let own = step.repos().join(", ");
+    let mut text = format!(
+        "The task is divided, and you do one part of it: the work in {own}. Other agents do the \
+         rest. Change nothing in their repositories, whatever you are sent; if you need something \
+         there that the solution does not say, ask for it in plain text."
+    );
+    let solution = run.approved.iter();
+    let wanted = solution
+        .flat_map(|s| &s.repos)
+        .any(|r| run.owns(id, &r.name));
+    if !wanted {
+        text.push_str(&format!(
+            "\nThe solution changes nothing in {own} any more: take back in new commits what you \
+             have done there for the one before it, and say so in the result."
+        ));
+    }
+    let before = run.scheme.ancestors(id);
+    let others = run.scheme.steps.iter();
+    for other in others.filter(|s| s.is_part() && s.id != id) {
+        let when = if before.contains(&other.id) {
+            "done before yours"
+        } else if run.scheme.ancestors(&other.id).contains(id) {
+            "begins after yours, and is told what you say in `done`"
+        } else {
+            "written at the same time: what you see there is not finished"
+        };
+        text.push_str(&format!("\n- {}: {when}", other.repos().join(", ")));
+        for place in run.places_of(&other.id) {
+            text.push_str(&format!("; read only at {}", place.path.display()));
+        }
+    }
+    text
+}
+
+/// Why a part does not get the repositories it asks for.
+pub fn another_part_has(repos: &[String]) -> String {
+    format!(
+        "another agent changes {} for this task, so you cannot have it. If the solution does not \
+         say what you need there, ask for it in plain text, without the block",
+        repos.join(", ")
+    )
 }
 
 fn result_text(result: &StepResult) -> String {
@@ -723,6 +803,16 @@ fn plain_solution(s: &Solution) -> String {
         s.text,
         repos.join("\n")
     );
+    if !s.parts.is_empty() {
+        text.push_str("\n\nIts parts, each by an agent of its own:");
+    }
+    for part in &s.parts {
+        let after = match part.after.is_empty() {
+            true => String::new(),
+            false => format!(" (after {})", part.after.join(", ")),
+        };
+        text.push_str(&format!("\n- {}{after}: {}", part.repo, part.does));
+    }
     if !s.questions.is_empty() {
         let questions = s.questions.join("\n- ");
         text.push_str(&format!("\n\nQuestions still open:\n- {questions}"));
@@ -730,10 +820,15 @@ fn plain_solution(s: &Solution) -> String {
     text
 }
 
-pub fn new_solution(s: &Solution, choices: &[Choice], places: &[Place]) -> String {
+/// `part`: see `part_text`.
+pub fn new_solution(s: &Solution, choices: &[Choice], places: &[Place], part: &str) -> String {
+    let part = match part {
+        "" => String::new(),
+        _ => format!("{part}\n\n"),
+    };
     let places = match places {
         [] => String::new(),
-        _ => format!("Work in:\n{}\n\n", places_list(places)),
+        _ => format!("{part}Work in:\n{}\n\n", places_list(places)),
     };
     format!(
         "The solution, or a decision in it, has changed. It replaces the one you worked from.\n\n\
@@ -890,13 +985,14 @@ mod tests {
             }],
             questions: Vec::new(),
             decisions: Some(Vec::new()),
+            parts: Vec::new(),
         };
-        assert!(!new_solution(&solution, &[], &places).contains("open"));
+        assert!(!new_solution(&solution, &[], &places, "").contains("open"));
         let solution = Solution {
             questions: vec!["Which limit?".into(), "Since when?".into()],
             ..solution
         };
-        let told = new_solution(&solution, &[], &places);
+        let told = new_solution(&solution, &[], &places, "");
         assert!(
             told.contains("still open:\n- Which limit?\n- Since when?"),
             "{told}"

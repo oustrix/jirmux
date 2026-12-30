@@ -216,9 +216,10 @@ impl Book {
 
     /// Why the answers cannot be taken. The agent repeats its whole block now and
     /// then: what was answered before may stand there again.
-    pub fn fault(&self, answers: &[FindingAnswer]) -> Option<String> {
+    /// `own`: the repositories whose findings the agent was sent.
+    pub fn fault(&self, answers: &[FindingAnswer], own: impl Fn(&str) -> bool) -> Option<String> {
         let of = |f: &Finding| answers.iter().find(|a| a.finding == f.id);
-        let unanswered = |f: &&Finding| f.stand == Stand::Sent && of(f).is_none();
+        let unanswered = |f: &&Finding| f.stand == Stand::Sent && own(&f.repo) && of(f).is_none();
         let left: Vec<_> = self.findings.iter().filter(unanswered).collect();
         if !left.is_empty() {
             let left: Vec<_> = left.iter().map(|f| format!("R{}", f.id)).collect();
@@ -244,8 +245,9 @@ impl Book {
         })
     }
 
-    pub fn answer(&mut self, answers: &[FindingAnswer]) {
-        for f in &mut self.findings {
+    /// What it says to those of other repositories does not count.
+    pub fn answer(&mut self, answers: &[FindingAnswer], own: impl Fn(&str) -> bool) {
+        for f in self.findings.iter_mut().filter(|f| own(&f.repo)) {
             let Some(a) = answers.iter().find(|a| a.finding == f.id) else {
                 continue;
             };
@@ -457,7 +459,7 @@ pub(super) mod tests {
         let mut book = book();
         book.send();
         let answers = [1, 2, 3].map(|id| answer(id, Fixed, ""));
-        book.answer(&answers);
+        book.answer(&answers, |_| true);
         let mut nothing = report("web", "0", vec![]);
         nothing.tokens = 0;
         book.take(&mut [report("api", "b", vec![]), nothing]);
@@ -469,17 +471,20 @@ pub(super) mod tests {
     fn the_reviewer_insists() {
         let mut book = book();
         book.send();
-        book.answer(&[
-            answer(1, Fixed, ""),
-            answer(2, Disputed, " Wrong "),
-            answer(3, Fixed, ""),
-        ]);
+        book.answer(
+            &[
+                answer(1, Fixed, ""),
+                answer(2, Disputed, " Wrong "),
+                answer(3, Fixed, ""),
+            ],
+            |_| true,
+        );
         assert_eq!(book.findings[1].stand, disputed(false));
         book.take(&mut [report("api", "b", vec![finding(Major, "R2: Two")])]);
         assert_eq!(book.findings[0].stand, disputed(true));
         assert_eq!(book.disputes().count(), 1);
         // The block is sent again as a whole.
-        book.answer(&[answer(2, Disputed, "Wrong")]);
+        book.answer(&[answer(2, Disputed, "Wrong")], |_| true);
         assert_eq!(book.findings[0].stand, disputed(true));
         // What the user agreed with is over.
         book.settle_disputes(&[]).unwrap();
@@ -506,10 +511,11 @@ pub(super) mod tests {
     fn every_finding_sent_is_answered() {
         let mut book = book();
         // Nothing was sent yet.
-        assert_eq!(book.fault(&[]), None);
+        assert_eq!(book.fault(&[], |_| true), None);
         book.send();
-        let fault =
-            |book: &Book, answers: &[FindingAnswer]| book.fault(answers).unwrap_or_default();
+        let fault = |book: &Book, answers: &[FindingAnswer]| {
+            book.fault(answers, |_| true).unwrap_or_default()
+        };
         let all = |a: Answered, why| [1, 2, 3].map(|id| answer(id, a, why));
         let e = fault(&book, &all(Fixed, "")[..1]);
         assert!(e.contains("R2, R3"), "{e}");
@@ -517,8 +523,8 @@ pub(super) mod tests {
         unknown.push(answer(4, Fixed, ""));
         assert!(fault(&book, &unknown).contains("no finding R4"));
         assert!(fault(&book, &all(Disputed, " ")).contains("without a `why`"));
-        assert_eq!(book.fault(&all(Disputed, "No")), None);
-        book.answer(&all(Disputed, "No"));
+        assert_eq!(book.fault(&all(Disputed, "No"), |_| true), None);
+        book.answer(&all(Disputed, "No"), |_| true);
         // Those of another number are not touched.
         assert!(book.settle_disputes(&[1, 9]).unwrap_err().contains("R9"));
         assert_eq!(book.disputes().count(), 3);
@@ -527,13 +533,13 @@ pub(super) mod tests {
         assert_eq!(book.send()[0].id, 2);
         assert!(fault(&book, &all(Disputed, "No")).contains("the user wants R2 fixed"));
         // Also when a later review raises it again.
-        book.answer(&all(Fixed, ""));
+        book.answer(&all(Fixed, ""), |_| true);
         book.take(&mut [report("api", "b", vec![finding(Major, "R2: Two")])]);
         book.send();
-        assert!(book.fault(&[answer(2, Disputed, "No")]).is_some());
+        assert!(book.fault(&[answer(2, Disputed, "No")], |_| true).is_some());
         // One that is gone from the book is known.
         assert_eq!(
-            book.fault(&[answer(1, Fixed, ""), answer(2, Fixed, "")]),
+            book.fault(&[answer(1, Fixed, ""), answer(2, Fixed, "")], |_| true),
             None
         );
     }

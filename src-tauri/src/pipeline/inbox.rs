@@ -166,8 +166,13 @@ fn is_offer(run: &Run, step: &str) -> bool {
 
 fn label(run: &Run, step: &str) -> String {
     let agent = || {
-        let name = || run.scheme.step(step).map(|s| s.name.as_str());
-        agent_name(run, step).or_else(name).unwrap_or("The step")
+        let at = run.scheme.step(step);
+        let name = at.map_or("The step", |s| &s.name);
+        match agent_name(run, step) {
+            // Several of them may ask at once.
+            Some(agent) if run.is_part(step) => format!("{agent} ({name})"),
+            agent => agent.unwrap_or(name).to_string(),
+        }
     };
     match run.steps.get(step).and_then(|s| s.why.as_ref()) {
         Some(Why::Approval) => approval_label(run),

@@ -50,7 +50,7 @@ task; what is missing is a graph of the work, made for each task.
    what a task costs is not known yet
 2. Done on 2026-12-30: steps that run a command (stage 5, part 5b), a check that no model
    has to judge, which each part of a large task will need too
-3. A large task in parts (stage 6, part 3)
+3. Done on 2026-12-30: a large task in parts (stage 6, part 3)
 4. The project memory (stage 6, part 4)
 5. A foreman (stage 6, part 5), once real failures have shown what it has to deal with
 
@@ -512,27 +512,38 @@ Known limits:
 The parts below were put in a new order on 2026-12-30. The design of part 1 still has the
 old one, with the foreman as part 3 and Today with the memory as part 4.
 
-### Part 3: a large task in parts (not designed)
+### Part 3: a large task in parts (done, a real task is to be tried)
 
-Today one Implementer does the whole task, in several repositories too, and the graph
-of the steps is the same for every ordinary task. The model is [CM](https://cm.bobuk.io):
+The design: `docs/superpowers/specs/2026-12-30-task-parts-design.md`.
+
+Before it one Implementer did the whole task, in several repositories too, and the graph
+of the steps was the same for every ordinary task. The model is [CM](https://cm.bobuk.io):
 one request is one ticket by default, and its Analyst splits only a large one, with a
 worker for each ticket. This is what is called graph engineering since the summer of 2026:
 a loop is one agent that repeats its work until it is good, a graph says how several such
 loops hand work to each other.
 
-- The Architect proposes the parts of a task and which waits for which; the user sees
-  them with the solution. A small task stays in one part
-- Parts that do not depend on each other go side by side, each with its own Implementer
-- The rule stays: jirmux's code checks and runs the graph, a model only proposes it
-- To begin with, a part is a repository (proposed): two agents in one worktree get in each
-  other's way
-- The Factory tab shows the graph of the parts
-- The tokens a task has taken are shown: parts multiply them
+- [x] The Architect proposes the parts of a task and which waits for which; the user sees
+      them with the solution. A small task stays in one part
+- [x] Parts that do not depend on each other go side by side, each with its own Implementer,
+      three at once
+- [x] The rule stays: jirmux's code checks and runs the graph, a model only proposes it
+- [x] A part is a repository: two agents in one worktree get in each other's way
+- [x] The Factory tab shows the graph of the parts, and the tokens of the task and of each
+- [x] The tests, the linter and the review look at the whole, after all parts; what they
+      find goes to the part of its repository
+- [x] A new solution never removes a part that has begun: it is told to take its work back
 
-To be decided: whether a part may later be smaller than a repository; what the tests and
-the review look at, a part or the whole; what a new solution does to parts already done;
-how the limits count the agents.
+Tried with Sonnet (`cargo test live_a_task_in_parts -- --ignored`), once: two one-line
+changes in two repositories, one after the other, were ready without a click in 31 seconds;
+each part took about 125k tokens.
+
+Known limits:
+
+- A part that is reopened after a finding does not reopen those that were built on it; the
+  next review sees what broke
+- An Implementer is told to leave the worktrees of the other parts alone, not kept from it
+- Parts that go side by side do not see each other's work until both are done
 
 ### Part 4: the project memory (not designed)
 

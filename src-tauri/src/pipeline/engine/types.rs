@@ -271,6 +271,11 @@ pub struct Run {
     pub issue: Issue,
     /// As they were when the run started.
     pub scheme: Scheme,
+    /// The scheme before the parts of the approved solution took the place of the
+    /// step that writes code; `None`: it is as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(skip)]
+    pub undivided: Option<Scheme>,
     pub agents: Vec<Agent>,
     #[ts(type = "number")]
     pub analysis_at: i64,

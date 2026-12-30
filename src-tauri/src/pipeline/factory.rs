@@ -210,6 +210,7 @@ mod tests {
             }],
             questions: Vec::new(),
             decisions: Some(decisions),
+            parts: Vec::new(),
         }
     }
 
@@ -315,6 +316,7 @@ mod tests {
         }
         let older = Solution {
             decisions: None,
+            parts: Vec::new(),
             ..of
         };
         assert_eq!(choose(&older, &[], &[]), Ok(vec![]));

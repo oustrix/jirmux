@@ -122,12 +122,13 @@ fn repos_of(st: &AppState, key: &str) -> Vec<PathBuf> {
     repos
 }
 
-/// The worktrees an approval gave to the agent of the chat; `None` when no
+/// The worktrees the agent of the chat may work in; `None` when no
 /// run tells: it is closed, made anew, broken, or not loaded yet.
 fn places_of(st: &AppState, key: &str, chat: &str) -> Option<Vec<PathBuf>> {
     let run = st.pipelines.run(key)?;
-    run.chat_step(chat)?;
-    Some(run.places.into_iter().map(|p| p.path).collect())
+    let step = run.chat_step(chat)?;
+    let places = run.places_of(step).into_iter();
+    Some(places.map(|p| p.path).collect())
 }
 
 impl AppHost {

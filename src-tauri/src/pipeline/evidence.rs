@@ -292,6 +292,7 @@ mod tests {
             }],
             questions: Vec::new(),
             decisions: Some(Vec::new()),
+            parts: Vec::new(),
         };
         assert_eq!(plan_fault(&plan(), &solution("api")), None);
         let fault = plan_fault(&plan(), &solution("web")).unwrap();

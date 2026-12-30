@@ -121,6 +121,7 @@ pub(crate) fn solution(text: &str, repos: &[&str]) -> Solution {
         repos: repos.iter().map(repo).collect(),
         questions: Vec::new(),
         decisions: Some(Vec::new()),
+        parts: Vec::new(),
     }
 }
 

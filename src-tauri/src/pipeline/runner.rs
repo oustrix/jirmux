@@ -42,6 +42,8 @@ const SILENT: Duration = Duration::from_secs(600);
 /// The same in a turn beside commands or agents in the background, which it may
 /// be waiting for. Not without end: one of them may be a server.
 const SILENT_BESIDE_WORK: Duration = Duration::from_secs(1800);
+/// So many parts of one task are written at once.
+const PARTS_AT_ONCE: usize = 3;
 /// How long `shutdown` waits for what is being done.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
 /// How often a call that waits for the worker looks whether jirmux quits.
@@ -795,10 +797,11 @@ impl Worker {
             }
             Action::CheckClean { step, check } => {
                 let look = || {
-                    let repos = uncommitted(&run.places)?;
-                    let commits = commits(&run.places)?;
+                    let places = run.places_of(&step);
+                    let repos = uncommitted(&places)?;
+                    let commits = commits(&places)?;
                     let touched = match run.looks_for_data(&step) && repos.is_empty() {
-                        true => touched(&run.places)?,
+                        true => touched(&places)?,
                         false => Vec::new(),
                     };
                     Ok((repos, commits, touched))
@@ -1063,6 +1066,9 @@ impl Worker {
                 let reviews = || own.iter().filter(|(_, review)| *review);
                 let free = reviews().count() < config.reviews.max(1) as usize;
                 return free && !reviews().any(|((of, _), _)| of == key);
+            }
+            if run.is_part(id) && run.parts_at_work() >= PARTS_AT_ONCE {
+                return false;
             }
             // One that was stopped may not have ended yet.
             !own.iter().any(|((of, at), _)| of == key && at == id)

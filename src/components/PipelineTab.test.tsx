@@ -24,6 +24,7 @@ import {
   ISSUE,
   newPlace,
   nowOf,
+  partsRun,
   pipeRun,
   pipeView,
   placeThere,
@@ -379,6 +380,33 @@ describe("the approval", () => {
     });
     show(pipeView(run, { cards: [newPlace("api")] }));
     expect(await screen.findAllByText("Which zone?")).toHaveLength(2);
+  });
+});
+
+describe("a task in parts", () => {
+  it("shows them on the card, with all their agents are sent", async () => {
+    const parts = [
+      { repo: "api", does: "Add <b>the field</b>", after: [] },
+      { repo: "web", does: "Show it", after: ["api"] },
+    ];
+    const proposed = { ...solution("api", "web"), parts };
+    const run = pipeRun({
+      solution: { result: { kind: "solution", ...proposed } },
+    });
+    show(pipeView(run, { cards: PLACES }));
+    expect(await screen.findByText("Add <b>the field</b>")).toBeTruthy();
+    expect(screen.getByText("Show it")).toBeTruthy();
+    expect(screen.getByText("after api")).toBeTruthy();
+    expect(screen.getByText("at once")).toBeTruthy();
+  });
+
+  it("says whose step it is", async () => {
+    show(pipeView(partsRun()));
+    expect(
+      await screen.findByText(/Implementer \(api\) is at work/),
+    ).toBeTruthy();
+    click(/^web/);
+    expect(screen.getByText(/Implementer \(web\) · waiting/)).toBeTruthy();
   });
 });
 

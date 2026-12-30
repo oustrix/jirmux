@@ -102,6 +102,7 @@ pub fn in_solution(solution: &Solution) -> Vec<String> {
     let mut texts = vec![&solution.text];
     texts.extend(solution.repos.iter().map(|r| &r.why));
     texts.extend(&solution.questions);
+    texts.extend(solution.parts.iter().map(|p| &p.does));
     for d in solution.decisions.iter().flatten() {
         texts.push(&d.question);
         texts.extend(&d.options);
@@ -364,6 +365,7 @@ mod tests {
                 why: String::new(),
             }],
             questions: Vec::new(),
+            parts: Vec::new(),
             decisions: Some(vec![Decision {
                 id: 1,
                 question: "Where?".into(),

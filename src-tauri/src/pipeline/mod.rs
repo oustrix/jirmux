@@ -12,6 +12,7 @@ pub mod fixing;
 pub mod inbox;
 #[cfg(test)]
 mod live;
+mod parts;
 pub mod places;
 pub mod prompts;
 pub mod result;

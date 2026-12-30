@@ -230,9 +230,12 @@ export const researchStep = (run: Run) =>
 export const reviewStep = (run: Run) =>
   run.scheme.steps.find((s) => s.kind === "revmux");
 
+/** Whose work the step is, with the repository when it is one part of a task:
+ * several may be at work at once. */
 export function agentName(run: Run, step: PipeStep | undefined): string {
   if (step?.kind !== "agent") return "";
-  return run.agents.find((a) => a.id === step.agent)?.name ?? step.agent;
+  const name = run.agents.find((a) => a.id === step.agent)?.name ?? step.agent;
+  return step.repos?.length ? `${name} (${step.name})` : name;
 }
 
 /** The agents that start once the solution is approved. */
@@ -241,7 +244,10 @@ export function startsNext(run: Run): string[] {
   const next = run.scheme.steps.filter(
     (s) => approval !== undefined && s.after.includes(approval),
   );
-  return next.map((s) => agentName(run, s)).filter((name) => name !== "");
+  const names = next.map((s) =>
+    agentName(run, s.kind === "agent" ? { ...s, repos: [] } : s),
+  );
+  return [...new Set(names)].filter((name) => name !== "");
 }
 
 // ---- the decisions of a solution ----

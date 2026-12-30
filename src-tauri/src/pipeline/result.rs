@@ -32,6 +32,23 @@ pub struct Solution {
     /// `None`: it was made before a solution listed them.
     #[serde(default)]
     pub decisions: Option<Vec<Decision>>,
+    /// Those a large task is written in, each by an agent of its own; empty when one
+    /// does it all.
+    #[serde(default)]
+    pub parts: Vec<Part>,
+}
+
+/// The work in one repository.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct Part {
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub does: String,
+    /// The repositories whose parts have to be done before it.
+    #[serde(default)]
+    pub after: Vec<String>,
 }
 
 /// A choice the solution makes, or leaves to the user.
@@ -355,13 +372,16 @@ fn read(json: &str, kind: ResultKind) -> Result<Block, String> {
                 repos: field(&value, "repos")?,
                 questions: field(&value, "questions")?,
                 decisions: field(&value, "decisions")?,
+                parts: field(&value, "parts")?,
             };
             filled(&solution.text, "text")?;
             if solution.repos.is_empty() {
                 return Err("`repos` is empty: name each repository that has to change".into());
             }
+            let repos = wanted(solution.repos, "repos")?;
             StepResult::Solution(Solution {
-                repos: wanted(solution.repos, "repos")?,
+                parts: parted(solution.parts, &repos)?,
+                repos,
                 decisions: Some(decided(solution.decisions)?),
                 ..solution
             })
@@ -476,6 +496,58 @@ fn decided(decisions: Option<Vec<Decision>>) -> Result<Vec<Decision>, String> {
     Ok(decisions)
 }
 
+/// One for each of `repos`, in an order that can be kept. A single one is none.
+fn parted(mut parts: Vec<Part>, repos: &[WantedRepo]) -> Result<Vec<Part>, String> {
+    if parts.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let mut names = HashSet::new();
+    for part in &mut parts {
+        part.repo = repo_name(&part.repo, "parts")?;
+        let repo = &part.repo;
+        if !repos.iter().any(|r| r.name == *repo) {
+            return Err(format!("`parts`: `{repo}` is not among `repos`"));
+        }
+        if !names.insert(repo.clone()) {
+            return Err(format!("`parts`: `{repo}` has two parts"));
+        }
+        part.does = part.does.trim().into();
+        if part.does.is_empty() {
+            return Err(format!("`parts`: the part `{repo}` has no `does`"));
+        }
+        for before in &mut part.after {
+            *before = repo_name(before, "after")?;
+        }
+        part.after.sort();
+        part.after.dedup();
+    }
+    if let Some(left) = repos.iter().find(|r| !names.contains(&r.name)) {
+        return Err(format!("`parts`: `{}` has no part", left.name));
+    }
+    for Part { repo, after, .. } in &parts {
+        if let Some(stray) = after.iter().find(|name| !names.contains(*name)) {
+            return Err(format!(
+                "`parts`: `{repo}` comes after `{stray}`, which is no part"
+            ));
+        }
+    }
+    // Takes away what can be done, until nothing is left or nothing can be.
+    let mut left: Vec<&Part> = parts.iter().collect();
+    while !left.is_empty() {
+        let waits = |p: &Part| left.iter().any(|other| p.after.contains(&other.repo));
+        let next: Vec<&Part> = left.iter().copied().filter(|p| waits(p)).collect();
+        if next.len() == left.len() {
+            let names: Vec<_> = next.iter().map(|p| p.repo.as_str()).collect();
+            return Err(format!(
+                "`parts` wait for each other in a circle: {}",
+                names.join(", ")
+            ));
+        }
+        left = next;
+    }
+    Ok(parts)
+}
+
 fn filled(text: &str, field: &str) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err(format!("`{field}` is empty"));
@@ -544,6 +616,55 @@ mod tests {
 
     fn text(of: &str) -> Block {
         Block::Result(StepResult::Text { text: of.into() })
+    }
+
+    #[test]
+    fn the_parts_fit_the_repositories_and_can_be_done_in_some_order() {
+        let read = |parts: &str| {
+            let text = format!(
+                r#"{{"text": "x", "repos": [{{"name": "a"}}, {{"name": "b"}}], "decisions": [], "parts": {parts}}}"#
+            );
+            read_block(&block(&text), ResultKind::Solution)
+        };
+        let Block::Result(StepResult::Solution(solution)) = read(
+            r#"[{"repo": "a", "does": "A"}, {"repo": "b", "does": "B", "after": ["a", "a"]}]"#,
+        ) else {
+            panic!("not taken")
+        };
+        assert_eq!(solution.parts[1].after, ["a"]);
+        // One is none.
+        for none in [r#"[{"repo": "a", "does": "A"}]"#, "[]", "null"] {
+            assert!(
+                matches!(read(none), Block::Result(StepResult::Solution(s)) if s.parts.is_empty())
+            );
+        }
+        for (bad, why) in [
+            (
+                r#"[{"repo": "a", "does": "A"}, {"repo": "c", "does": "C"}]"#,
+                "`c` is not among",
+            ),
+            (
+                r#"[{"repo": "a", "does": "A"}, {"repo": "a", "does": "C"}]"#,
+                "two parts",
+            ),
+            (
+                r#"[{"repo": "a", "does": "A"}, {"repo": "b"}]"#,
+                "no `does`",
+            ),
+            (
+                r#"[{"repo": "a", "does": "A", "after": ["x"]}, {"repo": "b", "does": "B"}]"#,
+                "is no part",
+            ),
+            (
+                r#"[{"repo": "a", "does": "A", "after": ["b"]}, {"repo": "b", "does": "B", "after": ["a"]}]"#,
+                "in a circle: a, b",
+            ),
+        ] {
+            let Block::Bad(e) = read(bad) else {
+                panic!("{bad}")
+            };
+            assert!(e.contains(why), "{e}");
+        }
     }
 
     #[test]
@@ -733,6 +854,7 @@ mod tests {
                 repos: vec![wanted("api", "")],
                 questions: Vec::new(),
                 decisions: Some(Vec::new()),
+                parts: Vec::new(),
             }))
         );
         let answer = block(r#"{"repos": [{"repo": "api"}], "needs_repos": null}"#);

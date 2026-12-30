@@ -628,6 +628,8 @@ fn a_part_leaves_nothing_uncommitted_in_what_it_lost() {
         places.map(|p| p.repo).collect::<Vec<_>>()
     };
     let of_web = repos(&run, "code/web");
+    let open = run.places_open_to("code/web");
+    assert!(open.contains(&place("docs")) && !run.places_of("code/web").contains(&place("docs")));
     assert!(of_web.contains(&"docs".into()) && of_web.contains(&"web".into()));
     turn(&mut run, "code/web", &done("web"));
     clean_part(&mut run, "web", "w");

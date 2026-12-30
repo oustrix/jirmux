@@ -108,6 +108,12 @@ impl Run {
         self.places.iter().filter(own).cloned().collect()
     }
 
+    /// Those its chat may change files in: also where it has to commit what is left.
+    pub fn places_open_to(&self, id: &str) -> Vec<Place> {
+        let left = self.places_left(id).into_iter().cloned();
+        self.places_of(id).into_iter().chain(left).collect()
+    }
+
     /// Those looked at when it ends: also what no part has any more.
     pub fn places_to_check(&self, id: &str) -> Vec<Place> {
         let places = self.places.iter().filter(|p| self.owns(id, &p.repo));

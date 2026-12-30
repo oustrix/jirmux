@@ -35,7 +35,7 @@ A solution may have `parts`:
 - Only where the scheme has exactly one step with `edit` access; in any other scheme of the user's the parts are dropped, and one agent goes through the steps as before.
 - `Scheme::check` lets two steps that change files stand side by side only when both are parts and share no repository. The scheme with the parts is checked like any other, also when it is loaded.
 - A part is told the whole solution, its own part, the results of those before it, its worktrees, and those of the others as read only. Of the test plan it gets the points of its repositories.
-- When a part ends, only its worktrees are looked at: another may be at work in the rest.
+- When a part ends, only its worktrees are looked at: another may be at work in the rest. One that a new solution took from it is among them until its new part begins: nothing uncommitted may be left there.
 
 ## The checks
 

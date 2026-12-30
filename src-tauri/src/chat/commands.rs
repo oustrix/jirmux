@@ -127,7 +127,7 @@ fn repos_of(st: &AppState, key: &str) -> Vec<PathBuf> {
 fn places_of(st: &AppState, key: &str, chat: &str) -> Option<Vec<PathBuf>> {
     let run = st.pipelines.run(key)?;
     let step = run.chat_step(chat)?;
-    let places = run.places_of(step).into_iter();
+    let places = run.places_open_to(step).into_iter();
     Some(places.map(|p| p.path).collect())
 }
 

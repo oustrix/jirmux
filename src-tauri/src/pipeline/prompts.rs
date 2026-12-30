@@ -346,8 +346,8 @@ fn part_text(run: &Run, id: &str) -> String {
     let own = step.repos().join(", ");
     let mut text = format!(
         "The task is divided, and you do one part of it: the work in {own}. Other agents do the \
-         rest. Change nothing in their repositories, whatever you are sent; if you need something \
-         there that the solution does not say, ask for it in plain text."
+         rest. Change nothing in their repositories, whatever you are sent, but for what is said \
+         below; if you need something there that the solution does not say, ask for it in plain text."
     );
     let wanted = |repo: &&String| {
         run.approved

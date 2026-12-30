@@ -1113,7 +1113,7 @@ pub async fn go_on_with_data(state: Shared<'_>, key: String, step: String) -> Re
     ask(state, key, Event::StoredDataSeen { step }).await
 }
 
-/// The code goes on without a review or a command that could not be made.
+/// The code goes on without a check that could not be made, or a plan for the stand.
 #[tauri::command]
 pub async fn skip_review(state: Shared<'_>, key: String, step: String) -> Result<(), CmdError> {
     ask(state, key, Event::SkipCheck { step }).await

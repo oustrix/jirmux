@@ -48,7 +48,7 @@ approval ─┬→ Test plan ┄► Code ─┬→ Check the tests ────�
 ## Findings
 
 - Each `differs` is a major finding in the run's `Book`, beside those of the review and with a number from the same row; `Finding.point` tells whose it is. So the Implementer answers, disputes and is sent them as before.
-- A later comparison knows a finding by its point. One that is disputed and found again: the agent insists. As with the review, one that was disputed stays for the user also when the agent gives in.
+- A later comparison knows a finding by its point, until the user has settled it: what differs there on later commits is a new finding. One that is disputed and found again: the agent insists. As with the review, one that was disputed stays for the user also when the agent gives in.
 - Each check opens, drops and takes only its own findings. Disputes of both are settled at once, on either panel, which then shows all of them.
 
 ## When it fails

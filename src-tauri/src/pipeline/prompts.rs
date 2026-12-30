@@ -593,7 +593,7 @@ const COMPARE_ANEW: &str = "The solution or the plan may have changed since you 
 
 const COMPARE_ON: &str = "The code has changed since you last looked; the solution and the plan \
      are the same. Give a verdict to every point again. One that the new commits do not touch may \
-     stay as you had it.";
+     stay as you had it, but for what the user has settled: see below.";
 
 /// The code of the task, for the agent that compares the plan with it.
 fn code_to_compare(run: &Run) -> String {
@@ -606,8 +606,10 @@ fn code_to_compare(run: &Run) -> String {
     if !found.is_empty() {
         parts.push(format!(
             "This was found before, each at a point of the plan. If the author disputes one and \
-             is right, it does not `differ`. Where the user has settled one, bring the point in \
-             line with the code: it is `changed`.\n\n{}",
+             is right, it does not `differ`. Where the user has settled one, that difference \
+             is none any more: bring the point in line with it, and it is `changed`. If the code \
+             contradicts the solution there in another way, it `differs`, and `note` says what \
+             is new.\n\n{}",
             earlier(&found)
         ));
     }
@@ -615,11 +617,12 @@ fn code_to_compare(run: &Run) -> String {
 }
 
 /// What has come since the chat last compared the code: it need not read all again.
-/// `None`: it has not compared this plan yet.
+/// `None`: it has not compared this plan yet, or the user wants a second look at the
+/// same code.
 fn new_since(run: &Run) -> Option<String> {
     let id = run.step_with(ResultKind::StandCheck)?;
     let last = &run.steps.get(&id)?.compared;
-    if last.is_empty() {
+    if last.is_empty() || *last == run.commits {
         return None;
     }
     let new = run.places.iter().map(|p| {

@@ -531,8 +531,8 @@ impl Run {
         }
         s.checked = commits;
         if let Some(StepResult::StandCheck(check)) = &s.result {
-            s.compared = s.checked.clone();
-            self.book.take_stand(check.findings());
+            let last = std::mem::replace(&mut s.compared, s.checked.clone());
+            self.book.take_stand(check.findings(), last == s.checked);
         }
         self.conclude(id, now, actions);
     }

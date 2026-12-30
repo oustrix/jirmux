@@ -739,7 +739,11 @@ fn live_manual_qa() {
         git(&api, &["commit", "-q", "-m", "Greet by name"]);
         git(&api, &["push", "-q"]);
         *scheme = Scheme::only_stand();
-        also(scheme, "solution", WITHIN);
+        also(
+            scheme,
+            "solution",
+            &format!("{WITHIN} Propose what the task says, with no decisions and no questions."),
+        );
         also(
             scheme,
             "stand-plan",
@@ -767,10 +771,13 @@ fn live_manual_qa() {
     let issue = live.analysed(
         KEY,
         "`node greet.js \"\"` in the repository `api` has to print `name is empty` to stderr and \
-         exit with 1. With any other name nothing changes.\n",
+         exit with 1; the same without an argument. With any other name nothing changes.\n",
     );
     live.hand_over(&issue);
-    let run = live.until(KEY, "it differs", 4 * STEP, |run| run.fixing.rounds == 1);
+    let run = live.until(KEY, "it differs", 4 * STEP, |run| {
+        assert!(!is(run, "approval", PipeState::NeedsYou), "{run:#?}");
+        run.fixing.rounds == 1
+    });
     live.say(&format!("{:#?}\n{:#?}", run.stand_plan(), run.book));
     let qa = run.steps["stand-check"].chat.clone().unwrap();
     assert!(run.book.findings.iter().all(|f| f.point.is_some()));

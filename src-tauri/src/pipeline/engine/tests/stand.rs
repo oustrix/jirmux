@@ -480,3 +480,27 @@ fn an_implementer_after_the_plan_is_not_told_it_either() {
     code.after.push(of(PLAN_STEP));
     assert!(!first_message(&run, "code").contains("Empty is refused"));
 }
+
+#[test]
+fn a_settled_point_stays_settled_on_the_same_commits() {
+    let mut run = sent();
+    ok(&mut run, end("code", &answers(DISPUTED)));
+    clean_at(&mut run, "code", "a");
+    ok(&mut run, Event::Disputes { fix: vec![] });
+    // The user asks for more in its chat; it knows nothing of the decision.
+    ok(&mut run, started(CHECK));
+    let actions = compare(&mut run, &differs(), "a");
+    assert_eq!(actions, [notify(News::Ready, "ready")]);
+    assert_eq!(run.book.findings.len(), 1);
+    assert!(matches!(stand(&run, 1), Stand::Agreed { .. }));
+}
+
+#[test]
+fn a_second_look_at_the_same_code_begins_from_the_start() {
+    let mut run = both_ask();
+    let step = of(CHECK);
+    let actions = ok(&mut run, Event::Retry { step });
+    let parts = ["from the start", "R2 ·", "in another way"];
+    says(&actions[1..], CHECK, &parts);
+    assert!(!format!("{actions:?}").contains("last looked, which"));
+}

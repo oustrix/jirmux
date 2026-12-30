@@ -149,12 +149,15 @@ describe("a ready run", () => {
   });
 
   it("says that the plan was not compared", async () => {
-    const run = standRun({ ...DONE, result: null, skipped: true });
+    const run = standRun({ ...DONE, result: null, skipped: true }, [
+      finding(1, { point: 2, stand: { kind: "fixed" } }),
+    ]);
     const { "stand-check": _, ...stand } = STAND;
     await show(ready(run), {}, { stand });
     const text = panel("Ready").textContent;
     expect(text).toContain("Not compared with the code");
     expect(text).toContain("As planned");
+    expect(text).toMatch(/Found before in api.*Title 1/);
   });
 
   it("says that there is no plan", async () => {

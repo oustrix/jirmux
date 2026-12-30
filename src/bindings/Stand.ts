@@ -5,6 +5,6 @@
  */
 export type Stand = { "kind": "open" } | { "kind": "sent" } | { "kind": "fixed" } | { "kind": "disputed", why: string, 
 /**
- * A later review has raised it again.
+ * A later check has raised it again.
  */
 insists: boolean, } | { "kind": "agreed", why: string, };

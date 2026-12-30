@@ -312,14 +312,14 @@ pub struct Run {
     #[ts(skip)]
     pub offered_at: i64,
     pub places: Vec<Place>,
-    /// As last seen: when a step that runs commands began, or code was done.
+    /// As last seen: when a check with an agent began, or code was done.
     #[serde(default)]
     #[ts(skip)]
     pub commits: Commits,
     /// The task was analysed again after the approval, and no solution made
     /// since was approved, or research accepted.
     pub task_changed: bool,
-    /// What the reviews have found.
+    /// What the reviews and the check of the plan for the stand have found.
     #[serde(default)]
     pub book: Book,
     /// How far the loop has got; only in a task that was handed over.

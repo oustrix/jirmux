@@ -140,7 +140,7 @@ impl Run {
             let facts = self.facts(&found);
             match fixing::next(&self.fixing, &facts) {
                 Next::Send => {
-                    if self.send_all(first, now, actions).is_ok() {
+                    if self.send_all(first, &[], now, actions).is_ok() {
                         self.fixing.sent(facts);
                         self.fixing.rounds += 1;
                         // They are made anew once it is done.
@@ -425,21 +425,38 @@ impl Run {
         now: i64,
         actions: &mut Vec<Action>,
     ) -> Result<(), String> {
+        self.send_with(id, &[], now, actions)
+    }
+
+    /// `also`: findings that go along, whichever check has found them.
+    fn send_with(
+        &mut self,
+        id: &str,
+        also: &[u32],
+        now: i64,
+        actions: &mut Vec<Action>,
+    ) -> Result<(), String> {
         let facts = self.facts(&self.found_with(id)?);
-        self.send_all(id, now, actions)?;
+        self.send_all(id, also, now, actions)?;
         self.fixing.sent(facts);
         self.fixing.answer();
         Ok(())
     }
 
-    fn send_all(&mut self, id: &str, now: i64, actions: &mut Vec<Action>) -> Result<(), String> {
+    fn send_all(
+        &mut self,
+        id: &str,
+        also: &[u32],
+        now: i64,
+        actions: &mut Vec<Action>,
+    ) -> Result<(), String> {
         let all = self.found_with(id)?;
         let to: Vec<String> = self.fixes(id).into_iter().map(String::from).collect();
         if to.is_empty() {
             return Err("No step before it writes code".into());
         }
         let finders: Vec<_> = all.iter().filter_map(|id| self.finder(id)).collect();
-        let found = self.book.send(&finders);
+        let found = self.book.send(&finders, also);
         let mut results = all.iter().filter_map(|id| self.steps[id].result.as_ref());
         let check = results.find_map(|result| match result {
             StepResult::TestCheck(check) => Some(check),
@@ -685,10 +702,12 @@ impl Run {
 
     /// The user may say what becomes of the disputed findings.
     pub fn can_settle(&self) -> bool {
-        let asks = !self.asking().is_empty();
+        let asking = self.asking();
+        let finders: Vec<_> = asking.iter().filter_map(|id| self.finder(id)).collect();
         // In the loop minor ones may be left: they go along, or stay.
-        let first = |f: &Finding| f.is_grave() || !self.loops();
-        asks && self.book.disputes().next().is_some() && !self.book.open().any(first)
+        // What another check has left open was accepted, or is not to be decided now.
+        let first = |f: &Finding| finders.contains(&f.finder()) && (f.is_grave() || !self.loops());
+        !asking.is_empty() && self.book.disputes().next().is_some() && !self.book.open().any(first)
     }
 
     /// Where they are asked: whichever check has found them, all are decided at once.
@@ -708,7 +727,8 @@ impl Run {
         let asks = self.asking();
         self.book.settle_disputes(fix)?;
         if let Some(first) = asks.first().filter(|_| !fix.is_empty()) {
-            return self.send_findings(first, now, actions);
+            // Also those of a check that does not ask now: the user has seen them.
+            return self.send_with(first, fix, now, actions);
         }
         for id in asks {
             self.conclude(&id, now, actions);

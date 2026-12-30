@@ -223,7 +223,7 @@ impl Run {
     /// Every step that has begun to change files starts from the new solution.
     /// One waits for those before it, even when that stops its work: two may not
     /// be at work in the same worktrees. Parts that wait for nobody go on at once. The plans of the
-    /// tests and for the stand are made anew too. Another `read`
+    /// tests and for the stand are made anew too, and with them their checks. Another `read`
     /// step past the approval is not told and does not run again, neither here nor
     /// when a step that writes code is opened again.
     fn replace_solution(&mut self, actions: &mut Vec<Action>) {
@@ -236,6 +236,15 @@ impl Run {
             s.forget_check();
         }
         self.plan_changed(ResultKind::StandCheck, actions);
+        // A plan that was left out and has no chat to be told: it begins in a new one.
+        for id in self.ids(|s| s.skipped && s.chat.is_none()) {
+            if self.result_kind(&id).is_some_and(ResultKind::is_plan)
+                && let Some(s) = self.steps.get_mut(&id)
+            {
+                s.skipped = false;
+                s.set(PipeState::Waiting, None);
+            }
+        }
         let mut begun = self.ids(|s| s.chat.is_some());
         begun.retain(|id| self.edits(id) || self.result_kind(id).is_some_and(ResultKind::is_plan));
         for id in &begun {

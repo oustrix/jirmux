@@ -126,7 +126,7 @@ export interface Settles {
 
 /** Whose findings: a point of the plan for the stand tells. */
 type Finder = "review" | "stand";
-const foundBy = (run: Run, of: Finder) =>
+export const foundBy = (run: Run, of: Finder) =>
   run.book.findings.filter((f) => (f.point != null) === (of === "stand"));
 
 /** What a check has found, and what becomes of the disputed ones. */
@@ -203,9 +203,7 @@ export function ReviewResult({ run, ...settles }: { run: Run } & Settles) {
         <p className="muted">
           {reports.every((r) => r.from === r.to)
             ? "There were no commits to review."
-            : run.book.last_id === 0
-              ? "Nothing was found."
-              : "Nothing is left of what was found."}
+            : "The last review found nothing."}
         </p>
       )}
       <ToSettle run={run} of="review" {...settles} />

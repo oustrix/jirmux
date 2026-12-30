@@ -2,6 +2,7 @@
 import type { Finding } from "./Finding";
 
 /**
- * Those of all reviews of a run.
+ * Those of all reviews of a run, and of all checks of its plan for the stand: see
+ * `Finder`.
  */
 export type Book = { findings: Array<Finding>, last_id: number, tokens: number, };

@@ -1,4 +1,4 @@
-//! What the reviews of a task have found, and what became of each finding. Pure.
+//! What the reviews of a task and the checks of its plan for the stand have found, and what became of each finding. Pure.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -22,11 +22,11 @@ pub enum Stand {
     Open,
     /// Sent, and not answered yet.
     Sent,
-    /// Called so; the next review tells.
+    /// Called so; the next check tells.
     Fixed,
     Disputed {
         why: String,
-        /// A later review has raised it again.
+        /// A later check has raised it again.
         insists: bool,
     },
     /// The user agrees with the reason.
@@ -85,7 +85,8 @@ pub struct Report {
     pub tokens: u64,
 }
 
-/// Those of all reviews of a run.
+/// Those of all reviews of a run, and of all checks of its plan for the stand: see
+/// `Finder`.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, TS)]
 #[ts(export)]
 pub struct Book {
@@ -99,7 +100,7 @@ pub struct Book {
     pub whole: bool,
     #[ts(type = "number")]
     pub tokens: u64,
-    /// Called fixed, and taken for it by the user, who went on without a review.
+    /// Called fixed, and taken for it by the user, who went on without a check.
     #[serde(default)]
     #[ts(skip)]
     pub taken: Vec<u32>,
@@ -209,13 +210,18 @@ impl Book {
     }
 
     /// The findings of a check of the plan for the stand, which looks at all
-    /// repositories. A point is the same finding every time.
+    /// repositories. A point is the same finding until the user has settled it: the
+    /// agent brings such a point in line with the code, so what differs there later is
+    /// something else.
     pub fn take_stand(&mut self, found: Vec<Finding>) {
         self.forget_taken(Finder::Stand);
         let named: Vec<_> = found.iter().map(|f| f.point).collect();
         for new in found {
             let mut all = self.findings.iter();
-            let old = all.position(|f| f.point.is_some() && f.point == new.point);
+            let old = all.position(|f| {
+                let settled = matches!(f.stand, Stand::Agreed { .. });
+                f.point.is_some() && f.point == new.point && !settled
+            });
             self.put(old, new);
         }
         self.findings.retain(|f| {
@@ -266,10 +272,11 @@ impl Book {
         self.taken.extend(fixed.map(|f| f.id));
     }
 
-    /// Those of `of` to send now, the gravest first.
-    pub fn send(&mut self, of: &[Finder]) -> Vec<Finding> {
+    /// Those of `of` to send now, and those in `also`, the gravest first.
+    pub fn send(&mut self, of: &[Finder], also: &[u32]) -> Vec<Finding> {
         let open = self.findings.iter_mut();
-        let open = open.filter(|f| f.stand == Stand::Open && of.contains(&f.finder()));
+        let meant = |f: &Finding| of.contains(&f.finder()) || also.contains(&f.id);
+        let open = open.filter(|f| f.stand == Stand::Open && meant(f));
         let mut sent: Vec<_> = open
             .map(|f| {
                 f.stand = Stand::Sent;
@@ -470,7 +477,7 @@ pub(super) mod tests {
         assert_eq!(book.tokens, 20);
         assert_eq!(book.reviewed["web"], "a");
 
-        book.send(&[Finder::Review]);
+        book.send(&[Finder::Review], &[]);
         let findings = vec![
             finding(Major, "R2: Two still"),
             finding(Major, "R3: not of this repository"),
@@ -534,7 +541,7 @@ pub(super) mod tests {
     #[test]
     fn without_new_commits_nothing_is_fixed() {
         let mut book = book();
-        book.send(&[Finder::Review]);
+        book.send(&[Finder::Review], &[]);
         let answers = [1, 2, 3].map(|id| answer(id, Fixed, ""));
         book.answer(&answers, |_| true);
         let mut nothing = report("web", "0", vec![]);
@@ -557,7 +564,7 @@ pub(super) mod tests {
         assert_eq!(book.open_of(Finder::Stand).count(), 2);
         assert_eq!(book.open_of(Finder::Review).count(), reviews);
         let ids: Vec<_> = book.open_of(Finder::Stand).map(|f| f.id).collect();
-        assert_eq!(book.send(&[Finder::Stand]).len(), 2);
+        assert_eq!(book.send(&[Finder::Stand], &[]).len(), 2);
         assert_eq!(book.open_of(Finder::Review).count(), reviews);
         // The other one does not open them, nor lets them go.
         book.reopen(Finder::Review);
@@ -573,7 +580,7 @@ pub(super) mod tests {
     #[test]
     fn the_reviewer_insists() {
         let mut book = book();
-        book.send(&[Finder::Review]);
+        book.send(&[Finder::Review], &[]);
         book.answer(
             &[
                 answer(1, Fixed, ""),
@@ -602,9 +609,13 @@ pub(super) mod tests {
     #[test]
     fn the_gravest_are_sent_first() {
         let mut book = book();
-        let sent: Vec<_> = book.send(&[Finder::Review]).iter().map(|f| f.id).collect();
+        let sent: Vec<_> = book
+            .send(&[Finder::Review], &[])
+            .iter()
+            .map(|f| f.id)
+            .collect();
         assert_eq!(sent, [3, 2, 1]);
-        assert_eq!(book.send(&[Finder::Review]), []);
+        assert_eq!(book.send(&[Finder::Review], &[]), []);
         assert_eq!(book.open().count(), 0);
         book.reopen(Finder::Review);
         assert_eq!(book.open().count(), 3);
@@ -615,7 +626,7 @@ pub(super) mod tests {
         let mut book = book();
         // Nothing was sent yet.
         assert_eq!(book.fault(&[], |_| true), None);
-        book.send(&[Finder::Review]);
+        book.send(&[Finder::Review], &[]);
         let fault = |book: &Book, answers: &[FindingAnswer]| {
             book.fault(answers, |_| true).unwrap_or_default()
         };
@@ -633,12 +644,12 @@ pub(super) mod tests {
         assert_eq!(book.disputes().count(), 3);
         book.settle_disputes(&[2]).unwrap();
         assert_eq!(book.disputes().count(), 0);
-        assert_eq!(book.send(&[Finder::Review])[0].id, 2);
+        assert_eq!(book.send(&[Finder::Review], &[])[0].id, 2);
         assert!(fault(&book, &all(Disputed, "No")).contains("the user wants R2 fixed"));
         // Also when a later review raises it again.
         book.answer(&all(Fixed, ""), |_| true);
         book.take(&mut [report("api", "b", vec![finding(Major, "R2: Two")])]);
-        book.send(&[Finder::Review]);
+        book.send(&[Finder::Review], &[]);
         assert!(book.fault(&[answer(2, Disputed, "No")], |_| true).is_some());
         // One that is gone from the book is known.
         assert_eq!(

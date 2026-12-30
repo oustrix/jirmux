@@ -219,6 +219,8 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
             Some(StepResult::Text { .. }) if edits && !run.scheme.past_approval(&done.id) => {
                 continue;
             }
+            // Or the comparison would show nothing.
+            Some(StepResult::StandPlan(_) | StepResult::StandCheck(_)) if edits => continue,
             Some(StepResult::Review { .. }) => match found_by(run, Finder::Review) {
                 found if found.is_empty() => "Nothing is left of what it has found.".into(),
                 found => earlier(&found),
@@ -585,9 +587,13 @@ pub fn recheck(
     )
 }
 
-const COMPARE_ANEW: &str = "The code, the solution or the plan may have changed since you last \
-     looked: what you said then no longer counts. Look at the commits that came since, and give a \
-     verdict to every point again. One they do not touch may stay as you had it.";
+const COMPARE_ANEW: &str = "The solution or the plan may have changed since you last looked: what \
+     you said then no longer counts. Compare every point with the code from the start, also where \
+     the code is as it was.";
+
+const COMPARE_ON: &str = "The code has changed since you last looked; the solution and the plan \
+     are the same. Give a verdict to every point again. One that the new commits do not touch may \
+     stay as you had it.";
 
 /// The code of the task, for the agent that compares the plan with it.
 fn code_to_compare(run: &Run) -> String {
@@ -609,30 +615,36 @@ fn code_to_compare(run: &Run) -> String {
 }
 
 /// What has come since the chat last compared the code: it need not read all again.
+/// `None`: it has not compared this plan yet.
 fn new_since(run: &Run) -> Option<String> {
     let id = run.step_with(ResultKind::StandCheck)?;
     let last = &run.steps.get(&id)?.compared;
-    let new = run.places.iter().filter_map(|p| {
-        let at = last.get(&p.repo)?;
-        Some(format!(
-            "- {}: `git -C {} diff {at} HEAD`",
-            p.repo,
-            p.path.display()
-        ))
+    if last.is_empty() {
+        return None;
+    }
+    let new = run.places.iter().map(|p| {
+        let (from, note) = match last.get(&p.repo) {
+            Some(at) => (at, ""),
+            None => (&p.start, ", which you have not seen at all yet"),
+        };
+        let path = p.path.display();
+        format!("- {}{note}: `git -C {path} diff {from} HEAD`", p.repo)
     });
-    let new: Vec<_> = new.collect();
-    (!new.is_empty()).then(|| {
-        format!(
-            "You have read the rest already. What is new since you last looked, which may be \
-             nothing in some of them:\n{}",
-            new.join("\n")
-        )
-    })
+    Some(format!(
+        "What is new since you last looked, which may be nothing in some of them:\n{}",
+        new.collect::<Vec<_>>().join("\n")
+    ))
 }
 
 fn compare_again(run: &Run) -> Option<String> {
+    let new = new_since(run);
+    let what = if new.is_some() {
+        COMPARE_ON
+    } else {
+        COMPARE_ANEW
+    };
     let mut parts = vec![
-        COMPARE_ANEW.to_string(),
+        what.to_string(),
         format!(
             "The approved solution:\n\n{}",
             solution_text(run.approved.as_ref()?, &run.choices)
@@ -641,11 +653,11 @@ fn compare_again(run: &Run) -> Option<String> {
     ];
     parts.extend(run.scheme.steps.iter().filter_map(|step| {
         let result = run.steps.get(&step.id)?.result.as_ref()?;
-        let code = matches!(result, StepResult::Code { .. });
-        code.then(|| result_of(step, &result_text(result)))
+        let told = matches!(result, StepResult::Code { .. } | StepResult::TestPlan(_));
+        told.then(|| result_of(step, &result_text(result)))
     }));
     parts.push(code_to_compare(run));
-    parts.extend(new_since(run));
+    parts.extend(new);
     parts.push(END.into());
     Some(parts.join("\n\n"))
 }

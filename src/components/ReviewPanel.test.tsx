@@ -160,18 +160,20 @@ describe("the findings", () => {
   });
 });
 
-it("tells that nothing was found, or is left", async () => {
+it("tells that nothing was found", async () => {
   const done = { state: "done", why: null } as const;
   const open = () =>
     fireEvent.click(screen.getByRole("button", { name: /^Review/ }));
   await show(reviewedRun(done), { needs_you: false });
   open();
-  says("Nothing was found.");
+  says("The last review found nothing.");
   cleanup();
-  const book = { findings: [], last_id: 2, tokens: 1 };
-  await show(reviewedRun(done, [], { book }), { needs_you: false });
+  // What Manual QA has found is not the review's.
+  await show(reviewedRun(done, [finding(1, { point: 1 })]), {
+    needs_you: false,
+  });
   open();
-  says("Nothing is left of what was found.");
+  says("The last review found nothing.");
 });
 
 describe("at work", () => {

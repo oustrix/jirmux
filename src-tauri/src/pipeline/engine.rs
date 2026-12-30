@@ -490,8 +490,8 @@ impl Run {
         }
     }
 
-    /// A step that works in the worktrees has brought its result, and everything
-    /// is committed.
+    /// A step that ends on commits has brought its result, and everything is
+    /// committed; after a check that only reads nobody has looked at that.
     fn clean(
         &mut self,
         id: &str,

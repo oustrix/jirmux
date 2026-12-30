@@ -2455,6 +2455,24 @@ impl Fixture {
 }
 
 #[test]
+fn files_left_beside_a_comparison_do_not_matter() {
+    let f = Fixture::reviewing();
+    *lock(&f.world.scheme) = Some(Scheme::only_stand());
+    let api = f.coded("K-1");
+    let plan =
+        "```jirmux-result\n{\"points\": [{\"id\": 1, \"check\": \"A\", \"expected\": \"B\"}]}\n```";
+    f.end(&f.chat("K-1", "stand-plan"), plan);
+    f.until("K-1", |run| run.steps["stand-check"].state == Working);
+    std::fs::write(api.join("coverage.out"), "x").unwrap();
+    let fits = plan.replace(
+        "\"id\": 1",
+        "\"id\": 1, \"steps\": [\"C\"], \"verdict\": \"holds\"",
+    );
+    f.end(&f.chat("K-1", "stand-check"), &fits);
+    f.until("K-1", Run::is_ready);
+}
+
+#[test]
 fn a_command_runs_where_there_are_commits() {
     let f = Fixture::commanding(None);
     let api = f.coded("K-1");

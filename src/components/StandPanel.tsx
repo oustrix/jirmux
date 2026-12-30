@@ -1,7 +1,7 @@
 import type { Fits, PipelineView, Run, StepRun } from "../api";
 import { standCheckStep, standPlanStep } from "../pipeline";
 import { Copied } from "./Copied";
-import { type Settles, ToSettle } from "./ReviewPanel";
+import { Findings, foundBy, type Settles, ToSettle } from "./ReviewPanel";
 
 const FITS: Record<Fits, string> = {
   holds: "✓ as planned",
@@ -80,6 +80,10 @@ export function OnStand({ run, view }: { run: Run; view: PipelineView }) {
         </p>
       )}
       <Verdicts result={compared?.result ?? null} />
+      <Findings
+        all={foundBy(run, "stand")}
+        title={compared?.skipped ? "Found before in" : "Left in"}
+      />
       <PlanText view={view} step={last} />
     </>
   );

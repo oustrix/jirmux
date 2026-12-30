@@ -33,7 +33,7 @@ offered: Solution | null, places: Array<Place>,
  */
 task_changed: boolean, 
 /**
- * What the reviews have found.
+ * What the reviews and the check of the plan for the stand have found.
  */
 book: Book, 
 /**

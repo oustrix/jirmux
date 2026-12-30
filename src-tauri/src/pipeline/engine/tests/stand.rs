@@ -139,7 +139,7 @@ fn it_is_compared_again_in_the_same_chat() {
     let actions = clean_at(&mut run, "code", "b");
     assert_eq!(actions[0], ReadCommits);
     let parts = [
-        "no longer counts",
+        "plan are the same",
         "Old keys stay",
         "R1 ·",
         "says that it is fixed",
@@ -354,4 +354,129 @@ fn after_a_restart_it_goes_on_by_itself() {
     is(&loaded, CHECK, Working, None);
     let told = |a: &Action| matches!(a, Send { chat, .. } if chat == CHECK);
     assert!(actions.iter().any(told), "{actions:?}");
+}
+
+#[test]
+fn what_differs_at_a_settled_point_is_something_new() {
+    let mut run = sent();
+    ok(&mut run, end("code", &answers(DISPUTED)));
+    clean_at(&mut run, "code", "a");
+    ok(&mut run, Event::Disputes { fix: vec![] });
+    turn(&mut run, "code", "Done.");
+    clean_at(&mut run, "code", "b");
+    begin_review(&mut run);
+    review(&mut run, "b", vec![]);
+    let actions = compare(&mut run, &differs(), "b");
+    // To the loop it is where it was before: the user is asked, and can send it.
+    assert_eq!(actions, [notify(News::NeedsYou, CHECK)]);
+    assert!(matches!(stand(&run, 1), Stand::Agreed { .. }));
+    assert_eq!(stand(&run, 2), &Stand::Open);
+    let actions = ok(&mut run, send_findings(CHECK));
+    says(&actions, "code", &["R2 ·"]);
+}
+
+/// The user decides; the review and the comparison both have a finding.
+fn both_ask() -> Run {
+    let mut run = comparing();
+    run.factory = None;
+    review(&mut run, "a", vec![major("It breaks")]);
+    compare(&mut run, &differs(), "a");
+    run
+}
+
+fn both_disputed() -> String {
+    let both = format!("{DISPUTED}, {}", DISPUTED.replace(": 1,", ": 2,"));
+    answers(&both)
+}
+
+#[test]
+fn a_dispute_of_a_check_that_does_not_ask_is_sent_too() {
+    let mut run = both_ask();
+    ok(&mut run, send_findings(REVIEW));
+    ok(&mut run, end("code", &both_disputed()));
+    clean_at(&mut run, "code", "b");
+    begin_review(&mut run);
+    review(&mut run, "b", vec![major("R1: It breaks")]);
+    ok(&mut run, end(CHECK, QUESTION));
+    is(&run, CHECK, NeedsYou, Some(Why::Question));
+    assert!(run.can_settle_at(REVIEW) && !run.can_settle_at(CHECK));
+    let mut two = run.clone();
+    let actions = ok(&mut run, Event::Disputes { fix: vec![2] });
+    says(&actions, "code", &["R2 ·", "the user wants this one fixed"]);
+    assert!(matches!(stand(&run, 1), Stand::Agreed { .. }));
+    let actions = ok(&mut two, Event::Disputes { fix: vec![1, 2] });
+    says(&actions, "code", &["R1 ·", "R2 ·"]);
+}
+
+#[test]
+fn what_was_accepted_does_not_hold_up_a_dispute_of_the_other() {
+    let mut run = comparing();
+    run.factory = None;
+    ok(&mut run, end(CHECK, QUESTION));
+    review(&mut run, "a", vec![major("It breaks")]);
+    ok(&mut run, accept_findings(REVIEW));
+    ok(&mut run, started(CHECK));
+    compare(&mut run, &differs(), "a");
+    ok(&mut run, send_findings(CHECK));
+    // The accepted one is not sent along.
+    assert_eq!(stand(&run, 1), &Stand::Open);
+    let second = DISPUTED.replace(": 1,", ": 2,");
+    ok(&mut run, end("code", &answers(&second)));
+    clean_at(&mut run, "code", "a");
+    is(&run, REVIEW, Done, None);
+    assert!(run.can_settle_at(CHECK));
+    let actions = ok(&mut run, Event::Disputes { fix: vec![2] });
+    says(&actions, "code", &["R2 ·"]);
+    assert_eq!(stand(&run, 1), &Stand::Open);
+}
+
+#[test]
+fn a_plan_left_out_without_a_chat_is_made_for_a_new_solution() {
+    let mut run = planning();
+    ok(&mut run, end(PLAN_STEP, QUESTION));
+    let chat = of(PLAN_STEP);
+    ok(&mut run, Event::ChatGone { chat });
+    ok(&mut run, skip(PLAN_STEP));
+    is(&run, PLAN_STEP, Done, None);
+    turn(&mut run, "solution", &proposal("Two"));
+    let version = run.solution_version;
+    ok(&mut run, approved(version));
+    assert!(!run.steps[PLAN_STEP].skipped);
+    assert!(run.startable().contains(&of(PLAN_STEP)));
+}
+
+#[test]
+fn a_comparison_is_told_what_it_has_not_seen() {
+    let mut run = sent();
+    run.places.push(Place {
+        repo: "web".into(),
+        ..run.places[0].clone()
+    });
+    ok(&mut run, end("code", &answers(FIXED)));
+    let actions = clean_at(&mut run, "code", "b");
+    let parts = [
+        "plan are the same",
+        "web, which you have not seen",
+        "diff a HEAD",
+    ];
+    says(&actions[1..], CHECK, &parts);
+
+    // Of another plan every point is looked at from the start.
+    let mut run = comparing();
+    review(&mut run, "a", vec![]);
+    compare(&mut run, &fits(), "a");
+    let actions = turn(&mut run, PLAN_STEP, LATER_PLAN);
+    says(&actions[1..], CHECK, &["from the start"]);
+    let anew = |a: &Action| matches!(a, Send { text, .. } if text.contains("last looked, which"));
+    assert!(!actions.iter().any(anew));
+}
+
+#[test]
+fn an_implementer_after_the_plan_is_not_told_it_either() {
+    let mut run = planning();
+    turn(&mut run, PLAN_STEP, STAND_PLAN);
+    let steps = &mut run.scheme.steps;
+    let code = steps.iter_mut().find(|s| s.id == "code").unwrap();
+    code.after.push(of(PLAN_STEP));
+    assert!(!first_message(&run, "code").contains("Empty is refused"));
 }

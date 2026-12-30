@@ -123,7 +123,7 @@ describe("the check of the stand plan", () => {
       { kind: "question" },
       { kind: "chat_deleted" },
     ] as const) {
-      await show(standRun({ why, result: null }));
+      await show(standRun({ why, result: null }), { can_skip: true });
       await click("Go on without it");
       expect(api.skipReview).toHaveBeenLastCalledWith("K-1", "stand-check");
       cleanup();

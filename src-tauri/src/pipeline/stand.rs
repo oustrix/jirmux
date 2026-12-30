@@ -8,6 +8,7 @@ use ts_rs::TS;
 
 use super::engine::Place;
 use super::findings::{Finding, Severity, Stand};
+use crate::chat::context::one_line;
 
 /// What has to be tried on the stand.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, TS)]
@@ -216,12 +217,7 @@ fn whole<'a>(points: impl Iterator<Item = &'a mut StandPoint>) -> Result<(), Str
     let mut seen = HashSet::new();
     for point in points {
         let id = point.id;
-        if id == 0 {
-            return Err("`points`: each one needs an `id`, a number from 1".into());
-        }
-        if !seen.insert(id) {
-            return Err(format!("`points`: the id {id} is used twice"));
-        }
+        super::result::own_id(&mut seen, id)?;
         point.check = point.check.trim().into();
         point.steps.retain(|s| !s.trim().is_empty());
         for (name, text) in [("check", &point.check), ("expected", &point.expected)] {
@@ -249,8 +245,8 @@ fn markdown<'a>(
     }
     for (point, differs) in points {
         // A heading is one line.
-        let check: Vec<_> = point.check.split_whitespace().collect();
-        parts.push(format!("## {}. {}", point.id, check.join(" ")));
+        let check = one_line(&point.check, usize::MAX);
+        parts.push(format!("## {}. {check}", point.id));
         if !point.why.trim().is_empty() {
             parts.push(point.why.trim().into());
         }

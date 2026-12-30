@@ -41,12 +41,8 @@ fn differs() -> String {
 
 /// Approved and handed over, with only the review beside it; code is at work.
 fn planning() -> Run {
-    let mut scheme = Scheme::default_scheme().strip_tests();
-    scheme.steps.retain(|s| s.id != "lint");
-    for step in &mut scheme.steps {
-        step.after.retain(|id| id != "lint");
-    }
-    let mut run = run_of(scheme);
+    let scheme = Scheme::default_scheme().strip_tests();
+    let mut run = run_of(scheme.less(|id| id == "lint"));
     begin(&mut run, "solution");
     turn(&mut run, "solution", &proposal("One"));
     approve_alone(&mut run);
@@ -149,6 +145,8 @@ fn it_is_compared_again_in_the_same_chat() {
         "says that it is fixed",
     ];
     says(&actions[1..], CHECK, &parts);
+    // Only what is new since the last time.
+    says(&actions[1..], CHECK, &["last looked", "diff a HEAD"]);
     begin_review(&mut run);
     review(&mut run, "b", vec![]);
     let actions = compare(&mut run, &fits(), "b");
@@ -257,6 +255,7 @@ fn code_does_not_wait_for_a_plan_left_out() {
     let mut run = planning();
     refused(&mut run, skip(PLAN_STEP));
     ok(&mut run, end(PLAN_STEP, QUESTION));
+    assert!(run.can_skip(PLAN_STEP) && !run.can_skip("code"));
     ok(&mut run, skip(PLAN_STEP));
     is(&run, PLAN_STEP, Done, None);
     assert!(run.steps[PLAN_STEP].skipped);
@@ -328,6 +327,8 @@ fn another_plan_or_solution_drops_what_was_found() {
         "{actions:?}"
     );
     assert!(run.book.findings.is_empty() && run.steps[CHECK].result.is_none());
+    // Of another solution nothing was compared yet.
+    assert!(run.steps[CHECK].compared.is_empty());
     is(&run, CHECK, Waiting, None);
 }
 

@@ -119,7 +119,10 @@ it("shows what has failed, with its output as text", async () => {
 
 it("can be done without when it cannot run", async () => {
   const why = { kind: "failed", message: "api: not found" } as const;
-  await show(linted({ why, result: null }), { needs_you: true });
+  await show(linted({ why, result: null }), {
+    needs_you: true,
+    can_skip: true,
+  });
   expect(panel().textContent).toContain("api: not found");
   await click("Go on without it");
   expect(api.skipReview).toHaveBeenCalledWith(ISSUE.key, "lint");

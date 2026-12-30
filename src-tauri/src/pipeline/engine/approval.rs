@@ -235,11 +235,9 @@ impl Run {
             // Of the same commits too: it was of another solution.
             s.forget_check();
         }
-        self.book.forget_stand();
         self.plan_changed(ResultKind::StandCheck, actions);
-        let plans = [Some(ResultKind::TestPlan), Some(ResultKind::StandPlan)];
         let mut begun = self.ids(|s| s.chat.is_some());
-        begun.retain(|id| self.edits(id) || plans.contains(&self.result_kind(id)));
+        begun.retain(|id| self.edits(id) || self.result_kind(id).is_some_and(ResultKind::is_plan));
         for id in &begun {
             let before = self.scheme.ancestors(id);
             // A part may be new, and still has to come before this one.

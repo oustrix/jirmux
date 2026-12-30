@@ -198,6 +198,10 @@ pub struct StepRun {
     #[serde(default)]
     #[ts(skip)]
     pub checked: Commits,
+    /// The commits its chat has last compared with the plan for the stand.
+    #[serde(default)]
+    #[ts(skip)]
+    pub compared: Commits,
     /// The user has taken what the check found as it is.
     #[serde(default)]
     pub accepted: bool,

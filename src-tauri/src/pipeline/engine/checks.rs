@@ -97,13 +97,17 @@ impl Run {
 
     /// The result of a check by an agent whose plan has no points, or was left out.
     fn nothing_to_check(&self, id: &str) -> Option<StepResult> {
-        if self.checks_stand(id) {
-            let nothing = self.stand_plan().is_none_or(|p| p.points.is_empty());
-            return nothing.then(|| StepResult::StandCheck(StandCheck::default()));
+        match self.result_kind(id)? {
+            ResultKind::StandCheck => {
+                let nothing = self.stand_plan().is_none_or(|p| p.points.is_empty());
+                nothing.then(|| StepResult::StandCheck(StandCheck::default()))
+            }
+            ResultKind::TestCheck => {
+                let nothing = self.test_plan().is_some_and(|p| p.points.is_empty());
+                nothing.then(|| StepResult::TestCheck(TestCheck::default()))
+            }
+            _ => None,
         }
-        let nothing = self.test_plan().is_some_and(|p| p.points.is_empty());
-        let nothing = nothing && self.checks_tests(id);
-        nothing.then(|| StepResult::TestCheck(TestCheck::default()))
     }
 
     /// What the checks have found waits until no other one is to come. Then it goes
@@ -505,6 +509,27 @@ impl Run {
         some.then(|| Owed::Findings(prompts::findings(None, &[], &sent)))
     }
 
+    /// The user may go on without this step, which could not be made.
+    pub fn can_skip(&self, id: &str) -> bool {
+        let Some(s) = self
+            .steps
+            .get(id)
+            .filter(|s| s.state == PipeState::NeedsYou)
+        else {
+            return false;
+        };
+        // Nothing of the code hangs on Manual QA: not on its questions either.
+        let plans = self.result_kind(id) == Some(ResultKind::StandPlan);
+        if plans || self.checks_stand(id) {
+            return !s.has_found();
+        }
+        let fails = matches!(
+            s.why,
+            Some(Why::NoTokens | Why::NoRevmux | Why::Failed { .. })
+        );
+        self.runs_itself(id) && fails
+    }
+
     /// The user goes on without a check that could not be made.
     pub(super) fn skip_check(
         &mut self,
@@ -512,17 +537,12 @@ impl Run {
         now: i64,
         actions: &mut Vec<Action>,
     ) -> Result<(), String> {
-        let commits = self.commits.clone();
-        let (finder, itself) = (self.finder(id), self.runs_itself(id));
-        let plans = self.result_kind(id) == Some(ResultKind::StandPlan);
-        let of_stand = plans || self.checks_stand(id);
+        let can = self.can_skip(id);
+        let (commits, finder) = (self.commits.clone(), self.finder(id));
+        let is_check = self.is_check(id);
         let s = self.step_mut(id)?;
         let no_tokens = s.why == Some(Why::NoTokens);
-        // Nothing of the code hangs on Manual QA: not on its questions either.
-        let fails = no_tokens
-            || matches!(s.why, Some(Why::NoRevmux | Why::Failed { .. }))
-            || of_stand && !s.has_found();
-        if !(itself || of_stand) || s.state != PipeState::NeedsYou || !fails {
+        if !can {
             return Err(format!(
                 "The step `{id}` is no check that could not be made"
             ));
@@ -534,7 +554,7 @@ impl Run {
         }
         s.forget_check();
         s.skipped = true;
-        if plans {
+        if !is_check {
             s.finish(now);
             return Ok(());
         }
@@ -656,9 +676,16 @@ impl Run {
         Ok(())
     }
 
+    /// The checks that ask the user about their findings.
+    fn asking(&self) -> Vec<String> {
+        let mut asking = self.finders();
+        asking.retain(|id| self.asks_about_found(id));
+        asking
+    }
+
     /// The user may say what becomes of the disputed findings.
     pub fn can_settle(&self) -> bool {
-        let asks = self.finders().iter().any(|id| self.asks_about_found(id));
+        let asks = !self.asking().is_empty();
         // In the loop minor ones may be left: they go along, or stay.
         let first = |f: &Finding| f.is_grave() || !self.loops();
         asks && self.book.disputes().next().is_some() && !self.book.open().any(first)
@@ -666,7 +693,7 @@ impl Run {
 
     /// Where they are asked: whichever check has found them, all are decided at once.
     pub fn can_settle_at(&self, id: &str) -> bool {
-        self.finder(id).is_some() && self.asks_about_found(id) && self.can_settle()
+        self.can_settle() && self.asking().iter().any(|asks| asks == id)
     }
 
     pub(super) fn settle_disputes(
@@ -678,8 +705,7 @@ impl Run {
         if !self.can_settle() {
             return Err("There is no dispute to decide about now".into());
         }
-        let mut asks = self.finders();
-        asks.retain(|id| self.asks_about_found(id));
+        let asks = self.asking();
         self.book.settle_disputes(fix)?;
         if let Some(first) = asks.first().filter(|_| !fix.is_empty()) {
             return self.send_findings(first, now, actions);

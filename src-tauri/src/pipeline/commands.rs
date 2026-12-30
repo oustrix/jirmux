@@ -141,6 +141,8 @@ pub struct StepNow {
     pub can_settle: bool,
     /// The user may let the loop go on.
     pub can_loop: bool,
+    /// The user may go on without this step.
+    pub can_skip: bool,
     /// Where the review or the command is now: the repository, and the stage as revmux
     /// names it. A command has no stages.
     pub stage: Option<(String, Option<String>)>,
@@ -362,6 +364,7 @@ pub(super) fn now(run: &Run) -> Now {
             findings_to: run.findings_to(id).map(String::from),
             can_settle: run.can_settle_at(id),
             can_loop: run.can_loop_on(id),
+            can_skip: run.can_skip(id),
             stage: s.live.stage.clone(),
         };
         Some((id.clone(), now))

@@ -184,24 +184,16 @@ impl Book {
             for mut new in std::mem::take(&mut report.findings) {
                 new.repo = report.repo.clone();
                 let (id, title) = numbered(&new.title);
-                let old = self
-                    .findings
-                    .iter_mut()
-                    .filter(|f| f.finder() == Finder::Review)
-                    .find(|f| Some(f.id) == id && f.repo == report.repo && !named.contains(&f.id));
-                if let Some(old) = old {
+                let old = self.findings.iter().position(|f| {
+                    f.finder() == Finder::Review
+                        && Some(f.id) == id
+                        && f.repo == report.repo
+                        && !named.contains(&f.id)
+                });
+                if old.is_some() {
                     new.title = title.to_string();
-                    new.id = old.id;
-                    new.must_fix = old.must_fix;
-                    new.stand = old.stand_again();
-                    named.push(new.id);
-                    *old = new;
-                } else {
-                    self.last_id += 1;
-                    new.id = self.last_id;
-                    named.push(new.id);
-                    self.findings.push(new);
                 }
+                named.push(self.put(old, new));
             }
             // The review stands in place of the one before it.
             self.findings.retain(|f| {
@@ -221,26 +213,32 @@ impl Book {
     pub fn take_stand(&mut self, found: Vec<Finding>) {
         self.forget_taken(Finder::Stand);
         let named: Vec<_> = found.iter().map(|f| f.point).collect();
-        for mut new in found {
-            let mut all = self.findings.iter_mut();
-            if let Some(old) = all.find(|f| f.point.is_some() && f.point == new.point) {
-                (new.id, new.must_fix) = (old.id, old.must_fix);
-                new.stand = old.stand_again();
-                *old = new;
-            } else {
-                self.last_id += 1;
-                new.id = self.last_id;
-                self.findings.push(new);
-            }
+        for new in found {
+            let mut all = self.findings.iter();
+            let old = all.position(|f| f.point.is_some() && f.point == new.point);
+            self.put(old, new);
         }
         self.findings.retain(|f| {
             f.finder() != Finder::Stand || named.contains(&f.point) || f.outlives_check()
         });
     }
 
+    /// In place of the one at `old`, which was found again, or as a new one. Its number.
+    fn put(&mut self, old: Option<usize>, mut new: Finding) -> u32 {
+        if let Some(old) = old.map(|at| &mut self.findings[at]) {
+            (new.id, new.must_fix) = (old.id, old.must_fix);
+            new.stand = old.stand_again();
+            *old = new;
+            return old.id;
+        }
+        self.last_id += 1;
+        new.id = self.last_id;
+        self.findings.push(new);
+        self.last_id
+    }
+
     /// They were about another plan, or another solution.
     pub fn forget_stand(&mut self) {
-        self.forget_taken(Finder::Stand);
         self.findings.retain(|f| f.finder() != Finder::Stand);
     }
 

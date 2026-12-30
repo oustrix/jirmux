@@ -462,16 +462,22 @@ fn read(json: &str, kind: ResultKind) -> Result<Block, String> {
     Ok(Block::Result(result))
 }
 
+/// The number an agent has given to a point: from 1, and no other has it.
+pub(super) fn own_id(seen: &mut HashSet<u32>, id: u32) -> Result<(), String> {
+    if id == 0 {
+        return Err("`points`: each one needs an `id`, a number from 1".into());
+    }
+    if !seen.insert(id) {
+        return Err(format!("`points`: the id {id} is used twice"));
+    }
+    Ok(())
+}
+
 fn numbered(mut points: Vec<ResearchPoint>) -> Result<Vec<ResearchPoint>, String> {
     let mut seen = HashSet::new();
     for point in &mut points {
         let id = point.id;
-        if id == 0 {
-            return Err("`points`: each one needs an `id`, a number from 1".into());
-        }
-        if !seen.insert(id) {
-            return Err(format!("`points`: the id {id} is used twice"));
-        }
+        own_id(&mut seen, id)?;
         for text in [
             &mut point.question,
             &mut point.known,

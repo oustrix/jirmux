@@ -397,6 +397,7 @@ fn a_step_says_what_it_waits_for() {
     (s.live.silent, s.live.turn_since) = (true, Some(7));
     let code = StepNow {
         can_loop: false,
+        can_skip: false,
         can_settle: false,
         stage: None,
         turn_since: Some(7),

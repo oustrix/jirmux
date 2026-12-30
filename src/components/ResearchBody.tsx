@@ -1,8 +1,8 @@
 import type { ResearchPoint, ResearchView } from "../api";
 import { draftKey } from "../chats";
 import { keep, peek } from "../useKept";
+import { Copied } from "./Copied";
 import JiraHtml from "./JiraHtml";
-import { Copied } from "./StandPanel";
 
 /** Begins a message about the point in the chat, after what is typed there. */
 export function draftAbout(chat: string, { id, question }: ResearchPoint) {
@@ -100,10 +100,6 @@ export default function ResearchBody({
 export const ForJira = ({ research }: { research: ResearchView }) => (
   <>
     <h4>For Jira</h4>
-    <Copied
-      html={research.summary_html}
-      wiki={research.summary_wiki}
-      where="Paste it into the issue"
-    />
+    <Copied html={research.summary_html} wiki={research.summary_wiki} />
   </>
 );

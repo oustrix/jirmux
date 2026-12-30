@@ -12,6 +12,7 @@ import type {
   PlaceCard,
   PlaceChoice,
   PlaceTree,
+  ResultKind,
   Run,
   StepNow,
   StepRun,
@@ -219,24 +220,21 @@ export function total(
   };
 }
 
+const stepWith = (run: Run, result: ResultKind) =>
+  run.scheme.steps.find((s) => s.kind === "agent" && s.result === result);
+
 /** The step that proposes the solution. */
-export const solutionStep = (run: Run) =>
-  run.scheme.steps.find((s) => s.kind === "agent" && s.result === "solution");
+export const solutionStep = (run: Run) => stepWith(run, "solution");
 
 /** The step whose agent researches the task, in one that ends in analytics. */
-export const researchStep = (run: Run) =>
-  run.scheme.steps.find((s) => s.kind === "agent" && s.result === "research");
+export const researchStep = (run: Run) => stepWith(run, "research");
 
 export const reviewStep = (run: Run) =>
   run.scheme.steps.find((s) => s.kind === "revmux");
 
-export const standPlanStep = (run: Run) =>
-  run.scheme.steps.find((s) => s.kind === "agent" && s.result === "stand_plan");
+export const standPlanStep = (run: Run) => stepWith(run, "stand_plan");
 
-export const standCheckStep = (run: Run) =>
-  run.scheme.steps.find(
-    (s) => s.kind === "agent" && s.result === "stand_check",
-  );
+export const standCheckStep = (run: Run) => stepWith(run, "stand_check");
 
 function roleName(run: Run, step: PipeStep | undefined): string {
   if (step?.kind !== "agent") return "";

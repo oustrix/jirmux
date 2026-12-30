@@ -608,6 +608,28 @@ fn code_to_compare(run: &Run) -> String {
     parts.join("\n\n")
 }
 
+/// What has come since the chat last compared the code: it need not read all again.
+fn new_since(run: &Run) -> Option<String> {
+    let id = run.step_with(ResultKind::StandCheck)?;
+    let last = &run.steps.get(&id)?.compared;
+    let new = run.places.iter().filter_map(|p| {
+        let at = last.get(&p.repo)?;
+        Some(format!(
+            "- {}: `git -C {} diff {at} HEAD`",
+            p.repo,
+            p.path.display()
+        ))
+    });
+    let new: Vec<_> = new.collect();
+    (!new.is_empty()).then(|| {
+        format!(
+            "You have read the rest already. What is new since you last looked, which may be \
+             nothing in some of them:\n{}",
+            new.join("\n")
+        )
+    })
+}
+
 fn compare_again(run: &Run) -> Option<String> {
     let mut parts = vec![
         COMPARE_ANEW.to_string(),
@@ -623,6 +645,7 @@ fn compare_again(run: &Run) -> Option<String> {
         code.then(|| result_of(step, &result_text(result)))
     }));
     parts.push(code_to_compare(run));
+    parts.extend(new_since(run));
     parts.push(END.into());
     Some(parts.join("\n\n"))
 }

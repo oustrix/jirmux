@@ -132,7 +132,7 @@ impl Run {
     /// A check with an agent: what it ends with holds only for the commits it began
     /// with.
     pub(super) fn agent_checks(&self, id: &str) -> bool {
-        self.checks_tests(id) || self.checks_stand(id)
+        self.result_kind(id).is_some_and(|k| k.plan().is_some())
     }
 
     /// Of code that is done.
@@ -145,9 +145,9 @@ impl Run {
         self.uses_places(id) || self.checks_stand(id)
     }
 
-    /// It can leave nothing uncommitted: what there is, the tests beside it made.
+    /// It only reads: what is uncommitted, the steps beside it have left.
     pub fn leaves_no_files(&self, id: &str) -> bool {
-        self.checks_stand(id)
+        !self.uses_places(id)
     }
 
     pub(super) fn uses_places(&self, id: &str) -> bool {
@@ -160,7 +160,7 @@ impl Run {
     }
 
     /// The scheme has at most one that brings a solution, a plan or the check of one.
-    pub(super) fn step_with(&self, kind: ResultKind) -> Option<String> {
+    pub fn step_with(&self, kind: ResultKind) -> Option<String> {
         let mut steps = self.scheme.steps.iter();
         let step = steps.find(|s| s.result_kind() == Some(kind))?;
         Some(step.id.clone())

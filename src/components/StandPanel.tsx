@@ -1,45 +1,7 @@
-import { useState } from "react";
 import type { Fits, PipelineView, Run, StepRun } from "../api";
-import { copyRich } from "../clipboard";
-import { toApiError } from "../errors";
 import { standCheckStep, standPlanStep } from "../pipeline";
-import JiraHtml from "./JiraHtml";
+import { Copied } from "./Copied";
 import { type Settles, ToSettle } from "./ReviewPanel";
-
-/** A text for Jira, to be pasted there by hand. */
-export function Copied({
-  html,
-  wiki,
-  where,
-}: {
-  html: string;
-  wiki: string;
-  where: string;
-}) {
-  // What was copied: another text is not on the clipboard yet.
-  const [copied, setCopied] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const copy = () => {
-    setError(null);
-    copyRich(wiki, html).then(
-      () => setCopied(wiki),
-      (e) => setError(toApiError(e).message),
-    );
-  };
-  return (
-    <>
-      <div className="pl-acts">
-        <button type="button" onClick={copy}>
-          {copied === wiki ? "Copied" : "Copy"}
-        </button>
-        <span className={error ? "pl-err" : "muted"} role="status">
-          {error ? `Not copied: ${error}` : where}
-        </span>
-      </div>
-      <JiraHtml html={html} />
-    </>
-  );
-}
 
 const FITS: Record<Fits, string> = {
   holds: "✓ as planned",
@@ -71,7 +33,7 @@ function Verdicts({ result }: { result: StepRun["result"] }) {
 
 function PlanText({ view, step }: { view: PipelineView; step: string }) {
   const plan = view.stand[step];
-  return plan && <Copied {...plan} where="Paste it into the issue" />;
+  return plan && <Copied {...plan} />;
 }
 
 /** The panel of a step of Manual QA. */

@@ -23,6 +23,10 @@ can_settle: boolean,
  */
 can_loop: boolean, 
 /**
+ * The user may go on without this step.
+ */
+can_skip: boolean, 
+/**
  * Where the review or the command is now: the repository, and the stage as revmux
  * names it. A command has no stages.
  */

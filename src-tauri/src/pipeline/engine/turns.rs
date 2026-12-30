@@ -359,16 +359,9 @@ impl Run {
             }
             // More than its form may be wrong.
             Block::Bad(e)
-                if matches!(
-                    kind,
-                    Some(
-                        ResultKind::Research
-                            | ResultKind::TestPlan
-                            | ResultKind::TestCheck
-                            | ResultKind::StandPlan
-                            | ResultKind::StandCheck
-                    )
-                ) =>
+                if kind.is_some_and(|k| {
+                    k == ResultKind::Research || k.is_plan() || k.plan().is_some()
+                }) =>
             {
                 let message = format!("The result cannot be taken: {e}");
                 return s.need(id, Why::Failed { message }, actions);
@@ -487,7 +480,6 @@ impl Run {
             }
             StepResult::StandPlan(plan) => {
                 if last != Some(StepResult::StandPlan(plan)) {
-                    self.book.forget_stand();
                     self.plan_changed(ResultKind::StandCheck, actions);
                 }
                 return;

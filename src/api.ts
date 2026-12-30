@@ -130,6 +130,7 @@ export type { RepoPulls } from "./bindings/RepoPulls";
 export type { Report } from "./bindings/Report";
 export type { ResearchPoint } from "./bindings/ResearchPoint";
 export type { ResearchView } from "./bindings/ResearchView";
+export type { ResultKind } from "./bindings/ResultKind";
 export type { Run } from "./bindings/Run";
 export type { Scheme } from "./bindings/Scheme";
 export type { SchemeError } from "./bindings/SchemeError";

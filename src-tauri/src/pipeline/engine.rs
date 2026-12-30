@@ -149,6 +149,8 @@ impl Run {
                 s.ran.clear();
                 if checks {
                     s.forget_check();
+                    // By another chat, if at all.
+                    s.compared.clear();
                 }
                 s.started_at.get_or_insert(now);
                 s.set(PipeState::Working, None);
@@ -529,6 +531,7 @@ impl Run {
         }
         s.checked = commits;
         if let Some(StepResult::StandCheck(check)) = &s.result {
+            s.compared = s.checked.clone();
             self.book.take_stand(check.findings());
         }
         self.conclude(id, now, actions);
@@ -586,17 +589,22 @@ impl Run {
     }
 
     fn look_at_commits(&self, id: &str, actions: &mut Vec<Action>) {
-        if self.agent_checks(id) {
+        // Once for all that go on together.
+        if self.agent_checks(id) && !actions.contains(&Action::ReadCommits) {
             actions.push(Action::ReadCommits);
         }
     }
 
-    /// What the check of a plan has said was about another one.
+    /// What the check of a plan has said, and found, was about another one.
     fn plan_changed(&mut self, check: ResultKind, actions: &mut Vec<Action>) {
+        if check == ResultKind::StandCheck {
+            self.book.forget_stand();
+        }
         if let Some(check) = self.step_with(check)
             && let Some(s) = self.steps.get_mut(&check)
             && s.why != Some(Why::ChatDeleted)
         {
+            s.compared.clear();
             s.check_anew();
             s.put_off(&check, actions);
         }

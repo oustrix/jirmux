@@ -84,6 +84,21 @@ pub enum ResultKind {
     Text,
 }
 
+impl ResultKind {
+    /// The plan that this is the check of.
+    pub fn plan(self) -> Option<ResultKind> {
+        match self {
+            ResultKind::TestCheck => Some(ResultKind::TestPlan),
+            ResultKind::StandCheck => Some(ResultKind::StandPlan),
+            _ => None,
+        }
+    }
+
+    pub fn is_plan(self) -> bool {
+        matches!(self, ResultKind::TestPlan | ResultKind::StandPlan)
+    }
+}
+
 impl PipeKind {
     /// jirmux does it, without an agent and a chat: a check of code that is done.
     pub fn runs_itself(&self) -> bool {
@@ -332,23 +347,23 @@ impl Scheme {
     /// As the default was before there was a plan for the stand.
     #[cfg(test)]
     pub fn without_stand() -> Scheme {
-        let mut scheme = Scheme::default_scheme();
-        scheme.steps.retain(|s| !s.id.starts_with("stand-"));
-        for step in &mut scheme.steps {
-            step.after.retain(|id| !id.starts_with("stand-"));
+        Scheme::default_scheme().less(|id| id.starts_with("stand-"))
+    }
+
+    /// Without the steps `gone`, and without waiting for them.
+    #[cfg(test)]
+    pub fn less(mut self, gone: impl Fn(&str) -> bool) -> Scheme {
+        self.steps.retain(|s| !gone(&s.id));
+        for step in &mut self.steps {
+            step.after.retain(|id| !gone(id));
         }
-        scheme
+        self
     }
 
     /// As the default was before there was a command.
     #[cfg(test)]
     pub fn without_command() -> Scheme {
-        let mut scheme = Scheme::without_stand();
-        scheme.steps.retain(|s| s.id != "lint");
-        for step in &mut scheme.steps {
-            step.after.retain(|id| id != "lint");
-        }
-        scheme
+        Scheme::without_stand().less(|id| id == "lint")
     }
 
     /// Its command is the only check.
@@ -368,23 +383,14 @@ impl Scheme {
     /// The plan for the stand is the only check.
     #[cfg(test)]
     pub fn only_stand() -> Scheme {
-        let mut scheme = Scheme::default_scheme().strip_tests();
-        scheme.steps.retain(|s| !s.kind.runs_itself());
-        for step in &mut scheme.steps {
-            step.after.retain(|id| id != "lint" && id != "review");
-        }
-        scheme
+        let scheme = Scheme::default_scheme().strip_tests();
+        scheme.less(|id| id == "lint" || id == "review")
     }
 
     /// As it was before there was a review.
     #[cfg(test)]
     pub fn without_review() -> Scheme {
-        let mut scheme = Scheme::without_command();
-        scheme.steps.retain(|s| s.kind != PipeKind::Revmux);
-        for step in &mut scheme.steps {
-            step.after.retain(|id| id != "review");
-        }
-        scheme
+        Scheme::without_command().less(|id| id == "review")
     }
 
     /// The code is reviewed, and no tests are checked.
@@ -394,15 +400,14 @@ impl Scheme {
     }
 
     #[cfg(test)]
-    pub fn strip_tests(mut self) -> Scheme {
-        self.steps.retain(|s| !s.id.starts_with("test-"));
-        for step in &mut self.steps {
-            step.after.retain(|id| !id.starts_with("test-"));
+    pub fn strip_tests(self) -> Scheme {
+        let mut scheme = self.less(|id| id.starts_with("test-"));
+        for step in &mut scheme.steps {
             if let PipeKind::Agent { receives, .. } = &mut step.kind {
                 receives.clear();
             }
         }
-        self
+        scheme
     }
 
     /// Without both, as the default of 0.9.0 was.

@@ -572,6 +572,7 @@ export const stepNow = (over: Partial<StepNow> = {}): StepNow => ({
   findings_to: null,
   can_settle: false,
   can_loop: false,
+  can_skip: false,
   stage: null,
   ...over,
 });

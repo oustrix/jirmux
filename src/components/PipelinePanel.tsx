@@ -508,7 +508,7 @@ function Plain(p: StepProps & { s: StepRun }) {
   );
 }
 
-/** A step of Manual QA: nothing of the code hangs on it. */
+/** A step of Manual QA. */
 const ofStand = (step: PipeStep) =>
   step.kind === "agent" &&
   (step.result === "stand_plan" || step.result === "stand_check");
@@ -601,9 +601,9 @@ function Situation(p: StepProps & { s: StepRun; time: number }) {
     : command
       ? "the command"
       : agentName(run, step) || "The step";
-  const skip = review
-    ? act("Go on without a review", skipReview)
-    : (command || ofStand(step)) && act("Go on without it", skipReview);
+  const skip =
+    live.can_skip &&
+    act(review ? "Go on without a review" : "Go on without it", skipReview);
   const againOrChat = (
     <>
       {retry()}
@@ -739,7 +739,7 @@ function Situation(p: StepProps & { s: StepRun; time: number }) {
         `${who} has a question, or has stopped without a result. Read its chat and reply there: the step goes on with your answer.`,
         <>
           {chat(true)}
-          {ofStand(step) && skip}
+          {skip}
         </>,
       );
     case "no_block":
@@ -754,7 +754,7 @@ function Situation(p: StepProps & { s: StepRun; time: number }) {
         "The chat was deleted. Try again starts a new one, which is told everything anew.",
         <>
           {retry()}
-          {ofStand(step) && skip}
+          {skip}
         </>,
       );
     case "limit": {

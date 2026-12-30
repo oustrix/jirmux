@@ -230,7 +230,9 @@ describe("the loop has stopped", () => {
   });
 
   it("for the tokens", async () => {
-    await show(reviewedRun({ why: { kind: "no_tokens" }, result: null }));
+    await show(reviewedRun({ why: { kind: "no_tokens" }, result: null }), {
+      can_skip: true,
+    });
     says("2.0M tokens");
     expect(buttons()).toEqual(["Review anyway", "Go on without a review"]);
     await click("Review anyway");
@@ -277,7 +279,9 @@ describe("disputes", () => {
 
 describe("a review that is not made", () => {
   it("without revmux", async () => {
-    await show(reviewedRun({ why: { kind: "no_revmux" }, result: null }));
+    await show(reviewedRun({ why: { kind: "no_revmux" }, result: null }), {
+      can_skip: true,
+    });
     says("revmux is not installed");
     expect(buttons()).toEqual(["Try again", "Go on without a review"]);
     await click("Try again");
@@ -286,7 +290,7 @@ describe("a review that is not made", () => {
 
   it("after a failure", async () => {
     const why = { kind: "failed", message: "it broke" } as const;
-    await show(reviewedRun({ why, result: null }));
+    await show(reviewedRun({ why, result: null }), { can_skip: true });
     says("it broke");
     expect(buttons()).toEqual(["Try again", "Go on without a review"]);
   });

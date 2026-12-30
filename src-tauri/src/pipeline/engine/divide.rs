@@ -111,7 +111,21 @@ impl Run {
     /// Those looked at when it ends: also what no part has any more.
     pub fn places_to_check(&self, id: &str) -> Vec<Place> {
         let places = self.places.iter().filter(|p| self.owns(id, &p.repo));
-        places.cloned().collect()
+        places.chain(self.places_left(id)).cloned().collect()
+    }
+
+    /// Those a new solution took away from the part and gave to one that has not
+    /// begun: what it has not committed there is still its own.
+    pub fn places_left(&self, id: &str) -> Vec<&Place> {
+        let part = self.scheme.step(id).filter(|s| s.is_part());
+        let left = |p: &&Place| {
+            let had = self.moved.get(&p.repo);
+            let mut parts = self.scheme.parts();
+            let now = parts.find(|s| s.repos().contains(&p.repo));
+            part.is_some_and(|s| had == Some(&s.name))
+                && now.is_some_and(|s| !self.has_begun(&s.id))
+        };
+        self.places.iter().filter(left).collect()
     }
 
     /// Those of the repositories that another part has.

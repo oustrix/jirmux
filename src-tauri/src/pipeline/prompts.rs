@@ -187,10 +187,7 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
             Some(result) => result_text(result),
             None => continue,
         };
-        parts.push(format!(
-            "The result of the step \"{}\":\n\n{text}",
-            done.name
-        ));
+        parts.push(result_of(done, &text));
     }
     if edits {
         parts.push(work_text(run, &step.id));
@@ -271,7 +268,10 @@ pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
             Owed::Solution => {
                 let solution = run.approved.as_ref()?;
                 // Who plans the tests does not look at the code.
-                Some(new_solution(solution, &run.choices, &work_text(run, step)))
+                let mut work = parts_before(run, step);
+                work.push(work_text(run, step));
+                work.retain(|text| !text.is_empty());
+                Some(new_solution(solution, &run.choices, &work.join("\n\n")))
             }
             Owed::SentBack(comment) => Some(sent_back(comment, researches)),
             Owed::ReposAdded(repos) => {
@@ -310,6 +310,22 @@ pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
     parts.join("\n\n")
 }
 
+fn result_of(step: &PipeStep, text: &str) -> String {
+    format!("The result of the step \"{}\":\n\n{text}", step.name)
+}
+
+/// What the parts before this one have said for the new solution: they were promised
+/// that it is told.
+fn parts_before(run: &Run, id: &str) -> Vec<String> {
+    let before = run.scheme.ancestors(id);
+    let parts = run.scheme.parts().filter(|s| before.contains(&s.id));
+    let results = parts.filter_map(|s| {
+        let result = run.steps.get(&s.id)?.result.as_ref()?;
+        Some(result_of(s, &result_text(result)))
+    });
+    results.collect()
+}
+
 /// Where a step that writes works, and what it leaves to the others; empty for any
 /// other step.
 pub fn work_text(run: &Run, id: &str) -> String {
@@ -346,6 +362,14 @@ fn part_text(run: &Run, id: &str) -> String {
             "\nThe solution changes nothing in {} any more: take back in new commits what you \
              have done there for the one before it, and say so in the result.",
             dropped.join(", ")
+        ));
+    }
+    for place in run.places_left(id) {
+        text.push_str(&format!(
+            "\n{} is another part now, which begins after you. Commit in {} what you have changed \
+             there and not committed yet, or undo it, and change nothing else there.",
+            place.repo,
+            place.path.display()
         ));
     }
     let before = run.scheme.ancestors(id);

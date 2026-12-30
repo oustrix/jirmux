@@ -599,3 +599,53 @@ fn what_was_taken_away_is_not_told_as_added() {
     let owed = [Owed::ReposAdded(vec!["docs".into()])];
     assert_eq!(prompts::owed(&run, "code/web", &owed), "");
 }
+
+#[test]
+fn a_part_that_has_begun_is_told_what_came_before_it_too() {
+    let mut run = in_parts(Scheme::plain());
+    do_part(&mut run, "proto", "p");
+    begin_told(&mut run, "code/api");
+    let actions = anew(&mut run, &["proto", "api<proto"]);
+    assert!(actions.contains(&stop("code/api")), "{actions:?}");
+    ok(&mut run, stopped("code/api"));
+    let differs = done("proto").replace("\"D\"", "\"The field is max_items\"");
+    ok(&mut run, end("code/proto", &differs));
+    let actions = clean_part(&mut run, "proto", "p2");
+    says(
+        &actions,
+        "code/api",
+        &["The result of the step \"proto\"", "The field is max_items"],
+    );
+}
+
+#[test]
+fn a_part_leaves_nothing_uncommitted_in_what_it_lost() {
+    let mut run = given_docs(Scheme::plain());
+    let actions = anew(&mut run, &["web", "docs"]);
+    says(&actions, "code/web", &["docs is another part now"]);
+    let repos = |run: &Run, id: &str| {
+        let places = run.places_to_check(id).into_iter();
+        places.map(|p| p.repo).collect::<Vec<_>>()
+    };
+    let of_web = repos(&run, "code/web");
+    assert!(of_web.contains(&"docs".into()) && of_web.contains(&"web".into()));
+    turn(&mut run, "code/web", &done("web"));
+    clean_part(&mut run, "web", "w");
+    begin(&mut run, "code/docs");
+    assert!(!repos(&run, "code/web").contains(&"docs".into()));
+    assert!(repos(&run, "code/docs").contains(&"docs".into()));
+}
+
+#[test]
+fn a_dispute_of_what_another_part_has_now_holds_nobody_up() {
+    let mut run = in_review();
+    review_ends(&mut run, "a", vec![found_in("web")]);
+    run.book.findings[0].must_fix = true;
+    let answers = [crate::pipeline::findings::FindingAnswer {
+        finding: 1,
+        answer: crate::pipeline::findings::Answered::Disputed,
+        why: "No".into(),
+    }];
+    assert!(run.book.fault(&answers, |repo| repo == "web").is_some());
+    assert_eq!(run.book.fault(&answers, |repo| repo == "api"), None);
+}

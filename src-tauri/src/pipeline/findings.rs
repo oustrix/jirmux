@@ -230,13 +230,15 @@ impl Book {
             if id == 0 || id > self.last_id {
                 return Some(format!("`answers`: there is no finding R{id}"));
             }
-            if a.answer == Answered::Fixed {
+            // One that another agent answers now does not count, see `answer`.
+            let found = self.findings.iter().find(|f| f.id == id);
+            if a.answer == Answered::Fixed || found.is_some_and(|f| !own(&f.repo)) {
                 return None;
             }
             if a.why.trim().is_empty() {
                 return Some(format!("`answers`: R{id} is disputed without a `why`"));
             }
-            let must = self.findings.iter().any(|f| f.id == id && f.must_fix);
+            let must = found.is_some_and(|f| f.must_fix);
             must.then(|| {
                 format!(
                     "`answers`: the user wants R{id} fixed, it cannot be disputed again. If you cannot fix it, say so in plain text, without the block"

@@ -281,6 +281,7 @@ pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
             }
             Owed::ReposRefused(comment) => Some(repos_refused(comment)),
             Owed::BadBlock(error) => Some(bad_block(error)),
+            Owed::ReposTaken(repos) => Some(repos_taken(repos)),
             Owed::Uncommitted(repos) => Some(uncommitted(repos)),
             Owed::TestPlan => {
                 let plan = run.test_plan()?;
@@ -356,15 +357,6 @@ fn part_text(run: &Run, id: &str) -> String {
         }
     }
     text
-}
-
-/// Why a part does not get the repositories it asks for.
-pub fn another_part_has(repos: &[String]) -> String {
-    format!(
-        "another agent changes {} for this task, so you cannot have it. If the solution does not \
-         say what you need there, ask for it in plain text, without the block",
-        repos.join(", ")
-    )
 }
 
 fn result_text(result: &StepResult) -> String {
@@ -733,6 +725,16 @@ pub fn repos_added(places: &[Place]) -> String {
     format!(
         "The repositories you asked for were added:\n{}\n\nGo on with your work. {END}",
         places_list(places)
+    )
+}
+
+/// Another part of the task has them.
+pub fn repos_taken(repos: &[String]) -> String {
+    format!(
+        "You cannot have {}: another agent changes it for this task. If the solution does not \
+         say what you need there, ask for it in plain text, without the block. Else go on \
+         without it. {END}",
+        repos.join(", ")
     )
 }
 

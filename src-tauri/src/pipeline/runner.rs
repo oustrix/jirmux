@@ -42,7 +42,8 @@ const SILENT: Duration = Duration::from_secs(600);
 /// The same in a turn beside commands or agents in the background, which it may
 /// be waiting for. Not without end: one of them may be a server.
 const SILENT_BESIDE_WORK: Duration = Duration::from_secs(1800);
-/// So many parts of one task are written at once.
+/// So many parts of one task are at work when another begins; those that go on may
+/// exceed it, as with the other limits.
 const PARTS_AT_ONCE: usize = 3;
 /// How long `shutdown` waits for what is being done.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
@@ -797,7 +798,7 @@ impl Worker {
             }
             Action::CheckClean { step, check } => {
                 let look = || {
-                    let places = run.places_of(&step);
+                    let places = run.places_to_check(&step);
                     let repos = uncommitted(&places)?;
                     let commits = commits(&places)?;
                     let touched = match run.looks_for_data(&step) && repos.is_empty() {

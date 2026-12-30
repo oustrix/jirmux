@@ -68,6 +68,7 @@ impl Run {
             issue,
             scheme,
             undivided: None,
+            moved: BTreeMap::new(),
             agents,
             analysis_at,
             started_at: now,
@@ -140,6 +141,7 @@ impl Run {
                 {
                     return Err(format!("The step `{step}` cannot start now"));
                 }
+                let unanswered = self.unanswered(&step);
                 let s = self.step_mut(&step)?;
                 s.chat = Some(chat);
                 s.ran.clear();
@@ -147,8 +149,13 @@ impl Run {
                 s.set(PipeState::Working, None);
                 // The first message follows, with all that is owed.
                 s.owe(Owed::Task);
+                // Its repositories may have been another part's when these were sent.
+                if !s.owed.iter().any(|o| matches!(o, Owed::Findings(_))) {
+                    s.owed.extend(unanswered);
+                }
                 s.works_on = None;
                 self.look_at_commits(&step, actions);
+                self.look_at_offer();
             }
             Event::StartFailed { step, message } => {
                 if self.scheme.step(&step).is_some_and(|s| self.can_start(s)) {
@@ -537,24 +544,37 @@ impl Run {
         touched: Result<Vec<Touched>, String>,
         actions: &mut Vec<Action>,
     ) {
-        let done = self.ids(|s| s.state == PipeState::Done);
-        let Some(code) = done.into_iter().rfind(|id| self.looks_for_data(id)) else {
+        let mut writers = self.ids(|s| s.state == PipeState::Done);
+        writers.retain(|id| self.looks_for_data(id));
+        let Some(last) = writers.last() else {
             return self.look_from(commits, actions);
         };
-        let why = match touched {
+        let mut asks: Vec<(String, Why)> = Vec::new();
+        match touched {
             Ok(touched) => {
                 self.scanned = commits.clone();
-                let files = self.unseen(&code, touched);
-                (!files.is_empty()).then_some(Why::StoredData { files })
+                let mut left = self.unseen(last, touched);
+                // Each of its own repositories: it is looked at again there.
+                for id in writers.iter().rev() {
+                    let own =
+                        |t: &Touched| id == last && !self.is_part(id) || self.owns(id, &t.repo);
+                    let (files, others): (Vec<_>, Vec<_>) = left.into_iter().partition(own);
+                    left = others;
+                    if !files.is_empty() {
+                        asks.push((id.clone(), Why::StoredData { files }));
+                    }
+                }
             }
-            Err(message) => Some(Why::Failed { message }),
-        };
-        match (why, self.steps.get_mut(&code)) {
-            (Some(why), Some(s)) => {
-                self.commits = commits;
-                s.need(&code, why, actions);
+            Err(message) => asks.push((last.clone(), Why::Failed { message })),
+        }
+        if asks.is_empty() {
+            return self.look_from(commits, actions);
+        }
+        self.commits = commits;
+        for (id, why) in asks {
+            if let Some(s) = self.steps.get_mut(&id) {
+                s.need(&id, why, actions);
             }
-            _ => self.look_from(commits, actions),
         }
     }
 

@@ -224,7 +224,11 @@ fn no_part_gets_what_another_has() {
     let mut run = in_parts(Scheme::plain());
     begin(&mut run, "code/web");
     let actions = turn(&mut run, "code/web", &needs("api"));
-    says(&actions, "code/web", &["another agent changes api"]);
+    says(
+        &actions,
+        "code/web",
+        &["You cannot have api: another agent"],
+    );
     ok(&mut run, end("code/web", &needs("docs")));
     let step = "code/web".to_string();
     let places = vec![place("docs")];
@@ -233,7 +237,11 @@ fn no_part_gets_what_another_has() {
     // Once given, it is refused to who asks later.
     begin(&mut run, "code/proto");
     let actions = turn(&mut run, "code/proto", &needs("docs"));
-    says(&actions, "code/proto", &["another agent changes docs"]);
+    says(
+        &actions,
+        "code/proto",
+        &["You cannot have docs: another agent"],
+    );
 }
 
 #[test]
@@ -317,4 +325,229 @@ fn a_changed_plan_wakes_only_the_parts_it_changes_for() {
     let actions = turn(&mut run, "test-plan", &plan("Two"));
     says(&actions, "code/web", &["web: Two"]);
     is(&run, "code/proto", Done, None);
+}
+
+/// A solution with these parts: `web`, or `web<docs` for one after another.
+fn solution_of(parts: &[&str]) -> String {
+    let split = |p: &&str| {
+        let (repo, after) = p.split_once('<').unwrap_or((p, ""));
+        (repo.to_string(), after.to_string())
+    };
+    let parts: Vec<_> = parts.iter().map(split).collect();
+    let repos = parts.iter().map(|(r, _)| format!(r#"{{"name": "{r}"}}"#));
+    let does = parts.iter().map(|(repo, after)| {
+        let after = after.split(',').filter(|a| !a.is_empty());
+        let after: Vec<_> = after.map(|a| format!("\"{a}\"")).collect();
+        format!(
+            r#"{{"repo": "{repo}", "does": "Do", "after": [{}]}}"#,
+            after.join(", ")
+        )
+    });
+    format!(
+        "```jirmux-result\n{{\"text\": \"New {}\", \"repos\": [{}], \"decisions\": [], \"parts\": [{}]}}\n```",
+        parts.len(),
+        repos.collect::<Vec<_>>().join(", "),
+        does.collect::<Vec<_>>().join(", ")
+    )
+}
+
+/// The Architect offers it, and the user approves it.
+fn anew(run: &mut Run, parts: &[&str]) -> Vec<Action> {
+    let text = solution_of(parts);
+    turn(run, "solution", &text);
+    let repos: Vec<_> = parts.iter().map(|p| p.split('<').next().unwrap()).collect();
+    let actions = ok(run, approve(run.solution_version, &repos));
+    assert_eq!(run.scheme.check(&run.agents), Ok(()));
+    actions
+}
+
+/// `web` is at work, and was given `docs`.
+fn given_docs(scheme: Scheme) -> Run {
+    let mut run = in_parts(scheme);
+    begin(&mut run, "code/web");
+    turn(&mut run, "code/web", &needs("docs"));
+    let step = "code/web".to_string();
+    let places = vec![place("docs")];
+    ok(&mut run, Event::ReposAdded { step, places });
+    run
+}
+
+fn after<'a>(run: &'a Run, repo: &str) -> &'a [String] {
+    &run.scheme.step(&format!("code/{repo}")).unwrap().after[1..]
+}
+
+#[test]
+fn a_repository_taken_away_waits_for_its_old_part_in_later_solutions_too() {
+    let mut run = given_docs(Scheme::plain());
+    anew(&mut run, &["web", "docs"]);
+    assert_eq!(after(&run, "docs"), ["code/web"]);
+    anew(&mut run, &["web", "docs", "api"]);
+    assert_eq!(after(&run, "docs"), ["code/web"]);
+    assert_eq!(run.startable(), ["code/api"]);
+    // Also when nobody is to do it for a while, or no parts are named.
+    anew(&mut run, &["web", "api"]);
+    assert!(run.owns("code/web", "docs"));
+    anew(&mut run, &["web", "docs", "api"]);
+    assert_eq!(after(&run, "docs"), ["code/web"]);
+    let text = r#"```jirmux-result
+{"text": "Plain", "repos": [{"name": "web"}, {"name": "docs"}], "decisions": []}
+```"#;
+    turn(&mut run, "solution", text);
+    let version = run.solution_version;
+    ok(&mut run, approve(version, &["web", "docs"]));
+    assert_eq!(run.scheme.check(&run.agents), Ok(()));
+    assert_eq!(after(&run, "docs"), ["code/web"]);
+    assert_eq!(run.startable(), Vec::<String>::new());
+}
+
+#[test]
+fn who_loses_a_repository_still_waits_for_the_others() {
+    let mut run = given_docs(Scheme::plain());
+    anew(
+        &mut run,
+        &["docs", "proto", "api<docs", "web<proto,api,docs"],
+    );
+    assert_eq!(after(&run, "web"), ["code/proto"]);
+    assert_eq!(after(&run, "docs"), ["code/web"]);
+    assert_eq!(run.startable(), ["code/proto"]);
+}
+
+#[test]
+fn a_part_at_work_stops_for_a_new_one_before_it() {
+    let mut run = in_parts(Scheme::plain());
+    begin_told(&mut run, "code/web");
+    let actions = anew(&mut run, &["docs", "web<docs"]);
+    assert_eq!(actions, [stop("code/web")]);
+    is(&run, "code/web", Waiting, None);
+    assert_eq!(run.startable(), ["code/docs"]);
+}
+
+#[test]
+fn the_order_goes_through_a_part_that_is_gone() {
+    let mut run = run_of(Scheme::plain());
+    begin(&mut run, "solution");
+    turn(
+        &mut run,
+        "solution",
+        &solution_of(&["proto", "api<proto", "web<api"]),
+    );
+    ok(&mut run, approve(1, &ALL));
+    begin(&mut run, "code/proto");
+    let text = r#"```jirmux-result
+{"text": "Less", "repos": [{"name": "proto"}, {"name": "web"}], "decisions": []}
+```"#;
+    turn(&mut run, "solution", text);
+    ok(&mut run, approve(2, &["proto", "web"]));
+    assert_eq!(after(&run, "web"), ["code/proto"]);
+    // Nobody is told to work where no part is.
+    assert_eq!(run.places_of("code/proto").len(), 1);
+    assert_eq!(run.places_to_check("code/proto").len(), 2);
+}
+
+#[test]
+fn only_one_of_two_that_ask_gets_a_repository() {
+    let mut run = in_parts(Scheme::plain());
+    for part in ["code/proto", "code/web"] {
+        begin(&mut run, part);
+        turn(&mut run, part, &needs("docs"));
+    }
+    let added = |step: &str| Event::ReposAdded {
+        step: step.into(),
+        places: vec![place("docs")],
+    };
+    ok(&mut run, added("code/proto"));
+    refused(&mut run, added("code/web"));
+    assert_eq!(run.scheme.check(&run.agents), Ok(()));
+}
+
+#[test]
+fn a_new_part_is_told_the_findings_it_has_to_answer() {
+    let mut run = given_docs(Scheme::without_tests());
+    turn(&mut run, "code/web", &done("web"));
+    let step = "code/web".to_string();
+    let check = check_of(&run, &step);
+    let of_web = commits(&[("web", "a"), ("docs", "a")]);
+    let touched = Vec::new();
+    ok(
+        &mut run,
+        Event::Clean {
+            step,
+            check,
+            commits: of_web,
+            touched,
+        },
+    );
+    do_part(&mut run, "proto", "a");
+    do_part(&mut run, "api", "a");
+    ok(&mut run, super::checks::began());
+    let check = check_of(&run, "review");
+    let reports = vec![report("docs", "a", vec![found_in("docs")])];
+    let all = commits(&ALL.map(|r| (r, "a")));
+    let all = all.into_iter().chain(commits(&[("docs", "a")])).collect();
+    let found = Ok(Reviewed {
+        reports,
+        commits: all,
+    });
+    let actions = ok(&mut run, super::checks::outcome(check, found));
+    says(&actions, "code/web", &["R1 ·"]);
+    anew(&mut run, &["web", "docs"]);
+    ok(&mut run, end("code/web", &done("web")));
+    clean_part(&mut run, "web", "b");
+    begin(&mut run, "code/docs");
+    let told = first_message(&run, "code/docs");
+    assert!(told.contains("R1 ·"), "{told}");
+}
+
+#[test]
+fn stored_data_beside_the_pipeline_is_asked_where_it_is() {
+    let mut run = in_parts(Scheme::without_tests());
+    for repo in ALL {
+        do_part(&mut run, repo, "a");
+    }
+    let touched = |repo: &str| Touched {
+        repo: repo.into(),
+        file: "migrations/1.sql".into(),
+        sign: "a migration".into(),
+    };
+    let commits = commits(&ALL.map(|r| (r, "b")));
+    let touched = Ok(vec![touched("api"), touched("proto")]);
+    ok(&mut run, Event::Commits(commits, touched));
+    is(&run, "code/web", Done, None);
+    for (step, repo) in [("code/api", "api"), ("code/proto", "proto")] {
+        let Some(Why::StoredData { files }) = &run.steps[step].why else {
+            panic!("{:?}", run.steps[step]);
+        };
+        assert_eq!((files.len(), files[0].repo.as_str()), (1, repo));
+    }
+}
+
+#[test]
+fn an_offer_loses_its_parts_when_the_task_is_begun_as_a_whole() {
+    let mut run = at_approval();
+    ok(&mut run, approved(1));
+    turn(&mut run, "solution", &divided("Two"));
+    let version = run.solution_version;
+    assert_eq!(run.offered.as_ref().unwrap().parts.len(), 3);
+    begin(&mut run, "code");
+    assert_eq!(run.offered.as_ref().unwrap().parts, []);
+    // The card has changed.
+    refused(&mut run, approve(version, &ALL));
+    ok(&mut run, approve(version + 1, &ALL));
+}
+
+#[test]
+fn parts_in_a_circle_in_a_file_do_not_count() {
+    let mut run = at_approval();
+    let Some(StepResult::Solution(solution)) = &mut run.steps.get_mut("solution").unwrap().result
+    else {
+        panic!()
+    };
+    let part = |repo: &str, after: &str| crate::pipeline::result::Part {
+        repo: repo.into(),
+        does: "Do".into(),
+        after: vec![after.into()],
+    };
+    solution.parts = vec![part("api", "web"), part("web", "api")];
+    ok(&mut run, approve(1, &["api", "web"]));
+    assert!(run.undivided.is_none());
 }

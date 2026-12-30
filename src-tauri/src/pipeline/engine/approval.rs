@@ -238,7 +238,8 @@ impl Run {
         begun.retain(|id| self.edits(id) || self.result_kind(id) == Some(ResultKind::TestPlan));
         for id in &begun {
             let before = self.scheme.ancestors(id);
-            let first = !begun.iter().any(|b| before.contains(b));
+            // A part may be new, and still has to come before this one.
+            let first = !before.iter().any(|b| begun.contains(b) || self.is_part(b));
             let Some(s) = self.steps.get_mut(id) else {
                 continue;
             };
@@ -249,7 +250,8 @@ impl Run {
                 // A new chat will be told everything.
                 continue;
             }
-            s.owed.retain(|o| !matches!(o, Owed::BadBlock(_)));
+            s.owed
+                .retain(|o| !matches!(o, Owed::BadBlock(_) | Owed::ReposTaken(_)));
             s.owe(Owed::Solution);
             match (s.state, &s.why) {
                 (PipeState::Working, _) if first => self.tell(id, actions),

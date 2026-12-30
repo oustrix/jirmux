@@ -232,12 +232,6 @@ impl Run {
         {
             block = Block::Bad(fault);
         }
-        if let Block::NeedsRepos(repos) = &block {
-            let taken = self.not_free(&id, repos);
-            if !taken.is_empty() {
-                block = Block::Bad(prompts::another_part_has(&taken));
-            }
-        }
         match state {
             PipeState::Working if end.stopped => {
                 if self.holds(&id) {
@@ -326,6 +320,10 @@ impl Run {
         let uses_places = self.uses_places(id);
         let (awaits_plan, holds) = (self.awaits_plan(id), self.holds(id));
         let kind = self.result_kind(id);
+        let taken = match &block {
+            Block::NeedsRepos(repos) => self.not_free(id, repos),
+            _ => Vec::new(),
+        };
         let Some(s) = self.steps.get_mut(id) else {
             return;
         };
@@ -369,6 +367,14 @@ impl Run {
                 return s.need(id, Why::Failed { message }, actions);
             }
             Block::Bad(_) => return s.need(id, Why::NoBlock, actions),
+            Block::NeedsRepos(_) if !taken.is_empty() => {
+                if s.bad_blocks >= SEND_BACK {
+                    return s.need(id, Why::Question, actions);
+                }
+                s.bad_blocks += 1;
+                s.owe(Owed::ReposTaken(taken));
+                return self.resume(id, now, actions);
+            }
             Block::NeedsRepos(repos) => {
                 // More than a remark of the user's: it has to report again.
                 s.reopened = false;

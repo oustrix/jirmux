@@ -95,6 +95,8 @@ pub enum Owed {
     ReposAdded(Vec<String>),
     ReposRefused(String),
     BadBlock(String),
+    /// Those it asked for, which another part has.
+    ReposTaken(Vec<String>),
     Uncommitted(Vec<String>),
     /// `Run::test_plan`, new or changed.
     TestPlan,
@@ -111,7 +113,11 @@ impl Owed {
     pub(super) fn is_news(&self) -> bool {
         !matches!(
             self,
-            Owed::Task | Owed::GoOn | Owed::BadBlock(_) | Owed::Uncommitted(_)
+            Owed::Task
+                | Owed::GoOn
+                | Owed::BadBlock(_)
+                | Owed::ReposTaken(_)
+                | Owed::Uncommitted(_)
         )
     }
 }
@@ -269,13 +275,19 @@ pub struct Place {
 #[ts(export)]
 pub struct Run {
     pub issue: Issue,
-    /// As they were when the run started.
+    /// As it was when the run started, but for the parts of the task.
     pub scheme: Scheme,
     /// The scheme before the parts of the approved solution took the place of the
     /// step that writes code; `None`: it is as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(skip)]
     pub undivided: Option<Scheme>,
+    /// The repositories a part had been given and a new solution made parts of their
+    /// own, with the name of the one that had them: it may be at work there still.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[ts(skip)]
+    pub moved: BTreeMap<String, String>,
+    /// As they were when the run started.
     pub agents: Vec<Agent>,
     #[ts(type = "number")]
     pub analysis_at: i64,

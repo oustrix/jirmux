@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::pipeline::parts::{self, Share};
+use crate::pipeline::result::circle;
 
 impl Run {
     /// The scheme as it was before the task was divided.
@@ -22,9 +23,22 @@ impl Run {
 
     /// Those that would not count: nobody is to read of them.
     pub(super) fn drop_parts(&self, solution: &mut Solution) {
-        if self.divides_at().is_none() {
+        // A circle can only be in a file changed by hand.
+        if self.divides_at().is_none() || !circle(&solution.parts).is_empty() {
             solution.parts.clear();
         }
+    }
+
+    /// The parts on the card of a new solution stop to count when an agent begins to
+    /// do the task as a whole: the user has to see that before an approval.
+    pub(super) fn look_at_offer(&mut self) {
+        let Some(mut offered) = self.offered.take() else {
+            return;
+        };
+        let parts = offered.parts.len();
+        self.drop_parts(&mut offered);
+        self.solution_version += u32::from(offered.parts.len() != parts);
+        self.offered = Some(offered);
     }
 
     /// Gives every part of the approved solution a step. One that has begun stays,
@@ -35,7 +49,20 @@ impl Run {
         };
         let (whole, code) = (self.whole().clone(), code.id.clone());
         let begun = |share: &Share| self.has_begun(&parts::id_of(&code, share.name()));
-        let shares = shares_of(solution, &parts::shares(&self.scheme), begun);
+        let mut old = parts::shares(&self.scheme);
+        for (repo, name) in &self.moved {
+            let given = old.iter().any(|s| begun(s) && s.repos.contains(repo));
+            if !given && let Some(share) = old.iter_mut().find(|s| s.name() == name) {
+                share.repos.push(repo.clone());
+            }
+        }
+        let shares = shares_of(solution, &old, begun);
+        let mut moved = BTreeMap::new();
+        for share in old.iter().filter(|s| begun(s)) {
+            let lost = share.repos[1..].iter();
+            let lost = lost.filter(|repo| shares.iter().any(|s| s.name() == *repo));
+            moved.extend(lost.map(|repo| (repo.clone(), share.name().to_string())));
+        }
         let (scheme, undivided) = match shares.is_empty() {
             true => (whole, None),
             false => (parts::divided(&whole, &code, &shares), Some(whole)),
@@ -48,7 +75,7 @@ impl Run {
         for step in &scheme.steps {
             self.steps.entry(step.id.clone()).or_default();
         }
-        (self.scheme, self.undivided) = (scheme, undivided);
+        (self.scheme, self.undivided, self.moved) = (scheme, undivided, moved);
     }
 
     /// The step is one part of the task.
@@ -76,6 +103,13 @@ impl Run {
 
     /// The worktrees the step works in; all of them, but for a part.
     pub fn places_of(&self, id: &str) -> Vec<Place> {
+        let part = self.scheme.step(id).filter(|s| s.is_part());
+        let own = |p: &&Place| part.is_none_or(|s| s.repos().contains(&p.repo));
+        self.places.iter().filter(own).cloned().collect()
+    }
+
+    /// Those looked at when it ends: also what no part has any more.
+    pub fn places_to_check(&self, id: &str) -> Vec<Place> {
         let places = self.places.iter().filter(|p| self.owns(id, &p.repo));
         places.cloned().collect()
     }
@@ -105,7 +139,7 @@ impl Run {
 }
 
 /// What the parts are after `solution`; empty: the task is not divided. `old`: those
-/// there are.
+/// there are, the ones that have begun with all they may be at work in.
 fn shares_of(solution: &Solution, old: &[Share], begun: impl Fn(&Share) -> bool) -> Vec<Share> {
     let named = solution.parts.iter().map(|p| Share {
         repos: vec![p.repo.clone()],
@@ -128,7 +162,17 @@ fn in_old_order(solution: &Solution, old: &[Share], begun: impl Fn(&Share) -> bo
     let mut shares: Vec<Share> = kept.cloned().collect();
     let names: Vec<String> = shares.iter().map(|s| s.name().into()).collect();
     for share in &mut shares {
-        share.after.retain(|name| names.contains(name));
+        // What came before one that is gone comes before those after it.
+        while let Some(at) = share.after.iter().position(|name| !names.contains(name)) {
+            let gone = share.after.remove(at);
+            let before = old.iter().filter(|s| s.name() == gone);
+            share.after.extend(before.flat_map(|s| s.after.clone()));
+        }
+        share.after.sort();
+        share.after.dedup();
+        let own = share.repos.remove(0);
+        share.repos.retain(|repo| !names.contains(repo));
+        share.repos.insert(0, own);
     }
     for repo in &solution.repos {
         if !shares.iter().any(|s| s.repos.contains(&repo.name)) {
@@ -148,24 +192,36 @@ fn with_begun<'a>(mut shares: Vec<Share>, begun: impl Iterator<Item = &'a Share>
     for old in begun {
         let given = old.repos[1..].iter().cloned();
         let (lost, kept): (Vec<_>, Vec<_>) = given.partition(|repo| named.contains(repo));
+        // It may be at work there still: who has the repository now comes after it,
+        // so it cannot wait for that one.
+        let free: Vec<String> = named
+            .iter()
+            .filter(|name| !lost.iter().any(|repo| waits(&shares, name, repo)))
+            .cloned()
+            .collect();
         match shares.iter_mut().find(|s| s.name() == old.name()) {
-            Some(share) => share.repos.extend(kept),
+            Some(share) => {
+                share.repos.extend(kept);
+                if !lost.is_empty() {
+                    share.after.retain(|name| free.contains(name));
+                }
+            }
             None => shares.push(Share {
                 repos: [vec![old.name().into()], kept].concat(),
                 after: Vec::new(),
             }),
         }
-        if lost.is_empty() {
-            continue;
-        }
-        // It may be at work there still: who has the repository now comes after it.
         for share in &mut shares {
-            if share.name() == old.name() {
-                share.after.clear();
-            } else if lost.iter().any(|repo| repo == share.name()) && !share.waits_for(old) {
+            if lost.iter().any(|repo| repo == share.name()) && !share.waits_for(old) {
                 share.after.push(old.name().into());
             }
         }
     }
     shares
+}
+
+/// The part `name` is `other`, or comes after it, also through others.
+fn waits(shares: &[Share], name: &str, other: &str) -> bool {
+    let share = shares.iter().find(|s| s.name() == name);
+    name == other || share.is_some_and(|s| s.after.iter().any(|name| waits(shares, name, other)))
 }

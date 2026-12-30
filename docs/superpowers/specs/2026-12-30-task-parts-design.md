@@ -50,11 +50,11 @@ They look at the whole task, once all parts are done: a break between two reposi
 
 ## More repositories
 
-A part that asks for a repository gets it as its own, after the user's click as today. One that is another part's is refused by jirmux: the agent has to say in words what it needs there.
+A part that asks for a repository gets it as its own, after the user's click as today. One that is another part's is refused by jirmux: the agent has to say in words what it needs there. When a new solution makes a part of a repository that another one was given, the new part begins after that one, whatever the solution says: it may be at work there still.
 
 ## Limits
 
-A task takes one place among the tasks at work, as before. In it at most three parts are written at once: a constant, until real tasks show what it should be. The tokens of a task are in the header of the Factory tab, those of a part in its panel.
+A task takes one place among the tasks at work, as before. In it no part begins while three are at work: a constant, until real tasks show what it should be. Parts that go on, after findings or a new solution, may exceed it, as with the other limits. The tokens of a task are in the header of the Factory tab, those of a part in its panel.
 
 ## Known limits
 

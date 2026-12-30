@@ -324,7 +324,7 @@ impl Run {
     }
 
     /// The checks whose findings the user decides about together with those of
-    /// `id`: they go to the same step.
+    /// `id`: they go to the same steps.
     fn found_with(&self, id: &str) -> Result<Vec<String>, String> {
         if !self.asks_about_found(id) {
             return Err(format!("The step `{id}` has found nothing to decide about"));

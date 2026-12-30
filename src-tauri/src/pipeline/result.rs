@@ -531,21 +531,27 @@ fn parted(mut parts: Vec<Part>, repos: &[WantedRepo]) -> Result<Vec<Part>, Strin
             ));
         }
     }
+    match circle(&parts) {
+        names if names.is_empty() => Ok(parts),
+        names => Err(format!(
+            "`parts` wait for each other in a circle: {}",
+            names.join(", ")
+        )),
+    }
+}
+
+/// The parts that can never begin, as they wait for each other.
+pub fn circle(parts: &[Part]) -> Vec<&str> {
     // Takes away what can be done, until nothing is left or nothing can be.
     let mut left: Vec<&Part> = parts.iter().collect();
-    while !left.is_empty() {
+    loop {
         let waits = |p: &Part| left.iter().any(|other| p.after.contains(&other.repo));
         let next: Vec<&Part> = left.iter().copied().filter(|p| waits(p)).collect();
         if next.len() == left.len() {
-            let names: Vec<_> = next.iter().map(|p| p.repo.as_str()).collect();
-            return Err(format!(
-                "`parts` wait for each other in a circle: {}",
-                names.join(", ")
-            ));
+            return next.iter().map(|p| p.repo.as_str()).collect();
         }
         left = next;
     }
-    Ok(parts)
 }
 
 fn filled(text: &str, field: &str) -> Result<(), String> {

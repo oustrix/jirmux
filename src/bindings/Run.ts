@@ -12,9 +12,13 @@ import type { StepRun } from "./StepRun";
 
 export type Run = { issue: Issue, 
 /**
+ * As it was when the run started, but for the parts of the task.
+ */
+scheme: Scheme, 
+/**
  * As they were when the run started.
  */
-scheme: Scheme, agents: Array<Agent>, analysis_at: number, started_at: number, paused: boolean, steps: { [key in string]: StepRun }, 
+agents: Array<Agent>, analysis_at: number, started_at: number, paused: boolean, steps: { [key in string]: StepRun }, 
 /**
  * Grows with every new solution or research, also when the run is made anew.
  */

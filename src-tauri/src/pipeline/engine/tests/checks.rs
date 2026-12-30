@@ -247,16 +247,16 @@ fn a_late_review_does_not_count() {
     assert_ne!(new, check);
     ignored(&mut run, reviewed(check, "a", vec![major("Old")]));
     ignored(&mut run, outcome(check, Err(Failure::Stopped)));
-    let stage = |check| Event::ReviewStage {
+    let stage = |check| Event::OwnStage {
         step: of(REVIEW),
         check,
         repo: of("api"),
-        stage: of("verify"),
+        stage: Some(of("verify")),
     };
     ignored(&mut run, stage(check));
     ok(&mut run, stage(new));
     let told = run.steps[REVIEW].live.stage.clone();
-    assert_eq!(told, Some((of("api"), of("verify"))));
+    assert_eq!(told, Some((of("api"), Some(of("verify")))));
 }
 
 #[test]
@@ -306,7 +306,7 @@ fn new_commits_drop_what_was_accepted_or_skipped() {
     let actions = review_fails(&mut run, Failure::Missing);
     assert_eq!(actions, [notify(News::NeedsYou, REVIEW)]);
     is(&run, REVIEW, NeedsYou, Some(Why::NoRevmux));
-    let skip = Event::SkipReview { step: of(REVIEW) };
+    let skip = Event::SkipCheck { step: of(REVIEW) };
     assert_eq!(ok(&mut run, skip.clone()), [notify(News::Ready, "ready")]);
     assert!(run.steps[REVIEW].skipped);
     refused(&mut run, skip);
@@ -321,7 +321,7 @@ fn new_commits_drop_what_was_accepted_or_skipped() {
 
 #[test]
 fn only_what_cannot_be_reviewed_is_skipped() {
-    let skip = |step: &str| Event::SkipReview { step: of(step) };
+    let skip = |step: &str| Event::SkipCheck { step: of(step) };
     let mut run = in_both_checks();
     refused(&mut run, skip(REVIEW));
     let mut run = both_found();
@@ -640,7 +640,7 @@ fn a_review_that_is_skipped_leaves_what_is_open() {
     tests_end(&mut run, PASSED, "b");
     review_fails(&mut run, Failure::Missing);
     let step = of(REVIEW);
-    ok(&mut run, Event::SkipReview { step });
+    ok(&mut run, Event::SkipCheck { step });
     is(&run, REVIEW, NeedsYou, Some(Why::Findings));
     ok(&mut run, accept_findings(REVIEW));
     assert!(run.is_ready());

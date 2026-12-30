@@ -6,6 +6,6 @@ import type { CommandOutcome } from "./CommandOutcome";
  */
 export type CommandRun = { repo: string, outcome: CommandOutcome, 
 /**
- * The end of what it printed.
+ * The end of what it printed, where it has failed.
  */
 output: string, };

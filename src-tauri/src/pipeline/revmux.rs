@@ -9,7 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -22,14 +22,12 @@ use crate::analysis::store::{private_dir, write_atomic};
 use crate::chat::account::{Rejected, rejected};
 use crate::config;
 use crate::launch::{find_program, script_in, shell_cmd, shell_quote};
-use crate::proc::{descendant_groups, kill_group, last_line};
+use crate::proc::{Unfinished, last_line, wait_group};
 
 /// How long the review of one repository may take.
 pub const TIMEOUT: Duration = Duration::from_secs(1800);
 /// What the wrapper has refused, in the folder of the task's reviews.
 const REFUSED: &str = "refused";
-/// How long revmux has to end its reviewers by itself.
-const GRACE: Duration = Duration::from_secs(2);
 
 /// What to review.
 #[derive(Clone, Debug)]
@@ -146,28 +144,18 @@ impl Reviewer {
         round: &Round,
         on_stage: &dyn Fn(&str),
     ) -> Result<Option<i32>, Failure> {
-        let deadline = Instant::now() + self.timeout;
         let mut events = Events::of(&round.dir);
-        let failure = loop {
-            // First what it says, so that no stage is missed at its end.
-            let ended = child.try_wait().ok().flatten();
-            events.tell(on_stage);
-            if let Some(status) = ended {
-                return Ok(status.code());
-            }
-            if cancel.is_cancelled() {
-                break Failure::Stopped;
-            }
-            if Instant::now() >= deadline {
+        // First what it says, so that no stage is missed at its end.
+        let ended = wait_group(child, self.timeout, cancel, || events.tell(on_stage));
+        ended.map(|status| status.code()).map_err(|e| match e {
+            Unfinished::Cancelled => Failure::Stopped,
+            Unfinished::Late => {
                 let minutes = self.timeout.as_secs().div_ceil(60);
-                break Failure::Other(format!(
+                Failure::Other(format!(
                     "The review of a repository took more time than it may: {minutes} min"
-                ));
+                ))
             }
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        stop(child);
-        Err(failure)
+        })
     }
 
     /// The input of a new round, and the programs it will find. A round that was
@@ -269,31 +257,6 @@ fn program(path: &Path, text: &str) -> std::io::Result<()> {
     }
     write_atomic(path, text.as_bytes())?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-}
-
-/// Ends a child that leads a group, with all it has started. revmux ends its reviewers
-/// when it is told to, but not when it is killed: each leads a group of its own, so
-/// those are looked for while it still lives.
-pub(super) fn stop(child: &mut Child) {
-    let pid = child.id() as i32;
-    let mut groups = descendant_groups(pid).unwrap_or_default();
-    // SAFETY: plain signal syscall, to a child that was not waited for yet.
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
-    }
-    let deadline = Instant::now() + GRACE;
-    while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    if matches!(child.try_wait(), Ok(None)) {
-        // It may have started others since.
-        groups.extend(descendant_groups(pid).unwrap_or_default());
-    }
-    for group in groups {
-        kill_group(group);
-    }
-    kill_group(pid);
-    let _ = child.wait();
 }
 
 /// The stages of a round, from the file revmux writes as it goes.
@@ -500,6 +463,7 @@ mod tests {
     use crate::analysis::agent::CancelReason;
     use crate::testing::{gone, script};
     use std::sync::Mutex;
+    use std::time::Instant;
 
     /// As revmux 0.2.8 printed it, with more findings.
     const REPORT: &str = include_str!("../../test-data/revmux-report.json");

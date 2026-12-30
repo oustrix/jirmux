@@ -39,15 +39,7 @@ fn begin_lint(run: &mut Run) {
 /// Code is done at `a`, and both are at work. `fixes`: what is found goes back by
 /// itself.
 fn linting(fixes: bool) -> Run {
-    let mut scheme = Scheme::default_scheme();
-    scheme.steps.retain(|s| !s.id.starts_with("test-"));
-    for step in &mut scheme.steps {
-        step.after.retain(|id| !id.starts_with("test-"));
-        if let PipeKind::Agent { receives, .. } = &mut step.kind {
-            receives.clear();
-        }
-    }
-    let mut run = run_of(scheme);
+    let mut run = run_of(Scheme::default_scheme().strip_tests());
     begin(&mut run, "solution");
     turn(&mut run, "solution", &proposal("One"));
     approve_alone(&mut run);
@@ -148,7 +140,7 @@ fn one_that_could_not_run_is_no_finding() {
     assert_eq!(again.startable(), [LINT]);
     // The user does without it: what the review has found goes back.
     let step = of(LINT);
-    says(&ok(&mut run, Event::SkipReview { step }), "code", &["R1 ·"]);
+    says(&ok(&mut run, Event::SkipCheck { step }), "code", &["R1 ·"]);
 }
 
 #[test]
@@ -158,7 +150,7 @@ fn a_skipped_command_is_done() {
     let event = ended_so(&run, Err(Broken::Other("not found".into())));
     ok(&mut run, event);
     let step = of(LINT);
-    ok(&mut run, Event::SkipReview { step });
+    ok(&mut run, Event::SkipCheck { step });
     assert!(run.is_ready() && run.steps[LINT].skipped);
 }
 

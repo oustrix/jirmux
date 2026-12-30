@@ -28,7 +28,7 @@ impl Run {
 
     /// A check jirmux runs itself: it has no agent and no chat.
     pub fn runs_itself(&self, id: &str) -> bool {
-        self.is_review(id) || self.is_command(id)
+        self.scheme.step(id).is_some_and(|s| s.kind.runs_itself())
     }
 
     /// In the order of the scheme.
@@ -179,16 +179,32 @@ impl Run {
                 facts.grave.extend(points.map(|p| Spot::Point(p.id)));
                 let failures = check.failures.iter().cloned();
                 facts.grave.extend(failures.map(Spot::Failure));
-            } else if let Some(StepResult::Command { runs }) = &self.steps[id].result {
-                let failed = runs.iter().filter(|r| r.has_failed());
-                facts.grave.extend(failed.map(|r| Spot::Command {
+            }
+            facts
+                .grave
+                .extend(self.failed_commands(id).map(|(_, r)| Spot::Command {
                     step: id.clone(),
                     repo: r.repo.clone(),
                     output: r.output.clone(),
                 }));
-            }
         }
         facts
+    }
+
+    /// Of a step that runs a command: the command, and where it has failed.
+    fn failed_commands(&self, id: &str) -> impl Iterator<Item = (&str, &CommandRun)> {
+        let step = self.scheme.step(id).map(|s| &s.kind);
+        let result = self.steps.get(id).and_then(|s| s.result.as_ref());
+        let found = match (step, result) {
+            (Some(PipeKind::Command { command, .. }), Some(StepResult::Command { runs })) => {
+                Some((command.as_str(), runs))
+            }
+            _ => None,
+        };
+        found.into_iter().flat_map(|(command, runs)| {
+            let failed = runs.iter().filter(|r| r.has_failed());
+            failed.map(move |run| (command, run))
+        })
     }
 
     /// The findings that wait for the user: the grave ones, and the disputed.
@@ -371,16 +387,8 @@ impl Run {
             StepResult::TestCheck(check) => Some(check),
             _ => None,
         });
-        let mut commands = Vec::new();
-        for id in &all {
-            let kind = self.scheme.step(id).map(|s| &s.kind);
-            if let Some(PipeKind::Command { command, .. }) = kind
-                && let Some(StepResult::Command { runs }) = &self.steps[id].result
-            {
-                let failed = runs.iter().filter(|r| r.has_failed());
-                commands.extend(failed.map(|run| (command.as_str(), run)));
-            }
-        }
+        let commands = all.iter().flat_map(|id| self.failed_commands(id));
+        let commands: Vec<_> = commands.collect();
         if check.is_none() && review.is_empty() && commands.is_empty() {
             return Err("Nothing is left to send".into());
         }
@@ -408,6 +416,37 @@ impl Run {
         sent.retain(|f| f.stand == Stand::Sent);
         let some = !sent.is_empty() && self.fixes_reviewed(id);
         some.then(|| Owed::Findings(prompts::findings(None, &[], &sent)))
+    }
+
+    /// The user goes on without a check that could not be made.
+    pub(super) fn skip_check(
+        &mut self,
+        id: &str,
+        now: i64,
+        actions: &mut Vec<Action>,
+    ) -> Result<(), String> {
+        let commits = self.commits.clone();
+        let (review, itself) = (self.is_review(id), self.runs_itself(id));
+        let s = self.step_mut(id)?;
+        let no_tokens = s.why == Some(Why::NoTokens);
+        let fails = no_tokens || matches!(s.why, Some(Why::NoRevmux | Why::Failed { .. }));
+        if !itself || s.state != PipeState::NeedsYou || !fails {
+            return Err(format!(
+                "The step `{id}` is no check that could not be made"
+            ));
+        }
+        s.forget_check();
+        s.checked = commits;
+        s.skipped = true;
+        if review {
+            self.book.take_fixed();
+        }
+        if no_tokens {
+            // The user goes on without what the loop goes by.
+            self.fixing.users = true;
+        }
+        self.conclude(id, now, actions);
+        Ok(())
     }
 
     // ---- the review ----
@@ -468,36 +507,6 @@ impl Run {
             Err(Failure::Stopped) => s.set(PipeState::Interrupted, Some(Why::Stopped)),
             Err(Failure::Other(message)) => self.try_again(id, message, now, actions),
         }
-        Ok(())
-    }
-
-    pub(super) fn skip_review(
-        &mut self,
-        id: &str,
-        now: i64,
-        actions: &mut Vec<Action>,
-    ) -> Result<(), String> {
-        let commits = self.commits.clone();
-        let (review, itself) = (self.is_review(id), self.runs_itself(id));
-        let s = self.step_mut(id)?;
-        let no_tokens = s.why == Some(Why::NoTokens);
-        let fails = no_tokens || matches!(s.why, Some(Why::NoRevmux | Why::Failed { .. }));
-        if !itself || s.state != PipeState::NeedsYou || !fails {
-            return Err(format!(
-                "The step `{id}` is no check that could not be made"
-            ));
-        }
-        s.forget_check();
-        s.checked = commits;
-        s.skipped = true;
-        if review {
-            self.book.take_fixed();
-        }
-        if no_tokens {
-            // The user goes on without what the loop goes by.
-            self.fixing.users = true;
-        }
-        self.conclude(id, now, actions);
         Ok(())
     }
 

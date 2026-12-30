@@ -1,5 +1,5 @@
 import { type ReactNode, useState } from "react";
-import type { Finding, LoopHold, Run, Severity } from "../api";
+import type { Finding, LoopHold, Run, Severity, StepNow } from "../api";
 import { reviewStep } from "../pipeline";
 import { plural } from "../plural";
 
@@ -18,7 +18,7 @@ export function loopLine(hold: LoopHold, maxRounds: number): string {
 }
 
 /** What the review does; `stage` as revmux names it. */
-export function stageLine(stage: [string, string] | null): string {
+export function stageLine(stage: StepNow["stage"]): string {
   if (!stage) return "Prepares the review.";
   const [repo, name] = stage;
   return name === "find"

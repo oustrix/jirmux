@@ -176,7 +176,7 @@ impl Run {
                 self.review_began(&step, tokens, now, actions)?;
             }
             Event::LoopOn { tokens } => self.loop_on(tokens)?,
-            Event::ReviewStage {
+            Event::OwnStage {
                 step,
                 check,
                 repo,
@@ -198,7 +198,7 @@ impl Run {
                 check,
                 outcome,
             } => self.command_ended(&step, check, outcome, now, actions)?,
-            Event::SkipReview { step } => self.skip_review(&step, now, actions)?,
+            Event::SkipCheck { step } => self.skip_check(&step, now, actions)?,
             Event::CheckAgain => {
                 if !self.is_ready() {
                     return Err("The task is not ready".into());

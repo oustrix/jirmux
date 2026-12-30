@@ -1,8 +1,13 @@
 //! Child processes: output with a timeout, whole groups killed.
 
 use std::io::{Read, Write};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
+
+use crate::analysis::agent::Cancel;
+
+/// How long a child has to end by itself what it has started.
+const GRACE: Duration = Duration::from_secs(2);
 
 /// The last non-empty line of a process's output, trimmed.
 pub fn last_line(output: &[u8]) -> Option<String> {
@@ -129,6 +134,65 @@ pub fn descendant_groups(pid: i32) -> Option<Vec<i32>> {
         .ok()
         .filter(|o| o.status.success())
         .map(|o| groups_below(&String::from_utf8_lossy(&o.stdout), pid))
+}
+
+/// Why a child was ended by jirmux.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unfinished {
+    Cancelled,
+    Late,
+}
+
+/// Waits for a child that leads a group. One that is cancelled or takes too long is
+/// ended with all it has started. `look`: called now and then, and once after its end.
+pub fn wait_group(
+    child: &mut Child,
+    timeout: Duration,
+    cancel: &Cancel,
+    mut look: impl FnMut(),
+) -> Result<ExitStatus, Unfinished> {
+    let deadline = Instant::now() + timeout;
+    let unfinished = loop {
+        let ended = child.try_wait().ok().flatten();
+        look();
+        if let Some(status) = ended {
+            return Ok(status);
+        }
+        if cancel.is_cancelled() {
+            break Unfinished::Cancelled;
+        }
+        if Instant::now() >= deadline {
+            break Unfinished::Late;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    stop_group(child);
+    Err(unfinished)
+}
+
+/// Ends a child that leads a group, with all it has started. revmux ends its reviewers
+/// when it is told to, but not when it is killed: each leads a group of its own, so
+/// those are looked for while it still lives.
+fn stop_group(child: &mut Child) {
+    let pid = child.id() as i32;
+    let mut groups = descendant_groups(pid).unwrap_or_default();
+    // SAFETY: plain signal syscall, to a child that was not waited for yet.
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + GRACE;
+    while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if matches!(child.try_wait(), Ok(None)) {
+        // It may have started others since.
+        groups.extend(descendant_groups(pid).unwrap_or_default());
+    }
+    for group in groups {
+        kill_group(group);
+    }
+    kill_group(pid);
+    let _ = child.wait();
 }
 
 #[cfg(test)]

@@ -272,7 +272,7 @@ fn the_tokens_are_looked_at_before_a_review() {
     assert!(matches!(actions[1], Action::Review { .. }), "{actions:?}");
 
     let step = of("review");
-    ok(&mut skipped, Event::SkipReview { step });
+    ok(&mut skipped, Event::SkipCheck { step });
     tests_end(&mut skipped, PASSED, "b");
     assert!(skipped.is_ready());
 }
@@ -359,7 +359,7 @@ fn a_failed_review_holds_the_loop_but_does_not_end_it() {
     is(&run, "test-check", Found, None);
     is(&run, "review", NeedsYou, Some(Why::NoRevmux));
     let step = of("review");
-    let actions = ok(&mut run, Event::SkipReview { step });
+    let actions = ok(&mut run, Event::SkipCheck { step });
     says(&actions, "code", &["Old names stay"]);
     assert_eq!((run.fixing.rounds, run.fixing.hold), (1, None));
 }
@@ -468,7 +468,7 @@ fn without_the_review_the_loop_is_the_users() {
     let (step, tokens) = (of("review"), 10);
     ok(&mut run, Event::ReviewBegan { step, tokens });
     let step = of("review");
-    ok(&mut run, Event::SkipReview { step });
+    ok(&mut run, Event::SkipCheck { step });
     tests_end(&mut run, MISSING, "b");
     is(&run, "test-check", NeedsYou, Some(Why::Tests));
     ok(&mut run, Event::LoopOn { tokens: 10 });
@@ -559,7 +559,7 @@ fn a_review_that_is_skipped_leaves_the_disputes() {
     tests_end(&mut run, PASSED, "b");
     review_fails(&mut run, Failure::Missing);
     let step = of("review");
-    let actions = ok(&mut run, Event::SkipReview { step });
+    let actions = ok(&mut run, Event::SkipCheck { step });
     assert_eq!(actions, [notify(News::NeedsYou, "review")]);
     is(&run, "review", NeedsYou, Some(Why::Findings));
     // What is called fixed is what the user goes without.

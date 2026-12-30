@@ -128,22 +128,14 @@
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
-.pl-points b.passed {
+.pl-points .passed {
   color: var(--ok);
 }
-.pl-points span.passed {
-  color: var(--ok);
-}
-.pl-points span.failed,
-.pl-points b.failed,
-.pl-points b.missing {
+.pl-points .failed,
+.pl-points .missing {
   color: var(--err);
 }
 .pl-output {
-  max-height: 20em;
-  overflow: auto;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
   user-select: text;
 }
 .pl-found > h4 {

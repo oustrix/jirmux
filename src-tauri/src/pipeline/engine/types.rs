@@ -234,7 +234,7 @@ pub struct Live {
     pub lost: bool,
     /// What a review does now: the repository, and the stage revmux names. A command
     /// has no stages.
-    pub stage: Option<(String, String)>,
+    pub stage: Option<(String, Option<String>)>,
 }
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, TS)]
@@ -367,13 +367,14 @@ pub enum Event {
         step: String,
         tokens: u64,
     },
-    /// Of the review `check`: what revmux does now, as it names it. Of a command:
-    /// where it runs, and no stage.
-    ReviewStage {
+    /// Of the review or the command `check`: where it is, and what revmux does now, as it
+    /// names it.
+    OwnStage {
         step: String,
         check: u32,
         repo: String,
-        stage: String,
+        /// None of a command.
+        stage: Option<String>,
     },
     /// The answer to `Action::Review`, with its `check`.
     ReviewEnded {
@@ -392,7 +393,7 @@ pub enum Event {
         outcome: Result<Commanded, Broken>,
     },
     /// The user does without the review, or the command.
-    SkipReview {
+    SkipCheck {
         step: String,
     },
     /// The findings go back by themselves again, or a review is made though the

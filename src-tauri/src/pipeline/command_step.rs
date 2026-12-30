@@ -7,18 +7,18 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::engine::Commits;
 use super::result::tidy_text;
-use super::revmux::stop;
 use crate::analysis::agent::Cancel;
-use crate::analysis::store::private_dir;
+use crate::analysis::store::{private_dir, private_file};
 use crate::config;
 use crate::launch::{exports, shell_quote};
+use crate::proc::{Unfinished, wait_group};
 
 /// How long the command may take in one repository.
 pub const TIMEOUT: Duration = Duration::from_secs(900);
@@ -31,7 +31,7 @@ const TAIL: u64 = 8 * 1024;
 pub struct CommandRun {
     pub repo: String,
     pub outcome: CommandOutcome,
-    /// The end of what it printed.
+    /// The end of what it printed, where it has failed.
     pub output: String,
 }
 
@@ -54,7 +54,7 @@ impl CommandRun {
         matches!(self.outcome, CommandOutcome::Failed { .. })
     }
 
-    /// It did not have to run.
+    /// Without an output: it has passed, or did not have to run.
     pub fn none(repo: &str, outcome: CommandOutcome) -> CommandRun {
         CommandRun {
             repo: repo.into(),
@@ -103,7 +103,7 @@ pub fn run(
     let other = |e: std::io::Error| Broken::Other(format!("Cannot run the command: {e}"));
     private_dir(dir).map_err(other)?;
     let path = dir.join(format!("{}-{repo}.log", task.step));
-    let log = File::create(&path).map_err(other)?;
+    let log = private_file(&path, true).map_err(other)?;
     let script = format!(
         "{}export JIRMUX_START={}; {command}",
         exports(env),
@@ -121,34 +121,24 @@ pub fn run(
         .process_group(0)
         .spawn()
         .map_err(other)?;
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(other)? {
-            break status;
+    let ended = wait_group(&mut child, timeout, cancel, || {});
+    let status = ended.map_err(|e| match e {
+        Unfinished::Cancelled => Broken::Stopped,
+        Unfinished::Late => {
+            let minutes = timeout.as_secs().div_ceil(60);
+            Broken::Other(format!(
+                "The command took more time in {repo} than it may: {minutes} min"
+            ))
         }
-        let broken = if cancel.is_cancelled() {
-            Some(Broken::Stopped)
-        } else {
-            (Instant::now() >= deadline).then(|| {
-                let minutes = timeout.as_secs().div_ceil(60);
-                Broken::Other(format!(
-                    "The command took more time in {repo} than it may: {minutes} min"
-                ))
-            })
-        };
-        if let Some(broken) = broken {
-            stop(&mut child);
-            return Err(broken);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    })?;
     let output = tail(&path).map_err(other)?;
     let broken = |what: &str| {
         let last = output.lines().last().unwrap_or(command);
         Err(Broken::Other(format!("{repo}: {what}: {last}")))
     };
     let outcome = match status.code() {
-        Some(0) => CommandOutcome::Passed,
+        // What it said is only in the log: nobody is shown it.
+        Some(0) => return Ok(CommandRun::none(repo, CommandOutcome::Passed)),
         // As shells tell it.
         Some(126 | 127) => return broken("the command cannot be run"),
         Some(code) => CommandOutcome::Failed { code },
@@ -221,10 +211,11 @@ mod tests {
     fn the_exit_code_is_the_verdict() {
         let f = Fixture::new();
         let ran = f
-            .run("echo \"$MINE $JIRMUX_START\"; basename \"$PWD\"")
+            .run("echo \"$MINE $JIRMUX_START\"; basename \"$PWD\"; exit 1")
             .unwrap();
-        assert_eq!(ran.outcome, CommandOutcome::Passed);
         assert!(ran.output.ends_with("it's abc\ntree"), "{}", ran.output);
+        let passed = CommandRun::none("api", CommandOutcome::Passed);
+        assert_eq!(f.run("echo fine"), Ok(passed));
         let ran = f.run("echo out; echo err >&2; exit 3").unwrap();
         assert_eq!(ran.outcome, CommandOutcome::Failed { code: 3 });
         assert!(ran.output.ends_with("out\nerr"), "{}", ran.output);

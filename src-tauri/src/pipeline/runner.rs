@@ -879,71 +879,81 @@ impl Worker {
         });
     }
 
-    /// Has all commits of the run reviewed, on a thread of its own, which always
-    /// answers. One review is begun of a task at a time: see `next`.
-    fn review(&self, run: &Run, step: String, check: u32) {
-        let (pipes, world, run) = (self.pipes.clone(), self.world.clone(), run.clone());
-        let key = run.issue.key.clone();
-        let (cancel, going_on) = pipes.go_on(&key, &step, true);
+    /// Does what jirmux runs itself in a step, on a thread of its own, which always
+    /// answers. It is begun once at a time: see `next`.
+    fn run_own(
+        &self,
+        run: &Run,
+        step: &str,
+        work: impl FnOnce(&Run, &Cancel) -> Event + Send + 'static,
+    ) {
+        let (pipes, run) = (self.pipes.clone(), run.clone());
+        let (cancel, going_on) = pipes.go_on(&run.issue.key, step, run.is_review(step));
         std::thread::spawn(move || {
+            let event = work(&run, &cancel);
+            // The answer lets the worker begin another at once.
+            drop(going_on);
+            pipes.post(&run.issue.key, event);
+        });
+    }
+
+    /// Has all commits of the run reviewed.
+    fn review(&self, run: &Run, step: String, check: u32) {
+        let (pipes, world) = (self.pipes.clone(), self.world.clone());
+        self.run_own(run, &step.clone(), move |run, cancel| {
+            let key = &run.issue.key;
             let look = || {
-                review_all(&run, |job| {
+                review_all(run, |job| {
                     if cancel.is_cancelled() {
                         return Err(Failure::Stopped);
                     }
                     let on_stage = |stage: &str| {
-                        let event = Event::ReviewStage {
+                        let event = Event::OwnStage {
                             step: step.clone(),
                             check,
                             repo: job.repo.clone(),
-                            stage: stage.into(),
+                            stage: Some(stage.into()),
                         };
-                        pipes.post(&key, event);
+                        pipes.post(key, event);
                     };
-                    world.review(&key, job, &cancel, &on_stage)
+                    world.review(key, job, cancel, &on_stage)
                 })
             };
             let outcome = caught(look).unwrap_or_else(|e| Err(Failure::Other(e)));
-            // The answer lets the worker begin another at once.
-            drop(going_on);
-            let event = Event::ReviewEnded {
+            Event::ReviewEnded {
                 step,
                 check,
                 outcome,
-            };
-            pipes.post(&key, event);
+            }
         });
     }
 
-    /// The same for the command of a step.
+    /// Runs the command of a step where there are new commits.
     fn command(&self, run: &Run, step: String, check: u32) {
-        let (pipes, world, run) = (self.pipes.clone(), self.world.clone(), run.clone());
-        let key = run.issue.key.clone();
-        let (cancel, going_on) = pipes.go_on(&key, &step, false);
-        std::thread::spawn(move || {
+        let (pipes, world) = (self.pipes.clone(), self.world.clone());
+        self.run_own(run, &step.clone(), move |run, cancel| {
+            let key = &run.issue.key;
             let look = || {
-                command_all(&run, &step, |task| {
+                command_all(run, &step, |task| {
                     if cancel.is_cancelled() {
                         return Err(Broken::Stopped);
                     }
-                    let event = Event::ReviewStage {
+                    let event = Event::OwnStage {
                         step: step.clone(),
                         check,
                         repo: task.repo.clone(),
-                        stage: String::new(),
+                        stage: None,
                     };
-                    pipes.post(&key, event);
-                    world.command(&key, task, &cancel)
+                    pipes.post(key, event);
+                    world.command(key, task, cancel)
                 })
             };
             let outcome = caught(look).unwrap_or_else(|e| Err(Broken::Other(e)));
-            drop(going_on);
-            let event = Event::CommandEnded {
+            Event::CommandEnded {
                 step,
                 check,
                 outcome,
-            };
-            pipes.post(&key, event);
+            }
         });
     }
 
@@ -1032,8 +1042,7 @@ impl Worker {
             }
         }
         let config = self.world.config();
-        let own = lock(&self.pipes.own);
-        let own: Vec<_> = own
+        let own: Vec<_> = lock(&self.pipes.own)
             .iter()
             .map(|(at, own)| (at.clone(), own.review))
             .collect();

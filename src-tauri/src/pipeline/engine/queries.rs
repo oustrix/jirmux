@@ -33,7 +33,7 @@ impl Run {
 
     pub(super) fn can_start(&self, step: &PipeStep) -> bool {
         !self.paused
-            && (matches!(step.kind, PipeKind::Agent { .. }) || self.runs_itself(&step.id))
+            && (matches!(step.kind, PipeKind::Agent { .. }) || step.kind.runs_itself())
             && self.steps.get(&step.id).is_some_and(|s| {
                 s.state == PipeState::Waiting
                     && s.live.stopping.is_none()

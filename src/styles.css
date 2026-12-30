@@ -1505,6 +1505,7 @@ button {
 }
 .chat-action pre,
 .chat-request pre,
+.pl-output,
 .diff {
   max-height: 340px;
   overflow: auto;

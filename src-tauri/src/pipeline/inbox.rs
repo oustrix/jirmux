@@ -166,9 +166,8 @@ fn is_offer(run: &Run, step: &str) -> bool {
 
 fn label(run: &Run, step: &str) -> String {
     let agent = || {
-        let command = run.scheme.step(step).filter(|_| run.is_command(step));
-        let name = agent_name(run, step).or(command.map(|s| s.name.as_str()));
-        name.unwrap_or("The step")
+        let name = || run.scheme.step(step).map(|s| s.name.as_str());
+        agent_name(run, step).or_else(name).unwrap_or("The step")
     };
     match run.steps.get(step).and_then(|s| s.why.as_ref()) {
         Some(Why::Approval) => approval_label(run),

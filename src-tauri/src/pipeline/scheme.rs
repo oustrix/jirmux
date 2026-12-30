@@ -76,6 +76,13 @@ pub enum ResultKind {
     Text,
 }
 
+impl PipeKind {
+    /// jirmux does it, without an agent and a chat: a check of code that is done.
+    pub fn runs_itself(&self) -> bool {
+        matches!(self, PipeKind::Revmux | PipeKind::Command { .. })
+    }
+}
+
 impl PipeStep {
     pub fn result_kind(&self) -> Option<ResultKind> {
         match self.kind {
@@ -308,15 +315,19 @@ impl Scheme {
     /// The code is reviewed, and no tests are checked.
     #[cfg(test)]
     pub fn without_tests() -> Scheme {
-        let mut scheme = Scheme::without_command();
-        scheme.steps.retain(|s| !s.id.starts_with("test-"));
-        for step in &mut scheme.steps {
+        Scheme::without_command().strip_tests()
+    }
+
+    #[cfg(test)]
+    pub fn strip_tests(mut self) -> Scheme {
+        self.steps.retain(|s| !s.id.starts_with("test-"));
+        for step in &mut self.steps {
             step.after.retain(|id| !id.starts_with("test-"));
             if let PipeKind::Agent { receives, .. } = &mut step.kind {
                 receives.clear();
             }
         }
-        scheme
+        self
     }
 
     /// Without both, as the default of 0.9.0 was.
@@ -499,7 +510,7 @@ impl Scheme {
             return Err(at(second, "only one review step is supported yet".into()));
         }
         // Both look at the code of the task, and at nothing that still changes.
-        let looks = |s: &&PipeStep| matches!(s.kind, PipeKind::Revmux | PipeKind::Command { .. });
+        let looks = |s: &&PipeStep| s.kind.runs_itself();
         for step in self.steps.iter().filter(looks) {
             if let PipeKind::Command { command, when_file } = &step.kind {
                 if command.trim().is_empty() {

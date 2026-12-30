@@ -127,7 +127,7 @@ it("can be done without when it cannot run", async () => {
 
 it("tells where it runs", async () => {
   await show(linted({ state: "working", why: null, result: null }), {
-    stage: ["api", ""],
+    stage: ["api", null],
   });
   expect(panel().textContent).toContain("The command runs in api.");
 });

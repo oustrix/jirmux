@@ -221,8 +221,8 @@ impl Run {
     }
 
     /// Every step that has begun to change files starts from the new solution.
-    /// Two may not do so at once, so a later one waits for those before it,
-    /// even when that stops its work. The test plan is made anew too. Another `read`
+    /// One waits for those before it, even when that stops its work: two may not
+    /// be at work in the same worktrees. Parts that wait for nobody go on at once. The test plan is made anew too. Another `read`
     /// step past the approval is not told and does not run again, neither here nor
     /// when a step that writes code is opened again.
     fn replace_solution(&mut self, actions: &mut Vec<Action>) {

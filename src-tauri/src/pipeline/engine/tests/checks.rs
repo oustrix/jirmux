@@ -535,6 +535,7 @@ fn findings_that_were_read_reach_a_new_chat() {
     let chat = of("code");
     ok(&mut run, Event::ChatGone { chat });
     ok(&mut run, retry("code"));
+    begin(&mut run, "code");
     let first = first_message(&run, "code");
     assert_eq!(first.matches("R1 ·").count(), 1, "{first}");
 }

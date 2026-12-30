@@ -275,9 +275,10 @@ pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
             }
             Owed::SentBack(comment) => Some(sent_back(comment, researches)),
             Owed::ReposAdded(repos) => {
-                let mut places = run.places.clone();
+                // A new solution may have taken them away again.
+                let mut places = run.places_of(step);
                 places.retain(|p| repos.contains(&p.repo));
-                Some(repos_added(&places))
+                (!places.is_empty()).then(|| repos_added(&places))
             }
             Owed::ReposRefused(comment) => Some(repos_refused(comment)),
             Owed::BadBlock(error) => Some(bad_block(error)),
@@ -332,14 +333,19 @@ fn part_text(run: &Run, id: &str) -> String {
          rest. Change nothing in their repositories, whatever you are sent; if you need something \
          there that the solution does not say, ask for it in plain text."
     );
-    let solution = run.approved.iter();
-    let wanted = solution
-        .flat_map(|s| &s.repos)
-        .any(|r| run.owns(id, &r.name));
-    if !wanted {
+    let wanted = |repo: &&String| {
+        run.approved
+            .iter()
+            .any(|s| s.repos.iter().any(|r| r.name == **repo))
+    };
+    let dropped = step.repos().iter().filter(|repo| !wanted(repo));
+    let dropped: Vec<_> = dropped.map(String::as_str).collect();
+    // What it was given beside its own is in no solution before the next one.
+    if !wanted(&&step.repos()[0]) {
         text.push_str(&format!(
-            "\nThe solution changes nothing in {own} any more: take back in new commits what you \
-             have done there for the one before it, and say so in the result."
+            "\nThe solution changes nothing in {} any more: take back in new commits what you \
+             have done there for the one before it, and say so in the result.",
+            dropped.join(", ")
         ));
     }
     let before = run.scheme.ancestors(id);

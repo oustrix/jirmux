@@ -525,8 +525,8 @@ loops hand work to each other.
 
 - [x] The Architect proposes the parts of a task and which waits for which; the user sees
       them with the solution. A small task stays in one part
-- [x] Parts that do not depend on each other go side by side, each with its own Implementer,
-      three at once
+- [x] Parts that do not depend on each other go side by side, each with its own Implementer;
+      none begins while three are at work
 - [x] The rule stays: jirmux's code checks and runs the graph, a model only proposes it
 - [x] A part is a repository: two agents in one worktree get in each other's way
 - [x] The Factory tab shows the graph of the parts, and the tokens of the task and of each

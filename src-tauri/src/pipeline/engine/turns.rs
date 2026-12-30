@@ -368,6 +368,8 @@ impl Run {
             }
             Block::Bad(_) => return s.need(id, Why::NoBlock, actions),
             Block::NeedsRepos(_) if !taken.is_empty() => {
+                // More than a remark of the user's: it has to report again.
+                s.reopened = false;
                 if s.bad_blocks >= SEND_BACK {
                     return s.need(id, Why::Question, actions);
                 }
@@ -376,7 +378,7 @@ impl Run {
                 return self.resume(id, now, actions);
             }
             Block::NeedsRepos(repos) => {
-                // More than a remark of the user's: it has to report again.
+                // As above.
                 s.reopened = false;
                 return s.need(id, Why::Repos { repos }, actions);
             }

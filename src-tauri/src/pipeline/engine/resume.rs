@@ -59,7 +59,6 @@ impl Run {
         actions: &mut Vec<Action>,
     ) -> Result<(), String> {
         let (review, itself) = (self.is_review(id), self.runs_itself(id));
-        let unanswered = self.unanswered(id);
         let s = self.step_mut(id)?;
         match (s.state, &s.why) {
             (PipeState::NeedsYou, Some(Why::Repos { .. })) => {
@@ -91,9 +90,7 @@ impl Run {
             // the worktrees by itself.
             s.owed
                 .retain(|o| matches!(o, Owed::Uncommitted(_) | Owed::Findings(_)));
-            if !s.owed.iter().any(|o| matches!(o, Owed::Findings(_))) {
-                s.owed.extend(unanswered);
-            }
+            // The findings that were read are owed again when it begins.
             let said = s.said.iter().cloned();
             s.owed.splice(0..0, [Owed::Task].into_iter().chain(said));
             s.set(PipeState::Waiting, None);

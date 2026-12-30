@@ -556,8 +556,7 @@ impl Run {
                 let mut left = self.unseen(last, touched);
                 // Each of its own repositories: it is looked at again there.
                 for id in writers.iter().rev() {
-                    let own =
-                        |t: &Touched| id == last && !self.is_part(id) || self.owns(id, &t.repo);
+                    let own = |t: &Touched| self.owns(id, &t.repo);
                     let (files, others): (Vec<_>, Vec<_>) = left.into_iter().partition(own);
                     left = others;
                     if !files.is_empty() {

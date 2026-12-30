@@ -551,3 +551,51 @@ fn parts_in_a_circle_in_a_file_do_not_count() {
     ok(&mut run, approve(1, &["api", "web"]));
     assert!(run.undivided.is_none());
 }
+
+#[test]
+fn a_part_that_asks_for_what_another_has_ends_at_the_user() {
+    let mut run = in_parts(Scheme::plain());
+    begin(&mut run, "code/web");
+    for _ in 0..SEND_BACK {
+        let actions = turn(&mut run, "code/web", &needs("api"));
+        says(&actions, "code/web", &["You cannot have api"]);
+    }
+    let actions = turn(&mut run, "code/web", &needs("api"));
+    assert_eq!(actions, [notify(News::NeedsYou, "code/web")]);
+    is(&run, "code/web", NeedsYou, Some(Why::Question));
+
+    // Also when a remark of the user's led to it: it has to report again.
+    let mut run = in_parts(Scheme::plain());
+    do_part(&mut run, "web", "w");
+    ok(&mut run, started("code/web"));
+    let actions = ok(&mut run, end("code/web", &needs("api")));
+    says(&actions, "code/web", &["You cannot have api"]);
+    turn(&mut run, "code/web", QUESTION);
+    is(&run, "code/web", NeedsYou, Some(Why::Question));
+}
+
+#[test]
+fn a_part_takes_back_what_its_solution_does_not_want() {
+    let mut run = given_docs(Scheme::plain());
+    let text = r#"```jirmux-result
+{"text": "Docs", "repos": [{"name": "docs"}, {"name": "api"}], "decisions": []}
+```"#;
+    turn(&mut run, "solution", text);
+    let actions = ok(&mut run, approve(2, &["docs", "api"]));
+    says(
+        &actions,
+        "code/web",
+        &["the work in web, docs", "changes nothing in web any more"],
+    );
+}
+
+#[test]
+fn what_was_taken_away_is_not_told_as_added() {
+    let mut run = given_docs(Scheme::plain());
+    assert!(
+        prompts::owed(&run, "code/web", &[Owed::ReposAdded(vec!["docs".into()])]).contains("docs")
+    );
+    anew(&mut run, &["web", "docs"]);
+    let owed = [Owed::ReposAdded(vec!["docs".into()])];
+    assert_eq!(prompts::owed(&run, "code/web", &owed), "");
+}

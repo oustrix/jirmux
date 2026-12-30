@@ -415,7 +415,9 @@ Then the checks:
 - [x] Manual QA writes a plan of what to try on the stand while the code is written, and
       compares it with the code afterwards: what contradicts the solution goes back like
       a finding of the review. The design:
-      `docs/superpowers/specs/2026-12-30-manual-qa-design.md`
+      `docs/superpowers/specs/2026-12-30-manual-qa-design.md`. Known gap, of Unit QA too:
+      a chat still running when a repository is added may not run `git -C` there until
+      its process has ended (15 idle minutes); it can read the files
 - [x] revmux reviews the Implementer's commits (stage 6, part 2)
 - [x] The fix loop: findings go back, three rounds at most, then the user decides
 - [x] Steps that run a command, such as a linter; the built-in scheme lints the new code of

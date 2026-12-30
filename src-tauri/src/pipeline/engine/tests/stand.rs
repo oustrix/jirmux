@@ -503,4 +503,12 @@ fn a_second_look_at_the_same_code_begins_from_the_start() {
     let parts = ["from the start", "R2 ·", "in another way"];
     says(&actions[1..], CHECK, &parts);
     assert!(!format!("{actions:?}").contains("last looked, which"));
+    // It was told what is settled: what differs there all the same is new.
+    let f = &mut run.book.findings[1];
+    f.stand = Stand::Agreed {
+        why: "Meant".into(),
+    };
+    compare(&mut run, &differs(), "a");
+    assert_eq!(stand(&run, 3), &Stand::Open);
+    is(&run, CHECK, NeedsYou, Some(Why::Stand));
 }

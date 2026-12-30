@@ -617,8 +617,7 @@ fn code_to_compare(run: &Run) -> String {
 }
 
 /// What has come since the chat last compared the code: it need not read all again.
-/// `None`: it has not compared this plan yet, or the user wants a second look at the
-/// same code.
+/// `None`: it has not compared this plan yet, or has to look at all from the start.
 fn new_since(run: &Run) -> Option<String> {
     let id = run.step_with(ResultKind::StandCheck)?;
     let last = &run.steps.get(&id)?.compared;

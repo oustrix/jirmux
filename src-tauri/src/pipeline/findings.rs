@@ -212,7 +212,8 @@ impl Book {
     /// The findings of a check of the plan for the stand, which looks at all
     /// repositories. A point is the same finding until the user has settled it: the
     /// agent brings such a point in line with the code, so what differs there later is
-    /// something else. `same`: on the commits of the last check nothing can be.
+    /// something else. `same`: the commits are those of the last check, and the agent
+    /// was not told what is settled.
     pub fn take_stand(&mut self, found: Vec<Finding>, same: bool) {
         self.forget_taken(Finder::Stand);
         let named: Vec<_> = found.iter().map(|f| f.point).collect();

@@ -79,6 +79,8 @@ impl Run {
         s.start_counting_again();
         if s.has_found() {
             s.check_anew();
+            // It looks at all from the start.
+            s.compared.clear();
         }
         if !itself && (s.chat.is_none() || s.why == Some(Why::ChatDeleted)) {
             s.chat = None;

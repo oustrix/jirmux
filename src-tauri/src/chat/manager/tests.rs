@@ -2714,10 +2714,14 @@ fn a_quit_ends_an_agents_turn() {
 fn a_turn_that_starts_while_jirmux_quits_is_stopped_too() {
     let f = fx(&format!(
         r#"{}
-read -r l; uuid_of "$l" uuid; life $u started; read -r l; uuid_of "$l" uuid
+read -r l; case "$l" in *busy*) sleep 30;; esac
+uuid_of "$l" uuid; life $u started; read -r l; uuid_of "$l" uuid
 touch "$OUT/ready"; read -r l; ok; life $u started; sleep 30"#,
         queue_lib()
     ));
+    // The quit waits for this chat all along: it would not wait for the
+    // agent's if it looked between the two turns.
+    f.send(&f.chat(), "busy").unwrap();
     let id = f.agent(Access::Edit);
     f.send(&id, "one").unwrap();
     f.send(&id, "two").unwrap();

@@ -145,6 +145,6 @@ it("is told of on the ready page", async () => {
   cleanup();
   await show(ready({ skipped: true, result: null }));
   expect(panel("Ready").textContent).toContain(
-    "Not run: you let the code go on without it.",
+    "No verdict: you let the code go on without it.",
   );
 });

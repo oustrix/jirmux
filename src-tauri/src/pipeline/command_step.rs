@@ -18,7 +18,7 @@ use crate::analysis::agent::Cancel;
 use crate::analysis::store::{private_dir, private_file};
 use crate::config;
 use crate::launch::{exports, shell_quote};
-use crate::proc::{Unfinished, wait_group};
+use crate::proc::{Unfinished, kill_group, wait_group};
 
 /// How long the command may take in one repository.
 pub const TIMEOUT: Duration = Duration::from_secs(900);
@@ -101,8 +101,10 @@ pub fn run(
 ) -> Result<CommandRun, Broken> {
     let Task { repo, command, .. } = task;
     let other = |e: std::io::Error| Broken::Other(format!("Cannot run the command: {e}"));
-    private_dir(dir).map_err(other)?;
-    let path = dir.join(format!("{}-{repo}.log", task.step));
+    // Of the step alone: another may run beside it.
+    let dir = dir.join(&task.step);
+    private_dir(&dir).map_err(other)?;
+    let path = dir.join(format!("{repo}.log"));
     let log = private_file(&path, true).map_err(other)?;
     let script = format!(
         "{}export JIRMUX_START={}; {command}",
@@ -122,6 +124,8 @@ pub fn run(
         .spawn()
         .map_err(other)?;
     let ended = wait_group(&mut child, timeout, cancel, || {});
+    // What it has left in the background: nobody could stop it later.
+    kill_group(child.id() as i32);
     let status = ended.map_err(|e| match e {
         Unfinished::Cancelled => Broken::Stopped,
         Unfinished::Late => {
@@ -136,16 +140,16 @@ pub fn run(
         let last = output.lines().last().unwrap_or(command);
         Err(Broken::Other(format!("{repo}: {what}: {last}")))
     };
+    let killed = |signal: i32| broken(&format!("the command was killed (signal {signal})"));
     let outcome = match status.code() {
         // What it said is only in the log: nobody is shown it.
         Some(0) => return Ok(CommandRun::none(repo, CommandOutcome::Passed)),
         // As shells tell it.
         Some(126 | 127) => return broken("the command cannot be run"),
+        // As a shell tells of a part of the command that was killed, up to SIGTERM.
+        Some(code @ 129..=143) => return killed(code - 128),
         Some(code) => CommandOutcome::Failed { code },
-        None => {
-            let signal = status.signal().unwrap_or_default();
-            return broken(&format!("the command was killed (signal {signal})"));
-        }
+        None => return killed(status.signal().unwrap_or_default()),
     };
     Ok(CommandRun {
         repo: repo.clone(),
@@ -154,7 +158,7 @@ pub fn run(
     })
 }
 
-/// The end of the file, from the beginning of a line.
+/// The end of the file, from the beginning of a line if one begins there.
 fn tail(path: &Path) -> std::io::Result<String> {
     let mut file = File::open(path)?;
     let from = file.metadata()?.len().saturating_sub(TAIL);
@@ -164,6 +168,7 @@ fn tail(path: &Path) -> std::io::Result<String> {
     let mut text = &end[..];
     if from > 0
         && let Some(at) = text.iter().position(|b| *b == b'\n')
+        && at + 1 < text.len()
     {
         text = &text[at + 1..];
     }
@@ -234,6 +239,7 @@ mod tests {
             "{e}"
         );
         assert!(said("kill -9 $$").contains("signal 9"));
+        assert!(said("sh -c 'kill -9 $$' && true").contains("signal 9"));
     }
 
     #[test]
@@ -243,6 +249,22 @@ mod tests {
             .unwrap();
         assert!(ran.output.len() <= TAIL as usize);
         assert!(ran.output.starts_with("line ") && ran.output.ends_with("line 5000"));
+    }
+
+    #[test]
+    fn one_long_line_at_the_end_is_kept() {
+        let ran = Fixture::new()
+            .run("echo first; printf 'x%.0s' {1..20000}; echo; exit 1")
+            .unwrap();
+        assert!(ran.output.len() > 1000 && ran.output.ends_with("xxx"));
+    }
+
+    #[test]
+    fn nothing_is_left_in_the_background() {
+        let f = Fixture::new();
+        f.run("sleep 60 & echo $! > ../pid").unwrap();
+        let pid = std::fs::read_to_string(f.0.path().join("pid")).unwrap();
+        assert!(gone(pid.trim().parse().unwrap()));
     }
 
     /// The command of the built-in scheme: an update of the linter may break it.

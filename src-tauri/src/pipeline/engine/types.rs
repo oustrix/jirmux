@@ -747,7 +747,7 @@ impl StepRun {
         self.owe_recheck();
     }
 
-    /// Its result is about findings the user, or the other check, is waited for.
+    /// Its result is about findings the user, or another check, is waited for.
     pub(super) fn has_found(&self) -> bool {
         self.state == PipeState::Found
             || matches!(

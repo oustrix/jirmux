@@ -130,7 +130,8 @@ pub struct StepNow {
     pub can_settle: bool,
     /// The user may let the loop go on.
     pub can_loop: bool,
-    /// What the review does now: the repository, and the stage as revmux names it.
+    /// Where the review or the command is now: the repository, and the stage as revmux
+    /// names it. A command has no stages.
     pub stage: Option<(String, Option<String>)>,
 }
 
@@ -1086,7 +1087,7 @@ pub async fn go_on_with_data(state: Shared<'_>, key: String, step: String) -> Re
     ask(state, key, Event::StoredDataSeen { step }).await
 }
 
-/// The code goes on without a review that cannot be made.
+/// The code goes on without a review or a command that could not be made.
 #[tauri::command]
 pub async fn skip_review(state: Shared<'_>, key: String, step: String) -> Result<(), CmdError> {
     ask(state, key, Event::SkipCheck { step }).await

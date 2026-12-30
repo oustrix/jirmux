@@ -67,7 +67,7 @@ pub struct Fixing {
     pub allowed: u64,
 }
 
-/// What the checks have found, once both have ended.
+/// What the checks have found, once all have ended.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Facts {
     pub grave: Vec<Spot>,

@@ -985,7 +985,18 @@ impl Worker {
             return self.handle(key, Event::ReviewBegan { step, tokens }, None);
         }
         if run.is_command(&step.id) {
-            return self.handle(key, Event::CommandBegan { step: step.id }, None);
+            // It runs the code: what came beside the pipeline is looked at before it.
+            if let Ok(event) = come_beside(&run) {
+                self.handle(key, event, None);
+            }
+            let step = step.id;
+            let began = Event::CommandBegan { step: step.clone() };
+            // Where the user is asked first, the turn is another's.
+            let waits = || {
+                let run = self.pipes.run(key);
+                run.is_some_and(|run| !run.startable().contains(&step))
+            };
+            return self.handle(key, began, None) || waits();
         }
         let (chat, analysis) = match self.chat_for(&run, &step) {
             Some(Ok(found)) => found,
@@ -1419,6 +1430,10 @@ fn command_all(
     };
     let look = || commits(&run.places).map_err(Broken::Other);
     let commits = look()?;
+    if commits != run.commits {
+        // Nobody has looked at them for stored data yet.
+        return Err(Broken::Other("New commits came before it began".into()));
+    }
     let mut runs = Vec::new();
     for Place { repo, path, start } in &run.places {
         let has_file = when_file.as_ref().is_none_or(|f| path.join(f).is_file());

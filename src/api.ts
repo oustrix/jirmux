@@ -566,7 +566,7 @@ export const goOnWithData = (key: string, step: string) =>
 export const acceptFindings = (key: string, step: string) =>
   call<void>("accept_findings", { key, step });
 
-/** The code goes on without a review that cannot be made. */
+/** The code goes on without a review or a command that could not be made. */
 export const skipReview = (key: string, step: string) =>
   call<void>("skip_review", { key, step });
 

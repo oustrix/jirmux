@@ -23,6 +23,7 @@ can_settle: boolean,
  */
 can_loop: boolean, 
 /**
- * What the review does now: the repository, and the stage as revmux names it.
+ * Where the review or the command is now: the repository, and the stage as revmux
+ * names it. A command has no stages.
  */
 stage: [string, string | null] | null, };

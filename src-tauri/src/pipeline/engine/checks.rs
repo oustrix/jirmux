@@ -349,7 +349,7 @@ impl Run {
         review.is_some_and(|review| self.fixes(&review) == Some(id))
     }
 
-    /// The agent that would be sent what this check, and the other, have found.
+    /// The agent that would be sent what this check and the others have found.
     pub fn findings_to(&self, id: &str) -> Option<&str> {
         let all = self.found_with(id).ok()?;
         let open = self.book.open().next().is_some();

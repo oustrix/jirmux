@@ -74,7 +74,9 @@ struct Fake {
     stopped_reviews: AtomicI64,
     /// The commands begun, with their tasks.
     commands: Mutex<Vec<(String, Task)>>,
+    /// As with a review.
     long_command: AtomicBool,
+    stopped_commands: AtomicI64,
     /// A file every command writes.
     leaves: Mutex<Option<&'static str>>,
     let_go: AtomicBool,
@@ -269,6 +271,8 @@ impl World for Fake {
         lock(&self.commands).push((key.into(), task.clone()));
         while self.long_command.load(SeqCst) {
             if cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(100));
+                self.stopped_commands.fetch_add(1, SeqCst);
                 return Err(Broken::Stopped);
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -2507,4 +2511,63 @@ fn a_quit_stops_the_command_and_a_start_runs_it_anew() {
     f.restart();
     f.until("K-1", Run::is_ready);
     assert_eq!(f.commands().len(), 2);
+}
+
+#[test]
+fn commits_that_come_while_a_command_runs_make_it_void() {
+    let f = Fixture::commanding(None);
+    f.world.long_command.store(true, SeqCst);
+    let api = f.coded("K-1");
+    f.wait("no command", || f.commands().len() == 1);
+    commit(&api);
+    f.world.long_command.store(false, SeqCst);
+    f.until("K-1", |run| run.steps["lint"].state == NeedsYou);
+    let s = f.step("K-1", "lint");
+    assert!(
+        matches!(&s.why, Some(Why::Failed { message }) if message.contains("New commits came")),
+        "{s:?}"
+    );
+    assert_eq!(s.result, None);
+}
+
+#[test]
+fn another_command_waits_for_the_end_of_the_stopped_one() {
+    let f = Fixture::commanding(None);
+    f.world.long_command.store(true, SeqCst);
+    let api = f.coded("K-1");
+    f.wait("no command", || f.commands().len() == 1);
+    commit(&api);
+    f.more_code("K-1");
+    f.wait("no other command", || f.commands().len() == 2);
+    assert_eq!(f.world.stopped_commands.load(SeqCst), 1);
+    f.world.long_command.store(false, SeqCst);
+    f.until("K-1", Run::is_ready);
+}
+
+#[test]
+fn a_command_waits_until_stored_data_made_beside_is_looked_at() {
+    let f = Fixture::commanding(None);
+    let api = f.tmp.path().join("api");
+    repo(&api);
+    let chat = f.start("K-1");
+    f.end(&chat, SOLUTION);
+    f.pipes.ask("K-1", Event::HandOver).unwrap();
+    f.ask_approval_from("K-1", &api, &head(&api));
+    f.settle();
+    commit(&api);
+    *lock(&f.world.leaves) = Some("made.txt");
+    f.end(&f.chat("K-1", "code"), CODE);
+    f.until("K-1", |run| run.steps["lint"].state == NeedsYou);
+    *lock(&f.world.leaves) = None;
+    std::fs::remove_file(api.join("made.txt")).unwrap();
+    std::fs::write(api.join("1.sql"), "x").unwrap();
+    git(&api, &["add", "."]);
+    commit(&api);
+    let step = "lint".to_string();
+    f.pipes.ask("K-1", Event::Retry { step }).unwrap();
+    f.until("K-1", |run| {
+        matches!(run.steps["code"].why, Some(Why::StoredData { .. }))
+    });
+    f.settle();
+    assert_eq!(f.commands().len(), 1);
 }

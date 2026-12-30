@@ -506,7 +506,8 @@ Known limits:
   one that moved to another file passes for progress
 - Text in the code can mislead a reviewer. It cannot act, but what it finds reaches the
   Implementer
-- After a crash of jirmux a review it had started runs to its end, unheard
+- After a crash of jirmux a review or a command it had started runs to its end, unheard;
+  the next start begins the command again beside it
 
 The parts below were put in a new order on 2026-12-30. The design of part 1 still has the
 old one, with the foreman as part 3 and Today with the memory as part 4.

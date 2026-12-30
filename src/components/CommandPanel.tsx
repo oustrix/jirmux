@@ -54,7 +54,9 @@ export const Commanded = ({ run }: { run: Run }) =>
       <section key={step.id}>
         <h4>{step.name}</h4>
         {s.skipped && (
-          <p className="pl-warn">Not run: you let the code go on without it.</p>
+          <p className="pl-warn">
+            No verdict: you let the code go on without it.
+          </p>
         )}
         {s.accepted && (
           <p className="pl-warn">You accepted its failure as it is.</p>

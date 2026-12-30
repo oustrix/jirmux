@@ -70,6 +70,7 @@ import {
   roundLine,
   stageLine,
 } from "./ReviewPanel";
+import { OnStand, StandResult } from "./StandPanel";
 import "./Pipeline.css";
 
 export interface PanelProps {
@@ -455,6 +456,16 @@ function Plain(p: StepProps & { s: StepRun }) {
   const live = p.now.steps[step.id];
   const time = Date.now() / 1000;
   const ready = step.kind === "ready" && s.state === "done";
+  const settles = {
+    busy: p.answer.busy || p.control.busy,
+    onSettle: live.can_settle
+      ? (fix: number[]) =>
+          void p.answer.run(async () => {
+            await settleDisputes(run.issue.key, fix);
+            p.onAnswered();
+          })
+      : undefined,
+  };
   const meta = [
     agentName(run, step),
     ready ? "" : stateOf(s, live),
@@ -484,20 +495,9 @@ function Plain(p: StepProps & { s: StepRun }) {
       )}
       {step.kind === "approval" && s.state === "done" && <Places run={run} />}
       {(ready || step.id === solutionStep(run)?.id) && <Decided {...p} />}
-      {step.kind === "revmux" && (
-        <ReviewResult
-          run={run}
-          busy={p.answer.busy || p.control.busy}
-          onSettle={
-            live.can_settle
-              ? (fix) =>
-                  void p.answer.run(async () => {
-                    await settleDisputes(run.issue.key, fix);
-                    p.onAnswered();
-                  })
-              : undefined
-          }
-        />
+      {step.kind === "revmux" && <ReviewResult run={run} {...settles} />}
+      {ofStand(step) && (
+        <StandResult run={run} view={view} step={step.id} {...settles} />
       )}
       {step.kind === "command" && <CommandResult step={step} run={run} />}
       {step.kind === "agent" && (
@@ -507,6 +507,11 @@ function Plain(p: StepProps & { s: StepRun }) {
     </section>
   );
 }
+
+/** A step of Manual QA: nothing of the code hangs on it. */
+const ofStand = (step: PipeStep) =>
+  step.kind === "agent" &&
+  (step.result === "stand_plan" || step.result === "stand_check");
 
 /** The decisions of the approved solution. */
 function Decided({ run, answer, control, onAnswered }: StepProps) {
@@ -598,7 +603,7 @@ function Situation(p: StepProps & { s: StepRun; time: number }) {
       : agentName(run, step) || "The step";
   const skip = review
     ? act("Go on without a review", skipReview)
-    : command && act("Go on without it", skipReview);
+    : (command || ofStand(step)) && act("Go on without it", skipReview);
   const againOrChat = (
     <>
       {retry()}
@@ -701,6 +706,7 @@ function Situation(p: StepProps & { s: StepRun; time: number }) {
     case "loop":
     case "findings":
     case "command":
+    case "stand":
     case "tests":
       return say(
         why.kind === "loop"
@@ -731,7 +737,10 @@ function Situation(p: StepProps & { s: StepRun; time: number }) {
     case "question":
       return say(
         `${who} has a question, or has stopped without a result. Read its chat and reply there: the step goes on with your answer.`,
-        chat(true),
+        <>
+          {chat(true)}
+          {ofStand(step) && skip}
+        </>,
       );
     case "no_block":
       return say(
@@ -743,7 +752,10 @@ function Situation(p: StepProps & { s: StepRun; time: number }) {
     case "chat_deleted":
       return say(
         "The chat was deleted. Try again starts a new one, which is told everything anew.",
-        retry(),
+        <>
+          {retry()}
+          {ofStand(step) && skip}
+        </>,
       );
     case "limit": {
       const at = moment(why.until, time);
@@ -966,6 +978,7 @@ function Summary({ run, view }: { run: Run; view: PipelineView }) {
         <Points result={checked.result} />
       )}
       {plan?.kind === "test_plan" && <Untestable text={plan.text} />}
+      <OnStand run={run} view={view} />
       {view.solution_html !== null && (
         <>
           <h4>The solution</h4>

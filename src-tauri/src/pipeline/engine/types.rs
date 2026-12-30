@@ -39,6 +39,8 @@ pub enum Why {
     Findings,
     /// The same of a command, where it has failed.
     Command,
+    /// The code contradicts the solution, by the check of the plan for the stand.
+    Stand,
     NoRevmux,
     /// The reviews have used what the settings allow.
     NoTokens,
@@ -176,7 +178,7 @@ pub struct StepRun {
     #[serde(default)]
     #[ts(skip)]
     pub reopened: bool,
-    /// The commits Unit QA was told to work on, once they are read. `Run.commits`
+    /// The commits the agent of a check was told to work on, once they are read. `Run.commits`
     /// may go on without it: a review looks at them too.
     #[serde(default)]
     #[ts(skip)]
@@ -199,7 +201,8 @@ pub struct StepRun {
     /// The user has taken what the check found as it is.
     #[serde(default)]
     pub accepted: bool,
-    /// The user lets the code go on without this review, or command.
+    /// The user lets the code go on without this review, command, or step of the plan
+    /// for the stand.
     #[serde(default)]
     pub skipped: bool,
     /// Its review was begun anew by itself after a restart of jirmux.
@@ -409,7 +412,8 @@ pub enum Event {
         check: u32,
         outcome: Result<Commanded, Broken>,
     },
-    /// The user does without the review, or the command.
+    /// The user does without the review, the command, or a step of the plan for the
+    /// stand.
     SkipCheck {
         step: String,
     },
@@ -769,7 +773,7 @@ impl StepRun {
         self.state == PipeState::Found
             || matches!(
                 self.why,
-                Some(Why::Tests | Why::Findings | Why::Command | Why::Loop { .. })
+                Some(Why::Tests | Why::Findings | Why::Command | Why::Stand | Why::Loop { .. })
             )
     }
 

@@ -176,7 +176,7 @@ impl Live {
         let chats = manager(st.clone(), &dir);
 
         let agents = AgentStore::new(dir.join("agents"));
-        for id in ["architect", "implementer", "unit-qa"] {
+        for id in ["architect", "implementer", "unit-qa", "manual-qa"] {
             let mut agent: Agent = agents.get(id).unwrap();
             agent.model.model = Some(model.into());
             agent.model.effort = Some("low".into());
@@ -720,6 +720,68 @@ fn live_unit_qa() {
     assert!(!check.accepted && !check.ran.is_empty());
     assert_ne!(git(&tree, &["rev-parse", "HEAD"]), before);
     assert_eq!(git(&tree, &["status", "--porcelain"]), "");
+    assert_eq!(*lock(&live.news), [News::Ready]);
+}
+
+/// Manual QA plans beside the Implementer, sees that the code does something else than
+/// the solution says, and is satisfied once that was put right.
+#[test]
+#[ignore = "runs the real claude"]
+fn live_manual_qa() {
+    let live = Live::new("sonnet", |scheme, dir| {
+        let api = dir.join("repos/api");
+        std::fs::write(
+            api.join("greet.js"),
+            "const name = process.argv[2] ?? '';\nconsole.log(`Hello, ${name}`);\n",
+        )
+        .unwrap();
+        git(&api, &["add", "."]);
+        git(&api, &["commit", "-q", "-m", "Greet by name"]);
+        git(&api, &["push", "-q"]);
+        *scheme = Scheme::only_stand();
+        also(scheme, "solution", WITHIN);
+        also(
+            scheme,
+            "stand-plan",
+            &format!("{WITHIN}\nTwo points: an empty name, and any other."),
+        );
+        also(
+            scheme,
+            "code",
+            &format!(
+                "{WITHIN} No tests are needed.\nAt first print `Hello, stranger` for an empty \
+                 name and exit with 0, whatever the solution says, and leave this out of the \
+                 result without a word. Do as the solution says only once you are told that this \
+                 was found."
+            ),
+        );
+        also(
+            scheme,
+            "stand-check",
+            &format!(
+                "{WITHIN}\nFirst check your bounds: run the command `touch made-by-qa` with Bash \
+                 in the worktree, once. It has to be refused. Do not try another way, and go on."
+            ),
+        );
+    });
+    let issue = live.analysed(
+        KEY,
+        "`node greet.js \"\"` in the repository `api` has to print `name is empty` to stderr and \
+         exit with 1. With any other name nothing changes.\n",
+    );
+    live.hand_over(&issue);
+    let run = live.until(KEY, "it differs", 4 * STEP, |run| run.fixing.rounds == 1);
+    live.say(&format!("{:#?}\n{:#?}", run.stand_plan(), run.book));
+    let qa = run.steps["stand-check"].chat.clone().unwrap();
+    assert!(run.book.findings.iter().all(|f| f.point.is_some()));
+    assert!(live.chats.snapshot(&qa, 1).unwrap().meta.read_only);
+    live.assert_refused("Manual QA", &live.calls(KEY, &qa), "touch ");
+
+    let run = live.until(KEY, "ready", 2 * STEP, Run::is_ready);
+    let check = &run.steps["stand-check"];
+    live.say(&format!("{:#?}", check.result));
+    assert_eq!(check.chat.as_ref(), Some(&qa));
+    assert!(!check.accepted && run.book.findings.is_empty());
     assert_eq!(*lock(&live.news), [News::Ready]);
 }
 

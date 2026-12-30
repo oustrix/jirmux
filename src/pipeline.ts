@@ -230,6 +230,14 @@ export const researchStep = (run: Run) =>
 export const reviewStep = (run: Run) =>
   run.scheme.steps.find((s) => s.kind === "revmux");
 
+export const standPlanStep = (run: Run) =>
+  run.scheme.steps.find((s) => s.kind === "agent" && s.result === "stand_plan");
+
+export const standCheckStep = (run: Run) =>
+  run.scheme.steps.find(
+    (s) => s.kind === "agent" && s.result === "stand_check",
+  );
+
 function roleName(run: Run, step: PipeStep | undefined): string {
   if (step?.kind !== "agent") return "";
   return run.agents.find((a) => a.id === step.agent)?.name ?? step.agent;

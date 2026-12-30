@@ -67,6 +67,15 @@ pub struct ResearchView {
     pub summary_wiki: String,
 }
 
+/// A plan for the stand as it is shown and copied.
+#[derive(Serialize, Clone, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct StandView {
+    pub html: String,
+    /// In the markup of Jira.
+    pub wiki: String,
+}
+
 /// What the Factory tab shows of a task.
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
@@ -83,6 +92,8 @@ pub struct PipelineView {
     pub hold: Option<Hold>,
     /// The last research, accepted or not.
     pub research: Option<ResearchView>,
+    /// The plans for the stand, by step: as planned, and as compared with the code.
+    pub stand: BTreeMap<String, StandView>,
     /// The task is of another kind than the steps of `run`: it has to be made anew.
     pub other_kind: bool,
     /// The results that are text, by step.
@@ -251,6 +262,7 @@ pub(super) fn word(why: Option<&Why>) -> &'static str {
         Some(Why::Tests) => "tests to look at",
         Some(Why::Findings) => "findings of the review",
         Some(Why::Command) => "a command has failed",
+        Some(Why::Stand) => "the code differs from the solution",
         Some(Why::NoRevmux) => "revmux is not installed",
         Some(Why::NoTokens) => "review tokens used up",
         Some(Why::Loop { hold }) => match hold {
@@ -348,7 +360,7 @@ pub(super) fn now(run: &Run) -> Now {
             needs_you: how == Some(Standing::NeedsYou),
             waits_for: run.waits_for(id),
             findings_to: run.findings_to(id).map(String::from),
-            can_settle: run.is_review(id) && run.can_settle(),
+            can_settle: run.can_settle_at(id),
             can_loop: run.can_loop_on(id),
             stage: s.live.stage.clone(),
         };
@@ -486,6 +498,7 @@ fn view(
         carried: None,
         hold: None,
         research: None,
+        stand: BTreeMap::new(),
         other_kind: false,
         text_html: BTreeMap::new(),
         cards: Vec::new(),
@@ -513,8 +526,18 @@ fn view(
     view.solution_html = solution.map(|s| to_full_html(&s.text));
     view.offered_html = run.offered.as_ref().map(|s| to_full_html(&s.text));
     for (id, step) in &run.steps {
-        if let Some(StepResult::Text { text }) = &step.result {
-            view.text_html.insert(id.clone(), to_full_html(text));
+        let stand = match &step.result {
+            Some(StepResult::Text { text }) => {
+                view.text_html.insert(id.clone(), to_full_html(text));
+                continue;
+            }
+            Some(StepResult::StandPlan(plan)) => plan.markdown(),
+            Some(StepResult::StandCheck(check)) => check.markdown(),
+            _ => continue,
+        };
+        if !stand.is_empty() {
+            let (html, wiki) = (to_shown_html(&stand), to_wiki(&stand));
+            view.stand.insert(id.clone(), StandView { html, wiki });
         }
     }
     let asked = asked(&run);

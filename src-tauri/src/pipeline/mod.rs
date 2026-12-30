@@ -19,5 +19,6 @@ pub mod result;
 mod revmux;
 pub mod runner;
 pub mod scheme;
+pub mod stand;
 pub mod store;
 mod stored;

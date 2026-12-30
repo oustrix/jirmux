@@ -39,7 +39,7 @@ fn begin_lint(run: &mut Run) {
 /// Code is done at `a`, and both are at work. `fixes`: what is found goes back by
 /// itself.
 fn linting(fixes: bool) -> Run {
-    let mut run = run_of(Scheme::default_scheme().strip_tests());
+    let mut run = run_of(Scheme::without_stand().strip_tests());
     begin(&mut run, "solution");
     turn(&mut run, "solution", &proposal("One"));
     approve_alone(&mut run);

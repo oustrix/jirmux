@@ -447,6 +447,88 @@ export const reviewedRun = (
   };
 };
 
+/** With Manual QA: the check of its two points stands as `check` says. */
+export const standRun = (
+  check: Partial<StepRun> = {},
+  findings: Finding[] = [],
+  plan: Partial<StepRun> = {},
+): Run => {
+  const run = codeRun({ ...DONE, chat: "impl" });
+  const qa = {
+    kind: "agent",
+    agent: "manual-qa",
+    task: "",
+    access: null,
+  } as const;
+  const [ready] = run.scheme.steps.slice(-1);
+  const point = { steps: ["Send it"], why: "" };
+  const place = { repo: "", file: "", line: 0, was: "" };
+  const steps: PipeStep[] = [
+    ...run.scheme.steps.slice(0, -1),
+    {
+      ...qa,
+      id: "stand-plan",
+      name: "Stand plan",
+      after: ["approval"],
+      pos: [384, 80],
+      result: "stand_plan",
+    },
+    {
+      ...qa,
+      id: "stand-check",
+      name: "Check the stand plan",
+      after: ["stand-plan", "code"],
+      pos: [512, 0],
+      result: "stand_check",
+    },
+    { ...ready, after: ["stand-check"], pos: [640, 0] },
+  ];
+  return {
+    ...run,
+    scheme: { steps },
+    agents: [...run.agents, agent("manual-qa", "Manual QA", "read")],
+    book: { findings, last_id: findings.length, tokens: 0 },
+    steps: {
+      ...run.steps,
+      "stand-plan": { ...DONE, chat: "plan", ...plan },
+      "stand-check": stepRun({
+        state: "needs_you",
+        why: { kind: "stand" },
+        chat: "mqa",
+        result: {
+          kind: "stand_check",
+          points: [
+            {
+              ...point,
+              ...place,
+              id: 1,
+              check: "Empty is refused",
+              expected: "422",
+              verdict: "changed",
+              note: "As the other handlers",
+              was: "400",
+            },
+            {
+              ...point,
+              ...place,
+              id: 2,
+              check: "Old keys stay",
+              expected: "All",
+              verdict: "differs",
+              note: "Some are left out",
+              repo: "api",
+              file: "a.go",
+            },
+          ],
+          prepare: "",
+          unknown: [],
+        },
+        ...check,
+      }),
+    },
+  };
+};
+
 export const newPlace = (
   repo: string,
   base: string | null = "master",
@@ -530,6 +612,7 @@ export const pipeView = (
   solution_html: run && "<p>The plan</p>",
   offered_html: run?.offered ? "<p>A better plan</p>" : null,
   text_html: {},
+  stand: {},
   carried: null,
   research: null,
   other_kind: false,

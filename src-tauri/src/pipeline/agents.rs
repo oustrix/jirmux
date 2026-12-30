@@ -73,7 +73,13 @@ pub struct AgentEntry {
     pub error: Option<String>,
 }
 
-const BUILT_IN: [&str; 4] = ["architect", "implementer", "unit-qa", "analyst"];
+const BUILT_IN: [&str; 5] = [
+    "architect",
+    "implementer",
+    "unit-qa",
+    "manual-qa",
+    "analyst",
+];
 const TEST_COMMANDS: [&str; 4] = ["go test", "make test", "mise run test", "npm test"];
 
 fn built_in(id: &str) -> Option<Agent> {
@@ -119,6 +125,23 @@ fn built_in(id: &str) -> Option<Agent> {
                  Name behaviour, not functions: the code may turn out otherwise than you expect.\n\
                  Few points that matter are better than many that do not.",
                 Access::Commands,
+            )
+        }),
+        "manual-qa" => Some(Agent {
+            mcp: vec![McpServer::CodebaseMemory, McpServer::Jira],
+            ..agent(
+                "Manual QA",
+                "You write the plan by which a person tries a task on the stand. Another agent \
+                 writes the code.\n\
+                 Think of what a user or a calling service sees: requests, answers, screens, \
+                 stored data, messages, logs. What unit tests check already needs no point.\n\
+                 Go through the ways the services work together, the old behaviour that must \
+                 stay, and the errors.\n\
+                 Say what the stand needs first: migrations, configuration, the order of the \
+                 release.\n\
+                 Do not invent addresses, accounts or data: name what you do not know.\n\
+                 Few points that matter are better than many that do not.",
+                Access::Read,
             )
         }),
         "analyst" => Some(Agent {
@@ -574,10 +597,7 @@ pub mod tests {
     fn built_ins_need_no_files() {
         let (_tmp, store) = store();
         let list = store.list().unwrap();
-        assert_eq!(
-            ids(&store),
-            ["architect", "implementer", "unit-qa", "analyst"]
-        );
+        assert_eq!(ids(&store), BUILT_IN);
         assert!(
             list.iter()
                 .all(|e| e.builtin && !e.changed && e.error.is_none())
@@ -680,7 +700,7 @@ pub mod tests {
         allow(0o700);
         let error = list.unwrap_err();
         assert!(error.contains(&store.dir.display().to_string()), "{error}");
-        assert_eq!(store.list().unwrap().len(), 5);
+        assert_eq!(store.list().unwrap().len(), BUILT_IN.len() + 1);
     }
 
     #[test]
@@ -722,7 +742,7 @@ pub mod tests {
         put(&store, "notes.txt", "x");
 
         let list = store.list().unwrap();
-        let custom = &list[4..];
+        let custom = &list[BUILT_IN.len()..];
         let mut names: Vec<_> = custom.iter().map(|e| e.agent.id.as_str()).collect();
         names.sort();
         assert_eq!(
@@ -752,10 +772,7 @@ pub mod tests {
         std::fs::create_dir_all(store.dir.join("architect.md")).unwrap();
         assert!(entry(&store, "architect").error.is_some());
         assert!(store.get("architect").is_err());
-        assert_eq!(
-            ids(&store),
-            ["architect", "implementer", "unit-qa", "analyst"]
-        );
+        assert_eq!(ids(&store), BUILT_IN);
     }
 
     #[test]
@@ -776,6 +793,7 @@ pub mod tests {
                 "architect",
                 "implementer",
                 "unit-qa",
+                "manual-qa",
                 "analyst",
                 "b",
                 "c",

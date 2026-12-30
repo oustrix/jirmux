@@ -90,7 +90,7 @@ function placeOf({ file, line, end_line }: Finding): string {
   return end_line > line ? `${file}:${line}–${end_line}` : `${file}:${line}`;
 }
 
-function Answer({ finding: { stand } }: { finding: Finding }) {
+function Answer({ finding: { stand, point } }: { finding: Finding }) {
   switch (stand.kind) {
     case "open":
       return null;
@@ -103,7 +103,9 @@ function Answer({ finding: { stand } }: { finding: Finding }) {
         <p className="pl-answer">
           <b>The Implementer disputes it:</b> {stand.why}
           {stand.insists && (
-            <span className="pl-warn"> The reviewer insists.</span>
+            <span className="pl-warn">
+              {point == null ? " The reviewer insists." : " Manual QA insists."}
+            </span>
           )}
         </p>
       );
@@ -116,40 +118,39 @@ function Answer({ finding: { stand } }: { finding: Finding }) {
   }
 }
 
-/** What becomes of the disputed findings; not the user's yet without `onSettle`. */
-export function ReviewResult({
+export interface Settles {
+  busy: boolean;
+  /** Without it the disputes are not the user's yet. */
+  onSettle?: (fix: number[]) => void;
+}
+
+/** Whose findings: a point of the plan for the stand tells. */
+type Finder = "review" | "stand";
+const foundBy = (run: Run, of: Finder) =>
+  run.book.findings.filter((f) => (f.point != null) === (of === "stand"));
+
+/** What a check has found, and what becomes of the disputed ones. */
+export function ToSettle({
   run,
+  of,
   busy,
   onSettle,
-}: {
-  run: Run;
-  busy: boolean;
-  onSettle?: (fix: number[]) => void;
-}) {
+}: { run: Run; of: Finder } & Settles) {
   const [chosen, setChosen] = useState<number[]>([]);
-  const { findings } = run.book;
-  const step = reviewStep(run);
-  const result = step && run.steps[step.id]?.result;
-  const reports = result?.kind === "review" ? result.reports : [];
-  const notes = reports.flatMap((r) => r.notes);
-  const questions = reports.flatMap((r) => r.questions);
+  // All are settled at once, so none of the other check may go unseen.
+  const own = foundBy(run, of);
+  const others = run.book.findings.filter(
+    (f) => onSettle && f.stand.kind === "disputed" && !own.includes(f),
+  );
+  const all = [...own, ...others];
   // One that is not disputed any more has no box.
-  const fix = findings
+  const fix = all
     .filter((f) => f.stand.kind === "disputed" && chosen.includes(f.id))
     .map((f) => f.id);
   return (
     <>
-      {result && findings.length === 0 && (
-        <p className="muted">
-          {reports.every((r) => r.from === r.to)
-            ? "There were no commits to review."
-            : run.book.last_id === 0
-              ? "Nothing was found."
-              : "Nothing is left of what was found."}
-        </p>
-      )}
       <Findings
-        all={findings}
+        all={all}
         title="Found in"
         box={(f) =>
           onSettle &&
@@ -185,6 +186,29 @@ export function ReviewResult({
           </button>
         </div>
       )}
+    </>
+  );
+}
+
+export function ReviewResult({ run, ...settles }: { run: Run } & Settles) {
+  const findings = foundBy(run, "review");
+  const step = reviewStep(run);
+  const result = step && run.steps[step.id]?.result;
+  const reports = result?.kind === "review" ? result.reports : [];
+  const notes = reports.flatMap((r) => r.notes);
+  const questions = reports.flatMap((r) => r.questions);
+  return (
+    <>
+      {result && findings.length === 0 && (
+        <p className="muted">
+          {reports.every((r) => r.from === r.to)
+            ? "There were no commits to review."
+            : run.book.last_id === 0
+              ? "Nothing was found."
+              : "Nothing is left of what was found."}
+        </p>
+      )}
+      <ToSettle run={run} of="review" {...settles} />
       {notes.length + questions.length > 0 && (
         <details>
           <summary>Seen beside it, not sent to anyone</summary>
@@ -213,7 +237,7 @@ export function Reviewed({ run }: { run: Run }) {
     return (
       <>
         {not("you let the code go on without it")}
-        <Findings all={run.book.findings} title="Found before in" />
+        <Findings all={foundBy(run, "review")} title="Found before in" />
       </>
     );
   if (s.result?.kind !== "review") return null;
@@ -231,7 +255,7 @@ export function Reviewed({ run }: { run: Run }) {
       {s.accepted && (
         <p className="pl-warn">You accepted what the review found as it is.</p>
       )}
-      <Findings all={run.book.findings} title="Left in" />
+      <Findings all={foundBy(run, "review")} title="Left in" />
     </>
   );
 }

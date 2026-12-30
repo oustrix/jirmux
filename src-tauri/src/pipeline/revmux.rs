@@ -406,6 +406,7 @@ impl RawFinding {
             checked: !matches!(self.verdict.as_str(), "" | "unverified"),
             stand: Stand::Open,
             must_fix: false,
+            point: None,
         }
     }
 }

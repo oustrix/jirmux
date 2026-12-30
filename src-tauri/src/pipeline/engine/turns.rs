@@ -26,6 +26,7 @@ impl Run {
                 let (plan, ran) = (self.test_plan()?, &self.steps.get(id)?.ran);
                 evidence::check_fault(check, plan, ran, &self.places, &agent.commands)
             }
+            StepResult::StandCheck(check) => check.fault(self.stand_plan()?, &self.places),
             StepResult::Research(research) => {
                 let lost = research.lost(self.research()?);
                 let lost: Vec<_> = lost.iter().map(u32::to_string).collect();
@@ -37,7 +38,7 @@ impl Run {
                     )
                 })
             }
-            StepResult::Code { answers, .. } if self.fixes_reviewed(id) => {
+            StepResult::Code { answers, .. } if self.fixes_found(id) => {
                 self.book.fault(answers, |repo| self.owns(id, repo))
             }
             _ => None,
@@ -111,7 +112,7 @@ impl Run {
         let Some((id, _)) = self.step_of(chat) else {
             return;
         };
-        let (reopens, led_to) = (self.uses_places(&id), self.led_to(&id));
+        let (reopens, led_to) = (self.ends_on_commits(&id), self.led_to(&id));
         let proposes = self.solution_step().is_some_and(|(s, _)| s.id == id);
         let holds = led_to && self.holds(&id);
         let Some(s) = self.steps.get_mut(&id) else {
@@ -257,7 +258,7 @@ impl Run {
                 // A check that is put off goes on by itself.
                 if block == Block::None
                     && !self.awaits_plan(&id)
-                    && !self.checks_tests(&id)
+                    && !self.agent_checks(&id)
                     && let Some(s) = self.steps.get_mut(&id)
                 {
                     s.need(&id, Why::Question, actions);
@@ -317,7 +318,7 @@ impl Run {
 
     /// A turn of a working step ended well.
     pub(super) fn answered(&mut self, id: &str, block: Block, now: i64, actions: &mut Vec<Action>) {
-        let uses_places = self.uses_places(id);
+        let on_commits = self.ends_on_commits(id);
         let (awaits_plan, holds) = (self.awaits_plan(id), self.holds(id));
         let kind = self.result_kind(id);
         let taken = match &block {
@@ -360,7 +361,13 @@ impl Run {
             Block::Bad(e)
                 if matches!(
                     kind,
-                    Some(ResultKind::Research | ResultKind::TestPlan | ResultKind::TestCheck)
+                    Some(
+                        ResultKind::Research
+                            | ResultKind::TestPlan
+                            | ResultKind::TestCheck
+                            | ResultKind::StandPlan
+                            | ResultKind::StandCheck
+                    )
                 ) =>
             {
                 let message = format!("The result cannot be taken: {e}");
@@ -394,7 +401,7 @@ impl Run {
             // It is told the plan, and reports again.
             s.reopened = false;
             s.set(PipeState::Waiting, None);
-        } else if uses_places {
+        } else if on_commits {
             s.check += 1;
             s.live.checking = true;
             actions.push(Action::CheckClean {
@@ -408,8 +415,8 @@ impl Run {
 
     /// A turn in the chat of a step that stays done.
     pub(super) fn discussed(&mut self, id: &str, block: Block, actions: &mut Vec<Action>) {
-        // One that works in the worktrees does not stay done: this end came alone.
-        if self.uses_places(id) {
+        // One that ends on commits does not stay done: this end came alone.
+        if self.ends_on_commits(id) {
             return;
         }
         let researches = self.research_step().is_some_and(|(step, _)| step.id == id);
@@ -443,6 +450,9 @@ impl Run {
         if let (StepResult::TestCheck(check), Some(plan)) = (&mut result, self.test_plan()) {
             check.name_points(plan);
         }
+        if let (StepResult::StandCheck(check), Some(plan)) = (&mut result, self.stand_plan()) {
+            check.compare(plan);
+        }
         if let StepResult::Solution(solution) = &mut result {
             self.drop_parts(solution);
         }
@@ -454,6 +464,7 @@ impl Run {
         // Not known to hold until the commits were looked at.
         s.checked.clear();
         s.accepted = false;
+        s.skipped = false;
         let solution = match result {
             StepResult::Solution(solution) => solution,
             StepResult::Research(_) => {
@@ -468,9 +479,16 @@ impl Run {
                 return;
             }
             StepResult::Code { answers, .. } => {
-                if self.fixes_reviewed(id) {
+                if self.fixes_found(id) {
                     let (scheme, book) = (&self.scheme, &mut self.book);
                     book.answer(&answers, |repo| parts::owns(scheme, id, repo));
+                }
+                return;
+            }
+            StepResult::StandPlan(plan) => {
+                if last != Some(StepResult::StandPlan(plan)) {
+                    self.book.forget_stand();
+                    self.plan_changed(ResultKind::StandCheck, actions);
                 }
                 return;
             }

@@ -799,7 +799,10 @@ impl Worker {
             Action::CheckClean { step, check } => {
                 let look = || {
                     let places = run.places_to_check(&step);
-                    let repos = uncommitted(&places)?;
+                    let repos = match run.leaves_no_files(&step) {
+                        true => Vec::new(),
+                        false => uncommitted(&places)?,
+                    };
                     let commits = commits(&places)?;
                     let touched = match run.looks_for_data(&step) && repos.is_empty() {
                         true => touched(&places)?,

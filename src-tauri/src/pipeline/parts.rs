@@ -156,7 +156,7 @@ mod tests {
         assert_eq!(api.after, ["approval", "code/proto"]);
         assert_eq!(api.receives(), ["test-plan"]);
         assert_eq!(scheme.step("code/web").unwrap().after, ["approval"]);
-        for check in ["test-check", "review", "lint"] {
+        for check in ["test-check", "review", "lint", "stand-check"] {
             let before = scheme.ancestors(check);
             for repo in ["proto", "api", "web"] {
                 assert!(before.contains(&id_of("code", repo)), "{check} {repo}");
@@ -171,7 +171,7 @@ mod tests {
         let mut whole = Scheme::default_scheme();
         // One of the user's below the code.
         let mut below = whole.step("test-plan").unwrap().clone();
-        (below.id, below.pos) = ("below".into(), [384, 160]);
+        (below.id, below.pos) = ("below".into(), [384, 240]);
         whole.steps.push(below);
         let scheme = divided(&whole, "code", &three());
         let mut places: Vec<_> = scheme.steps.iter().map(|s| s.pos).collect();

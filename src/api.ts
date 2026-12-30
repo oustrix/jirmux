@@ -88,6 +88,7 @@ export type { FileDiff } from "./bindings/FileDiff";
 export type { FileId } from "./bindings/FileId";
 export type { FileStatus } from "./bindings/FileStatus";
 export type { Finding } from "./bindings/Finding";
+export type { Fits } from "./bindings/Fits";
 export type { HandOver } from "./bindings/HandOver";
 export type { Hold } from "./bindings/Hold";
 export type { Inbox } from "./bindings/Inbox";
@@ -140,6 +141,7 @@ export type { Skill } from "./bindings/Skill";
 export type { Solution } from "./bindings/Solution";
 export type { Sprint } from "./bindings/Sprint";
 export type { Standing } from "./bindings/Standing";
+export type { StandView } from "./bindings/StandView";
 export type { Step } from "./bindings/Step";
 export type { StepNow } from "./bindings/StepNow";
 export type { StepResult } from "./bindings/StepResult";
@@ -567,7 +569,7 @@ export const goOnWithData = (key: string, step: string) =>
 export const acceptFindings = (key: string, step: string) =>
   call<void>("accept_findings", { key, step });
 
-/** The code goes on without a review or a command that could not be made. */
+/** The code goes on without a check that could not be made, or a plan for the stand. */
 export const skipReview = (key: string, step: string) =>
   call<void>("skip_review", { key, step });
 

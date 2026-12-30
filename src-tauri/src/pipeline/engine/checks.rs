@@ -1,12 +1,14 @@
 //! The checks of code that is done: Unit QA looks at its tests, revmux at the code,
-//! and commands tell by their exit code. They run side by side. What all have found is dealt with at once, when none
+//! Manual QA at how it fits the plan for the stand, and commands tell by their exit
+//! code. They run side by side. What all have found is dealt with at once, when none
 //! works any more, and holds for the commits it was found in.
 
 use super::*;
 use crate::pipeline::command_step::CommandRun;
-use crate::pipeline::findings::{Finding, Stand};
+use crate::pipeline::findings::{Finder, Finding, Stand};
 use crate::pipeline::fixing::{self, Facts, Next, Spot};
 use crate::pipeline::result::{TestCheck, Verdict};
+use crate::pipeline::stand::StandCheck;
 
 impl Run {
     pub fn review_step(&self) -> Option<String> {
@@ -18,6 +20,15 @@ impl Run {
     pub fn is_review(&self, id: &str) -> bool {
         let step = self.scheme.step(id);
         step.is_some_and(|s| s.kind == PipeKind::Revmux)
+    }
+
+    /// Whose findings in the book are those of this check.
+    fn finder(&self, id: &str) -> Option<Finder> {
+        if self.is_review(id) {
+            Some(Finder::Review)
+        } else {
+            self.checks_stand(id).then_some(Finder::Stand)
+        }
     }
 
     /// It runs a command.
@@ -34,7 +45,7 @@ impl Run {
     /// In the order of the scheme.
     fn checks(&self) -> Vec<String> {
         let steps = self.scheme.steps.iter().map(|s| &s.id);
-        let checks = steps.filter(|id| self.checks_tests(id) || self.runs_itself(id));
+        let checks = steps.filter(|id| self.is_check(id));
         checks.cloned().collect()
     }
 
@@ -48,20 +59,26 @@ impl Run {
         for id in self.checks() {
             let (itself, led_to, holds) =
                 (self.runs_itself(&id), self.led_to(&id), self.holds(&id));
-            let no_points = || self.test_plan().is_some_and(|p| p.points.is_empty());
-            let nothing = !itself && led_to && no_points();
+            let nothing = match led_to {
+                true => self.nothing_to_check(&id),
+                false => None,
+            };
             let Some(s) = self.steps.get_mut(&id) else {
                 continue;
             };
+            // An agent is owed a word first, see `resume`; one that was left out has
+            // no chat.
+            let by_itself = itself || s.chat.is_none();
             let ended = s.state == PipeState::Done || s.has_found();
             let outdated = !s.checked.is_empty() && s.checked != self.commits;
             match s.state {
-                PipeState::Waiting if nothing => {
-                    s.result = Some(StepResult::TestCheck(TestCheck::default()));
+                PipeState::Waiting if nothing.is_some() => {
+                    s.result = nothing;
                     s.finish(now);
                 }
-                // Unit QA is owed a word first: see `resume`.
-                PipeState::Waiting if itself && led_to && holds => self.conclude(&id, now, actions),
+                PipeState::Waiting if by_itself && led_to && holds => {
+                    self.conclude(&id, now, actions)
+                }
                 PipeState::Waiting => {}
                 _ if !led_to => {
                     if itself {
@@ -76,6 +93,17 @@ impl Run {
                 _ => {}
             }
         }
+    }
+
+    /// The result of a check by an agent whose plan has no points, or was left out.
+    fn nothing_to_check(&self, id: &str) -> Option<StepResult> {
+        if self.checks_stand(id) {
+            let nothing = self.stand_plan().is_none_or(|p| p.points.is_empty());
+            return nothing.then(|| StepResult::StandCheck(StandCheck::default()));
+        }
+        let nothing = self.test_plan().is_some_and(|p| p.points.is_empty());
+        let nothing = nothing && self.checks_tests(id);
+        nothing.then(|| StepResult::TestCheck(TestCheck::default()))
     }
 
     /// What the checks have found waits until no other one is to come. Then it goes
@@ -147,6 +175,7 @@ impl Run {
             Some(hold) => Why::Loop { hold },
             _ if self.is_review(id) => Why::Findings,
             _ if self.is_command(id) => Why::Command,
+            _ if self.checks_stand(id) => Why::Stand,
             _ => Why::Tests,
         }
     }
@@ -165,14 +194,18 @@ impl Run {
             ..Facts::default()
         };
         for id in ids {
-            if self.is_review(id) {
-                let (grave, minor): (Vec<_>, Vec<_>) = self.book.open().partition(|f| f.is_grave());
-                facts.grave.extend(grave.into_iter().map(|f| Spot::File {
-                    repo: f.repo.clone(),
-                    file: f.file.clone(),
+            if let Some(finder) = self.finder(id) {
+                let open = self.book.open_of(finder);
+                let (grave, minor): (Vec<_>, Vec<_>) = open.partition(|f| f.is_grave());
+                facts.grave.extend(grave.into_iter().map(|f| match f.point {
+                    Some(point) => Spot::Stand(point),
+                    None => Spot::File {
+                        repo: f.repo.clone(),
+                        file: f.file.clone(),
+                    },
                 }));
-                facts.minor = minor.len();
-                facts.disputes = self.book.disputes().count();
+                facts.minor += minor.len();
+                facts.disputes += self.book.disputes_of(finder).count();
             } else if let Some(StepResult::TestCheck(check)) = &self.steps[id].result {
                 let points = check.points.iter();
                 let points = points.filter(|p| p.verdict != Verdict::Passed);
@@ -251,16 +284,16 @@ impl Run {
 
     /// The result of a check that is known says how the step stands.
     pub(super) fn conclude(&mut self, id: &str, now: i64, actions: &mut Vec<Action>) {
-        let review = self.is_review(id);
+        let (review, finder) = (self.is_review(id), self.finder(id));
         let skipped = self.steps.get(id).is_some_and(|s| s.skipped);
-        if review {
+        let left = finder.is_some_and(|finder| {
             // No other commits have come, so nothing is fixed.
-            self.book.reopen();
-        }
-        // Without a review what is minor passes. What is grave, or disputed, is still
-        // the user's to decide about.
-        let mut open = self.book.open().filter(|f| !skipped || f.is_grave());
-        let left = open.next().is_some() || self.book.disputes().next().is_some();
+            self.book.reopen(finder);
+            // Without a review what is minor passes. What is grave, or disputed, is
+            // still the user's to decide about.
+            let mut open = self.book.open_of(finder);
+            open.any(|f| !skipped || f.is_grave()) || self.book.disputes_of(finder).next().is_some()
+        });
         let Some(s) = self.steps.get_mut(id) else {
             return;
         };
@@ -268,7 +301,8 @@ impl Run {
             _ if review => left,
             Some(StepResult::TestCheck(check)) => !check.is_good(),
             Some(StepResult::Command { runs }) => runs.iter().any(CommandRun::has_failed),
-            None if skipped => false,
+            Some(StepResult::StandCheck(_)) => left,
+            None if skipped => left,
             _ => return s.need(id, Why::Question, actions),
         };
         if !found || s.accepted {
@@ -293,14 +327,19 @@ impl Run {
     }
 
     /// The commits there are, as read when a check goes on or begins. If they are
-    /// not those Unit QA has worked on, nothing of that work counts. What has ended
-    /// is for `settle_checks`, and a review looks by itself.
+    /// not those an agent has checked, nothing of that work counts. What has ended is
+    /// for `settle_checks`, and a review looks by itself.
     pub(super) fn look_from(&mut self, commits: Commits, actions: &mut Vec<Action>) {
         let same = std::mem::replace(&mut self.commits, commits.clone()) == commits;
-        let Some(id) = self.step_with(ResultKind::TestCheck) else {
-            return;
-        };
-        let Some(s) = self.steps.get_mut(&id) else {
+        for id in self.checks() {
+            if self.agent_checks(&id) {
+                self.check_from(&id, commits.clone(), same, actions);
+            }
+        }
+    }
+
+    fn check_from(&mut self, id: &str, commits: Commits, same: bool, actions: &mut Vec<Action>) {
+        let Some(s) = self.steps.get_mut(id) else {
             return;
         };
         s.works_on.get_or_insert(commits);
@@ -315,7 +354,7 @@ impl Run {
         }
         s.check_anew();
         if s.state == PipeState::Working {
-            self.tell(&id, actions);
+            self.tell(id, actions);
         }
     }
 
@@ -347,17 +386,27 @@ impl Run {
         }
     }
 
-    /// The step answers the findings of the review.
-    pub(super) fn fixes_reviewed(&self, id: &str) -> bool {
-        let review = self.review_step();
-        review.is_some_and(|review| self.fixes(&review).contains(&id))
+    /// The checks whose findings are in the book.
+    fn finders(&self) -> Vec<String> {
+        let mut all = self.checks();
+        all.retain(|id| self.finder(id).is_some());
+        all
+    }
+
+    /// The step answers the findings of the book.
+    pub(super) fn fixes_found(&self, id: &str) -> bool {
+        let mut finders = self.finders().into_iter();
+        finders.any(|check| self.fixes(&check).contains(&id))
     }
 
     /// The agent that would be sent what this check and the others have found.
     pub fn findings_to(&self, id: &str) -> Option<&str> {
         let all = self.found_with(id).ok()?;
-        let open = self.book.open().next().is_some();
-        if !all.iter().any(|id| open || !self.is_review(id)) {
+        let sends = |id: &String| match self.finder(id) {
+            Some(finder) => self.book.open_of(finder).next().is_some(),
+            None => true,
+        };
+        if !all.iter().any(sends) {
             return None;
         }
         let code = *self.fixes(id).first()?;
@@ -385,10 +434,8 @@ impl Run {
         if to.is_empty() {
             return Err("No step before it writes code".into());
         }
-        let review = match all.iter().any(|id| self.is_review(id)) {
-            true => self.book.send(),
-            false => Vec::new(),
-        };
+        let finders: Vec<_> = all.iter().filter_map(|id| self.finder(id)).collect();
+        let found = self.book.send(&finders);
         let mut results = all.iter().filter_map(|id| self.steps[id].result.as_ref());
         let check = results.find_map(|result| match result {
             StepResult::TestCheck(check) => Some(check),
@@ -396,7 +443,7 @@ impl Run {
         });
         let commands = all.iter().flat_map(|id| self.failed_commands(id));
         let commands: Vec<_> = commands.collect();
-        if check.is_none() && review.is_empty() && commands.is_empty() {
+        if check.is_none() && found.is_empty() && commands.is_empty() {
             return Err("Nothing is left to send".into());
         }
         let mut messages = Vec::new();
@@ -406,10 +453,10 @@ impl Run {
             let check = check.filter(|check| !check.is_good());
             let mut commands = commands.clone();
             commands.retain(|(_, run)| own(&run.repo));
-            let mut review = review.clone();
-            review.retain(|f| own(&f.repo));
-            if check.is_some() || !commands.is_empty() || !review.is_empty() {
-                let text = prompts::findings(check.as_ref(), &commands, &review);
+            let mut found = found.clone();
+            found.retain(|f| own(&f.repo));
+            if check.is_some() || !commands.is_empty() || !found.is_empty() {
+                let text = prompts::findings(check.as_ref(), &commands, &found);
                 messages.push((code, Owed::Findings(text)));
             }
         }
@@ -454,7 +501,7 @@ impl Run {
     pub(super) fn unanswered(&self, id: &str) -> Option<Owed> {
         let mut sent = self.book.findings.clone();
         sent.retain(|f| f.stand == Stand::Sent && self.owns(id, &f.repo));
-        let some = !sent.is_empty() && self.fixes_reviewed(id);
+        let some = !sent.is_empty() && self.fixes_found(id);
         some.then(|| Owed::Findings(prompts::findings(None, &[], &sent)))
     }
 
@@ -466,20 +513,34 @@ impl Run {
         actions: &mut Vec<Action>,
     ) -> Result<(), String> {
         let commits = self.commits.clone();
-        let (review, itself) = (self.is_review(id), self.runs_itself(id));
+        let (finder, itself) = (self.finder(id), self.runs_itself(id));
+        let plans = self.result_kind(id) == Some(ResultKind::StandPlan);
+        let of_stand = plans || self.checks_stand(id);
         let s = self.step_mut(id)?;
         let no_tokens = s.why == Some(Why::NoTokens);
-        let fails = no_tokens || matches!(s.why, Some(Why::NoRevmux | Why::Failed { .. }));
-        if !itself || s.state != PipeState::NeedsYou || !fails {
+        // Nothing of the code hangs on Manual QA: not on its questions either.
+        let fails = no_tokens
+            || matches!(s.why, Some(Why::NoRevmux | Why::Failed { .. }))
+            || of_stand && !s.has_found();
+        if !(itself || of_stand) || s.state != PipeState::NeedsYou || !fails {
             return Err(format!(
                 "The step `{id}` is no check that could not be made"
             ));
         }
+        if s.why == Some(Why::ChatDeleted) {
+            // Whatever comes later needs a new one.
+            s.chat = None;
+            s.live = Live::default();
+        }
         s.forget_check();
-        s.checked = commits;
         s.skipped = true;
-        if review {
-            self.book.take_fixed();
+        if plans {
+            s.finish(now);
+            return Ok(());
+        }
+        s.checked = commits;
+        if let Some(finder) = finder {
+            self.book.take_fixed(finder);
         }
         if no_tokens {
             // The user goes on without what the loop goes by.
@@ -597,11 +658,15 @@ impl Run {
 
     /// The user may say what becomes of the disputed findings.
     pub fn can_settle(&self) -> bool {
-        let review = self.review_step();
-        let asks = review.is_some_and(|id| self.found_with(&id).is_ok());
+        let asks = self.finders().iter().any(|id| self.asks_about_found(id));
         // In the loop minor ones may be left: they go along, or stay.
         let first = |f: &Finding| f.is_grave() || !self.loops();
         asks && self.book.disputes().next().is_some() && !self.book.open().any(first)
+    }
+
+    /// Where they are asked: whichever check has found them, all are decided at once.
+    pub fn can_settle_at(&self, id: &str) -> bool {
+        self.finder(id).is_some() && self.asks_about_found(id) && self.can_settle()
     }
 
     pub(super) fn settle_disputes(
@@ -610,15 +675,18 @@ impl Run {
         now: i64,
         actions: &mut Vec<Action>,
     ) -> Result<(), String> {
-        let id = self.review_step().ok_or("The factory has no review")?;
         if !self.can_settle() {
             return Err("There is no dispute to decide about now".into());
         }
+        let mut asks = self.finders();
+        asks.retain(|id| self.asks_about_found(id));
         self.book.settle_disputes(fix)?;
-        if !fix.is_empty() {
-            return self.send_findings(&id, now, actions);
+        if let Some(first) = asks.first().filter(|_| !fix.is_empty()) {
+            return self.send_findings(first, now, actions);
         }
-        self.conclude(&id, now, actions);
+        for id in asks {
+            self.conclude(&id, now, actions);
+        }
         Ok(())
     }
 }

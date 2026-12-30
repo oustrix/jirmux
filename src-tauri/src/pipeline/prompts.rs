@@ -7,11 +7,12 @@ use super::command_step::{CommandOutcome, CommandRun};
 use super::engine::{Owed, Place, Run};
 use super::evidence;
 use super::factory::{self, Choice};
-use super::findings::{Finding, Severity, Stand};
+use super::findings::{Finder, Finding, Severity, Stand};
 use super::result::{
     PointCheck, Research, Solution, StepResult, TestCheck, TestPlan, Verdict, WantedRepo,
 };
 use super::scheme::{PipeKind, PipeStep, ResultKind};
+use super::stand::{Fits, StandCheck, StandPlan};
 use crate::chat::context::one_line;
 
 /// What is added to the note of an agent's chat.
@@ -70,6 +71,32 @@ const RESEARCH: &str = "`text`: how it works today and what is connected with it
      no longer matters is settled too, with the reason in `agreed`; a new one gets the next \
      number.";
 
+/// The fields both results of Manual QA have.
+const STAND: &str = "`check` says in one line what is tried, `steps` what a person does, each step \
+     in markdown with the exact request or action, `expected` what they see then, `why` what \
+     breaks otherwise. `prepare`: what the stand needs before the first point, in markdown (may be \
+     empty). `unknown`: what you could not find out and the person has to, such as an address (may \
+     be empty): never make it up. Write all of it in the language of the task.";
+
+const STAND_PLAN: &str = "`points`: what a person tries on the stand, each with an `id` (a number \
+     from 1). A point keeps its `id` in every later plan, a new one gets the next number. The code \
+     is not there yet: where a step hangs on it, say what is to be done and leave the details out. \
+     `text`: only if there is nothing to try, why.";
+
+const STAND_CHECK: &str = "`points`: the whole plan again, every point with its `id`, exact now, and \
+     with a `verdict`:\n\
+     - `holds`: the code does what the plan expects.\n\
+     - `changed`: the code does it otherwise, and the solution allows that, also by saying nothing \
+     about it. Bring the point in line with the code and say in `note` what has changed. The plan \
+     was made before the code: where only the plan is wrong, this is the verdict.\n\
+     - `differs`: what a person would see contradicts the approved solution or a decision taken. \
+     `expected` stays what the solution asks for; `note` says what the code does instead, `repo`, \
+     `file` and `line` where. It is sent to the one who writes the code, so be sure: quote to \
+     yourself the words of the solution it contradicts. Style, tests and what nobody sees are \
+     not yours.\n\
+     - `added`: a new point, with the next number, for what only the code has shown.\n\
+     `note`, `repo`, `file` and `line` may be left out elsewhere.";
+
 /// The part of the note jirmux adds to any prompt; `kind` is unknown where the
 /// agent is shown outside a step.
 pub fn fixed_text(access: Access, commands: &[String], kind: Option<ResultKind>) -> String {
@@ -109,6 +136,11 @@ pub fn fixed_text(access: Access, commands: &[String], kind: Option<ResultKind>)
     if kind == Some(ResultKind::Solution) {
         text.push_str(&format!("\n{DECISIONS}\n\n{PARTS}\n"));
     }
+    match kind {
+        Some(ResultKind::StandPlan) => text.push_str(&format!("\n{STAND_PLAN}\n")),
+        Some(ResultKind::StandCheck) => text.push_str(&format!("\n{STAND_CHECK}\n")),
+        _ => {}
+    }
     let (about, example) = match kind {
         None => return text,
         Some(ResultKind::Solution) => (
@@ -139,6 +171,14 @@ pub fn fixed_text(access: Access, commands: &[String], kind: Option<ResultKind>)
              test. `failures`: what else fails, each beginning with the name of its repository; empty \
              if nothing does.",
             r#"{"points": [{"id": 1, "verdict": "passed", "test": "TestCreate/empty_name", "note": ""}, {"id": 2, "verdict": "missing", "test": "", "note": "Only the happy path is tested"}], "failures": []}"#,
+        ),
+        Some(ResultKind::StandPlan) => (
+            STAND,
+            r#"{"points": [{"id": 1, "check": "A key with an empty name is refused", "steps": ["Create a key with an empty name"], "expected": "400, and no key is made", "why": "Such keys cannot be deleted"}], "prepare": "The migration of `api` is applied", "unknown": ["The address of the stand"], "text": ""}"#,
+        ),
+        Some(ResultKind::StandCheck) => (
+            STAND,
+            r#"{"points": [{"id": 1, "check": "A key with an empty name is refused", "steps": ["Send `POST /v1/keys` with `{\"name\": \"\"}`"], "expected": "422, and no key is made", "why": "Such keys cannot be deleted", "verdict": "changed", "note": "422 as in the other handlers, not 400"}, {"id": 2, "check": "Old keys stay", "steps": ["Send `GET /v1/keys`"], "expected": "The keys made before are listed", "why": "", "verdict": "differs", "note": "The list leaves out keys without an owner", "repo": "api", "file": "internal/keys/list.go", "line": 42}], "prepare": "", "unknown": []}"#,
         ),
         Some(ResultKind::Text) => ("`text` is markdown.", r#"{"text": "What you found"}"#),
     };
@@ -179,9 +219,9 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
             Some(StepResult::Text { .. }) if edits && !run.scheme.past_approval(&done.id) => {
                 continue;
             }
-            Some(StepResult::Review { .. }) => match run.book.findings.is_empty() {
-                true => "Nothing is left of what it has found.".into(),
-                false => earlier(&run.book.findings),
+            Some(StepResult::Review { .. }) => match found_by(run, Finder::Review) {
+                found if found.is_empty() => "Nothing is left of what it has found.".into(),
+                found => earlier(&found),
             },
             Some(StepResult::TestPlan(plan)) => plan_text(&run.plan_for(&step.id, plan)),
             Some(result) => result_text(result),
@@ -192,6 +232,8 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
     if edits {
         parts.push(work_text(run, &step.id));
         parts.push(commands_after(run, &step.id));
+    } else if step.result_kind() == Some(ResultKind::StandCheck) {
+        parts.push(code_to_compare(run));
     } else if run.scheme.access_of(&step.id, &run.agents) == Some(Access::Commands) {
         parts.push(places_to_check(&run.places));
     }
@@ -215,7 +257,10 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
         if rest.contains(&Owed::Recheck) {
             // What it is about is above.
             rest.retain(|o| !matches!(o, Owed::Recheck | Owed::GoOn));
-            parts.push(LOOK_ANEW.into());
+            parts.push(match step.result_kind() {
+                Some(ResultKind::StandCheck) => COMPARE_ANEW.into(),
+                _ => LOOK_ANEW.into(),
+            });
         }
         parts.push(owed(run, &step.id, &rest));
     }
@@ -256,10 +301,8 @@ fn commands_after(run: &Run, id: &str) -> String {
 
 /// One message with all the chat of `step` is owed, but for its task.
 pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
-    let researches = run
-        .scheme
-        .step(step)
-        .is_some_and(|s| s.result_kind() == Some(ResultKind::Research));
+    let kind = run.scheme.step(step).and_then(PipeStep::result_kind);
+    let researches = kind == Some(ResultKind::Research);
     let mut parts: Vec<String> = owed
         .iter()
         .filter_map(|o| match o {
@@ -288,6 +331,7 @@ pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
                 let plan = run.test_plan()?;
                 Some(new_test_plan(&run.plan_for(step, plan)))
             }
+            Owed::Recheck if kind == Some(ResultKind::StandCheck) => compare_again(run),
             Owed::Recheck => Some(recheck(
                 run.approved.as_ref()?,
                 &run.choices,
@@ -402,6 +446,8 @@ fn result_text(result: &StepResult) -> String {
             .chain(check.failures.iter().map(|f| format!("- fails too: {f}")))
             .collect::<Vec<_>>()
             .join("\n"),
+        StepResult::StandPlan(plan) => stand_plan_text(plan),
+        StepResult::StandCheck(check) => stand_check_text(check),
         // It is in the run's book: see `first_message`.
         StepResult::Review { .. } => String::new(),
         StepResult::Command { runs } => runs
@@ -471,6 +517,27 @@ fn plan_text(plan: &TestPlan) -> String {
     lines.join("\n")
 }
 
+fn stand_plan_text(plan: &StandPlan) -> String {
+    let what = match plan.points.is_empty() {
+        true => "There is nothing to try on the stand:",
+        false => "What a person has to try on the stand; the number of each point is its `id`:",
+    };
+    format!("{what}\n\n{}", plan.markdown())
+}
+
+fn stand_check_text(check: &StandCheck) -> String {
+    let said = |fits| match fits {
+        Fits::Holds => "the code does so",
+        Fits::Changed => "brought in line with the code",
+        Fits::Differs => "the code contradicts the solution",
+        Fits::Added => "new",
+    };
+    let points = check.points.iter();
+    let points = points.map(|p| format!("- {}: {}", p.point.id, said(p.verdict)));
+    let points: Vec<_> = points.collect();
+    format!("{}\n\n{}", points.join("\n"), check.markdown())
+}
+
 fn found_line(found: &PointCheck) -> String {
     let (what, said) = (&found.check, verdict(found.verdict));
     let mut line = format!("- {}. {}: {what}: {said}", found.id, found.repo);
@@ -518,11 +585,58 @@ pub fn recheck(
     )
 }
 
+const COMPARE_ANEW: &str = "The code, the solution or the plan may have changed since you last \
+     looked: what you said then no longer counts. Look at the commits that came since, and give a \
+     verdict to every point again. One they do not touch may stay as you had it.";
+
+/// The code of the task, for the agent that compares the plan with it.
+fn code_to_compare(run: &Run) -> String {
+    let mut parts = vec![format!(
+        "{}\n\nThe code is what is committed there: read it with `git -C <worktree> diff <that \
+         commit> HEAD` and in the files. Tests may be at work beside you and leave other files.",
+        places_to_check(&run.places)
+    )];
+    let found = found_by(run, Finder::Stand);
+    if !found.is_empty() {
+        parts.push(format!(
+            "This was found before, each at a point of the plan. If the author disputes one and \
+             is right, it does not `differ`. Where the user has settled one, bring the point in \
+             line with the code: it is `changed`.\n\n{}",
+            earlier(&found)
+        ));
+    }
+    parts.join("\n\n")
+}
+
+fn compare_again(run: &Run) -> Option<String> {
+    let mut parts = vec![
+        COMPARE_ANEW.to_string(),
+        format!(
+            "The approved solution:\n\n{}",
+            solution_text(run.approved.as_ref()?, &run.choices)
+        ),
+        stand_plan_text(run.stand_plan()?),
+    ];
+    parts.extend(run.scheme.steps.iter().filter_map(|step| {
+        let result = run.steps.get(&step.id)?.result.as_ref()?;
+        let code = matches!(result, StepResult::Code { .. });
+        code.then(|| result_of(step, &result_text(result)))
+    }));
+    parts.push(code_to_compare(run));
+    parts.push(END.into());
+    Some(parts.join("\n\n"))
+}
+
+fn found_by(run: &Run, finder: Finder) -> Vec<Finding> {
+    let all = run.book.findings.iter();
+    all.filter(|f| f.finder() == finder).cloned().collect()
+}
+
 /// What the checks have found, in one message.
 pub fn findings(
     check: Option<&TestCheck>,
     commands: &[(&str, &CommandRun)],
-    review: &[Finding],
+    found: &[Finding],
 ) -> String {
     let mut parts = Vec::new();
     if let Some(check) = check {
@@ -548,16 +662,29 @@ pub fn findings(
             output.join("\n")
         ));
     }
-    if !review.is_empty() {
-        parts.push("The code was reviewed. This was found, the gravest first:".into());
-        parts.extend(review.iter().map(reviewed));
+    for (finder, what) in [
+        (
+            Finder::Review,
+            "The code was reviewed. This was found, the gravest first:",
+        ),
+        (
+            Finder::Stand,
+            "The code was compared with what a person is to see on the stand. Here it contradicts \
+             the approved solution:",
+        ),
+    ] {
+        let own: Vec<_> = found.iter().filter(|f| f.finder() == finder).collect();
+        if !own.is_empty() {
+            parts.push(what.into());
+            parts.extend(own.into_iter().map(reviewed));
+        }
     }
     parts.push(
         "Put it right and commit. Then end your answer with the whole `jirmux-result` block, for \
          all your work in this step."
             .into(),
     );
-    if let [first, ..] = review {
+    if let [first, ..] = found {
         parts.push(format!(
             "The block has to answer each finding with a number (R{0}) in `answers`: \
              `{{\"repos\": [...], \"answers\": [{{\"finding\": {0}, \"answer\": \"fixed\"}}]}}`. \
@@ -612,7 +739,7 @@ pub fn review_scope(run: &Run, place: &Place, from: &str, to: &str) -> String {
             others.join(", ")
         ));
     }
-    let mut found = run.book.findings.clone();
+    let mut found = found_by(run, Finder::Review);
     found.retain(|f| f.repo == place.repo);
     if !found.is_empty() {
         parts.push(format!(
@@ -888,6 +1015,8 @@ mod tests {
                 ResultKind::Code,
                 ResultKind::TestPlan,
                 ResultKind::TestCheck,
+                ResultKind::StandPlan,
+                ResultKind::StandCheck,
                 ResultKind::Text,
             ] {
                 let text = fixed_text(access, &[], Some(kind));

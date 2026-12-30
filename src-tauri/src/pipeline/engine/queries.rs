@@ -46,8 +46,8 @@ impl Run {
     /// further back may have been opened again.
     pub(super) fn led_to(&self, id: &str) -> bool {
         let mut before = self.scheme.ancestors(id).into_iter();
-        let is_check = self.checks_tests(id) || self.runs_itself(id);
-        before.all(|id| self.is(&id, PipeState::Done)) && !(is_check && self.asks_about_data())
+        before.all(|id| self.is(&id, PipeState::Done))
+            && !(self.is_check(id) && self.asks_about_data())
     }
 
     /// The user looks at what changes stored data, or talks about it. It holds the
@@ -121,9 +121,33 @@ impl Run {
         self.factory.is_some() && self.edits(id)
     }
 
-    /// What it ends with holds only for the commits it began with.
     pub(super) fn checks_tests(&self, id: &str) -> bool {
         self.result_kind(id) == Some(ResultKind::TestCheck)
+    }
+
+    pub(super) fn checks_stand(&self, id: &str) -> bool {
+        self.result_kind(id) == Some(ResultKind::StandCheck)
+    }
+
+    /// A check with an agent: what it ends with holds only for the commits it began
+    /// with.
+    pub(super) fn agent_checks(&self, id: &str) -> bool {
+        self.checks_tests(id) || self.checks_stand(id)
+    }
+
+    /// Of code that is done.
+    pub(super) fn is_check(&self, id: &str) -> bool {
+        self.agent_checks(id) || self.runs_itself(id)
+    }
+
+    /// The worktrees are looked at when it ends.
+    pub(super) fn ends_on_commits(&self, id: &str) -> bool {
+        self.uses_places(id) || self.checks_stand(id)
+    }
+
+    /// It can leave nothing uncommitted: what there is, the tests beside it made.
+    pub fn leaves_no_files(&self, id: &str) -> bool {
+        self.checks_stand(id)
     }
 
     pub(super) fn uses_places(&self, id: &str) -> bool {
@@ -135,7 +159,7 @@ impl Run {
         self.scheme.step(id)?.result_kind()
     }
 
-    /// The scheme has at most one that brings a solution, a test plan or its check.
+    /// The scheme has at most one that brings a solution, a plan or the check of one.
     pub(super) fn step_with(&self, kind: ResultKind) -> Option<String> {
         let mut steps = self.scheme.steps.iter();
         let step = steps.find(|s| s.result_kind() == Some(kind))?;
@@ -145,6 +169,13 @@ impl Run {
     pub fn test_plan(&self) -> Option<&TestPlan> {
         match &self.run_with(ResultKind::TestPlan)?.1.result {
             Some(StepResult::TestPlan(plan)) => Some(plan),
+            _ => None,
+        }
+    }
+
+    pub fn stand_plan(&self) -> Option<&StandPlan> {
+        match &self.run_with(ResultKind::StandPlan)?.1.result {
+            Some(StepResult::StandPlan(plan)) => Some(plan),
             _ => None,
         }
     }

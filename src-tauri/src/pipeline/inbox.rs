@@ -191,7 +191,7 @@ fn label(run: &Run, step: &str) -> String {
             let left = count(run.left().0, "finding");
             format!("{ROUNDS} rounds, {left} left")
         }
-        Some(Why::Findings) if run.can_settle() => count(run.left().1, "dispute"),
+        Some(Why::Findings | Why::Stand) if run.can_settle() => count(run.left().1, "dispute"),
         None if run.offered.is_some() => NEW_SOLUTION.into(),
         why => word_of(run, why).into(),
     }

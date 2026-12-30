@@ -4003,3 +4003,4 @@ mod checks;
 mod commands;
 mod fixing;
 mod parts;
+mod stand;

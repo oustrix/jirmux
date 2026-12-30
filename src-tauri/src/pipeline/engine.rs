@@ -18,6 +18,7 @@ use super::prompts;
 use super::result::{Block, Research, Solution, StepResult, TestPlan, WantedRepo, read_block};
 use super::revmux::Failure;
 use super::scheme::{PipeKind, PipeStep, ResultKind, Scheme};
+use super::stand::StandPlan;
 use super::stored::Touched;
 use crate::chat::manager::{ChatError, Ran, Taken, TurnAnswer, TurnEnd};
 use crate::jira::{Issue, TaskKind};
@@ -142,9 +143,13 @@ impl Run {
                     return Err(format!("The step `{step}` cannot start now"));
                 }
                 let unanswered = self.unanswered(&step);
+                let checks = self.agent_checks(&step);
                 let s = self.step_mut(&step)?;
                 s.chat = Some(chat);
                 s.ran.clear();
+                if checks {
+                    s.forget_check();
+                }
                 s.started_at.get_or_insert(now);
                 s.set(PipeState::Working, None);
                 // The first message follows, with all that is owed.
@@ -493,7 +498,7 @@ impl Run {
         now: i64,
         actions: &mut Vec<Action>,
     ) {
-        let checks = self.checks_tests(id);
+        let checks = self.agent_checks(id);
         let before = self.commits.clone();
         // A part tells only of its own repositories.
         self.commits.extend(commits.clone());
@@ -523,6 +528,9 @@ impl Run {
             return s.need(id, Why::Failed { message }, actions);
         }
         s.checked = commits;
+        if let Some(StepResult::StandCheck(check)) = &s.result {
+            self.book.take_stand(check.findings());
+        }
         self.conclude(id, now, actions);
     }
 
@@ -578,8 +586,19 @@ impl Run {
     }
 
     fn look_at_commits(&self, id: &str, actions: &mut Vec<Action>) {
-        if self.checks_tests(id) {
+        if self.agent_checks(id) {
             actions.push(Action::ReadCommits);
+        }
+    }
+
+    /// What the check of a plan has said was about another one.
+    fn plan_changed(&mut self, check: ResultKind, actions: &mut Vec<Action>) {
+        if let Some(check) = self.step_with(check)
+            && let Some(s) = self.steps.get_mut(&check)
+            && s.why != Some(Why::ChatDeleted)
+        {
+            s.check_anew();
+            s.put_off(&check, actions);
         }
     }
 
@@ -592,13 +611,7 @@ impl Run {
         plan: &TestPlan,
         actions: &mut Vec<Action>,
     ) {
-        if let Some(check) = self.step_with(ResultKind::TestCheck)
-            && let Some(s) = self.steps.get_mut(&check)
-            && s.why != Some(Why::ChatDeleted)
-        {
-            s.check_anew();
-            s.put_off(&check, actions);
-        }
+        self.plan_changed(ResultKind::TestCheck, actions);
         for step in self.scheme.steps.clone() {
             let same =
                 last.is_some_and(|l| self.plan_for(&step.id, l) == self.plan_for(&step.id, plan));

@@ -1,10 +1,8 @@
-import { useState } from "react";
 import type { ResearchPoint, ResearchView } from "../api";
 import { draftKey } from "../chats";
-import { copyRich } from "../clipboard";
-import { toApiError } from "../errors";
 import { keep, peek } from "../useKept";
 import JiraHtml from "./JiraHtml";
+import { Copied } from "./StandPanel";
 
 /** Begins a message about the point in the chat, after what is typed there. */
 export function draftAbout(chat: string, { id, question }: ResearchPoint) {
@@ -99,30 +97,13 @@ export default function ResearchBody({
 }
 
 /** The text of the issue, to be pasted there by hand. */
-export function ForJira({ research }: { research: ResearchView }) {
-  const { summary_html, summary_wiki } = research;
-  // What was copied: another text is not on the clipboard yet.
-  const [copied, setCopied] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const copy = () => {
-    setError(null);
-    copyRich(summary_wiki, summary_html).then(
-      () => setCopied(summary_wiki),
-      (e) => setError(toApiError(e).message),
-    );
-  };
-  return (
-    <>
-      <h4>For Jira</h4>
-      <div className="pl-acts">
-        <button type="button" onClick={copy}>
-          {copied === summary_wiki ? "Copied" : "Copy"}
-        </button>
-        <span className={error ? "pl-err" : "muted"} role="status">
-          {error ? `Not copied: ${error}` : "Paste it into the issue"}
-        </span>
-      </div>
-      <JiraHtml html={summary_html} />
-    </>
-  );
-}
+export const ForJira = ({ research }: { research: ResearchView }) => (
+  <>
+    <h4>For Jira</h4>
+    <Copied
+      html={research.summary_html}
+      wiki={research.summary_wiki}
+      where="Paste it into the issue"
+    />
+  </>
+);

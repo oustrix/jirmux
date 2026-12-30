@@ -222,7 +222,8 @@ impl Run {
 
     /// Every step that has begun to change files starts from the new solution.
     /// One waits for those before it, even when that stops its work: two may not
-    /// be at work in the same worktrees. Parts that wait for nobody go on at once. The test plan is made anew too. Another `read`
+    /// be at work in the same worktrees. Parts that wait for nobody go on at once. The plans of the
+    /// tests and for the stand are made anew too. Another `read`
     /// step past the approval is not told and does not run again, neither here nor
     /// when a step that writes code is opened again.
     fn replace_solution(&mut self, actions: &mut Vec<Action>) {
@@ -234,8 +235,11 @@ impl Run {
             // Of the same commits too: it was of another solution.
             s.forget_check();
         }
+        self.book.forget_stand();
+        self.plan_changed(ResultKind::StandCheck, actions);
+        let plans = [Some(ResultKind::TestPlan), Some(ResultKind::StandPlan)];
         let mut begun = self.ids(|s| s.chat.is_some());
-        begun.retain(|id| self.edits(id) || self.result_kind(id) == Some(ResultKind::TestPlan));
+        begun.retain(|id| self.edits(id) || plans.contains(&self.result_kind(id)));
         for id in &begun {
             let before = self.scheme.ancestors(id);
             // A part may be new, and still has to come before this one.

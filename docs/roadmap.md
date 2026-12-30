@@ -54,8 +54,8 @@ task; what is missing is a graph of the work, made for each task.
 4. The project memory (stage 6, part 4)
 5. A foreman (stage 6, part 5), once real failures have shown what it has to deal with
 
-Manual QA (part 5b) depends on none of these and can come at any point. Put off: the
-editor (part 5c), Today, the team lead and Tilt.
+Manual QA (part 5b) was done on 2026-12-30 beside these. Put off: the editor (part 5c),
+Today, the team lead and Tilt.
 
 ## Stage 1: Chat
 
@@ -390,7 +390,7 @@ Known gaps:
 - Text in an agent's form that has not lost the focus is lost with Cmd+Q
 - The agents' files and the scheme stay on this machine: nothing syncs them
 
-### Part 5b: checks (Manual QA is left)
+### Part 5b: checks (done, a real task is to be tried)
 
 First, what makes the engine simpler before more steps come:
 
@@ -412,7 +412,10 @@ Then the checks:
 - [x] Unit QA writes what the unit tests must check, hands it to the Implementer
       while it works, and afterwards checks every point by running the tests. What it
       finds goes back by the user's button, or by itself in the factory
-- [ ] Manual QA writes a test plan for the stand
+- [x] Manual QA writes a plan of what to try on the stand while the code is written, and
+      compares it with the code afterwards: what contradicts the solution goes back like
+      a finding of the review. The design:
+      `docs/superpowers/specs/2026-12-30-manual-qa-design.md`
 - [x] revmux reviews the Implementer's commits (stage 6, part 2)
 - [x] The fix loop: findings go back, three rounds at most, then the user decides
 - [x] Steps that run a command, such as a linter; the built-in scheme lints the new code of

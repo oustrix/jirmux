@@ -77,6 +77,10 @@ pub enum ResultKind {
     TestPlan,
     /// Whether they do.
     TestCheck,
+    /// What a person has to try on the stand.
+    StandPlan,
+    /// How the code fits that.
+    StandCheck,
     Text,
 }
 
@@ -251,6 +255,19 @@ impl Scheme {
                         ResultKind::TestCheck,
                     ),
                 ),
+                step(
+                    [384, 160],
+                    "stand-plan",
+                    "Stand plan",
+                    &["approval"],
+                    agent(
+                        "manual-qa",
+                        "Plan what a person has to try on the stand when this task is done. Its \
+                         code is being written at the same time: go by the solution and do not \
+                         look for it.",
+                        ResultKind::StandPlan,
+                    ),
+                ),
                 step([512, 80], "review", "Review", &["code"], PipeKind::Revmux),
                 step(
                     [512, 160],
@@ -263,10 +280,21 @@ impl Scheme {
                     },
                 ),
                 step(
+                    [512, 240],
+                    "stand-check",
+                    "Check the stand plan",
+                    &["stand-plan", "test-plan", "code"],
+                    agent(
+                        "manual-qa",
+                        "Compare the stand plan with the code that was written, and make it exact.",
+                        ResultKind::StandCheck,
+                    ),
+                ),
+                step(
                     [640, 40],
                     "ready",
                     "Ready",
-                    &["test-check", "review", "lint"],
+                    &["test-check", "review", "lint", "stand-check"],
                     PipeKind::Ready,
                 ),
             ],
@@ -301,10 +329,21 @@ impl Scheme {
         }
     }
 
+    /// As the default was before there was a plan for the stand.
+    #[cfg(test)]
+    pub fn without_stand() -> Scheme {
+        let mut scheme = Scheme::default_scheme();
+        scheme.steps.retain(|s| !s.id.starts_with("stand-"));
+        for step in &mut scheme.steps {
+            step.after.retain(|id| !id.starts_with("stand-"));
+        }
+        scheme
+    }
+
     /// As the default was before there was a command.
     #[cfg(test)]
     pub fn without_command() -> Scheme {
-        let mut scheme = Scheme::default_scheme();
+        let mut scheme = Scheme::without_stand();
         scheme.steps.retain(|s| s.id != "lint");
         for step in &mut scheme.steps {
             step.after.retain(|id| id != "lint");
@@ -322,6 +361,17 @@ impl Scheme {
             if step.kind == PipeKind::Ready {
                 step.after = vec!["lint".into()];
             }
+        }
+        scheme
+    }
+
+    /// The plan for the stand is the only check.
+    #[cfg(test)]
+    pub fn only_stand() -> Scheme {
+        let mut scheme = Scheme::default_scheme().strip_tests();
+        scheme.steps.retain(|s| !s.kind.runs_itself());
+        for step in &mut scheme.steps {
+            step.after.retain(|id| id != "lint" && id != "review");
         }
         scheme
     }
@@ -498,6 +548,11 @@ impl Scheme {
                     "checking tests needs `commands` access, and nothing else may have it".into(),
                 ));
             }
+            if matches!(result, ResultKind::StandPlan | ResultKind::StandCheck)
+                && access.unwrap_or(found.access) != Access::Read
+            {
+                return Err(at(step, "a plan for the stand needs `read` access".into()));
+            }
         }
 
         // A run keeps a single approved solution, and a single test plan.
@@ -508,6 +563,8 @@ impl Scheme {
             (ResultKind::Research, "research"),
             (ResultKind::TestPlan, "test plan"),
             (ResultKind::TestCheck, "test check"),
+            (ResultKind::StandPlan, "stand plan"),
+            (ResultKind::StandCheck, "stand check"),
         ] {
             if let Some(second) = self.steps.iter().filter(|s| brings(s, kind)).nth(1) {
                 return Err(at(second, format!("only one {name} step is supported yet")));
@@ -534,8 +591,8 @@ impl Scheme {
         if let Some(second) = self.steps.iter().filter(review).nth(1) {
             return Err(at(second, "only one review step is supported yet".into()));
         }
-        // Both look at the code of the task, and at nothing that still changes.
-        let looks = |s: &&PipeStep| s.kind.runs_itself();
+        // They look at the code of the task, and at nothing that still changes.
+        let looks = |s: &&PipeStep| s.kind.runs_itself() || brings(s, ResultKind::StandCheck);
         for step in self.steps.iter().filter(looks) {
             if let PipeKind::Command { command, when_file } = &step.kind {
                 if command.trim().is_empty() {
@@ -593,6 +650,15 @@ impl Scheme {
                         step,
                         format!("it receives `{id}` while it works, so neither may come first"),
                     ));
+                }
+            }
+            if brings(step, ResultKind::StandPlan) && !self.past_approval(&step.id) {
+                return Err(at(step, "an approval must come before it".into()));
+            }
+            if brings(step, ResultKind::StandCheck) {
+                let mut before = before.iter().filter_map(|id| self.step(id));
+                if !before.any(|s| brings(s, ResultKind::StandPlan)) {
+                    return Err(at(step, "a stand plan must come before it".into()));
                 }
             }
             if brings(step, ResultKind::TestCheck) {
@@ -815,6 +881,41 @@ mod tests {
     }
 
     #[test]
+    fn a_stand_plan_only_reads_and_its_check_follows_the_code() {
+        let fault = |change: fn(&mut Scheme)| {
+            let mut scheme = Scheme::only_stand();
+            assert_eq!(scheme.check(&agents()), Ok(()));
+            change(&mut scheme);
+            scheme.check(&agents()).unwrap_err().message
+        };
+        let e = fault(|s| {
+            after(s, "stand-check", &["code"]);
+            after(s, "ready", &["stand-check", "stand-plan"]);
+        });
+        assert!(e.contains("stand plan must come before"), "{e}");
+        let e = fault(|s| {
+            after(s, "stand-check", &["stand-plan"]);
+            after(s, "ready", &["stand-check", "code"]);
+        });
+        assert!(e.contains("writes code"), "{e}");
+        let e = fault(|s| after(s, "stand-plan", &["analysis"]));
+        assert!(e.contains("approval"), "{e}");
+        let e = fault(|s| {
+            let step = s.steps.iter_mut().find(|s| s.id == "stand-plan").unwrap();
+            if let PipeKind::Agent { agent, .. } = &mut step.kind {
+                *agent = "implementer".into();
+            }
+        });
+        assert!(e.contains("`read` access"), "{e}");
+        let e = fault(|s| {
+            let more = agent_step("more", &["code"], "implementer", ResultKind::Code);
+            s.steps.push(more);
+            after(s, "ready", &["stand-check", "more"]);
+        });
+        assert!(e.contains("at the same time"), "{e}");
+    }
+
+    #[test]
     fn a_review_step_is_read_from_a_file() {
         let text =
             "[[steps]]\nid = \"review\"\nname = \"Review\"\nkind = \"revmux\"\nafter = [\"code\"]";
@@ -950,8 +1051,10 @@ mod tests {
                 "test-plan",
                 "code",
                 "test-check",
+                "stand-plan",
                 "review",
                 "lint",
+                "stand-check",
                 "ready"
             ]
         );
@@ -1323,7 +1426,7 @@ mod tests {
     fn a_cycle_ends() {
         let mut scheme = Scheme::default_scheme();
         after(&mut scheme, "analysis", &["analysis", "ready"]);
-        assert_eq!(scheme.ancestors("code").len(), 9);
+        assert_eq!(scheme.ancestors("code").len(), 11);
         assert!(scheme.past_approval("analysis"));
         assert_eq!(scheme.access_of("code", &agents()), Some(Access::Edit));
         assert!(scheme.check(&agents()).is_err());

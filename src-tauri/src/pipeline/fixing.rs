@@ -29,6 +29,8 @@ pub enum LoopHold {
 pub enum Spot {
     /// Of the test plan.
     Point(u32),
+    /// Of the plan for the stand.
+    Stand(u32),
     Failure(String),
     /// Another output is of another failure: the exit code alone does not tell that
     /// less is left.

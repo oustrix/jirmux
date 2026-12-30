@@ -18,4 +18,8 @@ checked: boolean, stand: Stand,
 /**
  * The user wants it done: it cannot be disputed any more.
  */
-must_fix: boolean, };
+must_fix: boolean, 
+/**
+ * Of the plan for the stand, when the check of it has found this and no review.
+ */
+point?: number | null, };

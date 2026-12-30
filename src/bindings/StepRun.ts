@@ -13,6 +13,7 @@ worked: number, tokens: number, result: StepResult | null,
  */
 accepted: boolean, 
 /**
- * The user lets the code go on without this review, or command.
+ * The user lets the code go on without this review, command, or step of the plan
+ * for the stand.
  */
 skipped: boolean, };

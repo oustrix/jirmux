@@ -6,6 +6,7 @@ import type { Now } from "./Now";
 import type { PlaceCard } from "./PlaceCard";
 import type { ResearchView } from "./ResearchView";
 import type { Run } from "./Run";
+import type { StandView } from "./StandView";
 
 /**
  * What the Factory tab shows of a task.
@@ -31,6 +32,10 @@ hold: Hold | null,
  * The last research, accepted or not.
  */
 research: ResearchView | null, 
+/**
+ * The plans for the stand, by step: as planned, and as compared with the code.
+ */
+stand: { [key in string]: StandView }, 
 /**
  * The task is of another kind than the steps of `run`: it has to be made anew.
  */

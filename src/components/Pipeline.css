@@ -128,11 +128,10 @@
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
-.pl-points .passed {
+.pl-points :is(.passed, .holds) {
   color: var(--ok);
 }
-.pl-points .failed,
-.pl-points .missing {
+.pl-points :is(.failed, .missing, .differs) {
   color: var(--err);
 }
 .pl-output {

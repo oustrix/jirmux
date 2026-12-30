@@ -11,6 +11,7 @@ use super::command_step::CommandRun;
 use super::findings::{FindingAnswer, Report};
 use super::prompts;
 use super::scheme::ResultKind;
+use super::stand::{StandCheck, StandPlan};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
@@ -237,6 +238,8 @@ pub enum StepResult {
     Research(Research),
     TestPlan(TestPlan),
     TestCheck(TestCheck),
+    StandPlan(StandPlan),
+    StandCheck(StandCheck),
     Text {
         text: String,
     },
@@ -433,6 +436,23 @@ fn read(json: &str, kind: ResultKind) -> Result<Block, String> {
             points: field(&value, "points")?,
             failures: field(&value, "failures")?,
         }),
+        ResultKind::StandPlan => {
+            let plan = StandPlan {
+                points: field(&value, "points")?,
+                prepare: field(&value, "prepare")?,
+                unknown: field(&value, "unknown")?,
+                text: field(&value, "text")?,
+            };
+            StepResult::StandPlan(plan.read()?)
+        }
+        ResultKind::StandCheck => {
+            let check = StandCheck {
+                points: field(&value, "points")?,
+                prepare: field(&value, "prepare")?,
+                unknown: field(&value, "unknown")?,
+            };
+            StepResult::StandCheck(check.read()?)
+        }
         ResultKind::Text => {
             let text: String = field(&value, "text")?;
             filled(&text, "text")?;

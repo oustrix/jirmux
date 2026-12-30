@@ -5,6 +5,7 @@ Read before changing `src-tauri/src/chat`, or the chat in `src`. How `claude` is
 ## Layout
 
 - `src-tauri/src/chat`: chats: `manager` owns processes, state and requests, `feed` turns the transcript and the live stream into the same items, `diff` the lines an edit changes (`structuredPatch` of its result, the call's arguments before it), `process` runs `claude`, `context` builds what a chat knows from the start, `agents` finds chats open elsewhere, `agent` what a chat of the pipeline's agent is started with and may do, `model` the model chosen for each chat and the requests that switch it, `account` the models, defaults, commands and limits Claude Code tells, `notify` macOS notifications (`UNUserNotificationCenter`; none outside an app bundle, so not in `tauri dev`), `commands`
+- `manager.rs` holds `Manager`; in `manager/`: `types` (what the UI and the pipeline are told, the trait `Host`), `state` (`Chat`, one chat between the messages of its process), `sending` (messages sent, queued and taken back), `events` (what a process says, and its end)
 
 ## How it works
 

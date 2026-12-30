@@ -67,5 +67,6 @@ A new detail goes into the file of its part; `AGENTS.md` gets only what matters 
 - Use `config::augmented_path()` for git subprocesses and for finding `claude`: launched from Finder, PATH is minimal
 - Strings in the UI (and backend error texts shown in it) are in English
 - The CSP is set in `tauri.conf.json` (`app.security.csp`); do not load external resources in the frontend
+- The tests of a large file are in a `tests.rs` of its folder (`engine.rs` → `engine/tests.rs`); a small one keeps them inside
 - Tests make executables only with `testing::script`: macOS checks each new one for about 0.3 s, one at a time
 - Code, comments, docs and commit messages are in English

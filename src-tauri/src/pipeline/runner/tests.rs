@@ -2571,3 +2571,33 @@ fn a_command_waits_until_stored_data_made_beside_is_looked_at() {
     f.settle();
     assert_eq!(f.commands().len(), 1);
 }
+
+#[test]
+fn a_command_does_not_go_on_to_commits_that_came_meanwhile() {
+    let f = Fixture::commanding(None);
+    let (api, web) = (f.tmp.path().join("api"), f.tmp.path().join("web"));
+    let place = |repo_name: &str, path: &Path| {
+        repo(path);
+        let start = head(path);
+        commit(path);
+        Place {
+            repo: repo_name.into(),
+            path: path.into(),
+            start,
+        }
+    };
+    let places = vec![place("api", &api), place("web", &web)];
+    f.coded("K-1");
+    f.until("K-1", Run::is_ready);
+    let mut run = f.pipes.run("K-1").unwrap();
+    run.commits = commits(&places).unwrap();
+    run.places = places;
+    let ran = Mutex::new(Vec::new());
+    let ended = command_all(&run, "lint", |task| {
+        lock(&ran).push(task.repo.clone());
+        commit(&web);
+        Ok(CommandRun::none(&task.repo, CommandOutcome::Passed))
+    });
+    assert!(matches!(ended, Err(Broken::Other(e)) if e.contains("New commits came")));
+    assert_eq!(*lock(&ran), ["api"]);
+}

@@ -1442,6 +1442,10 @@ fn command_all(
         } else if !has_file {
             CommandRun::none(repo, CommandOutcome::NoFile)
         } else {
+            // The one before may have taken long, and this one runs the code too.
+            if look()? != commits {
+                return Err(Broken::Other("New commits came while it worked".into()));
+            }
             go(&Task {
                 step: step.into(),
                 repo: repo.clone(),

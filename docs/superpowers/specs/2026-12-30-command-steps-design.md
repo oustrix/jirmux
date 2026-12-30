@@ -31,13 +31,13 @@ when_file = ".golangci.yml"
 ## What it ends in
 
 - Exit 0 in all of them: done. Any other code is a finding, with the end of the output (8 KB). It is dealt with together with what the other checks have found: sent by the rule in the loop, else by the user. It cannot be disputed.
-- Not a finding but a failure of the step, for the user: the command is not found or cannot be run (126, 127), it was killed (also a part of it: codes 129 to 143), it took more than 15 minutes, the worktree has uncommitted changes afterwards, new commits came. Try again, or Go on without it.
+- Not a finding but a failure of the step, for the user: the command is not found or cannot be run (126, 127, or zsh cannot parse it), it was killed (also a part of it: codes 129 to 143), it took more than 15 minutes, the worktree has uncommitted changes afterwards, new commits came. Try again, or Go on without it.
 - A result holds for the commits it was made on, as with the other checks.
 - In the loop the same output again is no progress; another output is, as fewer lines are left. Three rounds stay the limit.
 - After a restart of jirmux it runs anew by itself: it costs nothing.
 
 ## Known limits
 
-- A linter that cannot load the code or its own settings fails with a code like any other: it goes to the Implementer.
+- A linter that cannot load the code or its own settings fails with a code like any other: it goes to the Implementer. So does a pattern of files in the command that matches none.
 - A command beside the check of the tests sees the files the tests write, and the other way round.
 - After a crash of jirmux a command it had started runs on without a limit of time, and the next start begins another beside it. A normal quit ends it.

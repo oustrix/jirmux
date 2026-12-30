@@ -106,6 +106,17 @@ pub fn run(
     private_dir(&dir).map_err(other)?;
     let path = dir.join(format!("{repo}.log"));
     let log = private_file(&path, true).map_err(other)?;
+    // What zsh cannot read ends with 1, as a finding does.
+    let parsed = Command::new("zsh")
+        .args(["-fnc", command])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(other)?;
+    if !parsed.status.success() {
+        let said = String::from_utf8_lossy(&parsed.stderr);
+        let message = format!("{repo}: the command cannot be run: {}", said.trim());
+        return Err(Broken::Other(message));
+    }
     let script = format!(
         "{}export JIRMUX_START={}; {command}",
         exports(env),
@@ -238,6 +249,8 @@ mod tests {
             e.contains("cannot be run") && e.contains("no-such-linter"),
             "{e}"
         );
+        assert!(said("echo \"$MINE").contains("cannot be run: zsh:1: unmatched"));
+        assert!(said("true && (echo b").contains("cannot be run"));
         assert!(said("kill -9 $$").contains("signal 9"));
         assert!(said("sh -c 'kill -9 $$' && true").contains("signal 9"));
     }

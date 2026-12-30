@@ -158,13 +158,7 @@ impl Live {
         std::fs::create_dir_all(&api).unwrap();
         git(&dir, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
         git(&api, &["init", "-q", "-b", "main"]);
-        for (name, value) in [
-            ("user.name", "Live"),
-            ("user.email", "live@example.invalid"),
-            ("commit.gpgsign", "false"),
-        ] {
-            git(&api, &["config", name, value]);
-        }
+        identity(&api);
         std::fs::write(api.join("greeting.txt"), "Hello\n").unwrap();
         git(&api, &["add", "."]);
         git(&api, &["commit", "-q", "-m", "Add the greeting"]);
@@ -426,6 +420,17 @@ impl Drop for Live {
 
 fn is(run: &Run, step: &str, state: PipeState) -> bool {
     run.steps[step].state == state
+}
+
+/// Its commits are nobody's.
+fn identity(repo: &Path) {
+    for (name, value) in [
+        ("user.name", "Live"),
+        ("user.email", "live@example.invalid"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(repo, &["config", name, value]);
+    }
 }
 
 /// Adds to what the agent has to do in the step.
@@ -753,13 +758,7 @@ fn live_factory_by_itself() {
 fn live_a_task_in_parts() {
     let live = Live::new("sonnet", |scheme, dir| {
         git(&dir.join("repos"), &["clone", "-q", "../origin.git", "web"]);
-        let web = dir.join("repos/web");
-        for (name, value) in [
-            ("user.name", "Live"),
-            ("user.email", "live@example.invalid"),
-        ] {
-            git(&web, &["config", name, value]);
-        }
+        identity(&dir.join("repos/web"));
         let large = "Treat this as a large task: divide it into `parts`, `web` after `api`.";
         also(scheme, "solution", &format!("{WITHIN} {large}"));
         also(scheme, "code", &format!("{WITHIN} No tests are needed."));

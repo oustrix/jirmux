@@ -27,6 +27,10 @@ fn done(repo: &str) -> String {
     format!("```jirmux-result\n{{\"repos\": [{{\"repo\": \"{repo}\", \"done\": \"D\"}}]}}\n```")
 }
 
+fn needs(repo: &str) -> String {
+    format!("```jirmux-result\n{{\"needs_repos\": [{{\"name\": \"{repo}\"}}]}}\n```")
+}
+
 fn approve(version: u32, repos: &[&str]) -> Event {
     Event::Approved {
         version,
@@ -219,9 +223,6 @@ fn a_failure_goes_to_the_part_it_names_or_to_all() {
 fn no_part_gets_what_another_has() {
     let mut run = in_parts(Scheme::plain());
     begin(&mut run, "code/web");
-    let needs = |repo: &str| {
-        format!("```jirmux-result\n{{\"needs_repos\": [{{\"name\": \"{repo}\"}}]}}\n```")
-    };
     let actions = turn(&mut run, "code/web", &needs("api"));
     says(&actions, "code/web", &["another agent changes api"]);
     ok(&mut run, end("code/web", &needs("docs")));
@@ -283,8 +284,7 @@ fn a_task_begun_as_a_whole_stays_whole() {
 fn a_repository_that_is_given_away_is_never_changed_by_two() {
     let mut run = in_parts(Scheme::plain());
     begin(&mut run, "code/web");
-    let needs = "```jirmux-result\n{\"needs_repos\": [{\"name\": \"docs\"}]}\n```";
-    turn(&mut run, "code/web", needs);
+    turn(&mut run, "code/web", &needs("docs"));
     let step = "code/web".to_string();
     let places = vec![place("docs")];
     ok(&mut run, Event::ReposAdded { step, places });
@@ -299,4 +299,22 @@ fn a_repository_that_is_given_away_is_never_changed_by_two() {
     // It may still be at work there.
     assert_eq!(run.startable(), Vec::<String>::new());
     is(&run, "code/web", Working, None);
+}
+
+#[test]
+fn a_changed_plan_wakes_only_the_parts_it_changes_for() {
+    let mut run = in_parts(Scheme::without_command());
+    let plan = |check: &str| {
+        format!(
+            "```jirmux-result\n{{\"points\": [{{\"repo\": \"proto\", \"check\": \"Same\"}}, \
+             {{\"repo\": \"web\", \"check\": \"{check}\"}}]}}\n```"
+        )
+    };
+    begin(&mut run, "test-plan");
+    turn(&mut run, "test-plan", &plan("One"));
+    do_part(&mut run, "proto", "p");
+    do_part(&mut run, "web", "w");
+    let actions = turn(&mut run, "test-plan", &plan("Two"));
+    says(&actions, "code/web", &["web: Two"]);
+    is(&run, "code/proto", Done, None);
 }

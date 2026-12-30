@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use super::*;
-use crate::pipeline::agents::AgentStore;
+use crate::pipeline::agents::tests::agents;
 use Action::{Accept, CheckClean, ReadCommits, Send, StopChat};
 use PipeState::{Done, Interrupted, NeedsYou, Waiting, Working};
 
@@ -16,13 +16,6 @@ fn proposal(text: &str) -> String {
     format!(
         "```jirmux-result\n{{\"text\": \"{text}\", \"repos\": [{{\"name\": \"api\"}}], \"decisions\": []}}\n```"
     )
-}
-
-fn agents() -> Vec<Agent> {
-    let tmp = tempfile::tempdir().unwrap();
-    let store = AgentStore::new(tmp.path().to_path_buf());
-    let list = store.list().unwrap();
-    list.into_iter().map(|e| e.agent).collect()
 }
 
 fn run_of(scheme: Scheme) -> Run {
@@ -660,7 +653,10 @@ fn a_later_solution_is_only_offered() {
     assert_eq!(two.text, "Two");
     assert_eq!(
         actions,
-        [send("code", prompts::new_solution(&two, &[], &places, ""))]
+        [send(
+            "code",
+            prompts::new_solution(&two, &[], &prompts::work_text(&run, "code"))
+        )]
     );
     assert_eq!(run.places, places);
     assert_eq!(run.offered, None);
@@ -700,7 +696,8 @@ fn a_new_solution_goes_to_one_edit_step_after_another() {
     turn(&mut run, "solution", &proposal("Two"));
     let actions = ok(&mut run, approved(2));
     let told = |chat, run: &Run| {
-        let text = prompts::new_solution(run.approved.as_ref().unwrap(), &[], &run.places, "");
+        let work = prompts::work_text(run, chat);
+        let text = prompts::new_solution(run.approved.as_ref().unwrap(), &[], &work);
         send(chat, text)
     };
     assert_eq!(actions, [stop("code2"), told("code", &run)]);
@@ -760,7 +757,8 @@ fn a_new_solution_reaches_a_step_that_stands() {
         turn(run, "solution", &proposal("Two"));
     };
     let told = |run: &Run| {
-        let text = prompts::new_solution(run.approved.as_ref().unwrap(), &[], &run.places, "");
+        let work = prompts::work_text(run, "code");
+        let text = prompts::new_solution(run.approved.as_ref().unwrap(), &[], &work);
         send("code", text)
     };
     // A limit still has to pass.
@@ -800,7 +798,8 @@ fn a_new_solution_waits_for_continue() {
     ok(&mut run, stopped("code"));
     assert_eq!(ok(&mut run, approved(2)), []);
     let actions = ok(&mut run, Event::Continue);
-    let text = prompts::new_solution(run.approved.as_ref().unwrap(), &[], &run.places, "");
+    let work = prompts::work_text(&run, "code");
+    let text = prompts::new_solution(run.approved.as_ref().unwrap(), &[], &work);
     assert_eq!(actions, [send("code", text)]);
 }
 

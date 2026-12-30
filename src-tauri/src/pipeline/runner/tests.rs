@@ -2614,8 +2614,7 @@ fn parts_are_written_side_by_side_and_looked_at_alone() {
     let places = ["a", "b", "c", "d"].map(|name| {
         let path = f.tmp.path().join(name);
         repo(&path);
-        let start = git(&path, &["rev-parse", "HEAD"]).trim().to_string();
-        let repo = name.into();
+        let (start, repo) = (head(&path), name.into());
         Place { repo, path, start }
     });
     let approved = Event::Approved {

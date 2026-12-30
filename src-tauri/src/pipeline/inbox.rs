@@ -164,15 +164,20 @@ fn is_offer(run: &Run, step: &str) -> bool {
     run.offered.is_some() && proposes && !calls
 }
 
+/// The step's agent, with its part of the task: several of them may ask at once.
+pub(super) fn who(run: &Run, step: &str) -> Option<String> {
+    let agent = agent_name(run, step)?;
+    let part = run.scheme.step(step).filter(|s| s.is_part());
+    Some(match part {
+        Some(part) => format!("{agent} ({})", part.name),
+        None => agent.into(),
+    })
+}
+
 fn label(run: &Run, step: &str) -> String {
     let agent = || {
-        let at = run.scheme.step(step);
-        let name = at.map_or("The step", |s| &s.name);
-        match agent_name(run, step) {
-            // Several of them may ask at once.
-            Some(agent) if run.is_part(step) => format!("{agent} ({name})"),
-            agent => agent.unwrap_or(name).to_string(),
-        }
+        let name = || run.scheme.step(step).map_or("The step", |s| &s.name);
+        who(run, step).unwrap_or_else(|| name().into())
     };
     match run.steps.get(step).and_then(|s| s.why.as_ref()) {
         Some(Why::Approval) => approval_label(run),
@@ -196,7 +201,7 @@ fn count(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
-pub(super) fn agent_name<'a>(run: &'a Run, step: &str) -> Option<&'a str> {
+fn agent_name<'a>(run: &'a Run, step: &str) -> Option<&'a str> {
     let agent = run.scheme.agent_of(step, &run.agents)?;
     Some(&agent.name)
 }
@@ -247,11 +252,11 @@ fn of_chat(runs: &[Run], chat: &ActiveChat) -> Option<InboxRow> {
         (ChatState::NeedsYou, _) => "asks",
         _ => return None,
     };
-    let who = of_agent.and_then(|(run, step)| agent_name(run, step));
+    let who = of_agent.and_then(|(run, step)| who(run, step));
     Some(InboxRow {
         issue: of_agent.map_or(&chat.issue, |(run, _)| &run.issue).clone(),
         kind: InboxKind::Chat,
-        label: format!("{} {does}", who.unwrap_or("a chat")),
+        label: format!("{} {does}", who.as_deref().unwrap_or("a chat")),
         also: Vec::new(),
         step: of_agent.map(|(_, step)| step.into()),
         chat: Some(chat.id.clone()),

@@ -664,6 +664,11 @@ impl Scheme {
         self.steps.iter().find(|s| s.id == id)
     }
 
+    /// Those of a task in parts, in their order.
+    pub fn parts(&self) -> impl Iterator<Item = &PipeStep> {
+        self.steps.iter().filter(|s| s.is_part())
+    }
+
     /// Every step that must be done before this one. A hand-edited scheme may
     /// have a cycle: each step is visited once, and one on a cycle is among
     /// its own ancestors.
@@ -708,14 +713,7 @@ impl Scheme {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::agents::AgentStore;
-
-    fn agents() -> Vec<Agent> {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = AgentStore::new(tmp.path().to_path_buf());
-        let list = store.list().unwrap();
-        list.into_iter().map(|e| e.agent).collect()
-    }
+    use crate::pipeline::agents::tests::agents;
 
     fn step<'a>(s: &'a mut Scheme, id: &str) -> &'a mut PipeStep {
         s.steps.iter_mut().find(|step| step.id == id).unwrap()

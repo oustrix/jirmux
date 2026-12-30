@@ -183,7 +183,7 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
                 true => "Nothing is left of what it has found.".into(),
                 false => earlier(&run.book.findings),
             },
-            Some(StepResult::TestPlan(plan)) => plan_text(&plan_for(run, &step.id, plan)),
+            Some(StepResult::TestPlan(plan)) => plan_text(&run.plan_for(&step.id, plan)),
             Some(result) => result_text(result),
             None => continue,
         };
@@ -193,11 +193,7 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
         ));
     }
     if edits {
-        parts.push(part_text(run, &step.id));
-        parts.push(format!(
-            "Work in:\n{}",
-            places_list(&run.places_of(&step.id))
-        ));
+        parts.push(work_text(run, &step.id));
         parts.push(commands_after(run, &step.id));
     } else if run.scheme.access_of(&step.id, &run.agents) == Some(Access::Commands) {
         parts.push(places_to_check(&run.places));
@@ -275,12 +271,7 @@ pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
             Owed::Solution => {
                 let solution = run.approved.as_ref()?;
                 // Who plans the tests does not look at the code.
-                let edits = run.scheme.access_of(step, &run.agents) == Some(Access::Edit);
-                let (places, part) = match edits {
-                    true => (run.places_of(step), part_text(run, step)),
-                    false => Default::default(),
-                };
-                Some(new_solution(solution, &run.choices, &places, &part))
+                Some(new_solution(solution, &run.choices, &work_text(run, step)))
             }
             Owed::SentBack(comment) => Some(sent_back(comment, researches)),
             Owed::ReposAdded(repos) => {
@@ -293,7 +284,7 @@ pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
             Owed::Uncommitted(repos) => Some(uncommitted(repos)),
             Owed::TestPlan => {
                 let plan = run.test_plan()?;
-                Some(new_test_plan(&plan_for(run, step, plan)))
+                Some(new_test_plan(&run.plan_for(step, plan)))
             }
             Owed::Recheck => Some(recheck(
                 run.approved.as_ref()?,
@@ -317,11 +308,15 @@ pub fn owed(run: &Run, step: &str, owed: &[Owed]) -> String {
     parts.join("\n\n")
 }
 
-/// The points of the plan that the step has to have tests for.
-fn plan_for(run: &Run, id: &str, plan: &TestPlan) -> TestPlan {
-    let mut plan = plan.clone();
-    plan.points.retain(|p| run.owns(id, &p.repo));
-    plan
+/// Where a step that writes works, and what it leaves to the others; empty for any
+/// other step.
+pub fn work_text(run: &Run, id: &str) -> String {
+    if run.scheme.access_of(id, &run.agents) != Some(Access::Edit) {
+        return String::new();
+    }
+    let places = places_list(&run.places_of(id));
+    let text = format!("{}\n\nWork in:\n{places}", part_text(run, id));
+    text.trim_start().into()
 }
 
 /// What the agent of one part of the task has to know of the others; empty where
@@ -347,8 +342,7 @@ fn part_text(run: &Run, id: &str) -> String {
         ));
     }
     let before = run.scheme.ancestors(id);
-    let others = run.scheme.steps.iter();
-    for other in others.filter(|s| s.is_part() && s.id != id) {
+    for other in run.scheme.parts().filter(|s| s.id != id) {
         let when = if before.contains(&other.id) {
             "done before yours"
         } else if run.scheme.ancestors(&other.id).contains(id) {
@@ -820,19 +814,15 @@ fn plain_solution(s: &Solution) -> String {
     text
 }
 
-/// `part`: see `part_text`.
-pub fn new_solution(s: &Solution, choices: &[Choice], places: &[Place], part: &str) -> String {
-    let part = match part {
+/// `work`: see `work_text`.
+pub fn new_solution(s: &Solution, choices: &[Choice], work: &str) -> String {
+    let work = match work {
         "" => String::new(),
-        _ => format!("{part}\n\n"),
-    };
-    let places = match places {
-        [] => String::new(),
-        _ => format!("{part}Work in:\n{}\n\n", places_list(places)),
+        _ => format!("{work}\n\n"),
     };
     format!(
         "The solution, or a decision in it, has changed. It replaces the one you worked from.\n\n\
-         {}\n\n{places}{END}",
+         {}\n\n{work}{END}",
         solution_text(s, choices)
     )
 }
@@ -987,12 +977,13 @@ mod tests {
             decisions: Some(Vec::new()),
             parts: Vec::new(),
         };
-        assert!(!new_solution(&solution, &[], &places, "").contains("open"));
+        let work = format!("Work in:\n{}", places_list(&places));
+        assert!(!new_solution(&solution, &[], &work).contains("open"));
         let solution = Solution {
             questions: vec!["Which limit?".into(), "Since when?".into()],
             ..solution
         };
-        let told = new_solution(&solution, &[], &places, "");
+        let told = new_solution(&solution, &[], &work);
         assert!(
             told.contains("still open:\n- Which limit?\n- Since when?"),
             "{told}"

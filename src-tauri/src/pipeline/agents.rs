@@ -497,7 +497,7 @@ pub fn skills(home: &Path) -> Vec<Skill> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
 
@@ -538,6 +538,12 @@ mod tests {
     fn put(store: &AgentStore, file: &str, text: &str) {
         std::fs::create_dir_all(&store.dir).unwrap();
         std::fs::write(store.dir.join(file), text).unwrap();
+    }
+
+    /// The built-in ones.
+    pub fn agents() -> Vec<Agent> {
+        let all = AgentStore::new("/nowhere".into()).list().unwrap();
+        all.into_iter().map(|e| e.agent).collect()
     }
 
     #[test]

@@ -340,15 +340,11 @@ impl Run {
         let before = self.scheme.ancestors(id);
         let writes = |s: &&PipeStep| s.result_kind() == Some(ResultKind::Code);
         let steps = self.scheme.steps.iter();
-        let mut code: Vec<_> = steps
-            .filter(|s| before.contains(&s.id) && writes(s))
-            .collect();
-        if code.last().is_some_and(|last| last.is_part()) {
-            code.retain(|s| s.is_part());
-        } else {
-            code.drain(..code.len().saturating_sub(1));
+        let last = steps.rev().find(|s| before.contains(&s.id) && writes(s));
+        match last {
+            Some(last) if last.is_part() => self.scheme.parts().map(|s| s.id.as_str()).collect(),
+            last => last.map(|s| s.id.as_str()).into_iter().collect(),
         }
-        code.into_iter().map(|s| s.id.as_str()).collect()
     }
 
     /// The step answers the findings of the review.
@@ -436,11 +432,10 @@ impl Run {
     pub(super) fn check_for(&self, id: &str, check: &TestCheck) -> TestCheck {
         let mut check = check.clone();
         check.points.retain(|p| self.owns(id, &p.repo));
-        let parts = || self.scheme.steps.iter().filter(|s| s.is_part());
-        let names = |s: &PipeStep, text: &str| s.repos().iter().any(|r| is_named(text, r));
         check.failures.retain(|text| {
-            let mine = parts().any(|s| s.id == id && names(s, text));
-            mine || !parts().any(|s| names(s, text))
+            let named = |s: &&PipeStep| s.repos().iter().any(|r| is_named(text, r));
+            let named: Vec<_> = self.scheme.parts().filter(named).collect();
+            named.is_empty() || named.iter().any(|s| s.id == id)
         });
         check
     }

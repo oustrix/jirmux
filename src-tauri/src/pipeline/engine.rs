@@ -565,8 +565,14 @@ impl Run {
     }
 
     /// A step that has begun is told the plan that was just made or changed; the
-    /// first message names it by itself.
-    fn deliver_plan(&mut self, from: &str, actions: &mut Vec<Action>) {
+    /// first message names it by itself. A part whose points are as before is not.
+    fn deliver_plan(
+        &mut self,
+        from: &str,
+        last: Option<&TestPlan>,
+        plan: &TestPlan,
+        actions: &mut Vec<Action>,
+    ) {
         if let Some(check) = self.step_with(ResultKind::TestCheck)
             && let Some(s) = self.steps.get_mut(&check)
             && s.why != Some(Why::ChatDeleted)
@@ -575,7 +581,9 @@ impl Run {
             s.put_off(&check, actions);
         }
         for step in self.scheme.steps.clone() {
-            let Some(s) = self.steps.get_mut(&step.id) else {
+            let same =
+                last.is_some_and(|l| self.plan_for(&step.id, l) == self.plan_for(&step.id, plan));
+            let Some(s) = self.steps.get_mut(&step.id).filter(|_| !same) else {
                 continue;
             };
             let told = step.receives().iter().any(|id| id == from);

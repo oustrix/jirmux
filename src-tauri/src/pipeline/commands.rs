@@ -414,7 +414,7 @@ fn summary(run: &Run) -> Option<(bool, PipelineSummary)> {
         label: now.label,
         chat,
         since: since.filter(|_| !s.is_silent()),
-        agent: inbox::agent_name(run, &now.step.id).map(String::from),
+        agent: inbox::who(run, &now.step.id),
         factory: run.factory.is_some(),
         can_hand_over: can_hand_over(run),
         solution_version: run.solution_version,

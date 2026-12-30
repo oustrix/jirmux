@@ -101,8 +101,8 @@ export const solution = (...names: string[]): Solution => ({
   parts: [],
 });
 
-/** Approved in parts, `web` after `api`; `steps` says how they stand. */
-export const partsRun = (steps: Record<string, Partial<StepRun>> = {}): Run => {
+/** Approved in parts, `web` after `api`, which is at work. */
+export const partsRun = (): Run => {
   const run = codeRun();
   const part = (repo: string, after: string[], x: number): PipeStep => {
     const code = STEPS[3];
@@ -130,8 +130,8 @@ export const partsRun = (steps: Record<string, Partial<StepRun>> = {}): Run => {
     },
     steps: {
       ...others,
-      "code/api": stepRun({ state: "working", chat: "a", ...steps.api }),
-      "code/web": stepRun({ ...steps.web }),
+      "code/api": stepRun({ state: "working", chat: "a" }),
+      "code/web": stepRun(),
     },
   };
 };

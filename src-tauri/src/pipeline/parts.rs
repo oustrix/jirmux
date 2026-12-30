@@ -11,7 +11,7 @@ const ROW: i32 = 80;
 /// What one agent of a divided task is given.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Share {
-    /// Those it may change; the first one names it.
+    /// Those it may change: never empty, the first one names it.
     pub repos: Vec<String>,
     /// The names of those that have to be done before it.
     pub after: Vec<String>,
@@ -19,7 +19,11 @@ pub struct Share {
 
 impl Share {
     pub fn name(&self) -> &str {
-        self.repos.first().map_or("", String::as_str)
+        &self.repos[0]
+    }
+
+    pub fn waits_for(&self, other: &Share) -> bool {
+        self.after.iter().any(|name| name == other.name())
     }
 }
 
@@ -40,7 +44,7 @@ pub fn id_of(code: &str, name: &str) -> String {
 
 /// What the parts of a scheme were made from.
 pub fn shares(scheme: &Scheme) -> Vec<Share> {
-    let parts: Vec<&PipeStep> = scheme.steps.iter().filter(|s| s.is_part()).collect();
+    let parts: Vec<&PipeStep> = scheme.parts().collect();
     let share = |step: &&PipeStep| Share {
         repos: step.repos().to_vec(),
         after: parts
@@ -55,17 +59,17 @@ pub fn shares(scheme: &Scheme) -> Vec<Share> {
 /// The step may change the repository; any that is no part may. What no part has is
 /// the first one's.
 pub fn owns(scheme: &Scheme, id: &str, repo: &str) -> bool {
-    let parts = || scheme.steps.iter().filter(|s| s.is_part());
-    if !parts().any(|s| s.id == id) {
+    if !scheme.parts().any(|s| s.id == id) {
         return true;
     }
-    let owner = parts().find(|s| s.repos().iter().any(|r| r == repo));
-    owner.or(parts().next()).is_some_and(|s| s.id == id)
+    let mut parts = scheme.parts();
+    let owner = parts.find(|s| s.repos().iter().any(|r| r == repo));
+    owner.or(scheme.parts().next()).is_some_and(|s| s.id == id)
 }
 
 /// How many parts have to be done one after another before this one.
 fn depth(shares: &[Share], share: &Share) -> usize {
-    let before = shares.iter().filter(|s| share.after.contains(&s.repos[0]));
+    let before = shares.iter().filter(|s| share.waits_for(s));
     before.map(|s| 1 + depth(shares, s)).max().unwrap_or(0)
 }
 
@@ -93,7 +97,7 @@ pub fn divided(scheme: &Scheme, code: &str, shares: &[Share]) -> Scheme {
             // What waits for all of them waits for the last ones.
             let last = shares
                 .iter()
-                .filter(|s| !shares.iter().any(|other| other.after.contains(&s.repos[0])));
+                .filter(|s| !shares.iter().any(|other| other.waits_for(s)));
             step.after.retain(|id| id != code);
             step.after.extend(last.map(|s| id_of(code, s.name())));
         }
@@ -125,12 +129,7 @@ fn part(whole: &PipeStep, share: &Share, column: usize, row: usize) -> PipeStep 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::agents::AgentStore;
-
-    fn agents() -> Vec<Agent> {
-        let all = AgentStore::new("/nowhere".into()).list().unwrap();
-        all.into_iter().map(|e| e.agent).collect()
-    }
+    use crate::pipeline::agents::tests::agents;
 
     fn share(repo: &str, after: &[&str]) -> Share {
         Share {

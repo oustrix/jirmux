@@ -467,8 +467,12 @@ impl Run {
                 return;
             }
             StepResult::TestPlan(plan) => {
-                if last != Some(StepResult::TestPlan(plan)) {
-                    self.deliver_plan(id, actions);
+                let last = match last {
+                    Some(StepResult::TestPlan(last)) => Some(last),
+                    _ => None,
+                };
+                if last.as_ref() != Some(&plan) {
+                    self.deliver_plan(id, last.as_ref(), &plan, actions);
                 }
                 return;
             }

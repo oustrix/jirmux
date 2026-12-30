@@ -106,15 +106,18 @@ pub fn run(
     private_dir(&dir).map_err(other)?;
     let path = dir.join(format!("{repo}.log"));
     let log = private_file(&path, true).map_err(other)?;
-    // What zsh cannot read ends with 1, as a finding does.
+    // What zsh cannot read ends with 1, as a finding does. Its code tells nothing here
+    // either: it is 1 for a sound `! grep …` too, but then nothing is said.
     let parsed = Command::new("zsh")
         .args(["-fnc", command])
+        .env("PATH", config::augmented_path())
         .stdin(Stdio::null())
         .output()
         .map_err(other)?;
-    if !parsed.status.success() {
-        let said = String::from_utf8_lossy(&parsed.stderr);
-        let message = format!("{repo}: the command cannot be run: {}", said.trim());
+    let said = String::from_utf8_lossy(&parsed.stderr);
+    let said = said.trim();
+    if !parsed.status.success() && !said.is_empty() {
+        let message = format!("{repo}: the command cannot be run: {said}");
         return Err(Broken::Other(message));
     }
     let script = format!(
@@ -231,7 +234,9 @@ mod tests {
             .unwrap();
         assert!(ran.output.ends_with("it's abc\ntree"), "{}", ran.output);
         let passed = CommandRun::none("api", CommandOutcome::Passed);
-        assert_eq!(f.run("echo fine"), Ok(passed));
+        for command in ["echo fine", "! false", "true && ! false; =true"] {
+            assert_eq!(f.run(command), Ok(passed.clone()), "{command}");
+        }
         let ran = f.run("echo out; echo err >&2; exit 3").unwrap();
         assert_eq!(ran.outcome, CommandOutcome::Failed { code: 3 });
         assert!(ran.output.ends_with("out\nerr"), "{}", ran.output);

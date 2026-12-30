@@ -17,6 +17,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::agents::Agent;
+use super::command_step::{Broken, CommandOutcome, CommandRun, Commanded, Task};
 pub(super) use super::engine::APPROVED;
 use super::engine::{Action, Commits, Event, News, Owed, PipeState, Place, Reviewed, Run, StepRun};
 use super::factory::{self, Hold, Pick};
@@ -52,7 +53,7 @@ pub(super) const NOT_ANALYSED: &str = "The task has to be analysed first";
 const WORKER_FAILED: &str = "The factory could not do this: see its state and try again";
 
 /// The rest of the app, as the pipelines see it. Called on the worker's thread
-/// with nothing locked, but for `make_places` and `review`. The calls may be slow and may lead to `chat_event` or
+/// with nothing locked, but for `make_places`, `review` and `command`. The calls may be slow and may lead to `chat_event` or
 /// `post`, but to nothing that waits for that same thread (see `wait_for`).
 pub trait World: Send + Sync + 'static {
     fn config(&self) -> PipelineConfig;
@@ -91,6 +92,8 @@ pub trait World: Send + Sync + 'static {
         cancel: &Cancel,
         on_stage: &dyn Fn(&str),
     ) -> Result<Report, Failure>;
+    /// Runs the command of a step in one repository, under the same terms.
+    fn command(&self, key: &str, task: &Task, cancel: &Cancel) -> Result<CommandRun, Broken>;
     /// The task's run or error is another one now.
     fn changed(&self, key: &str);
     /// `step`: the id of the step the news is about.
@@ -173,10 +176,10 @@ pub struct Pipelines {
     idle: Condvar,
     /// The tasks whose worktrees are being made, or whose pipeline is closed.
     claims: Mutex<BTreeMap<String, Doing>>,
-    /// The reviews that go on, by task. One that was stopped is here until its last
-    /// process is gone.
-    reviews: Mutex<BTreeMap<String, Cancel>>,
-    review_over: Condvar,
+    /// The reviews and commands that go on, by task and step. One that was stopped is
+    /// here until its last process is gone.
+    own: Mutex<BTreeMap<(String, String), Own>>,
+    own_over: Condvar,
     tick: Duration,
 }
 
@@ -199,16 +202,22 @@ impl Drop for Claim<'_> {
     }
 }
 
-/// A review that goes on, until it is dropped.
-struct Reviewing {
-    pipes: Arc<Pipelines>,
-    key: String,
+/// What jirmux runs itself in a step.
+struct Own {
+    cancel: Cancel,
+    review: bool,
 }
 
-impl Drop for Reviewing {
+/// It goes on until this is dropped.
+struct GoingOn {
+    pipes: Arc<Pipelines>,
+    at: (String, String),
+}
+
+impl Drop for GoingOn {
     fn drop(&mut self) {
-        lock(&self.pipes.reviews).remove(&self.key);
-        self.pipes.review_over.notify_all();
+        lock(&self.pipes.own).remove(&self.at);
+        self.pipes.own_over.notify_all();
     }
 }
 
@@ -238,8 +247,8 @@ impl Pipelines {
             gate: Mutex::default(),
             idle: Condvar::new(),
             claims: Mutex::default(),
-            reviews: Mutex::default(),
-            review_over: Condvar::new(),
+            own: Mutex::default(),
+            own_over: Condvar::new(),
             tick,
         })
     }
@@ -510,8 +519,8 @@ impl Pipelines {
     }
 
     /// From here on no event is taken, nothing is saved and nothing is sent:
-    /// the chats a quit stops would pass for stopped by the user. The reviews are
-    /// stopped. Returns when what is being done is over, or after a short wait.
+    /// the chats a quit stops would pass for stopped by the user. The reviews and
+    /// commands are stopped. Returns when what is being done is over, or after a short wait.
     pub fn shutdown(&self) {
         let mut gate = lock(&self.gate);
         gate.stopped = true;
@@ -521,20 +530,34 @@ impl Pipelines {
             .wait_timeout_while(gate, SHUTDOWN_WAIT, |gate| gate.busy);
         drop(waited);
         // From here on none begins.
-        let reviews = lock(&self.reviews);
-        for cancel in reviews.values() {
-            cancel.cancel(CancelReason::Shutdown);
+        let own = lock(&self.own);
+        for one in own.values() {
+            one.cancel.cancel(CancelReason::Shutdown);
         }
         // They get their time also after a slow end of the rest.
         let _ = self
-            .review_over
-            .wait_timeout_while(reviews, SHUTDOWN_WAIT, |reviews| !reviews.is_empty());
+            .own_over
+            .wait_timeout_while(own, SHUTDOWN_WAIT, |own| !own.is_empty());
     }
 
-    fn stop_review(&self, key: &str) {
-        if let Some(cancel) = lock(&self.reviews).get(key) {
-            cancel.cancel(CancelReason::User);
+    /// The review or the command of `step`, or all of the task.
+    fn stop_own(&self, key: &str, step: Option<&str>) {
+        for ((of, at), own) in lock(&self.own).iter() {
+            if of == key && step.is_none_or(|step| step == at) {
+                own.cancel.cancel(CancelReason::User);
+            }
         }
+    }
+
+    fn go_on(self: &Arc<Self>, key: &str, step: &str, review: bool) -> (Cancel, GoingOn) {
+        let (cancel, at) = (Cancel::default(), (key.to_string(), step.to_string()));
+        let own = Own {
+            cancel: cancel.clone(),
+            review,
+        };
+        lock(&self.own).insert(at.clone(), own);
+        let pipes = self.clone();
+        (cancel, GoingOn { pipes, at })
     }
 
     /// The folder of the task's run.
@@ -801,8 +824,12 @@ impl Worker {
                 self.review(&run, step, check);
                 None
             }
-            Action::StopReview => {
-                self.pipes.stop_review(key);
+            Action::Command { step, check } => {
+                self.command(&run, step, check);
+                None
+            }
+            Action::StopOwn { step } => {
+                self.pipes.stop_own(key, Some(&step));
                 None
             }
             Action::Accept { version, check } => {
@@ -857,12 +884,7 @@ impl Worker {
     fn review(&self, run: &Run, step: String, check: u32) {
         let (pipes, world, run) = (self.pipes.clone(), self.world.clone(), run.clone());
         let key = run.issue.key.clone();
-        let cancel = Cancel::default();
-        lock(&pipes.reviews).insert(key.clone(), cancel.clone());
-        let going_on = Reviewing {
-            pipes: pipes.clone(),
-            key: key.clone(),
-        };
+        let (cancel, going_on) = pipes.go_on(&key, &step, true);
         std::thread::spawn(move || {
             let look = || {
                 review_all(&run, |job| {
@@ -885,6 +907,38 @@ impl Worker {
             // The answer lets the worker begin another at once.
             drop(going_on);
             let event = Event::ReviewEnded {
+                step,
+                check,
+                outcome,
+            };
+            pipes.post(&key, event);
+        });
+    }
+
+    /// The same for the command of a step.
+    fn command(&self, run: &Run, step: String, check: u32) {
+        let (pipes, world, run) = (self.pipes.clone(), self.world.clone(), run.clone());
+        let key = run.issue.key.clone();
+        let (cancel, going_on) = pipes.go_on(&key, &step, false);
+        std::thread::spawn(move || {
+            let look = || {
+                command_all(&run, &step, |task| {
+                    if cancel.is_cancelled() {
+                        return Err(Broken::Stopped);
+                    }
+                    let event = Event::ReviewStage {
+                        step: step.clone(),
+                        check,
+                        repo: task.repo.clone(),
+                        stage: String::new(),
+                    };
+                    pipes.post(&key, event);
+                    world.command(&key, task, &cancel)
+                })
+            };
+            let outcome = caught(look).unwrap_or_else(|e| Err(Broken::Other(e)));
+            drop(going_on);
+            let event = Event::CommandEnded {
                 step,
                 check,
                 outcome,
@@ -919,6 +973,9 @@ impl Worker {
             let tokens = self.world.config().tokens_for_reviews();
             let step = step.id;
             return self.handle(key, Event::ReviewBegan { step, tokens }, None);
+        }
+        if run.is_command(&step.id) {
+            return self.handle(key, Event::CommandBegan { step: step.id }, None);
         }
         let (chat, analysis) = match self.chat_for(&run, &step) {
             Some(Ok(found)) => found,
@@ -975,10 +1032,20 @@ impl Worker {
             }
         }
         let config = self.world.config();
-        let reviews: BTreeSet<_> = lock(&self.pipes.reviews).keys().cloned().collect();
-        let may_review = |run: &Run, id: &str| {
-            let free = reviews.len() < config.reviews.max(1) as usize;
-            !run.is_review(id) || free && !reviews.contains(&run.issue.key)
+        let own = lock(&self.pipes.own);
+        let own: Vec<_> = own
+            .iter()
+            .map(|(at, own)| (at.clone(), own.review))
+            .collect();
+        let may_begin = |run: &Run, id: &str| {
+            let key = &run.issue.key;
+            if run.is_review(id) {
+                let reviews = || own.iter().filter(|(_, review)| *review);
+                let free = reviews().count() < config.reviews.max(1) as usize;
+                return free && !reviews().any(|((of, _), _)| of == key);
+            }
+            // One that was stopped may not have ended yet.
+            !own.iter().any(|((of, at), _)| of == key && at == id)
         };
         let has_place = |run: &Run, id: &str| match run.scheme.past_approval(id) {
             true => tasks.contains(&run.issue.key) || tasks.len() < config.tasks.max(1) as usize,
@@ -989,7 +1056,7 @@ impl Worker {
             .flat_map(|run| run.startable().into_iter().map(move |id| (run, id)))
             // Queued before the task was done.
             .filter(|(run, id)| !run.held_as_done(id))
-            .filter(|(run, id)| has_place(run, id) && may_review(run, id))
+            .filter(|(run, id)| has_place(run, id) && may_begin(run, id))
             .map(|(run, id)| {
                 let rank = priority_rank(run.issue.priority.as_deref());
                 ((rank, run.started_at), run, id)
@@ -1098,7 +1165,7 @@ impl Worker {
         lock(&self.pipes.runs).remove(key);
         lock(&self.pipes.troubles).remove(key);
         self.changed(key);
-        self.pipes.stop_review(key);
+        self.pipes.stop_own(key, None);
         // All of them: one that is done may have left a command running.
         for chat in run.iter().flat_map(|r| r.steps.values()) {
             if let Some(chat) = &chat.chat {
@@ -1328,6 +1395,49 @@ fn review_all(
         return Err(Failure::Other("New commits came while it worked".into()));
     }
     Ok(Reviewed { reports, commits })
+}
+
+/// One repository after another, as `review_all`. What it leaves uncommitted would
+/// stop the steps after it, so that is told here.
+fn command_all(
+    run: &Run,
+    step: &str,
+    go: impl Fn(&Task) -> Result<CommandRun, Broken>,
+) -> Result<Commanded, Broken> {
+    let kind = run.scheme.step(step).map(|s| &s.kind);
+    let Some(PipeKind::Command { command, when_file }) = kind else {
+        return Err(Broken::Other(format!("The step `{step}` has no command")));
+    };
+    let look = || commits(&run.places).map_err(Broken::Other);
+    let commits = look()?;
+    let mut runs = Vec::new();
+    for Place { repo, path, start } in &run.places {
+        let has_file = when_file.as_ref().is_none_or(|f| path.join(f).is_file());
+        runs.push(if commits[repo] == *start {
+            CommandRun::none(repo, CommandOutcome::Unchanged)
+        } else if !has_file {
+            CommandRun::none(repo, CommandOutcome::NoFile)
+        } else {
+            go(&Task {
+                step: step.into(),
+                repo: repo.clone(),
+                tree: path.clone(),
+                start: start.clone(),
+                command: command.clone(),
+            })?
+        });
+    }
+    let dirty = uncommitted(&run.places).map_err(Broken::Other)?;
+    if !dirty.is_empty() {
+        return Err(Broken::Other(format!(
+            "There are uncommitted changes in: {}. The command, or a step beside it, may have made them",
+            dirty.join(", ")
+        )));
+    }
+    if look()? != commits {
+        return Err(Broken::Other("New commits came while it worked".into()));
+    }
+    Ok(Commanded { runs, commits })
 }
 
 /// The smaller, the sooner.

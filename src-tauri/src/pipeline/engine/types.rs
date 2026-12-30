@@ -37,6 +37,8 @@ pub enum Why {
     Tests,
     /// The same of a review: see `Run.book`.
     Findings,
+    /// The same of a command, where it has failed.
+    Command,
     NoRevmux,
     /// The reviews have used what the settings allow.
     NoTokens,
@@ -191,7 +193,7 @@ pub struct StepRun {
     /// The user has taken what the check found as it is.
     #[serde(default)]
     pub accepted: bool,
-    /// The user lets the code go on without this review.
+    /// The user lets the code go on without this review, or command.
     #[serde(default)]
     pub skipped: bool,
     /// Its review was begun anew by itself after a restart of jirmux.
@@ -230,7 +232,8 @@ pub struct Live {
     pub letters: Vec<Letter>,
     /// A letter was lost, and what it said was not told again yet.
     pub lost: bool,
-    /// What a review does now: the repository, and the stage revmux names.
+    /// What a review does now: the repository, and the stage revmux names. A command
+    /// has no stages.
     pub stage: Option<(String, String)>,
 }
 
@@ -364,7 +367,8 @@ pub enum Event {
         step: String,
         tokens: u64,
     },
-    /// Of the review `check`: what revmux does now, as it names it.
+    /// Of the review `check`: what revmux does now, as it names it. Of a command:
+    /// where it runs, and no stage.
     ReviewStage {
         step: String,
         check: u32,
@@ -377,7 +381,17 @@ pub enum Event {
         check: u32,
         outcome: Result<Reviewed, Failure>,
     },
-    /// The user does without the review.
+    /// The runner begins the command of the step.
+    CommandBegan {
+        step: String,
+    },
+    /// The answer to `Action::Command`, with its `check`.
+    CommandEnded {
+        step: String,
+        check: u32,
+        outcome: Result<Commanded, Broken>,
+    },
+    /// The user does without the review, or the command.
     SkipReview {
         step: String,
     },
@@ -537,8 +551,15 @@ pub enum Action {
         step: String,
         check: u32,
     },
-    /// The review of the run, if one is going on.
-    StopReview,
+    /// Run its command where there are new commits.
+    Command {
+        step: String,
+        check: u32,
+    },
+    /// The review or the command of the step, if it is going on.
+    StopOwn {
+        step: String,
+    },
     /// Make the worktrees of the solution, if the rule for them holds.
     Accept {
         version: u32,
@@ -654,12 +675,12 @@ impl StepRun {
         self.live.silent = false;
     }
 
-    /// Stops the chat, or the review, which has none; the step's state, and the
-    /// turn of a review, are the caller's.
-    pub(super) fn stop(&mut self, actions: &mut Vec<Action>) {
+    /// Stops the chat, or what jirmux runs itself in the step `id`, which has none; the
+    /// step's state, and the turn without a chat, are the caller's.
+    pub(super) fn stop(&mut self, id: &str, actions: &mut Vec<Action>) {
         actions.push(match &self.chat {
             Some(chat) => Action::StopChat { chat: chat.clone() },
-            None => Action::StopReview,
+            None => Action::StopOwn { step: id.into() },
         });
     }
 
@@ -710,15 +731,15 @@ impl StepRun {
     }
 
     /// A check waits until the steps before it are done again.
-    pub(super) fn put_off(&mut self, actions: &mut Vec<Action>) {
+    pub(super) fn put_off(&mut self, id: &str, actions: &mut Vec<Action>) {
         if self.why == Some(Why::ChatDeleted) {
             return;
         }
         if self.state == PipeState::Working {
-            self.stop(actions);
+            self.stop(id, actions);
         }
         if self.chat.is_none() {
-            // A review: how often it has failed says nothing about other code.
+            // Without an agent: how often it has failed says nothing about other code.
             self.start_counting_again();
         }
         self.set(PipeState::Waiting, None);
@@ -730,7 +751,7 @@ impl StepRun {
         self.state == PipeState::Found
             || matches!(
                 self.why,
-                Some(Why::Tests | Why::Findings | Why::Loop { .. })
+                Some(Why::Tests | Why::Findings | Why::Command | Why::Loop { .. })
             )
     }
 
@@ -745,6 +766,18 @@ impl StepRun {
     pub(super) fn check_anew(&mut self) {
         self.forget_check();
         self.owe_recheck();
+    }
+
+    /// What jirmux runs itself is at work; its number.
+    pub(super) fn begin_own(&mut self, now: i64) -> u32 {
+        self.forget_check();
+        self.started_at.get_or_insert(now);
+        self.set(PipeState::Working, None);
+        self.live.turn_since = Some(now);
+        self.live.stage = None;
+        self.check += 1;
+        self.live.checking = true;
+        self.check
     }
 
     pub(super) fn awaits(&self, check: u32) -> bool {

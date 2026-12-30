@@ -26,7 +26,9 @@ const whoDoes = (step: PipeStep) =>
     ? step.agent
     : step.kind === "approval"
       ? "you"
-      : "built in";
+      : step.kind === "command"
+        ? "command"
+        : "built in";
 
 /** The steps of a pipeline and the order they go in. */
 export default function PipelineGraph({

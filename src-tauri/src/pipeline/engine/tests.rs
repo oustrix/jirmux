@@ -4000,4 +4000,5 @@ fn a_run_of_0_10_0_loads() {
 }
 
 mod checks;
+mod commands;
 mod fixing;

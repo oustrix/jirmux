@@ -12,6 +12,7 @@ use crate::pipeline::engine::Why;
 use crate::pipeline::findings::tests::finding;
 use crate::pipeline::findings::{Finding, Severity};
 use crate::pipeline::places::PlaceState;
+use crate::pipeline::result::StepResult;
 use crate::pipeline::scheme::ResultKind;
 use crate::testing::{git, script};
 use crate::worktree;
@@ -71,6 +72,11 @@ struct Fake {
     /// A review goes on until it is stopped, and for a while after that.
     long_review: AtomicBool,
     stopped_reviews: AtomicI64,
+    /// The commands begun, with their tasks.
+    commands: Mutex<Vec<(String, Task)>>,
+    long_command: AtomicBool,
+    /// A file every command writes.
+    leaves: Mutex<Option<&'static str>>,
     let_go: AtomicBool,
 }
 
@@ -257,6 +263,20 @@ impl World for Fake {
             findings: found.unwrap_or_else(|| Ok(Vec::new()))?,
             ..Report::default()
         })
+    }
+
+    fn command(&self, key: &str, task: &Task, cancel: &Cancel) -> Result<CommandRun, Broken> {
+        lock(&self.commands).push((key.into(), task.clone()));
+        while self.long_command.load(SeqCst) {
+            if cancel.is_cancelled() {
+                return Err(Broken::Stopped);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if let Some(file) = &*lock(&self.leaves) {
+            std::fs::write(task.tree.join(file), "x").unwrap();
+        }
+        Ok(CommandRun::none(&task.repo, CommandOutcome::Passed))
     }
 
     fn changed(&self, _key: &str) {}
@@ -2406,4 +2426,85 @@ fn without_a_check_nothing_has_moved() {
     f.until("K-1", Run::is_ready);
     commit(&api);
     assert_eq!(moved(&f.pipes.run("K-1").unwrap()), [""; 0]);
+}
+
+impl Fixture {
+    /// Its scheme has a command, and no other check.
+    fn commanding(when_file: Option<&str>) -> Self {
+        let f = Fixture::reviewing();
+        let mut scheme = Scheme::only_command();
+        for step in &mut scheme.steps {
+            if let PipeKind::Command {
+                when_file: file, ..
+            } = &mut step.kind
+            {
+                *file = when_file.map(String::from);
+            }
+        }
+        *lock(&f.world.scheme) = Some(scheme);
+        f
+    }
+
+    fn commands(&self) -> Vec<(String, Task)> {
+        lock(&self.world.commands).clone()
+    }
+}
+
+#[test]
+fn a_command_runs_where_there_are_commits() {
+    let f = Fixture::commanding(None);
+    let api = f.coded("K-1");
+    f.until("K-1", Run::is_ready);
+    let start = git(&api, &["rev-parse", "HEAD~1"]).trim().to_string();
+    let (key, task) = f.commands().remove(0);
+    assert_eq!(
+        (key.as_str(), &task.tree, &task.start),
+        ("K-1", &api, &start)
+    );
+    // Other commits, another run; the same ones are not looked at twice.
+    f.more_code("K-1");
+    f.until("K-1", Run::is_ready);
+    assert_eq!(f.commands().len(), 1);
+    commit(&api);
+    f.more_code("K-1");
+    f.until("K-1", Run::is_ready);
+    assert_eq!(f.commands().len(), 2);
+}
+
+#[test]
+fn a_command_does_not_run_without_its_file() {
+    let f = Fixture::commanding(Some(".golangci.yml"));
+    f.coded("K-1");
+    f.until("K-1", Run::is_ready);
+    assert!(f.commands().is_empty());
+    let run = f.pipes.run("K-1").unwrap();
+    let runs = vec![CommandRun::none("api", CommandOutcome::NoFile)];
+    assert_eq!(run.steps["lint"].result, Some(StepResult::Command { runs }));
+}
+
+#[test]
+fn a_command_that_changes_files_says_nothing_of_the_code() {
+    let f = Fixture::commanding(None);
+    *lock(&f.world.leaves) = Some("made.txt");
+    f.coded("K-1");
+    f.until("K-1", |run| run.steps["lint"].state == NeedsYou);
+    let why = f.pipes.run("K-1").unwrap().steps["lint"].why.clone();
+    assert!(
+        matches!(&why, Some(Why::Failed { message }) if message.contains("uncommitted") && message.contains("api")),
+        "{why:?}"
+    );
+}
+
+#[test]
+fn a_quit_stops_the_command_and_a_start_runs_it_anew() {
+    let mut f = Fixture::commanding(None);
+    f.world.long_command.store(true, SeqCst);
+    f.coded("K-1");
+    f.wait("no command", || f.commands().len() == 1);
+    f.pipes.shutdown();
+    assert!(lock(&f.pipes.own).is_empty());
+    f.world.long_command.store(false, SeqCst);
+    f.restart();
+    f.until("K-1", Run::is_ready);
+    assert_eq!(f.commands().len(), 2);
 }

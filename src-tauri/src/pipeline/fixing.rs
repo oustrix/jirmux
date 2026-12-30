@@ -30,6 +30,13 @@ pub enum Spot {
     /// Of the test plan.
     Point(u32),
     Failure(String),
+    /// Another output is of another failure: the exit code alone does not tell that
+    /// less is left.
+    Command {
+        step: String,
+        repo: String,
+        output: String,
+    },
     File {
         repo: String,
         file: String,
@@ -259,7 +266,14 @@ mod tests {
         assert_eq!(next(&after(1, &last), &facts(&[file("a")], 0)), Next::Send);
         let elsewhere = facts(&[file("c"), file("d")], 0);
         assert_eq!(next(&after(1, &last), &elsewhere), Next::Send);
-        for spot in [Spot::Point(2), Spot::Failure("TestA".into())] {
+        let command = |output: &str| Spot::Command {
+            step: "lint".into(),
+            repo: "api".into(),
+            output: output.into(),
+        };
+        let less = facts(&[command("1 issue")], 0);
+        assert_eq!(next(&after(1, &[command("2 issues")]), &less), Next::Send);
+        for spot in [Spot::Point(2), Spot::Failure("TestA".into()), command("1")] {
             let same = facts(std::slice::from_ref(&spot), 0);
             assert_eq!(next(&after(1, &[spot]), &same), no_progress);
         }

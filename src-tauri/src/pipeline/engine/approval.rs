@@ -252,7 +252,7 @@ impl Run {
             match (s.state, &s.why) {
                 (PipeState::Working, _) if first => self.tell(id, actions),
                 (PipeState::Working, _) => {
-                    s.stop(actions);
+                    s.stop(id, actions);
                     s.set(PipeState::Waiting, None);
                 }
                 (PipeState::Interrupted, Some(Why::Limit { .. })) if first => {}

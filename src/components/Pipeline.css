@@ -131,9 +131,20 @@
 .pl-points b.passed {
   color: var(--ok);
 }
+.pl-points span.passed {
+  color: var(--ok);
+}
+.pl-points span.failed,
 .pl-points b.failed,
 .pl-points b.missing {
   color: var(--err);
+}
+.pl-output {
+  max-height: 20em;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
 }
 .pl-found > h4 {
   margin: 14px 0 4px;

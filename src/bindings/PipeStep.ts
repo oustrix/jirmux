@@ -18,4 +18,12 @@ access: Access | null, result: ResultKind,
 /**
  * The steps whose results it is told while it works.
  */
-receives?: Array<string>, } | { "kind": "approval" } | { "kind": "revmux" } | { "kind": "ready" });
+receives?: Array<string>, } | { "kind": "approval" } | { "kind": "revmux" } | { "kind": "command", 
+/**
+ * For the shell, in the worktree.
+ */
+command: string, 
+/**
+ * Only in the repositories that have this file.
+ */
+when_file?: string | null, } | { "kind": "ready" });

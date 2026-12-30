@@ -165,7 +165,11 @@ fn is_offer(run: &Run, step: &str) -> bool {
 }
 
 fn label(run: &Run, step: &str) -> String {
-    let agent = || agent_name(run, step).unwrap_or("The step");
+    let agent = || {
+        let command = run.scheme.step(step).filter(|_| run.is_command(step));
+        let name = agent_name(run, step).or(command.map(|s| s.name.as_str()));
+        name.unwrap_or("The step")
+    };
     match run.steps.get(step).and_then(|s| s.why.as_ref()) {
         Some(Why::Approval) => approval_label(run),
         Some(Why::Question) => format!("{} asks", agent()),
@@ -337,6 +341,7 @@ mod tests {
             Some(Why::Repos { repos: Vec::new() }),
             Some(Why::Tests),
             Some(Why::Findings),
+            Some(Why::Command),
             Some(Why::NoRevmux),
             Some(Why::Loop {
                 hold: LoopHold::Rounds,
@@ -633,7 +638,7 @@ mod tests {
         use crate::pipeline::findings::tests::{finding, report};
         use crate::pipeline::findings::{Severity, Stand};
         let mut run = handed("code", Working, None);
-        run.scheme = Scheme::default_scheme();
+        run.scheme = Scheme::without_command();
         run.steps.insert("review".into(), run.steps["code"].clone());
         let found = ["One", "Two"].map(|title| finding(Severity::Major, title));
         run.book.take(&mut [report("api", "a", found.to_vec())]);

@@ -10,7 +10,7 @@ A macOS desktop app (Tauri 2): a kanban of the active Jira sprint's tasks; each 
 - `npm run lint` / `npm run format`: Biome (frontend lint and formatting); it leaves `src/bindings` and `src-tauri` alone
 - `npm run build`: type check and frontend build
 - `npm run check:rust`: backend (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`)
-- `cargo test live_ -- --ignored --nocapture` (in `src-tauri`): the pipeline with the real `claude` (`pipeline/live.rs`), in throwaway repositories; it needs `claude` logged in and `revmux` installed, costs a few turns and some hundred thousand tokens for the real reviews, and deletes what its chats leave in `~/.claude`. Run it by hand after a change of an agent's access, note or launch, or an update of Claude Code
+- `cargo test live_ -- --ignored --nocapture` (in `src-tauri`): the pipeline with the real `claude` (`pipeline/live.rs`), in throwaway repositories; it needs `claude` logged in, `revmux` and `golangci-lint` installed, costs a few turns and some hundred thousand tokens for the real reviews, and deletes what its chats leave in `~/.claude`. Run it by hand after a change of an agent's access, note or launch, or an update of Claude Code
 - `npm run tauri dev`: run in a window; `npm run tauri build` builds `src-tauri/target/release/bundle/macos/jirmux.app`
 
 ## Tooling

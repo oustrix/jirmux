@@ -12,6 +12,7 @@ use tauri::{AppHandle, Emitter};
 use ts_rs::TS;
 
 use super::agents::{self, Access, Agent, AgentEntry, AgentStore, Skill};
+use super::command_step::{self, Broken, CommandRun, Task};
 use super::engine::{Event, News, PipeState, Place, Run, StepRun, WaitsFor, Why};
 use super::factory::{self, Carried, Hold, Pick};
 use super::findings::Report;
@@ -248,6 +249,7 @@ pub(super) fn word(why: Option<&Why>) -> &'static str {
         Some(Why::Repos { .. }) => "another repository",
         Some(Why::Tests) => "tests to look at",
         Some(Why::Findings) => "findings of the review",
+        Some(Why::Command) => "a command has failed",
         Some(Why::NoRevmux) => "revmux is not installed",
         Some(Why::NoTokens) => "review tokens used up",
         Some(Why::Loop { hold }) => match hold {
@@ -293,7 +295,7 @@ fn stands<'a>(run: &Run, step: &'a PipeStep, s: &'a StepRun) -> Option<Stands<'a
         }
         PipeState::Interrupted => (Standing::Interrupted, why()),
         PipeState::Working if s.is_silent() => (Standing::Working, "silent".into()),
-        // The other check is still to come.
+        // Another check is still to come.
         PipeState::Working | PipeState::Found => (Standing::Working, named()),
         PipeState::Waiting => (Standing::Waiting, named()),
         PipeState::Done if step.kind == PipeKind::Ready => (Standing::Ready, "ready".into()),
@@ -854,6 +856,14 @@ impl World for AppWorld {
             timeout: revmux::TIMEOUT,
         };
         reviewer.run(job, cancel, on_stage)
+    }
+
+    fn command(&self, key: &str, task: &Task, cancel: &Cancel) -> Result<CommandRun, Broken> {
+        let dir = self.state.pipelines.dir(key);
+        let dir = dir.map_err(|e| Broken::Other(e.to_string()))?;
+        let env = lock(&self.state.config).agent_env.clone();
+        let dir = dir.join("commands");
+        command_step::run(task, &env, &dir, command_step::TIMEOUT, cancel)
     }
 
     fn changed(&self, key: &str) {

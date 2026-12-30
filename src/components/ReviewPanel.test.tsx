@@ -149,12 +149,12 @@ describe("the findings", () => {
     expect(all[2].textContent).toContain("The reviewer insists");
   });
 
-  it("wait for the other check", async () => {
+  it("wait for the other checks", async () => {
     await show(reviewedRun({ state: "found", why: null }, [finding(1)]), {
       needs_you: false,
     });
     fireEvent.click(screen.getByRole("button", { name: /^Review/ }));
-    says("The other check is not settled yet");
+    says("Another check is not settled yet");
     says("Title 1");
     expect(within(panel()).queryAllByRole("button")).toEqual([]);
   });

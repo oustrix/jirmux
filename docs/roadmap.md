@@ -48,8 +48,8 @@ task; what is missing is a graph of the work, made for each task.
 
 1. Real tasks through the factory, an ordinary one and an analytics one: what breaks and
    what a task costs is not known yet
-2. Steps that run a command (stage 5, part 5b): a check that no model has to judge, which
-   each part of a large task will need too
+2. Done on 2026-12-30: steps that run a command (stage 5, part 5b), a check that no model
+   has to judge, which each part of a large task will need too
 3. A large task in parts (stage 6, part 3)
 4. The project memory (stage 6, part 4)
 5. A foreman (stage 6, part 5), once real failures have shown what it has to deal with
@@ -390,7 +390,7 @@ Known gaps:
 - Text in an agent's form that has not lost the focus is lost with Cmd+Q
 - The agents' files and the scheme stay on this machine: nothing syncs them
 
-### Part 5b: checks (commands are next)
+### Part 5b: checks (Manual QA is left)
 
 First, what makes the engine simpler before more steps come:
 
@@ -415,7 +415,8 @@ Then the checks:
 - [ ] Manual QA writes a test plan for the stand
 - [x] revmux reviews the Implementer's commits (stage 6, part 2)
 - [x] The fix loop: findings go back, three rounds at most, then the user decides
-- [ ] Steps that run a command, such as a linter
+- [x] Steps that run a command, such as a linter; the built-in scheme lints the new code of
+      Go repositories. The design: `docs/superpowers/specs/2026-12-30-command-steps-design.md`
 
 ### Part 5c: the editor (put off)
 

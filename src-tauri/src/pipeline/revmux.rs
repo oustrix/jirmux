@@ -271,9 +271,10 @@ fn program(path: &Path, text: &str) -> std::io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
 }
 
-/// revmux ends its reviewers when it is told to, but not when it is killed: each
-/// leads a group of its own, so those are looked for while it still lives.
-fn stop(child: &mut Child) {
+/// Ends a child that leads a group, with all it has started. revmux ends its reviewers
+/// when it is told to, but not when it is killed: each leads a group of its own, so
+/// those are looked for while it still lives.
+pub(super) fn stop(child: &mut Child) {
     let pid = child.id() as i32;
     let mut groups = descendant_groups(pid).unwrap_or_default();
     // SAFETY: plain signal syscall, to a child that was not waited for yet.

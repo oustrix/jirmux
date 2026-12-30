@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::agents::{Access, Agent};
+use super::command_step::{Broken, Commanded};
 use super::evidence;
 use super::factory::{self, Choice, HandOver, Hold, Pick};
 use super::findings::{Book, Report};
@@ -131,7 +132,7 @@ impl Run {
         match event {
             Event::Began { step, chat } => {
                 // Told as an error, so that the task is not sent to the chat.
-                if self.is_review(&step)
+                if self.runs_itself(&step)
                     || !self.scheme.step(&step).is_some_and(|s| self.can_start(s))
                 {
                     return Err(format!("The step `{step}` cannot start now"));
@@ -191,6 +192,12 @@ impl Run {
                 check,
                 outcome,
             } => self.review_ended(&step, check, outcome, now, actions)?,
+            Event::CommandBegan { step } => self.command_began(&step, now, actions)?,
+            Event::CommandEnded {
+                step,
+                check,
+                outcome,
+            } => self.command_ended(&step, check, outcome, now, actions)?,
             Event::SkipReview { step } => self.skip_review(&step, now, actions)?,
             Event::CheckAgain => {
                 if !self.is_ready() {
@@ -362,7 +369,7 @@ impl Run {
                     if s.chat.is_none() {
                         s.close_turn(now);
                     }
-                    s.stop(actions);
+                    s.stop(&id, actions);
                     if s.state == PipeState::Working {
                         s.set(PipeState::Interrupted, Some(Why::Stopped));
                     }
@@ -552,7 +559,7 @@ impl Run {
             && s.why != Some(Why::ChatDeleted)
         {
             s.check_anew();
-            s.put_off(actions);
+            s.put_off(&check, actions);
         }
         for step in self.scheme.steps.clone() {
             let Some(s) = self.steps.get_mut(&step.id) else {

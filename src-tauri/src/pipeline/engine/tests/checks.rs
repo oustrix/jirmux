@@ -3,14 +3,18 @@
 use super::*;
 pub(super) use crate::pipeline::findings::tests::{finding, report};
 use crate::pipeline::findings::{Finding, Severity, Stand};
-use Action::{Review, StopReview};
+use Action::Review;
 use PipeState::Found;
 
 pub(super) const REVIEW: &str = "review";
 
+pub(super) fn stop_own(step: &str) -> Action {
+    Action::StopOwn { step: of(step) }
+}
+
 /// Approved, with the plan made: the Implementer is at work.
 pub(super) fn in_code_of_both() -> Run {
-    let mut run = run_of(Scheme::default_scheme());
+    let mut run = run_of(Scheme::without_command());
     begin(&mut run, "solution");
     turn(&mut run, "solution", &proposal("One"));
     approve_alone(&mut run);
@@ -234,7 +238,7 @@ fn a_late_review_does_not_count() {
     let check = check_of(&run, REVIEW);
     // The user writes to the Implementer.
     let actions = ok(&mut run, started("code"));
-    assert!(actions.contains(&StopReview), "{actions:?}");
+    assert!(actions.contains(&stop_own(REVIEW)), "{actions:?}");
     is(&run, REVIEW, Waiting, None);
     ignored(&mut run, reviewed(check, "a", vec![major("Old")]));
     ok(&mut run, end("code", CODE));
@@ -390,7 +394,7 @@ fn a_new_solution_stops_the_review() {
     let mut run = in_both_checks();
     turn(&mut run, "solution", &proposal("Two"));
     let actions = ok(&mut run, approved(2));
-    assert!(actions.contains(&StopReview), "{actions:?}");
+    assert!(actions.contains(&stop_own(REVIEW)), "{actions:?}");
     is(&run, REVIEW, Waiting, None);
     assert!(!run.startable().contains(&of(REVIEW)));
 }
@@ -447,7 +451,7 @@ fn a_stop_ends_the_review_and_continue_begins_it_again() {
     let mut run = in_both_checks();
     tests_end(&mut run, PASSED, "a");
     let check = check_of(&run, REVIEW);
-    assert_eq!(ok(&mut run, Event::Stop), [StopReview]);
+    assert_eq!(ok(&mut run, Event::Stop), [stop_own(REVIEW)]);
     is(&run, REVIEW, Interrupted, Some(Why::Stopped));
     ignored(&mut run, outcome(check, Err(Failure::Stopped)));
     ok(&mut run, Event::Continue);
@@ -543,7 +547,7 @@ fn minor_ones_are_the_users_too() {
 
 #[test]
 fn checks_one_after_the_other_do_not_wait_for_each_other() {
-    let mut scheme = Scheme::default_scheme();
+    let mut scheme = Scheme::without_command();
     for step in &mut scheme.steps {
         match step.id.as_str() {
             "review" => step.after = vec![of("test-check")],

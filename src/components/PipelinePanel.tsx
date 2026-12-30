@@ -53,6 +53,7 @@ import { plural } from "../plural";
 import { usePipeline } from "../usePipelines";
 import { useWork } from "../useWork";
 import ApprovalCard, { begun, forgetDraft, Questions } from "./ApprovalCard";
+import { Commanded, CommandResult } from "./CommandPanel";
 import { TakenDecisions } from "./Decisions";
 import ErrorBanner from "./ErrorBanner";
 import JiraHtml from "./JiraHtml";
@@ -491,6 +492,7 @@ function Plain(p: StepProps & { s: StepRun }) {
           }
         />
       )}
+      {step.kind === "command" && <CommandResult step={step} run={run} />}
       {step.kind === "agent" && (
         <Result view={view} step={step} s={s} onOpenChat={p.onOpenChat} />
       )}
@@ -581,8 +583,15 @@ function Situation(p: StepProps & { s: StepRun; time: number }) {
     </>
   );
   const review = step.kind === "revmux";
-  const who = review ? "revmux" : agentName(run, step) || "The step";
-  const skip = review && act("Go on without a review", skipReview);
+  const command = step.kind === "command";
+  const who = review
+    ? "revmux"
+    : command
+      ? "the command"
+      : agentName(run, step) || "The step";
+  const skip = review
+    ? act("Go on without a review", skipReview)
+    : command && act("Go on without it", skipReview);
   const againOrChat = (
     <>
       {retry()}
@@ -605,9 +614,15 @@ function Situation(p: StepProps & { s: StepRun; time: number }) {
     return say(live.waits_for && WAITS_FOR[live.waits_for], chat());
   if (s.state === "found")
     return say(
-      "The other check is not settled yet: what both have found is dealt with at once.",
+      "Another check is not settled yet: what all of them have found is dealt with at once.",
     );
   if (s.state === "working" && review) return say(stageLine(live.stage));
+  if (s.state === "working" && command)
+    return say(
+      live.stage
+        ? `The command runs in ${live.stage[0]}.`
+        : "Looks where there are new commits.",
+    );
   if (s.state === "working")
     return say(
       live.silent
@@ -657,7 +672,8 @@ function Situation(p: StepProps & { s: StepRun; time: number }) {
       );
     return say(
       (s.accepted && "You accepted what was found as it is.") ||
-        (s.skipped && "You let the code go on without a review."),
+        (s.skipped &&
+          `You let the code go on without ${review ? "a review" : "it"}.`),
       chat(),
     );
   }
@@ -677,6 +693,7 @@ function Situation(p: StepProps & { s: StepRun; time: number }) {
       );
     case "loop":
     case "findings":
+    case "command":
     case "tests":
       return say(
         why.kind === "loop"
@@ -930,6 +947,7 @@ function Summary({ run, view }: { run: Run; view: PipelineView }) {
   return (
     <>
       <Reviewed run={run} />
+      <Commanded run={run} />
       {repos.length > 0 && <Done repos={repos} />}
       {checked?.accepted && (
         <p className="pl-warn">You accepted what the check found as it is.</p>

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -49,6 +49,15 @@ pub enum PipeKind {
     Approval,
     /// The code is reviewed with revmux, which only reads.
     Revmux,
+    /// jirmux runs a command where there are new commits: its exit code tells.
+    Command {
+        /// For the shell, in the worktree.
+        command: String,
+        /// Only in the repositories that have this file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        when_file: Option<String>,
+    },
     Ready,
 }
 
@@ -83,6 +92,10 @@ impl PipeStep {
     }
 }
 
+/// Only what is new since the task began: what was there before is not its business.
+/// It waits for another one that runs, as of another task.
+const LINT: &str = r#"golangci-lint run --allow-serial-runners --new-from-rev="$JIRMUX_START""#;
+
 /// Why a scheme cannot be run, and at which step.
 #[derive(Serialize, Clone, Debug, PartialEq, TS)]
 #[ts(export)]
@@ -103,7 +116,8 @@ fn parse_step(number: usize, value: toml::Value) -> Result<PipeStep, String> {
     let of_kind: &[&str] = match kind {
         "agent" => &["agent", "task", "access", "result", "receives"],
         "analysis" | "approval" | "revmux" | "ready" => &[],
-        "command" | "loop" => {
+        "command" => &["command", "when_file"],
+        "loop" => {
             return Err(format!("{step}: kind `{kind}` is not supported yet"));
         }
         _ => return Err(format!("{step}: unknown kind `{kind}`")),
@@ -207,10 +221,20 @@ impl Scheme {
                 ),
                 step([512, 80], "review", "Review", &["code"], PipeKind::Revmux),
                 step(
+                    [512, 160],
+                    "lint",
+                    "Lint",
+                    &["code"],
+                    PipeKind::Command {
+                        command: LINT.into(),
+                        when_file: Some(".golangci.yml".into()),
+                    },
+                ),
+                step(
                     [640, 40],
                     "ready",
                     "Ready",
-                    &["test-check", "review"],
+                    &["test-check", "review", "lint"],
                     PipeKind::Ready,
                 ),
             ],
@@ -245,10 +269,35 @@ impl Scheme {
         }
     }
 
-    /// As the default was before there was a review.
+    /// As the default was before there was a command.
+    #[cfg(test)]
+    pub fn without_command() -> Scheme {
+        let mut scheme = Scheme::default_scheme();
+        scheme.steps.retain(|s| s.id != "lint");
+        for step in &mut scheme.steps {
+            step.after.retain(|id| id != "lint");
+        }
+        scheme
+    }
+
+    /// Its command is the only check.
+    #[cfg(test)]
+    pub fn only_command() -> Scheme {
+        let mut scheme = Scheme::plain();
+        let lint = Scheme::default_scheme().step("lint").unwrap().clone();
+        scheme.steps.push(lint);
+        for step in &mut scheme.steps {
+            if step.kind == PipeKind::Ready {
+                step.after = vec!["lint".into()];
+            }
+        }
+        scheme
+    }
+
+    /// As it was before there was a review.
     #[cfg(test)]
     pub fn without_review() -> Scheme {
-        let mut scheme = Scheme::default_scheme();
+        let mut scheme = Scheme::without_command();
         scheme.steps.retain(|s| s.kind != PipeKind::Revmux);
         for step in &mut scheme.steps {
             step.after.retain(|id| id != "review");
@@ -259,7 +308,7 @@ impl Scheme {
     /// The code is reviewed, and no tests are checked.
     #[cfg(test)]
     pub fn without_tests() -> Scheme {
-        let mut scheme = Scheme::default_scheme();
+        let mut scheme = Scheme::without_command();
         scheme.steps.retain(|s| !s.id.starts_with("test-"));
         for step in &mut scheme.steps {
             step.after.retain(|id| !id.starts_with("test-"));
@@ -449,7 +498,21 @@ impl Scheme {
         if let Some(second) = self.steps.iter().filter(review).nth(1) {
             return Err(at(second, "only one review step is supported yet".into()));
         }
-        if let Some(step) = self.steps.iter().find(review) {
+        // Both look at the code of the task, and at nothing that still changes.
+        let looks = |s: &&PipeStep| matches!(s.kind, PipeKind::Revmux | PipeKind::Command { .. });
+        for step in self.steps.iter().filter(looks) {
+            if let PipeKind::Command { command, when_file } = &step.kind {
+                if command.trim().is_empty() {
+                    return Err(at(step, "it has no `command`".into()));
+                }
+                let mut parts = when_file.iter().flat_map(|f| Path::new(f).components());
+                if when_file.as_ref().is_some_and(|f| f.trim().is_empty())
+                    || !parts.all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+                {
+                    let message = "`when_file` is a path from the root of the repository";
+                    return Err(at(step, message.into()));
+                }
+            }
             if !self.past_approval(&step.id) {
                 return Err(at(step, "an approval must come before it".into()));
             }
@@ -527,7 +590,7 @@ impl Scheme {
                 ));
             }
         }
-        if let Some(step) = self.steps.iter().find(review) {
+        for step in self.steps.iter().filter(looks) {
             let before = self.ancestors(&step.id);
             let beside = edits.iter().find(|(s, before_it)| {
                 self.access_of(&s.id, agents) == Some(Access::Edit)
@@ -723,6 +786,71 @@ mod tests {
         assert!(e.contains("`agent`"), "{e}");
     }
 
+    #[test]
+    fn a_command_step_is_checked() {
+        assert_eq!(Scheme::default_scheme().check(&agents()), Ok(()));
+        let with = |command: &str, when_file: Option<&str>, before: &[&str]| {
+            with_beside(PipeStep {
+                kind: PipeKind::Command {
+                    command: command.into(),
+                    when_file: when_file.map(String::from),
+                },
+                ..agent_step("lint", before, "", ResultKind::Text)
+            })
+        };
+        let ok = with("make lint", Some("a/go.mod"), &["code"]);
+        assert_eq!(ok.check(&agents()), Ok(()));
+        for (scheme, expected) in [
+            (with(" ", None, &["code"]), "`command`"),
+            (with("make", Some("../x"), &["code"]), "`when_file`"),
+            (with("make", Some("/x"), &["code"]), "`when_file`"),
+            (with("make", Some(""), &["code"]), "`when_file`"),
+            (with("make", None, &["solution"]), "approval"),
+            (with("make", None, &["approval"]), "writes code"),
+        ] {
+            let e = scheme.check(&agents()).unwrap_err();
+            assert_eq!(e.step.as_deref(), Some("lint"));
+            assert!(e.message.contains(expected), "{}", e.message);
+        }
+        // Several may be, but not beside one that changes files.
+        let mut two = ok.clone();
+        two.steps.push(PipeStep {
+            id: "vet".into(),
+            ..two.step("lint").unwrap().clone()
+        });
+        after(&mut two, "ready", &["test-check", "lint", "vet"]);
+        assert_eq!(two.check(&agents()), Ok(()));
+        let mut beside = ok;
+        let more = agent_step("more", &["test-check"], "implementer", ResultKind::Code);
+        beside.steps.push(more);
+        after(&mut beside, "ready", &["more", "lint"]);
+        let e = beside.check(&agents()).unwrap_err();
+        assert!(e.message.contains("at the same time"), "{}", e.message);
+    }
+
+    #[test]
+    fn a_command_step_is_read_from_a_file() {
+        let text =
+            "[[steps]]\nid = \"lint\"\nname = \"Lint\"\nkind = \"command\"\ncommand = 'a \"$B\"'";
+        let read = |text: &str| Scheme::parse(text).map(|s| s.steps[0].kind.clone());
+        let kind = |when_file: Option<&str>| PipeKind::Command {
+            command: "a \"$B\"".into(),
+            when_file: when_file.map(String::from),
+        };
+        assert_eq!(read(text), Ok(kind(None)));
+        let file = format!("{text}\nwhen_file = \"go.mod\"");
+        assert_eq!(read(&file), Ok(kind(Some("go.mod"))));
+        assert!(read(&format!("{text}\nagent = \"x\"")).is_err());
+        let none = "[[steps]]\nid = \"lint\"\nname = \"Lint\"\nkind = \"command\"";
+        assert!(read(none).unwrap_err().contains("command"));
+        // As the user may write the built-in one out.
+        let scheme = Scheme::default_scheme();
+        assert_eq!(
+            Scheme::parse(&toml::to_string(&scheme).unwrap()),
+            Ok(scheme)
+        );
+    }
+
     /// The default without a review, with a second step beside `code`, leading to `ready`.
     fn with_beside(extra: PipeStep) -> Scheme {
         let mut s = Scheme::without_review();
@@ -785,6 +913,7 @@ mod tests {
                 "code",
                 "test-check",
                 "review",
+                "lint",
                 "ready"
             ]
         );
@@ -829,16 +958,11 @@ mod tests {
         // A key of another kind is as unknown.
         let error = with("kind = \"ready\"\ntask = \"Do.\"");
         assert!(error.contains("`task`"), "{error}");
-        for lines in [
-            "kind = \"command\"\ncommand = \"make\"".to_string(),
-            "kind = \"loop\"".to_string(),
-        ] {
-            let error = with(&lines);
-            assert!(
-                error.contains("not supported yet") && error.contains("`code`"),
-                "{error}"
-            );
-        }
+        let error = with("kind = \"loop\"");
+        assert!(
+            error.contains("not supported yet") && error.contains("`code`"),
+            "{error}"
+        );
         let error = with("kind = \"magic\"");
         assert!(
             error.contains("magic") && error.contains("`code`"),
@@ -1161,7 +1285,7 @@ mod tests {
     fn a_cycle_ends() {
         let mut scheme = Scheme::default_scheme();
         after(&mut scheme, "analysis", &["analysis", "ready"]);
-        assert_eq!(scheme.ancestors("code").len(), 8);
+        assert_eq!(scheme.ancestors("code").len(), 9);
         assert!(scheme.past_approval("analysis"));
         assert_eq!(scheme.access_of("code", &agents()), Some(Access::Edit));
         assert!(scheme.check(&agents()).is_err());

@@ -16,11 +16,11 @@ impl Run {
     /// Tells a step what it is owed, or else to go on, as soon as it may.
     pub(super) fn resume(&mut self, id: &str, now: i64, actions: &mut Vec<Action>) {
         let (led_to, holds) = (self.led_to(id), self.holds(id));
-        let review = self.is_review(id);
+        let itself = self.runs_itself(id);
         let Some(s) = self.steps.get_mut(id) else {
             return;
         };
-        if review {
+        if itself {
             // It begins anew: the runner has a place for it, or not yet.
             s.set(PipeState::Waiting, None);
         } else if holds && led_to {
@@ -58,7 +58,7 @@ impl Run {
         now: i64,
         actions: &mut Vec<Action>,
     ) -> Result<(), String> {
-        let review = self.is_review(id);
+        let (review, itself) = (self.is_review(id), self.runs_itself(id));
         let unanswered = self.unanswered(id);
         let s = self.step_mut(id)?;
         match (s.state, &s.why) {
@@ -81,7 +81,7 @@ impl Run {
         if s.has_found() {
             s.check_anew();
         }
-        if !review && (s.chat.is_none() || s.why == Some(Why::ChatDeleted)) {
+        if !itself && (s.chat.is_none() || s.why == Some(Why::ChatDeleted)) {
             s.chat = None;
             s.checked.clear();
             s.ran.clear();
@@ -118,7 +118,7 @@ impl Run {
                 continue;
             };
             // A review has asked nobody anything: it is begun anew, but not at every
-            // start, as it costs much.
+            // start, as it costs much. A command costs nothing.
             let again = review && std::mem::replace(&mut s.restarted, true);
             if uses_places || self.paused || again {
                 s.set(PipeState::Interrupted, Some(Why::Restarted));

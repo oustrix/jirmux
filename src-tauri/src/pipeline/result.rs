@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
+use super::command_step::CommandRun;
 use super::findings::{FindingAnswer, Report};
 use super::prompts;
 use super::scheme::ResultKind;
@@ -226,6 +227,10 @@ pub enum StepResult {
     Review {
         reports: Vec<Report>,
     },
+    /// The same of a step that runs a command.
+    Command {
+        runs: Vec<CommandRun>,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -294,13 +299,16 @@ pub(super) fn tidy(value: &mut Value) {
             map.values_mut().for_each(tidy);
         }
         Value::Array(items) => items.iter_mut().for_each(tidy),
-        Value::String(text) => {
-            // They part lines, though not every font shows it.
-            *text = text.replace(['\u{2028}', '\u{2029}'], "\n");
-            text.retain(|c| !unseen(c));
-        }
+        Value::String(text) => *text = tidy_text(text),
         _ => {}
     }
+}
+
+pub(super) fn tidy_text(text: &str) -> String {
+    // They part lines, though not every font shows it.
+    let mut text = text.replace(['\u{2028}', '\u{2029}'], "\n");
+    text.retain(|c| !unseen(c));
+    text
 }
 
 /// Characters that draw nothing or turn the text around, some of which can

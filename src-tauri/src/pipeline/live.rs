@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::agents::{Agent, AgentStore};
+use super::command_step::{Broken, CommandRun, Task};
 use super::commands::{AppWorld, load, look};
 use super::engine::{Event, News, PipeState, Place, Run, Why};
 use super::factory::Hold;
@@ -109,6 +110,10 @@ impl World for Heard {
         lock(&self.reports).push((job.whole, report.clone()));
         Ok(report)
     }
+    fn command(&self, key: &str, task: &Task, cancel: &Cancel) -> Result<CommandRun, Broken> {
+        self.app.command(key, task, cancel)
+    }
+
     fn changed(&self, key: &str) {
         self.app.changed(key);
     }

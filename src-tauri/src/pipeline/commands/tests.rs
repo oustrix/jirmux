@@ -55,6 +55,9 @@ impl World for Quiet {
     fn review(&self, _: &str, _: &Job, _: &Cancel, _: &dyn Fn(&str)) -> Result<Report, Failure> {
         unreachable!()
     }
+    fn command(&self, _: &str, _: &Task, _: &Cancel) -> Result<CommandRun, Broken> {
+        unreachable!()
+    }
     fn changed(&self, _: &str) {}
     fn notify(&self, _: &Issue, _: News, _: &str) {}
     fn now(&self) -> i64 {
@@ -690,6 +693,9 @@ fn a_second_jirmux_leaves_the_pipelines_alone() {
         ) -> Result<Report, Failure> {
             unreachable!()
         }
+        fn command(&self, _: &str, _: &Task, _: &Cancel) -> Result<CommandRun, Broken> {
+            unreachable!()
+        }
         fn changed(&self, _: &str) {}
         fn notify(&self, _: &Issue, _: News, _: &str) {}
         fn now(&self) -> i64 {
@@ -1025,6 +1031,9 @@ fn at_the_start_all_are_told_and_a_missed_analysis_too() {
             _: &Cancel,
             _: &dyn Fn(&str),
         ) -> Result<Report, Failure> {
+            unreachable!()
+        }
+        fn command(&self, _: &str, _: &Task, _: &Cancel) -> Result<CommandRun, Broken> {
             unreachable!()
         }
         fn changed(&self, key: &str) {

@@ -2,6 +2,7 @@
 //! branch.
 
 pub mod agents;
+pub mod command_step;
 pub mod commands;
 pub mod engine;
 mod evidence;

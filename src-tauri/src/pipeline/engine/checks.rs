@@ -1,8 +1,9 @@
-//! The checks of code that is done: Unit QA looks at its tests, revmux at the code.
-//! They run side by side. What both have found is dealt with at once, when neither
+//! The checks of code that is done: Unit QA looks at its tests, revmux at the code,
+//! and commands tell by their exit code. They run side by side. What all have found is dealt with at once, when none
 //! works any more, and holds for the commits it was found in.
 
 use super::*;
+use crate::pipeline::command_step::CommandRun;
 use crate::pipeline::findings::{Finding, Stand};
 use crate::pipeline::fixing::{self, Facts, Next, Spot};
 use crate::pipeline::result::{TestCheck, Verdict};
@@ -19,10 +20,21 @@ impl Run {
         step.is_some_and(|s| s.kind == PipeKind::Revmux)
     }
 
+    /// It runs a command.
+    pub fn is_command(&self, id: &str) -> bool {
+        let step = self.scheme.step(id);
+        step.is_some_and(|s| matches!(s.kind, PipeKind::Command { .. }))
+    }
+
+    /// A check jirmux runs itself: it has no agent and no chat.
+    pub fn runs_itself(&self, id: &str) -> bool {
+        self.is_review(id) || self.is_command(id)
+    }
+
     /// In the order of the scheme.
     fn checks(&self) -> Vec<String> {
         let steps = self.scheme.steps.iter().map(|s| &s.id);
-        let checks = steps.filter(|id| self.checks_tests(id) || self.is_review(id));
+        let checks = steps.filter(|id| self.checks_tests(id) || self.runs_itself(id));
         checks.cloned().collect()
     }
 
@@ -34,9 +46,10 @@ impl Run {
     /// other commits does not count, however it was found out that they are others.
     pub(super) fn settle_checks(&mut self, now: i64, actions: &mut Vec<Action>) {
         for id in self.checks() {
-            let (review, led_to, holds) = (self.is_review(&id), self.led_to(&id), self.holds(&id));
+            let (itself, led_to, holds) =
+                (self.runs_itself(&id), self.led_to(&id), self.holds(&id));
             let no_points = || self.test_plan().is_some_and(|p| p.points.is_empty());
-            let nothing = !review && led_to && no_points();
+            let nothing = !itself && led_to && no_points();
             let Some(s) = self.steps.get_mut(&id) else {
                 continue;
             };
@@ -48,13 +61,13 @@ impl Run {
                     s.finish(now);
                 }
                 // Unit QA is owed a word first: see `resume`.
-                PipeState::Waiting if review && led_to && holds => self.conclude(&id, now, actions),
+                PipeState::Waiting if itself && led_to && holds => self.conclude(&id, now, actions),
                 PipeState::Waiting => {}
                 _ if !led_to => {
-                    if review {
+                    if itself {
                         s.close_turn(now);
                     }
-                    s.put_off(actions);
+                    s.put_off(&id, actions);
                 }
                 _ if ended && outdated => {
                     s.check_anew();
@@ -133,6 +146,7 @@ impl Run {
         match self.fixing.hold {
             Some(hold) => Why::Loop { hold },
             _ if self.is_review(id) => Why::Findings,
+            _ if self.is_command(id) => Why::Command,
             _ => Why::Tests,
         }
     }
@@ -165,6 +179,13 @@ impl Run {
                 facts.grave.extend(points.map(|p| Spot::Point(p.id)));
                 let failures = check.failures.iter().cloned();
                 facts.grave.extend(failures.map(Spot::Failure));
+            } else if let Some(StepResult::Command { runs }) = &self.steps[id].result {
+                let failed = runs.iter().filter(|r| r.has_failed());
+                facts.grave.extend(failed.map(|r| Spot::Command {
+                    step: id.clone(),
+                    repo: r.repo.clone(),
+                    output: r.output.clone(),
+                }));
             }
         }
         facts
@@ -230,6 +251,8 @@ impl Run {
         let found = match &s.result {
             _ if review => left,
             Some(StepResult::TestCheck(check)) => !check.is_good(),
+            Some(StepResult::Command { runs }) => runs.iter().any(CommandRun::has_failed),
+            None if skipped => false,
             _ => return s.need(id, Why::Question, actions),
         };
         if !found || s.accepted {
@@ -348,10 +371,20 @@ impl Run {
             StepResult::TestCheck(check) => Some(check),
             _ => None,
         });
-        if check.is_none() && review.is_empty() {
+        let mut commands = Vec::new();
+        for id in &all {
+            let kind = self.scheme.step(id).map(|s| &s.kind);
+            if let Some(PipeKind::Command { command, .. }) = kind
+                && let Some(StepResult::Command { runs }) = &self.steps[id].result
+            {
+                let failed = runs.iter().filter(|r| r.has_failed());
+                commands.extend(failed.map(|run| (command.as_str(), run)));
+            }
+        }
+        if check.is_none() && review.is_empty() && commands.is_empty() {
             return Err("Nothing is left to send".into());
         }
-        let findings = Owed::Findings(prompts::findings(check, &review));
+        let findings = Owed::Findings(prompts::findings(check, &commands, &review));
         let s = self.step_mut(&code)?;
         s.start_counting_again();
         s.owe(findings);
@@ -374,7 +407,7 @@ impl Run {
         let mut sent = self.book.findings.clone();
         sent.retain(|f| f.stand == Stand::Sent);
         let some = !sent.is_empty() && self.fixes_reviewed(id);
-        some.then(|| Owed::Findings(prompts::findings(None, &sent)))
+        some.then(|| Owed::Findings(prompts::findings(None, &[], &sent)))
     }
 
     // ---- the review ----
@@ -396,14 +429,7 @@ impl Run {
             return Ok(());
         }
         let s = self.step_mut(id)?;
-        s.forget_check();
-        s.started_at.get_or_insert(now);
-        s.set(PipeState::Working, None);
-        s.live.turn_since = Some(now);
-        s.live.stage = None;
-        s.check += 1;
-        s.live.checking = true;
-        let (step, check) = (id.to_string(), s.check);
+        let (step, check) = (id.to_string(), s.begin_own(now));
         // For the check of the tests: the user may have committed something since.
         actions.push(Action::ReadCommits);
         actions.push(Action::Review { step, check });
@@ -452,22 +478,71 @@ impl Run {
         actions: &mut Vec<Action>,
     ) -> Result<(), String> {
         let commits = self.commits.clone();
-        let review = self.is_review(id);
+        let (review, itself) = (self.is_review(id), self.runs_itself(id));
         let s = self.step_mut(id)?;
         let no_tokens = s.why == Some(Why::NoTokens);
         let fails = no_tokens || matches!(s.why, Some(Why::NoRevmux | Why::Failed { .. }));
-        if !review || s.state != PipeState::NeedsYou || !fails {
-            return Err(format!("The step `{id}` is no review that has failed"));
+        if !itself || s.state != PipeState::NeedsYou || !fails {
+            return Err(format!(
+                "The step `{id}` is no check that could not be made"
+            ));
         }
         s.forget_check();
         s.checked = commits;
         s.skipped = true;
-        self.book.take_fixed();
+        if review {
+            self.book.take_fixed();
+        }
         if no_tokens {
             // The user goes on without what the loop goes by.
             self.fixing.users = true;
         }
         self.conclude(id, now, actions);
+        Ok(())
+    }
+
+    // ---- the commands ----
+
+    pub(super) fn command_began(
+        &mut self,
+        id: &str,
+        now: i64,
+        actions: &mut Vec<Action>,
+    ) -> Result<(), String> {
+        let step = self.scheme.step(id);
+        if !step.is_some_and(|s| self.is_command(id) && self.can_start(s)) {
+            return Err(format!("The step `{id}` cannot start now"));
+        }
+        let check = self.step_mut(id)?.begin_own(now);
+        let step = id.to_string();
+        actions.push(Action::Command { step, check });
+        Ok(())
+    }
+
+    pub(super) fn command_ended(
+        &mut self,
+        id: &str,
+        check: u32,
+        outcome: Result<Commanded, Broken>,
+        now: i64,
+        actions: &mut Vec<Action>,
+    ) -> Result<(), String> {
+        let s = self.step_mut(id)?;
+        if !s.awaits(check) {
+            return Ok(());
+        }
+        s.close_turn(now);
+        match outcome {
+            Ok(Commanded { runs, commits }) => {
+                s.checked = commits.clone();
+                s.result = Some(StepResult::Command { runs });
+                self.look_from(commits, actions);
+                self.conclude(id, now, actions);
+            }
+            Err(Broken::Stopped) => s.set(PipeState::Interrupted, Some(Why::Stopped)),
+            // The same command would only say the same again.
+            Err(Broken::Other(message)) => s.need(id, Why::Failed { message }, actions),
+        }
         Ok(())
     }
 

@@ -517,7 +517,7 @@ fn stored_data_in_commits_made_beside_waits_too() {
     // Both checks are stopped, whatever they do.
     let mut run = looping();
     let actions = ok(&mut run, Event::Commits(at("b"), Ok(touched())));
-    assert!(actions.contains(&Action::StopReview), "{actions:?}");
+    assert!(actions.contains(&stop_own(REVIEW)), "{actions:?}");
     assert!(actions.contains(&StopChat {
         chat: "test-check".into()
     }));
@@ -591,7 +591,7 @@ fn a_diff_that_cannot_be_read_calls_the_user() {
 
 #[test]
 fn stored_data_of_a_step_after_the_checks_holds_them_too() {
-    let mut scheme = Scheme::default_scheme();
+    let mut scheme = Scheme::without_command();
     let mut more = scheme.step("code").unwrap().clone();
     more.id = of("more");
     more.after = vec![of("test-check"), of("review")];

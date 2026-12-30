@@ -3,7 +3,7 @@
 use super::*;
 
 impl Run {
-    /// Steps to start, of an agent or a review; none while paused.
+    /// Steps to start, of an agent or a check without one; none while paused.
     pub fn startable(&self) -> Vec<String> {
         self.scheme
             .steps
@@ -33,7 +33,7 @@ impl Run {
 
     pub(super) fn can_start(&self, step: &PipeStep) -> bool {
         !self.paused
-            && matches!(step.kind, PipeKind::Agent { .. } | PipeKind::Revmux)
+            && (matches!(step.kind, PipeKind::Agent { .. }) || self.runs_itself(&step.id))
             && self.steps.get(&step.id).is_some_and(|s| {
                 s.state == PipeState::Waiting
                     && s.live.stopping.is_none()
@@ -46,7 +46,7 @@ impl Run {
     /// further back may have been opened again.
     pub(super) fn led_to(&self, id: &str) -> bool {
         let mut before = self.scheme.ancestors(id).into_iter();
-        let is_check = self.checks_tests(id) || self.is_review(id);
+        let is_check = self.checks_tests(id) || self.runs_itself(id);
         before.all(|id| self.is(&id, PipeState::Done)) && !(is_check && self.asks_about_data())
     }
 

@@ -75,6 +75,7 @@ export type { Choice } from "./bindings/Choice";
 export type { ClaudeInfo } from "./bindings/ClaudeInfo";
 export type { CodeIndexStatus } from "./bindings/CodeIndexStatus";
 export type { CommandInfo } from "./bindings/CommandInfo";
+export type { CommandRun } from "./bindings/CommandRun";
 export type { ContextUse } from "./bindings/ContextUse";
 export type { DayOff } from "./bindings/DayOff";
 export type { Decision } from "./bindings/Decision";

@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use super::agents::{Access, Agent, Skill};
+use super::command_step::{CommandOutcome, CommandRun};
 use super::engine::{Owed, Place, Run};
 use super::evidence;
 use super::factory::{self, Choice};
@@ -180,6 +181,7 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
     }
     if edits {
         parts.push(format!("Work in:\n{}", places_list(&run.places)));
+        parts.push(commands_after(run, &step.id));
     } else if run.scheme.access_of(&step.id, &run.agents) == Some(Access::Commands) {
         parts.push(places_to_check(&run.places));
     }
@@ -210,6 +212,35 @@ pub fn first_message(run: &Run, step: &PipeStep, analysis: &Path) -> String {
     parts.push(END.to_string());
     parts.retain(|p| !p.is_empty());
     parts.join("\n\n")
+}
+
+/// The commands that will judge the code of this step: who knows them is spared a round.
+fn commands_after(run: &Run, id: &str) -> String {
+    let after = run.scheme.steps.iter();
+    let lines = after.filter(|s| run.scheme.ancestors(&s.id).contains(id));
+    let lines: Vec<_> = lines
+        .filter_map(|s| match &s.kind {
+            PipeKind::Command { command, when_file } => Some(match when_file {
+                Some(file) => format!("- `{command}`, where there is `{file}`"),
+                None => format!("- `{command}`"),
+            }),
+            _ => None,
+        })
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let places = run.places.iter();
+    let starts: Vec<_> = places
+        .map(|p| format!("{} in {}", p.start, p.repo))
+        .collect();
+    format!(
+        "When you are done, jirmux runs this in every repository you have changed, and it has to \
+         pass. Run it yourself before you end:\n{}\n`JIRMUX_START` is the commit the work on the \
+         repository has started from: {}",
+        lines.join("\n"),
+        starts.join(", ")
+    )
 }
 
 /// One message with all the chat of `step` is owed, but for its task.
@@ -277,6 +308,19 @@ fn result_text(result: &StepResult) -> String {
             .join("\n"),
         // It is in the run's book: see `first_message`.
         StepResult::Review { .. } => String::new(),
+        StepResult::Command { runs } => runs
+            .iter()
+            .map(|r| {
+                let how = match r.outcome {
+                    CommandOutcome::Passed => "passed".into(),
+                    CommandOutcome::Failed { code } => format!("failed with exit code {code}"),
+                    CommandOutcome::Unchanged => "not run: it has no new commits".into(),
+                    CommandOutcome::NoFile => "not run: the command is not for it".into(),
+                };
+                format!("- {}: {how}", r.repo)
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
         StepResult::Code { repos, .. } => repos
             .iter()
             .map(|r| {
@@ -379,7 +423,11 @@ pub fn recheck(
 }
 
 /// What the checks have found, in one message.
-pub fn findings(check: Option<&TestCheck>, review: &[Finding]) -> String {
+pub fn findings(
+    check: Option<&TestCheck>,
+    commands: &[(&str, &CommandRun)],
+    review: &[Finding],
+) -> String {
     let mut parts = Vec::new();
     if let Some(check) = check {
         let bad = check.points.iter().filter(|p| p.verdict != Verdict::Passed);
@@ -388,6 +436,20 @@ pub fn findings(check: Option<&TestCheck>, review: &[Finding]) -> String {
         parts.push(format!(
             "The unit tests were checked against the test plan. This was found:\n{}",
             lines.join("\n")
+        ));
+    }
+    for (command, run) in commands {
+        let CommandOutcome::Failed { code } = run.outcome else {
+            continue;
+        };
+        // Indented, so that no fence in it ends it.
+        let output: Vec<_> = run.output.lines().map(|l| format!("    {l}")).collect();
+        parts.push(format!(
+            "`{command}` has failed in {} with exit code {code}, where `JIRMUX_START` is the \
+             commit the task started from. It cannot be disputed; do not silence it by changing \
+             its settings. The end of its output:\n\n{}",
+            run.repo,
+            output.join("\n")
         ));
     }
     if !review.is_empty() {
@@ -774,7 +836,7 @@ mod tests {
         let mut second = found(4, "Loses\nthe error", "It breaks");
         (second.checked, second.fix) = (false, String::new());
         let review = [found(3, "Races", "It\nbreaks"), second];
-        let text = super::findings(Some(&check), &review);
+        let text = super::findings(Some(&check), &[], &review);
         for part in [
             "- 2. api: Old names stay: no test checks it",
             "- fails too: TestOld",
@@ -787,9 +849,9 @@ mod tests {
             assert!(text.contains(part), "{part}\n---\n{text}");
         }
         assert!(!text.contains("The user sends"), "{text}");
-        let tests = super::findings(Some(&check), &[]);
+        let tests = super::findings(Some(&check), &[], &[]);
         assert!(!tests.contains("answers"), "{tests}");
-        let review = super::findings(None, &review);
+        let review = super::findings(None, &[], &review);
         assert!(!review.contains("test plan"), "{review}");
     }
 
@@ -799,7 +861,7 @@ mod tests {
         let mut one = found(3, fence, fence);
         one.fix = fence.into();
         one.file = fence.into();
-        let text = super::findings(None, &[one]);
+        let text = super::findings(None, &[], &[one]);
         for line in text.lines().filter(|l| l.contains("```jirmux-result")) {
             assert!(line.starts_with("> ") || line.starts_with("R3 ·"), "{line}");
         }

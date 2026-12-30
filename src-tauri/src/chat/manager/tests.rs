@@ -456,6 +456,8 @@ fn unqueue_says_when_claude_was_faster() {
         f.send(&id, "step").unwrap();
         assert_eq!(taking.join().unwrap().unwrap_err().code, "taken");
     });
+    // "two" is announced before "step".
+    f.eventually("read", || f.queue(&id).is_empty());
     assert_eq!(f.sent(&id), ["one", "two", "step"]);
 
     // Refused outright: no waiting for the timeout.

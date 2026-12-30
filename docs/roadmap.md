@@ -40,6 +40,23 @@ Principles:
 
 The sketches below show content and behaviour, not the final look.
 
+## What is next
+
+The order was agreed on 2026-12-30, after a comparison with [CM](https://cm.bobuk.io).
+The direction: today the graph of the steps is one of roles, the same for every ordinary
+task; what is missing is a graph of the work, made for each task.
+
+1. Real tasks through the factory, an ordinary one and an analytics one: what breaks and
+   what a task costs is not known yet
+2. Steps that run a command (stage 5, part 5b): a check that no model has to judge, which
+   each part of a large task will need too
+3. A large task in parts (stage 6, part 3)
+4. The project memory (stage 6, part 4)
+5. A foreman (stage 6, part 5), once real failures have shown what it has to deal with
+
+Manual QA (part 5b) depends on none of these and can come at any point. Put off: the
+editor (part 5c), Today, the team lead and Tilt.
+
 ## Stage 1: Chat
 
 A task can be discussed and developed in a chat inside jirmux.
@@ -373,7 +390,7 @@ Known gaps:
 - Text in an agent's form that has not lost the focus is lost with Cmd+Q
 - The agents' files and the scheme stay on this machine: nothing syncs them
 
-### Part 5b: checks (next)
+### Part 5b: checks (commands are next)
 
 First, what makes the engine simpler before more steps come:
 
@@ -400,7 +417,10 @@ Then the checks:
 - [x] The fix loop: findings go back, three rounds at most, then the user decides
 - [ ] Steps that run a command, such as a linter
 
-### Part 5c: the editor
+### Part 5c: the editor (put off)
+
+It edits the fixed scheme of the roles, while the graph of the parts will be made for each
+task. Showing that graph in the Factory tab comes first.
 
 - [ ] The pipeline is built on a free canvas in Settings; until then its file is
       edited by hand
@@ -487,28 +507,45 @@ Known limits:
   Implementer
 - After a crash of jirmux a review it had started runs to its end, unheard
 
-### Part 3: a foreman (next)
+The parts below were put in a new order on 2026-12-30. The design of part 1 still has the
+old one, with the foreman as part 3 and Today with the memory as part 4.
 
-An agent for failures. It may not approve solutions.
-
-### Part 4: Today and the project memory
-
-### Idea: a large task in parts (not designed; proposed before part 3)
+### Part 3: a large task in parts (not designed)
 
 Today one Implementer does the whole task, in several repositories too, and the graph
-of the steps is the same for every task. The model is [CM](https://cm.bobuk.io), whose
-Analyst splits a large request into tickets with a worker each. In the words of 2026
-this is graph engineering: a loop is one agent that repeats its work until it is good,
-a graph says how several such loops hand work to each other.
+of the steps is the same for every ordinary task. The model is [CM](https://cm.bobuk.io):
+one request is one ticket by default, and its Analyst splits only a large one, with a
+worker for each ticket. This is what is called graph engineering since the summer of 2026:
+a loop is one agent that repeats its work until it is good, a graph says how several such
+loops hand work to each other.
 
 - The Architect proposes the parts of a task and which waits for which; the user sees
   them with the solution. A small task stays in one part
 - Parts that do not depend on each other go side by side, each with its own Implementer
-- The rule stays: jirmux's code runs the graph, a model only proposes it
+- The rule stays: jirmux's code checks and runs the graph, a model only proposes it
+- To begin with, a part is a repository (proposed): two agents in one worktree get in each
+  other's way
+- The Factory tab shows the graph of the parts
+- The tokens a task has taken are shown: parts multiply them
 
-To be decided: whether a part is a repository or may be smaller (two agents in one
-worktree get in each other's way); what the tests and the review look at, a part or the
-whole; what a new solution does to parts already done; how the limits count the agents.
+To be decided: whether a part may later be smaller than a repository; what the tests and
+the review look at, a part or the whole; what a new solution does to parts already done;
+how the limits count the agents.
+
+### Part 4: the project memory (not designed)
+
+Decisions and what the reviews found are kept with each run already; the Architect of a
+later task should get those that concern it. To be decided: what is worth keeping, how the
+right few are found, and how a replaced decision goes out of use.
+
+### Part 5: a foreman (not designed)
+
+An agent for failures. It may not approve solutions. What it learns goes into the project
+memory.
+
+### Later: Today
+
+The numbers of the factory. The tokens of a task come earlier, with part 3.
 
 ### Decisions
 
